@@ -590,7 +590,7 @@ void pr_enc_latent_moe(PrCmdBatch *b, PrMetalBuf *x_latent, PrMetalBuf *hidden_s
     [b->enc setBuffer:pr_metal_buf_objc(x_latent)       offset:0 atIndex:0];
     [b->enc setBytes:args length:sizeof(*args) atIndex:1];
     [b->enc setBuffer:pr_metal_buf_objc(hidden_scratch) offset:0 atIndex:2];
-    [b->enc dispatchThreadgroups:MTLSizeMake((args->hidden_dim + 3) / 4, args->num_experts, 1)
+    [b->enc dispatchThreadgroups:MTLSizeMake((args->hidden_dim + 7) / 8, args->num_experts, 1)
            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
     [b->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -599,6 +599,6 @@ void pr_enc_latent_moe(PrCmdBatch *b, PrMetalBuf *x_latent, PrMetalBuf *hidden_s
     [b->enc setBuffer:pr_metal_buf_objc(hidden_scratch) offset:0 atIndex:0];
     [b->enc setBytes:args length:sizeof(*args) atIndex:1];
     [b->enc setBuffer:pr_metal_buf_objc(latent_out)     offset:0 atIndex:2];
-    [b->enc dispatchThreadgroups:MTLSizeMake((args->latent_dim + 3) / 4, 1, 1)
+    [b->enc dispatchThreadgroups:MTLSizeMake((args->latent_dim + 7) / 8, 1, 1)
            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }

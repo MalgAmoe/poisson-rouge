@@ -42,102 +42,134 @@ static inline float dot8_mxfp4(uchar4 pk, float4 x0, float4 x1) {
 }
 
 /* ============================================================================
- * 1. MXFP4 Latent Shortcut MoE — W1 Projection + Clamped ReLU^2 (Vectorized 128B/iter)
- *    Grid: (hidden_dim / 4, num_experts, 1), TG: (128, 1, 1) -> 4 SIMD-groups (4 rows) per TG
- *    4 lanes cover 1 MXFP4 block (16 bytes = 4 x uchar4 = 32 weights).
- *    32 lanes cover 8 blocks (128 bytes = 256 weights) per coalesced iteration -> 3 iters for K=768!
+ * 1. MXFP4 Latent Shortcut MoE — W1 Projection + Clamped ReLU^2 (2 rows/SIMD, L1 x reuse)
+ *    Grid: (ceil(hidden_dim / 8), num_experts, 1), TG: (128, 1, 1) -> 8 rows per TG
+ *    Zero threadgroup memory / barriers; x_latent (3 KiB) stays hot in M5 L1 cache.
  * ============================================================================ */
 kernel void mxfp4_latent_moe_w1(
-    const device float           *x_latent   [[buffer(0)]],
+    const device float4          *x_latent4  [[buffer(0)]],
     constant     PrLatentMoeArgs &args       [[buffer(1)]],
     device       float           *hidden_out [[buffer(2)]],
     uint2                         tg_id      [[threadgroup_position_in_grid]],
     uint                          simd_id    [[simdgroup_index_in_threadgroup]],
     uint                          lane       [[thread_index_in_simdgroup]]
 ) {
-    const uint e = tg_id.y;
-    const uint row = tg_id.x * 4u + simd_id;
-    if (e >= args.num_experts || row >= args.hidden_dim) return;
+    const uint e    = tg_id.y;
+    const uint row0 = tg_id.x * 8u + simd_id * 2u;
+    if (e >= args.num_experts || row0 >= args.hidden_dim) return;
+    const uint row1 = row0 + 1u;
+    const bool has1 = (row1 < args.hidden_dim);
 
     const uint64_t base = args.gpu_addrs[e];
     const uint k_bytes  = args.latent_dim / 2u;    /* 384 bytes/row */
     const uint n_blocks = args.latent_dim / 32u;   /* 24 blocks/row */
 
-    const device uchar4 *w_row4 = reinterpret_cast<const device uchar4 *>(
-        base + PR_EXPERT_OFF_W1 + (uint64_t)row * k_bytes);
-    const device uchar *s_row = reinterpret_cast<const device uchar *>(
-        base + PR_EXPERT_OFF_W1_SCALE + (uint64_t)row * n_blocks);
-
-    /* Load x_latent[768] once into threadgroup memory for all 4 rows in this TG */
-    threadgroup float sx[PR_EXPERT_LATENT_DIM];
-    const uint tid = simd_id * 32u + lane;
-    for (uint i = tid; i < args.latent_dim; i += 128u) {
-        sx[i] = x_latent[i];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const device uchar4 *w0_row = reinterpret_cast<const device uchar4 *>(
+        base + PR_EXPERT_OFF_W1 + (uint64_t)row0 * k_bytes);
+    const device uchar  *s0_row = reinterpret_cast<const device uchar *>(
+        base + PR_EXPERT_OFF_W1_SCALE + (uint64_t)row0 * n_blocks);
+    const device uchar4 *w1_row = reinterpret_cast<const device uchar4 *>(
+        base + PR_EXPERT_OFF_W1 + (uint64_t)(has1 ? row1 : row0) * k_bytes);
+    const device uchar  *s1_row = reinterpret_cast<const device uchar *>(
+        base + PR_EXPERT_OFF_W1_SCALE + (uint64_t)(has1 ? row1 : row0) * n_blocks);
 
     const uint blk_in_wave = lane >> 2u; /* 0..7 */
-    const uint q_in_blk    = lane & 3u;  /* 0..3 (each = 4 bytes = 8 weights) */
+    const uint q_in_blk    = lane & 3u;  /* 0..3 */
 
-    float acc = 0.0f;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
     for (uint blk = blk_in_wave; blk < n_blocks; blk += 8u) {
-        uchar4 pk = w_row4[blk * 4u + q_in_blk];
-        float  sc = ue8m0_to_float(s_row[blk]);
-        uint   xi = blk * 32u + q_in_blk * 8u;
-        float4 x0 = float4(sx[xi + 0u], sx[xi + 1u], sx[xi + 2u], sx[xi + 3u]);
-        float4 x1 = float4(sx[xi + 4u], sx[xi + 5u], sx[xi + 6u], sx[xi + 7u]);
-        acc += sc * dot8_mxfp4(pk, x0, x1);
+        uint   xi4 = blk * 8u + q_in_blk * 2u;
+        float4 x0  = x_latent4[xi4];
+        float4 x1  = x_latent4[xi4 + 1u];
+
+        uint   wi  = blk * 4u + q_in_blk;
+        uchar4 pk0 = w0_row[wi];
+        float  sc0 = ue8m0_to_float(s0_row[blk]);
+        acc0 += sc0 * dot8_mxfp4(pk0, x0, x1);
+
+        if (has1) {
+            uchar4 pk1 = w1_row[wi];
+            float  sc1 = ue8m0_to_float(s1_row[blk]);
+            acc1 += sc1 * dot8_mxfp4(pk1, x0, x1);
+        }
     }
 
-    float sum = simd_sum(acc);
+    float sum0 = simd_sum(acc0);
+    float sum1 = simd_sum(acc1);
     if (lane == 0u) {
-        hidden_out[e * args.hidden_dim + row] = clamped_squared_relu(sum, args.clamp_scale);
+        hidden_out[e * args.hidden_dim + row0] = clamped_squared_relu(sum0, args.clamp_scale);
+        if (has1) {
+            hidden_out[e * args.hidden_dim + row1] = clamped_squared_relu(sum1, args.clamp_scale);
+        }
     }
 }
 
 /* ============================================================================
- * 2. MXFP4 Latent Shortcut MoE — W2 Projection + Weighted Reduce (Vectorized 128B/iter)
- *    Grid: (latent_dim / 4, 1, 1), TG: (128, 1, 1) -> 4 SIMD-groups (4 output dims) per TG
- *    128-byte coalesced weight loads (uchar4) + float4 hidden reads -> 16 iters/expert for K=4096!
+ * 2. MXFP4 Latent Shortcut MoE — W2 Projection + Weighted Reduce (2 rows/SIMD, h reuse)
+ *    Grid: (ceil(latent_dim / 8), 1, 1), TG: (128, 1, 1) -> 8 output dims per TG
+ *    Reuses h_e4 across 2 consecutive weight rows -> 2x less hidden bandwidth + higher MLP.
  * ============================================================================ */
 kernel void mxfp4_latent_moe_w2_reduce(
-    const device float           *hidden_in  [[buffer(0)]],
+    const device float4          *hidden_in4 [[buffer(0)]],
     constant     PrLatentMoeArgs &args       [[buffer(1)]],
     device       float           *latent_out [[buffer(2)]],
     uint                          tg_id      [[threadgroup_position_in_grid]],
     uint                          simd_id    [[simdgroup_index_in_threadgroup]],
     uint                          lane       [[thread_index_in_simdgroup]]
 ) {
-    const uint row = tg_id * 4u + simd_id;
-    if (row >= args.latent_dim) return;
+    const uint row0 = tg_id * 8u + simd_id * 2u;
+    if (row0 >= args.latent_dim) return;
+    const uint row1 = row0 + 1u;
+    const bool has1 = (row1 < args.latent_dim);
 
     const uint k_bytes     = args.hidden_dim / 2u;  /* 2048 bytes/row */
     const uint n_blocks    = args.hidden_dim / 32u; /* 128 blocks/row */
     const uint blk_in_wave = lane >> 2u;            /* 0..7 */
     const uint q_in_blk    = lane & 3u;             /* 0..3 */
 
-    float total = 0.0f;
+    float total0 = 0.0f;
+    float total1 = 0.0f;
     for (uint e = 0u; e < args.num_experts; e++) {
         const uint64_t base = args.gpu_addrs[e];
-        const device uchar4 *w_row4 = reinterpret_cast<const device uchar4 *>(
-            base + PR_EXPERT_OFF_W2 + (uint64_t)row * k_bytes);
-        const device uchar *s_row = reinterpret_cast<const device uchar *>(
-            base + PR_EXPERT_OFF_W2_SCALE + (uint64_t)row * n_blocks);
-        const device float4 *h_e4 = reinterpret_cast<const device float4 *>(
-            hidden_in + e * args.hidden_dim);
+        const device uchar4 *w0_row = reinterpret_cast<const device uchar4 *>(
+            base + PR_EXPERT_OFF_W2 + (uint64_t)row0 * k_bytes);
+        const device uchar  *s0_row = reinterpret_cast<const device uchar *>(
+            base + PR_EXPERT_OFF_W2_SCALE + (uint64_t)row0 * n_blocks);
+        const device uchar4 *w1_row = reinterpret_cast<const device uchar4 *>(
+            base + PR_EXPERT_OFF_W2 + (uint64_t)(has1 ? row1 : row0) * k_bytes);
+        const device uchar  *s1_row = reinterpret_cast<const device uchar *>(
+            base + PR_EXPERT_OFF_W2_SCALE + (uint64_t)(has1 ? row1 : row0) * n_blocks);
+        const device float4 *h_e4 = hidden_in4 + (uint64_t)e * (args.hidden_dim >> 2u);
 
-        float acc = 0.0f;
+        float rw = args.router_weights[e];
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
         for (uint blk = blk_in_wave; blk < n_blocks; blk += 8u) {
-            uchar4 pk = w_row4[blk * 4u + q_in_blk];
-            float  sc = ue8m0_to_float(s_row[blk]);
             uint   hi4 = blk * 8u + q_in_blk * 2u;
-            acc += sc * dot8_mxfp4(pk, h_e4[hi4], h_e4[hi4 + 1u]);
+            float4 h0  = h_e4[hi4];
+            float4 h1  = h_e4[hi4 + 1u];
+
+            uint   wi  = blk * 4u + q_in_blk;
+            uchar4 pk0 = w0_row[wi];
+            float  sc0 = ue8m0_to_float(s0_row[blk]);
+            acc0 += sc0 * dot8_mxfp4(pk0, h0, h1);
+
+            if (has1) {
+                uchar4 pk1 = w1_row[wi];
+                float  sc1 = ue8m0_to_float(s1_row[blk]);
+                acc1 += sc1 * dot8_mxfp4(pk1, h0, h1);
+            }
         }
-        total += args.router_weights[e] * simd_sum(acc);
+        total0 += rw * acc0;
+        total1 += rw * acc1;
     }
 
+    float out0 = simd_sum(total0);
+    float out1 = simd_sum(total1);
     if (lane == 0u) {
-        latent_out[row] = total;
+        latent_out[row0] = out0;
+        if (has1) latent_out[row1] = out1;
     }
 }
 
@@ -348,46 +380,84 @@ kernel void dsa_indexer_score(
 }
 
 /* ============================================================================
- * 6. SparseMQA Decode Attention (16 Q heads, 1 KV head, dim=256, NoPE)
- *    Online streaming softmax over the `n_selected <= 2048` top-K KV indices.
- *    Grid: (q_heads=16, 1, 1), TG: (256, 1, 1) -> 1 thread per head_dim element!
+ * 6. SparseMQA Decode Attention (16 Q heads, 1 KV head, dim=256, NoPE) — Barrier-Free Split-SIMD!
+ *    Grid: (q_heads=16, 1, 1), TG: (256, 1, 1) -> 8 SIMD-groups per Q head!
+ *    Each SIMD-group handles 1/8th of the selected KV tokens with ZERO barriers inside the loop
+ *    (each lane holds 8 floats = 2 float4s of Q and V accumulator; dot product is 1 simd_sum!).
+ *    Only ONE final online-softmax merge across the 8 SIMD-groups at the end!
  * ============================================================================ */
 kernel void sparse_mqa_decode(
-    const device float           *q         [[buffer(0)]], /* [16, 256]     */
-    const device float           *k_cache   [[buffer(1)]], /* [seq_len,256] */
-    const device float           *v_cache   [[buffer(2)]], /* [seq_len,256] */
-    const device uint32_t        *sel_idx   [[buffer(3)]], /* [n_selected]  */
+    const device float4          *q4        [[buffer(0)]], /* [16, 64] float4    */
+    const device float4          *k_cache4  [[buffer(1)]], /* [seq_len,64] float4*/
+    const device float4          *v_cache4  [[buffer(2)]], /* [seq_len,64] float4*/
+    const device uint32_t        *sel_idx   [[buffer(3)]], /* [n_selected]       */
     constant     PrSparseMqaArgs &args      [[buffer(4)]],
-    device       float           *out       [[buffer(5)]], /* [16, 256]     */
+    device       float4          *out4      [[buffer(5)]], /* [16, 64] float4    */
     uint                          head      [[threadgroup_position_in_grid]],
-    uint                          tid       [[thread_position_in_threadgroup]]
+    uint                          simd_id   [[simdgroup_index_in_threadgroup]],
+    uint                          lane      [[thread_index_in_simdgroup]]
 ) {
-    if (head >= args.q_heads || tid >= args.head_dim) return;
+    if (head >= args.q_heads) return;
 
-    float q_val = q[head * args.head_dim + tid];
-    float m_val = -1e30f;
-    float l_val = 0.0f;
-    float o_acc = 0.0f;
+    const device float4 *qh = q4 + (uint64_t)head * 64u;
+    float4 q0 = qh[lane * 2u];
+    float4 q1 = qh[lane * 2u + 1u];
 
-    threadgroup float red[8];
+    float  m_val = -1e30f;
+    float  l_val = 0.0f;
+    float4 o0    = float4(0.0f);
+    float4 o1    = float4(0.0f);
 
-    for (uint i = 0u; i < args.n_selected; i++) {
-        uint64_t kv_off = (uint64_t)sel_idx[i] * args.head_dim + tid;
-        float prod = q_val * k_cache[kv_off];
-        float ssum = simd_sum(prod);
-        if ((tid & 31u) == 0u) red[tid >> 5u] = ssum;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    /* Each of the 8 SIMD-groups independently streams over strided KV tokens — ZERO barriers! */
+    for (uint i = simd_id; i < args.n_selected; i += 8u) {
+        uint64_t kv_base = (uint64_t)sel_idx[i] * 64u;
+        float4 k0 = k_cache4[kv_base + lane * 2u];
+        float4 k1 = k_cache4[kv_base + lane * 2u + 1u];
+        float dot_val = simd_sum(dot(q0, k0) + dot(q1, k1)) * args.inv_sqrt_d;
 
-        float dot = (red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7]) * args.inv_sqrt_d;
-        float new_m = max(m_val, dot);
+        float new_m = max(m_val, dot_val);
         float alpha = exp(m_val - new_m);
-        float p = exp(dot - new_m);
+        float p     = exp(dot_val - new_m);
         l_val = l_val * alpha + p;
-        o_acc = o_acc * alpha + p * v_cache[kv_off];
+        o0    = o0 * alpha + p * v_cache4[kv_base + lane * 2u];
+        o1    = o1 * alpha + p * v_cache4[kv_base + lane * 2u + 1u];
         m_val = new_m;
     }
 
-    out[head * args.head_dim + tid] = (l_val > 0.0f) ? (o_acc / l_val) : 0.0f;
+    /* ONE merge across the 8 SIMD-groups via tiny threadgroup memory */
+    threadgroup float  sm[8];
+    threadgroup float  sl[8];
+    threadgroup float4 so0[8 * 32];
+    threadgroup float4 so1[8 * 32];
+
+    if (lane == 0u) {
+        sm[simd_id] = m_val;
+        sl[simd_id] = l_val;
+    }
+    so0[simd_id * 32u + lane] = o0;
+    so1[simd_id * 32u + lane] = o1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_id == 0u) {
+        float g_m = sm[0];
+        for (uint s = 1u; s < 8u; s++) g_m = max(g_m, sm[s]);
+
+        float  g_l  = 0.0f;
+        float4 g_o0 = float4(0.0f);
+        float4 g_o1 = float4(0.0f);
+        for (uint s = 0u; s < 8u; s++) {
+            if (sl[s] > 0.0f) {
+                float w = exp(sm[s] - g_m);
+                g_l  += sl[s] * w;
+                g_o0 += so0[s * 32u + lane] * w;
+                g_o1 += so1[s * 32u + lane] * w;
+            }
+        }
+        float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+        device float4 *oh = out4 + (uint64_t)head * 64u;
+        oh[lane * 2u]      = g_o0 * inv_l;
+        oh[lane * 2u + 1u] = g_o1 * inv_l;
+    }
 }
 
 /* ============================================================================
@@ -455,9 +525,9 @@ kernel void wide_residual_write(
 }
 
 /* ============================================================================
- * 9. Trunk BF16 Matvec (Vectorized bfloat4 loads -> 128 weights/iter per SIMD-group)
- *    Grid: (ceil(M / 4), 1, 1), TG: (128, 1, 1) -> 4 SIMD-groups (4 rows) per TG
- *    Used for wq/wk/wv/wo, shared_experts, dense MLPs, latent down/up, router gate, lm_head.
+ * 9. Trunk BF16 Matvec (Branch-free 1 row/SIMD + 4x K-unroll, 1 KiB/iter per SIMD-group)
+ *    Grid: (ceil(M / 4), 1, 1), TG: (128, 1, 1) -> 4 rows per TG
+ *    Max memory-level parallelism with zero branch divergence inside the inner loop.
  * ============================================================================ */
 kernel void bf16_matvec(
     const device bfloat4          *W    [[buffer(0)]], /* [M, K/4] bfloat4 */
@@ -474,11 +544,19 @@ kernel void bf16_matvec(
     const uint k4 = args.K >> 2u;
     const device bfloat4 *w_row = W + (uint64_t)row * k4;
 
-    float acc = 0.0f;
-    for (uint i = lane; i < k4; i += 32u) {
-        acc += dot(float4(w_row[i]), x[i]);
+    float4 acc = float4(0.0f);
+    uint i = lane;
+    for (; i + 96u < k4; i += 128u) {
+        acc += float4(w_row[i])        * x[i];
+        acc += float4(w_row[i + 32u])  * x[i + 32u];
+        acc += float4(w_row[i + 64u])  * x[i + 64u];
+        acc += float4(w_row[i + 96u])  * x[i + 96u];
     }
-    float sum = simd_sum(acc);
+    for (; i < k4; i += 32u) {
+        acc += float4(w_row[i]) * x[i];
+    }
+
+    float sum = simd_sum(acc.x + acc.y + acc.z + acc.w);
     if (lane == 0u) {
         if (args.mode == PR_MATVEC_ACCUM) {
             out[row] += sum;
