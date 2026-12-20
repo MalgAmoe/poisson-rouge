@@ -158,8 +158,6 @@ def spawn_engine(
     max_seq: int,
     profile: Path | None,
     spec_draft: int,
-    experts_q: Path | None = None,
-    experts_q_mask: str | None = None,
 ) -> tuple[subprocess.Popen[str], Path, Path | None]:
     err_fd, err_p = tempfile.mkstemp(prefix="pr_eval_err_", suffix=".log")
     err_f = os.fdopen(err_fd, "w")
@@ -172,12 +170,6 @@ def spawn_engine(
         tmp_prof = Path(ppath)
         prof_args = ["--profile", str(tmp_prof)]
 
-    q_args: list[str] = []
-    if experts_q is not None:
-        q_args += ["--experts-q", str(experts_q)]
-    if experts_q_mask is not None:
-        q_args += ["--experts-q-mask", str(experts_q_mask)]
-
     cmd = [
         str(binary),
         "--model-dir",
@@ -189,7 +181,7 @@ def spawn_engine(
         "--spec-draft",
         str(spec_draft),
         "--serve-stdio",
-    ] + prof_args + q_args
+    ] + prof_args
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,
@@ -239,11 +231,9 @@ def run_fresh_gen(
     max_tokens: int,
     eos_id: int,
     tok: MistralTokenizer,
-    experts_q: Path | None = None,
-    experts_q_mask: str | None = None,
 ) -> dict[str, object]:
     proc, err_p, tmp_prof = spawn_engine(
-        binary, model_dir, chunks, max_seq, profile, spec_draft, experts_q, experts_q_mask
+        binary, model_dir, chunks, max_seq, profile, spec_draft
     )
     assert proc.stdin is not None and proc.stdout is not None
     try:
@@ -382,8 +372,6 @@ def main() -> int:
     ap.add_argument("--long-prefix", type=int, default=2400, help="Prefix tokens (> 2048 to trigger DSA top-K)")
     ap.add_argument("--long-score", type=int, default=60, help="Trailing tokens scored for exact NLL & KL")
     ap.add_argument("--spec-draft", type=int, default=0)
-    ap.add_argument("--experts-q", type=Path, default=None, help="Optional PEXQ sub-4-bit experts file")
-    ap.add_argument("--experts-q-mask", type=str, default=None, help="Optional hex bitmask of active PEXQ MoE layers")
     ap.add_argument("--save-ref-dir", type=Path, default=None, help="Directory to save reference logits + JSON")
     ap.add_argument("--ref-dir", type=Path, default=None, help="Reference directory to compare against")
     args = ap.parse_args()
@@ -424,7 +412,6 @@ def main() -> int:
         # 1. Exact full-vocabulary SCORE pass (7 short continuations + 60-token long-context past DSA_TOPK=2048)
         proc, err_p, tmp_prof = spawn_engine(
             args.binary, args.model_dir, args.chunks, args.max_seq, args.profile, 0,
-            args.experts_q, args.experts_q_mask,
         )
         assert proc.stdin is not None and proc.stdout is not None
         short_meta: dict[str, dict[str, object]] = {}
@@ -472,7 +459,7 @@ def main() -> int:
 
         code_gen = run_fresh_gen(
             args.binary, args.model_dir, args.chunks, args.max_seq, args.profile, args.spec_draft,
-            code_ids, 512, eos_id, tok, args.experts_q, args.experts_q_mask,
+            code_ids, 512, eos_id, tok,
         )
         c11_ok, c11_msg = validate_c11_compile(str(code_gen["text"]))
         code_gen["c11_compile_ok"] = c11_ok
@@ -480,7 +467,7 @@ def main() -> int:
 
         tool_gen = run_fresh_gen(
             args.binary, args.model_dir, args.chunks, args.max_seq, args.profile, args.spec_draft,
-            tool_ids, 96, eos_id, tok, args.experts_q, args.experts_q_mask,
+            tool_ids, 96, eos_id, tok,
         )
         tc_ok, tc_msg = validate_tool_call_real(str(tool_gen["text"]))
         tool_gen["tool_valid"] = tc_ok
@@ -492,9 +479,6 @@ def main() -> int:
             "git_dirty": is_dirty,
             "model_dir": str(args.model_dir),
             "trunk_sha16": file_sha256_prefix(args.model_dir / "trunk.bin"),
-            "experts_q": str(args.experts_q) if args.experts_q else None,
-            "experts_q_sha16": file_sha256_prefix(args.experts_q) if args.experts_q else None,
-            "experts_q_mask": args.experts_q_mask,
             "long_ids_sha16": long_ids_sha,
             "long_ids": long_ids,
             "chunks": args.chunks,

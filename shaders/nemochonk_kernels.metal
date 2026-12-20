@@ -713,10 +713,10 @@ kernel void layernorm_bias(
 }
 
 /* ============================================================================
- * 14. Exact GPU Top-K Selection (DSA Lightning Indexer top-2048)
- *     32-step monotonic binary search on IEEE-754 order-preserving uint32 keys,
- *     followed by 2-pass exact compaction (> thresh, then == thresh up to top_k).
- *     Zero host round-trip, O(1) shared memory, handles any seq_len up to 1M!
+ * 14. Exact GPU Top-K Selection (DSA Lightning Indexer top-2048, single-token decode)
+ *     4-pass 8-bit radix histogram + single-pass disjoint compaction (1.06 KiB TG RAM,
+ *     5 DRAM passes vs 34 for 32-bit binary search). Preserves exact N <= top_k
+ *     identity early exit and exact threshold/tie semantics up to 1M context.
  *     Grid: (1, 1, 1), TG: (256, 1, 1)
  * ============================================================================ */
 static inline uint float_to_sortable_u32(float f) {
@@ -803,6 +803,59 @@ kernel void dsa_topk_select(
             if (pos < strict_above) sel_idx[pos] = i;
         } else if (u == thresh) {
             uint pos = atomic_fetch_add_explicit(&eq_pos, 1u, memory_order_relaxed);
+            if (pos < K) sel_idx[pos] = i;
+        }
+    }
+}
+
+/* 14b. Legacy Single-Token Top-K (32-step binary search fallback for PR_LEGACY_PREFILL=1 & A/B tests) */
+kernel void dsa_topk_select_legacy(
+    const device float      *scores  [[buffer(0)]],
+    constant     PrTopkArgs &args    [[buffer(1)]],
+    device       uint32_t   *sel_idx [[buffer(2)]],
+    uint                     tid     [[thread_position_in_threadgroup]]
+) {
+    const uint N = args.seq_len;
+    const uint K = min(args.top_k, N);
+    if (N <= args.top_k) {
+        for (uint i = tid; i < N; i += 256u) sel_idx[i] = i;
+        return;
+    }
+
+    threadgroup uint        red[8];
+    threadgroup atomic_uint out_pos;
+
+    uint lo = 0u, hi = 0xFFFFFFFFu;
+    for (uint bit = 0u; bit < 32u; bit++) {
+        uint mid = lo + ((hi - lo) >> 1u) + 1u;
+        if (bit == 31u && lo == hi) mid = lo;
+        uint cnt = 0u;
+        for (uint i = tid; i < N; i += 256u) {
+            if (float_to_sortable_u32(scores[i]) >= mid) cnt++;
+        }
+        uint s_c = simd_sum(cnt);
+        if ((tid & 31u) == 0u) red[tid >> 5u] = s_c;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint total = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (total >= K) lo = mid; else hi = mid - 1u;
+        if (lo == hi) break;
+    }
+
+    if (tid == 0u) atomic_store_explicit(&out_pos, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint thresh = lo;
+    for (uint i = tid; i < N; i += 256u) {
+        if (float_to_sortable_u32(scores[i]) > thresh) {
+            uint pos = atomic_fetch_add_explicit(&out_pos, 1u, memory_order_relaxed);
+            if (pos < K) sel_idx[pos] = i;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < N; i += 256u) {
+        if (float_to_sortable_u32(scores[i]) == thresh) {
+            uint pos = atomic_fetch_add_explicit(&out_pos, 1u, memory_order_relaxed);
             if (pos < K) sel_idx[pos] = i;
         }
     }
@@ -3263,456 +3316,6 @@ kernel void fp4_e2m1_matmul_batch(
                 } else {
                     out[oidx] = val;
                 }
-            }
-        }
-    }
-}
-
-/* ============================================================================
- * 46-51. Sub-4-Bit Lloyd-Max FP16-Scale Expert Kernels (Q3 3.5 bpw & Q2 2.5 bpw)
- *        Specialized via function_constant(2) bool kExpIsQ2:
- *          - kExpIsQ2 == false (Q3): 3 x uint32 per 32-elem block (u0=lo2[0..15], u1=lo2[16..31], u2=hi1[0..31])
- *          - kExpIsQ2 == true  (Q2): 2 x uint32 per 32-elem block (u0=bits[0..15], u1=bits[16..31])
- *        Followed immediately by [rows * n_blocks] FP16 scales.
- *        Both W1 and W2 kernels read from offset 0 of their respective base address
- *        (caller adds w2_off to gpu_addrs for W2 -> arbitrary W1/W2 bitwidth pairing!).
- * ============================================================================ */
-constant bool kExpIsQ2 [[function_constant(2)]];
-
-constant float kQ3[8] = {
-    -2.152f, -1.344f, -0.756f, -0.245f,
-     0.245f,  0.756f,  1.344f,  2.152f,
-};
-
-constant float kQ2[4] = {
-    -1.510f, -0.453f,  0.453f,  1.510f,
-};
-
-static inline void unpack16_q_row(const device uint *w_row, uint blk, uint half_in_blk, float sc,
-                                  thread float4 &w0, thread float4 &w1,
-                                  thread float4 &w2, thread float4 &w3) {
-    if (kExpIsQ2) {
-        uint lo = w_row[blk * 2u + half_in_blk];
-        w0 = sc * float4(kQ2[(lo >>  0u) & 3u], kQ2[(lo >>  2u) & 3u], kQ2[(lo >>  4u) & 3u], kQ2[(lo >>  6u) & 3u]);
-        w1 = sc * float4(kQ2[(lo >>  8u) & 3u], kQ2[(lo >> 10u) & 3u], kQ2[(lo >> 12u) & 3u], kQ2[(lo >> 14u) & 3u]);
-        w2 = sc * float4(kQ2[(lo >> 16u) & 3u], kQ2[(lo >> 18u) & 3u], kQ2[(lo >> 20u) & 3u], kQ2[(lo >> 22u) & 3u]);
-        w3 = sc * float4(kQ2[(lo >> 24u) & 3u], kQ2[(lo >> 26u) & 3u], kQ2[(lo >> 28u) & 3u], kQ2[(lo >> 30u) & 3u]);
-    } else {
-        uint lo = w_row[blk * 3u + half_in_blk];
-        uint hi = w_row[blk * 3u + 2u] >> (half_in_blk * 16u);
-        w0 = sc * float4(kQ3[((lo >>  0u) & 3u) | (((hi >>  0u) & 1u) << 2u)],
-                         kQ3[((lo >>  2u) & 3u) | (((hi >>  1u) & 1u) << 2u)],
-                         kQ3[((lo >>  4u) & 3u) | (((hi >>  2u) & 1u) << 2u)],
-                         kQ3[((lo >>  6u) & 3u) | (((hi >>  3u) & 1u) << 2u)]);
-        w1 = sc * float4(kQ3[((lo >>  8u) & 3u) | (((hi >>  4u) & 1u) << 2u)],
-                         kQ3[((lo >> 10u) & 3u) | (((hi >>  5u) & 1u) << 2u)],
-                         kQ3[((lo >> 12u) & 3u) | (((hi >>  6u) & 1u) << 2u)],
-                         kQ3[((lo >> 14u) & 3u) | (((hi >>  7u) & 1u) << 2u)]);
-        w2 = sc * float4(kQ3[((lo >> 16u) & 3u) | (((hi >>  8u) & 1u) << 2u)],
-                         kQ3[((lo >> 18u) & 3u) | (((hi >>  9u) & 1u) << 2u)],
-                         kQ3[((lo >> 20u) & 3u) | (((hi >> 10u) & 1u) << 2u)],
-                         kQ3[((lo >> 22u) & 3u) | (((hi >> 11u) & 1u) << 2u)]);
-        w3 = sc * float4(kQ3[((lo >> 24u) & 3u) | (((hi >> 12u) & 1u) << 2u)],
-                         kQ3[((lo >> 26u) & 3u) | (((hi >> 13u) & 1u) << 2u)],
-                         kQ3[((lo >> 28u) & 3u) | (((hi >> 14u) & 1u) << 2u)],
-                         kQ3[((lo >> 30u) & 3u) | (((hi >> 15u) & 1u) << 2u)]);
-    }
-}
-
-/* 46. Q3/Q2 Decode W1 (2 rows/SIMD): Grid (ceil(hidden_dim / 8), num_experts, 1), TG (128, 1, 1) */
-kernel void q_latent_moe_w1(
-    const device float4          *x_latent4  [[buffer(0)]],
-    constant     PrLatentMoeArgs &args       [[buffer(1)]],
-    device       float           *hidden_out [[buffer(2)]],
-    uint2                         tg_id      [[threadgroup_position_in_grid]],
-    uint                          simd_id    [[simdgroup_index_in_threadgroup]],
-    uint                          lane       [[thread_index_in_simdgroup]]
-) {
-    const uint e    = tg_id.y;
-    const uint row0 = tg_id.x * 8u + simd_id * 2u;
-    if (e >= args.num_experts || row0 >= args.hidden_dim) return;
-    const uint row1 = min(row0 + 1u, args.hidden_dim - 1u);
-
-    const uint64_t base      = args.gpu_addrs[e];
-    const uint     n_blocks  = args.latent_dim >> 5u;
-    const uint     w_per_blk = kExpIsQ2 ? 2u : 3u;
-    const uint     row_words = n_blocks * w_per_blk;
-    const uint64_t w_bytes   = (uint64_t)args.hidden_dim * row_words * 4u;
-
-    const device uint *w0_row = reinterpret_cast<const device uint *>(base) + (uint64_t)row0 * row_words;
-    const device uint *w1_row = reinterpret_cast<const device uint *>(base) + (uint64_t)row1 * row_words;
-    const device half *s0_row = reinterpret_cast<const device half *>(base + w_bytes) + (uint64_t)row0 * n_blocks;
-    const device half *s1_row = reinterpret_cast<const device half *>(base + w_bytes) + (uint64_t)row1 * n_blocks;
-
-    const uint blk_in_wave = lane >> 1u;
-    const uint half_in_blk = lane & 1u;
-
-    float acc0 = 0.0f, acc1 = 0.0f;
-    for (uint blk = blk_in_wave; blk < n_blocks; blk += 16u) {
-        uint xi4 = blk * 8u + half_in_blk * 4u;
-        float4 x0 = x_latent4[xi4], x1 = x_latent4[xi4 + 1u], x2 = x_latent4[xi4 + 2u], x3 = x_latent4[xi4 + 3u];
-        float4 a0, a1, a2, a3, b0, b1, b2, b3;
-        unpack16_q_row(w0_row, blk, half_in_blk, float(s0_row[blk]), a0, a1, a2, a3);
-        unpack16_q_row(w1_row, blk, half_in_blk, float(s1_row[blk]), b0, b1, b2, b3);
-        acc0 += dot(a0, x0) + dot(a1, x1) + dot(a2, x2) + dot(a3, x3);
-        acc1 += dot(b0, x0) + dot(b1, x1) + dot(b2, x2) + dot(b3, x3);
-    }
-
-    float sum0 = simd_sum(acc0);
-    float sum1 = simd_sum(acc1);
-    if (lane == 0u) {
-        hidden_out[e * args.hidden_dim + row0] = clamped_squared_relu(sum0, args.clamp_scale);
-        if (row0 + 1u < args.hidden_dim) {
-            hidden_out[e * args.hidden_dim + row1] = clamped_squared_relu(sum1, args.clamp_scale);
-        }
-    }
-}
-
-/* 47. Q3/Q2 Decode W2 + Weighted Reduce (gpu_addrs[e] ALREADY points to W2 start!):
- *     Grid: (ceil(latent_dim / 8), 1, 1), TG: (128, 1, 1) */
-kernel void q_latent_moe_w2_reduce(
-    const device float4          *hidden_in4 [[buffer(0)]],
-    constant     PrLatentMoeArgs &args       [[buffer(1)]],
-    device       float           *latent_out [[buffer(2)]],
-    uint                          tg_id      [[threadgroup_position_in_grid]],
-    uint                          simd_id    [[simdgroup_index_in_threadgroup]],
-    uint                          lane       [[thread_index_in_simdgroup]]
-) {
-    const uint row0 = tg_id * 8u + simd_id * 2u;
-    if (row0 >= args.latent_dim) return;
-    const uint row1 = min(row0 + 1u, args.latent_dim - 1u);
-
-    const uint     n_blocks  = args.hidden_dim >> 5u;
-    const uint     w_per_blk = kExpIsQ2 ? 2u : 3u;
-    const uint     row_words = n_blocks * w_per_blk;
-    const uint64_t w_bytes   = (uint64_t)args.latent_dim * row_words * 4u;
-    const uint     hid_f4    = args.hidden_dim >> 2u;
-
-    const uint blk_in_wave = lane >> 1u;
-    const uint half_in_blk = lane & 1u;
-
-    float total0 = 0.0f, total1 = 0.0f;
-    for (uint e = 0u; e < args.num_experts; e++) {
-        const uint64_t base   = args.gpu_addrs[e];
-        const float    rw     = args.router_weights[e];
-        const device float4 *h_e4   = hidden_in4 + (uint64_t)e * hid_f4;
-        const device uint   *w0_row = reinterpret_cast<const device uint *>(base) + (uint64_t)row0 * row_words;
-        const device uint   *w1_row = reinterpret_cast<const device uint *>(base) + (uint64_t)row1 * row_words;
-        const device half   *s0_row = reinterpret_cast<const device half *>(base + w_bytes) + (uint64_t)row0 * n_blocks;
-        const device half   *s1_row = reinterpret_cast<const device half *>(base + w_bytes) + (uint64_t)row1 * n_blocks;
-
-        float acc0 = 0.0f, acc1 = 0.0f;
-        for (uint blk = blk_in_wave; blk < n_blocks; blk += 16u) {
-            uint hi4 = blk * 8u + half_in_blk * 4u;
-            float4 x0 = h_e4[hi4], x1 = h_e4[hi4 + 1u], x2 = h_e4[hi4 + 2u], x3 = h_e4[hi4 + 3u];
-            float4 a0, a1, a2, a3, b0, b1, b2, b3;
-            unpack16_q_row(w0_row, blk, half_in_blk, float(s0_row[blk]), a0, a1, a2, a3);
-            unpack16_q_row(w1_row, blk, half_in_blk, float(s1_row[blk]), b0, b1, b2, b3);
-            acc0 += dot(a0, x0) + dot(a1, x1) + dot(a2, x2) + dot(a3, x3);
-            acc1 += dot(b0, x0) + dot(b1, x1) + dot(b2, x2) + dot(b3, x3);
-        }
-        total0 += rw * acc0;
-        total1 += rw * acc1;
-    }
-
-    float sum0 = simd_sum(total0);
-    float sum1 = simd_sum(total1);
-    if (lane == 0u) {
-        latent_out[row0] = sum0;
-        if (row0 + 1u < args.latent_dim) latent_out[row1] = sum1;
-    }
-}
-
-/* 48. Grouped Q3/Q2 W1 Micro-Batch (1 <= tok_count <= 8): Grid (ceil(hidden_dim / 4), 1, 1), TG (128, 1, 1) */
-kernel void q_expert_w1_microbatch(
-    const device float4           *latent_in4   [[buffer(0)]],
-    const device uint32_t         *task_tok_ids [[buffer(1)]],
-    constant     PrGroupedMoeArgs &args         [[buffer(2)]],
-    device       float            *moe_hid      [[buffer(3)]],
-    uint                           tg_id        [[threadgroup_position_in_grid]],
-    uint                           simd_id      [[simdgroup_index_in_threadgroup]],
-    uint                           lane         [[thread_index_in_simdgroup]]
-) {
-    const uint row = tg_id * 4u + simd_id;
-    if (row >= args.hidden_dim) return;
-
-    const uint T         = args.tok_count;
-    const uint L4        = args.latent_dim >> 2u;
-    const uint n_blocks  = args.latent_dim >> 5u;
-    const uint w_per_blk = kExpIsQ2 ? 2u : 3u;
-    const uint row_words = n_blocks * w_per_blk;
-    const uint64_t w_bytes = (uint64_t)args.hidden_dim * row_words * 4u;
-
-    const device uint *w_row = reinterpret_cast<const device uint *>(args.expert_gpu_addr) + (uint64_t)row * row_words;
-    const device half *s_row = reinterpret_cast<const device half *>(args.expert_gpu_addr + w_bytes) + (uint64_t)row * n_blocks;
-
-    uint t0 = task_tok_ids[args.tok_offset + 0u];
-    uint t1 = (T > 1u) ? task_tok_ids[args.tok_offset + 1u] : 0u;
-    uint t2 = (T > 2u) ? task_tok_ids[args.tok_offset + 2u] : 0u;
-    uint t3 = (T > 3u) ? task_tok_ids[args.tok_offset + 3u] : 0u;
-    uint t4 = (T > 4u) ? task_tok_ids[args.tok_offset + 4u] : 0u;
-    uint t5 = (T > 5u) ? task_tok_ids[args.tok_offset + 5u] : 0u;
-    uint t6 = (T > 6u) ? task_tok_ids[args.tok_offset + 6u] : 0u;
-    uint t7 = (T > 7u) ? task_tok_ids[args.tok_offset + 7u] : 0u;
-
-    const uint blk_in_wave = lane >> 1u;
-    const uint half_in_blk = lane & 1u;
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-
-    for (uint blk = blk_in_wave; blk < n_blocks; blk += 16u) {
-        float4 w0, w1, w2, w3;
-        unpack16_q_row(w_row, blk, half_in_blk, float(s_row[blk]), w0, w1, w2, w3);
-        uint xi4 = blk * 8u + half_in_blk * 4u;
-        { const device float4 *xr = latent_in4 + (uint64_t)t0 * L4 + xi4; a0 += dot(w0, xr[0]) + dot(w1, xr[1]) + dot(w2, xr[2]) + dot(w3, xr[3]); }
-        if (T > 1u) { const device float4 *xr = latent_in4 + (uint64_t)t1 * L4 + xi4; a1 += dot(w0, xr[0]) + dot(w1, xr[1]) + dot(w2, xr[2]) + dot(w3, xr[3]); }
-        if (T > 2u) { const device float4 *xr = latent_in4 + (uint64_t)t2 * L4 + xi4; a2 += dot(w0, xr[0]) + dot(w1, xr[1]) + dot(w2, xr[2]) + dot(w3, xr[3]); }
-        if (T > 3u) { const device float4 *xr = latent_in4 + (uint64_t)t3 * L4 + xi4; a3 += dot(w0, xr[0]) + dot(w1, xr[1]) + dot(w2, xr[2]) + dot(w3, xr[3]); }
-        if (T > 4u) { const device float4 *xr = latent_in4 + (uint64_t)t4 * L4 + xi4; a4 += dot(w0, xr[0]) + dot(w1, xr[1]) + dot(w2, xr[2]) + dot(w3, xr[3]); }
-        if (T > 5u) { const device float4 *xr = latent_in4 + (uint64_t)t5 * L4 + xi4; a5 += dot(w0, xr[0]) + dot(w1, xr[1]) + dot(w2, xr[2]) + dot(w3, xr[3]); }
-        if (T > 6u) { const device float4 *xr = latent_in4 + (uint64_t)t6 * L4 + xi4; a6 += dot(w0, xr[0]) + dot(w1, xr[1]) + dot(w2, xr[2]) + dot(w3, xr[3]); }
-        if (T > 7u) { const device float4 *xr = latent_in4 + (uint64_t)t7 * L4 + xi4; a7 += dot(w0, xr[0]) + dot(w1, xr[1]) + dot(w2, xr[2]) + dot(w3, xr[3]); }
-    }
-
-    float s0 = simd_sum(a0); if (lane == 0u) moe_hid[(uint64_t)0u * args.hidden_dim + row] = clamped_squared_relu(s0, args.clamp_scale);
-    if (T > 1u) { float s = simd_sum(a1); if (lane == 0u) moe_hid[(uint64_t)1u * args.hidden_dim + row] = clamped_squared_relu(s, args.clamp_scale); }
-    if (T > 2u) { float s = simd_sum(a2); if (lane == 0u) moe_hid[(uint64_t)2u * args.hidden_dim + row] = clamped_squared_relu(s, args.clamp_scale); }
-    if (T > 3u) { float s = simd_sum(a3); if (lane == 0u) moe_hid[(uint64_t)3u * args.hidden_dim + row] = clamped_squared_relu(s, args.clamp_scale); }
-    if (T > 4u) { float s = simd_sum(a4); if (lane == 0u) moe_hid[(uint64_t)4u * args.hidden_dim + row] = clamped_squared_relu(s, args.clamp_scale); }
-    if (T > 5u) { float s = simd_sum(a5); if (lane == 0u) moe_hid[(uint64_t)5u * args.hidden_dim + row] = clamped_squared_relu(s, args.clamp_scale); }
-    if (T > 6u) { float s = simd_sum(a6); if (lane == 0u) moe_hid[(uint64_t)6u * args.hidden_dim + row] = clamped_squared_relu(s, args.clamp_scale); }
-    if (T > 7u) { float s = simd_sum(a7); if (lane == 0u) moe_hid[(uint64_t)7u * args.hidden_dim + row] = clamped_squared_relu(s, args.clamp_scale); }
-}
-
-/* 49. Grouped Q3/Q2 W2 Micro-Batch Accum (expert_gpu_addr ALREADY points to W2 start!) */
-kernel void q_expert_w2_microbatch_accum(
-    const device float4           *moe_hid4     [[buffer(0)]],
-    const device uint32_t         *task_tok_ids [[buffer(1)]],
-    const device float            *task_weights [[buffer(2)]],
-    constant     PrGroupedMoeArgs &args         [[buffer(3)]],
-    device       atomic<float>    *latent_out   [[buffer(4)]],
-    uint                           tg_id        [[threadgroup_position_in_grid]],
-    uint                           simd_id      [[simdgroup_index_in_threadgroup]],
-    uint                           lane         [[thread_index_in_simdgroup]]
-) {
-    const uint row = tg_id * 4u + simd_id;
-    if (row >= args.latent_dim) return;
-
-    const uint T         = args.tok_count;
-    const uint H4        = args.hidden_dim >> 2u;
-    const uint n_blocks  = args.hidden_dim >> 5u;
-    const uint w_per_blk = kExpIsQ2 ? 2u : 3u;
-    const uint row_words = n_blocks * w_per_blk;
-    const uint64_t w_bytes = (uint64_t)args.latent_dim * row_words * 4u;
-
-    const device uint *w_row = reinterpret_cast<const device uint *>(args.expert_gpu_addr) + (uint64_t)row * row_words;
-    const device half *s_row = reinterpret_cast<const device half *>(args.expert_gpu_addr + w_bytes) + (uint64_t)row * n_blocks;
-
-    const uint blk_in_wave = lane >> 1u;
-    const uint half_in_blk = lane & 1u;
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-
-    for (uint blk = blk_in_wave; blk < n_blocks; blk += 16u) {
-        float4 w0, w1, w2, w3;
-        unpack16_q_row(w_row, blk, half_in_blk, float(s_row[blk]), w0, w1, w2, w3);
-        uint hi4 = blk * 8u + half_in_blk * 4u;
-        { const device float4 *hr = moe_hid4 + hi4; a0 += dot(w0, hr[0]) + dot(w1, hr[1]) + dot(w2, hr[2]) + dot(w3, hr[3]); }
-        if (T > 1u) { const device float4 *hr = moe_hid4 + (uint64_t)1u * H4 + hi4; a1 += dot(w0, hr[0]) + dot(w1, hr[1]) + dot(w2, hr[2]) + dot(w3, hr[3]); }
-        if (T > 2u) { const device float4 *hr = moe_hid4 + (uint64_t)2u * H4 + hi4; a2 += dot(w0, hr[0]) + dot(w1, hr[1]) + dot(w2, hr[2]) + dot(w3, hr[3]); }
-        if (T > 3u) { const device float4 *hr = moe_hid4 + (uint64_t)3u * H4 + hi4; a3 += dot(w0, hr[0]) + dot(w1, hr[1]) + dot(w2, hr[2]) + dot(w3, hr[3]); }
-        if (T > 4u) { const device float4 *hr = moe_hid4 + (uint64_t)4u * H4 + hi4; a4 += dot(w0, hr[0]) + dot(w1, hr[1]) + dot(w2, hr[2]) + dot(w3, hr[3]); }
-        if (T > 5u) { const device float4 *hr = moe_hid4 + (uint64_t)5u * H4 + hi4; a5 += dot(w0, hr[0]) + dot(w1, hr[1]) + dot(w2, hr[2]) + dot(w3, hr[3]); }
-        if (T > 6u) { const device float4 *hr = moe_hid4 + (uint64_t)6u * H4 + hi4; a6 += dot(w0, hr[0]) + dot(w1, hr[1]) + dot(w2, hr[2]) + dot(w3, hr[3]); }
-        if (T > 7u) { const device float4 *hr = moe_hid4 + (uint64_t)7u * H4 + hi4; a7 += dot(w0, hr[0]) + dot(w1, hr[1]) + dot(w2, hr[2]) + dot(w3, hr[3]); }
-    }
-
-    float s0 = simd_sum(a0);
-    if (lane == 0u) atomic_fetch_add_explicit(&latent_out[(uint64_t)task_tok_ids[args.tok_offset + 0u] * args.latent_dim + row], task_weights[args.tok_offset + 0u] * s0, memory_order_relaxed);
-    if (T > 1u) { float s = simd_sum(a1); if (lane == 0u) atomic_fetch_add_explicit(&latent_out[(uint64_t)task_tok_ids[args.tok_offset + 1u] * args.latent_dim + row], task_weights[args.tok_offset + 1u] * s, memory_order_relaxed); }
-    if (T > 2u) { float s = simd_sum(a2); if (lane == 0u) atomic_fetch_add_explicit(&latent_out[(uint64_t)task_tok_ids[args.tok_offset + 2u] * args.latent_dim + row], task_weights[args.tok_offset + 2u] * s, memory_order_relaxed); }
-    if (T > 3u) { float s = simd_sum(a3); if (lane == 0u) atomic_fetch_add_explicit(&latent_out[(uint64_t)task_tok_ids[args.tok_offset + 3u] * args.latent_dim + row], task_weights[args.tok_offset + 3u] * s, memory_order_relaxed); }
-    if (T > 4u) { float s = simd_sum(a4); if (lane == 0u) atomic_fetch_add_explicit(&latent_out[(uint64_t)task_tok_ids[args.tok_offset + 4u] * args.latent_dim + row], task_weights[args.tok_offset + 4u] * s, memory_order_relaxed); }
-    if (T > 5u) { float s = simd_sum(a5); if (lane == 0u) atomic_fetch_add_explicit(&latent_out[(uint64_t)task_tok_ids[args.tok_offset + 5u] * args.latent_dim + row], task_weights[args.tok_offset + 5u] * s, memory_order_relaxed); }
-    if (T > 6u) { float s = simd_sum(a6); if (lane == 0u) atomic_fetch_add_explicit(&latent_out[(uint64_t)task_tok_ids[args.tok_offset + 6u] * args.latent_dim + row], task_weights[args.tok_offset + 6u] * s, memory_order_relaxed); }
-    if (T > 7u) { float s = simd_sum(a7); if (lane == 0u) atomic_fetch_add_explicit(&latent_out[(uint64_t)task_tok_ids[args.tok_offset + 7u] * args.latent_dim + row], task_weights[args.tok_offset + 7u] * s, memory_order_relaxed); }
-}
-
-/* 50. Grouped Q3/Q2 W1 GEMM via M5 Neural Accelerators (32x64x32) */
-kernel void q_expert_w1_batch(
-    const device float4           *latent_in4   [[buffer(0)]],
-    const device uint32_t         *task_tok_ids [[buffer(1)]],
-    constant     PrGroupedMoeArgs &args         [[buffer(2)]],
-    device       float            *moe_hid      [[buffer(3)]],
-    uint2                          tg_id        [[threadgroup_position_in_grid]],
-    uint                           tid          [[thread_index_in_threadgroup]]
-) {
-    const uint row_base = tg_id.x * 64u;
-    const uint k_base   = tg_id.y * 32u;
-    if (row_base >= args.hidden_dim || k_base >= args.tok_count) return;
-
-    const uint L4        = args.latent_dim >> 2u;
-    const uint n_blocks  = args.latent_dim >> 5u;
-    const uint w_per_blk = kExpIsQ2 ? 2u : 3u;
-    const uint row_words = n_blocks * w_per_blk;
-    const uint64_t w_bytes = (uint64_t)args.hidden_dim * row_words * 4u;
-
-    threadgroup bfloat sW[64 * 32];
-    threadgroup bfloat sX[32 * 32];
-
-    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        32, 64, 32, false, true, false,
-        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
-
-    auto tA = tensor<threadgroup bfloat, extents<int32_t, 32, 32>, tensor_inline>(sX, extents<int32_t, 32, 32>());
-    auto tB = tensor<threadgroup bfloat, extents<int32_t, 32, 64>, tensor_inline>(sW, extents<int32_t, 32, 64>());
-    auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
-    #pragma unroll
-    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
-        if (cT.is_valid_element(i)) cT[i] = 0.0f;
-    }
-
-    const uint load_wr = tid >> 1u;
-    const uint load_wh = tid & 1u;
-    const uint load_xr = tid >> 2u;
-    const uint load_xq = tid & 3u;
-
-    const uint gt_idx  = k_base + load_xr;
-    const bool valid_t = (gt_idx < args.tok_count);
-    const uint tok_id  = valid_t ? task_tok_ids[args.tok_offset + gt_idx] : 0u;
-
-    for (uint blk = 0u; blk < n_blocks; blk++) {
-        uint gr = row_base + load_wr;
-        threadgroup bfloat *wd = sW + load_wr * 32u + load_wh * 16u;
-        if (gr < args.hidden_dim) {
-            const device uint *w_row = reinterpret_cast<const device uint *>(args.expert_gpu_addr) + (uint64_t)gr * row_words;
-            const device half *s_row = reinterpret_cast<const device half *>(args.expert_gpu_addr + w_bytes) + (uint64_t)gr * n_blocks;
-            float4 w0, w1, w2, w3;
-            unpack16_q_row(w_row, blk, load_wh, float(s_row[blk]), w0, w1, w2, w3);
-            wd[0]  = bfloat(w0.x); wd[1]  = bfloat(w0.y); wd[2]  = bfloat(w0.z); wd[3]  = bfloat(w0.w);
-            wd[4]  = bfloat(w1.x); wd[5]  = bfloat(w1.y); wd[6]  = bfloat(w1.z); wd[7]  = bfloat(w1.w);
-            wd[8]  = bfloat(w2.x); wd[9]  = bfloat(w2.y); wd[10] = bfloat(w2.z); wd[11] = bfloat(w2.w);
-            wd[12] = bfloat(w3.x); wd[13] = bfloat(w3.y); wd[14] = bfloat(w3.z); wd[15] = bfloat(w3.w);
-        } else {
-            for (uint j = 0u; j < 16u; j++) wd[j] = bfloat(0.0f);
-        }
-
-        threadgroup bfloat *xd = sX + load_xr * 32u + load_xq * 8u;
-        if (valid_t) {
-            const device float4 *xr = latent_in4 + (uint64_t)tok_id * L4 + blk * 8u + load_xq * 2u;
-            float4 x0 = xr[0], x1 = xr[1];
-            xd[0] = bfloat(x0.x); xd[1] = bfloat(x0.y); xd[2] = bfloat(x0.z); xd[3] = bfloat(x0.w);
-            xd[4] = bfloat(x1.x); xd[5] = bfloat(x1.y); xd[6] = bfloat(x1.z); xd[7] = bfloat(x1.w);
-        } else {
-            for (uint j = 0u; j < 8u; j++) xd[j] = bfloat(0.0f);
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        op.run(tA, tB, cT);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    #pragma unroll
-    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
-        if (cT.is_valid_element(i)) {
-            auto idx = cT.get_multidimensional_index(i);
-            uint gr = row_base + (uint)idx[0];
-            uint gt = k_base   + (uint)idx[1];
-            if (gr < args.hidden_dim && gt < args.tok_count) {
-                moe_hid[(uint64_t)gt * args.hidden_dim + gr] =
-                    clamped_squared_relu(cT[i], args.clamp_scale);
-            }
-        }
-    }
-}
-
-/* 51. Grouped Q3/Q2 W2 GEMM via M5 Neural Accelerators (expert_gpu_addr ALREADY points to W2 start!) */
-kernel void q_expert_w2_batch_accum(
-    const device float4           *moe_hid4     [[buffer(0)]],
-    const device uint32_t         *task_tok_ids [[buffer(1)]],
-    const device float            *task_weights [[buffer(2)]],
-    constant     PrGroupedMoeArgs &args         [[buffer(3)]],
-    device       atomic<float>    *latent_out   [[buffer(4)]],
-    uint2                          tg_id        [[threadgroup_position_in_grid]],
-    uint                           tid          [[thread_index_in_threadgroup]]
-) {
-    const uint row_base = tg_id.x * 64u;
-    const uint k_base   = tg_id.y * 32u;
-    if (row_base >= args.latent_dim || k_base >= args.tok_count) return;
-
-    const uint H4        = args.hidden_dim >> 2u;
-    const uint n_blocks  = args.hidden_dim >> 5u;
-    const uint w_per_blk = kExpIsQ2 ? 2u : 3u;
-    const uint row_words = n_blocks * w_per_blk;
-    const uint64_t w_bytes = (uint64_t)args.latent_dim * row_words * 4u;
-
-    threadgroup bfloat sW[64 * 32];
-    threadgroup bfloat sX[32 * 32];
-
-    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        32, 64, 32, false, true, false,
-        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
-
-    auto tA = tensor<threadgroup bfloat, extents<int32_t, 32, 32>, tensor_inline>(sX, extents<int32_t, 32, 32>());
-    auto tB = tensor<threadgroup bfloat, extents<int32_t, 32, 64>, tensor_inline>(sW, extents<int32_t, 32, 64>());
-    auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
-    #pragma unroll
-    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
-        if (cT.is_valid_element(i)) cT[i] = 0.0f;
-    }
-
-    const uint load_wr = tid >> 1u;
-    const uint load_wh = tid & 1u;
-    const uint load_xr = tid >> 2u;
-    const uint load_xq = tid & 3u;
-
-    const uint gt_idx  = k_base + load_xr;
-    const bool valid_t = (gt_idx < args.tok_count);
-
-    for (uint blk = 0u; blk < n_blocks; blk++) {
-        uint gr = row_base + load_wr;
-        threadgroup bfloat *wd = sW + load_wr * 32u + load_wh * 16u;
-        if (gr < args.latent_dim) {
-            const device uint *w_row = reinterpret_cast<const device uint *>(args.expert_gpu_addr) + (uint64_t)gr * row_words;
-            const device half *s_row = reinterpret_cast<const device half *>(args.expert_gpu_addr + w_bytes) + (uint64_t)gr * n_blocks;
-            float4 w0, w1, w2, w3;
-            unpack16_q_row(w_row, blk, load_wh, float(s_row[blk]), w0, w1, w2, w3);
-            wd[0]  = bfloat(w0.x); wd[1]  = bfloat(w0.y); wd[2]  = bfloat(w0.z); wd[3]  = bfloat(w0.w);
-            wd[4]  = bfloat(w1.x); wd[5]  = bfloat(w1.y); wd[6]  = bfloat(w1.z); wd[7]  = bfloat(w1.w);
-            wd[8]  = bfloat(w2.x); wd[9]  = bfloat(w2.y); wd[10] = bfloat(w2.z); wd[11] = bfloat(w2.w);
-            wd[12] = bfloat(w3.x); wd[13] = bfloat(w3.y); wd[14] = bfloat(w3.z); wd[15] = bfloat(w3.w);
-        } else {
-            for (uint j = 0u; j < 16u; j++) wd[j] = bfloat(0.0f);
-        }
-
-        threadgroup bfloat *xd = sX + load_xr * 32u + load_xq * 8u;
-        if (valid_t) {
-            const device float4 *xr = moe_hid4 + (uint64_t)gt_idx * H4 + blk * 8u + load_xq * 2u;
-            float4 x0 = xr[0], x1 = xr[1];
-            xd[0] = bfloat(x0.x); xd[1] = bfloat(x0.y); xd[2] = bfloat(x0.z); xd[3] = bfloat(x0.w);
-            xd[4] = bfloat(x1.x); xd[5] = bfloat(x1.y); xd[6] = bfloat(x1.z); xd[7] = bfloat(x1.w);
-        } else {
-            for (uint j = 0u; j < 8u; j++) xd[j] = bfloat(0.0f);
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        op.run(tA, tB, cT);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    #pragma unroll
-    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
-        if (cT.is_valid_element(i)) {
-            auto idx = cT.get_multidimensional_index(i);
-            uint gr = row_base + (uint)idx[0];
-            uint gt = k_base   + (uint)idx[1];
-            if (gr < args.latent_dim && gt < args.tok_count) {
-                uint tok_id = task_tok_ids[args.tok_offset + gt];
-                float w = task_weights[args.tok_offset + gt];
-                atomic_fetch_add_explicit(&latent_out[(uint64_t)tok_id * args.latent_dim + gr],
-                                          w * cT[i], memory_order_relaxed);
             }
         }
     }

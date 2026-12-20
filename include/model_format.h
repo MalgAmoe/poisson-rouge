@@ -20,24 +20,7 @@
 
 #define PR_TRUNK_MAGIC        0x4B545250u /* "PRTK" */
 #define PR_EMBED_MAGIC        0x4D455250u /* "PREM" */
-#define PR_EXPERTS_Q_MAGIC    0x51584550u /* "PEXQ" (sub-4-bit experts file / pilot) */
 #define PR_FORMAT_VERSION     1u
-
-/* Optional sub-4-bit experts file header (padded to PR_PAGE_16K on disk for 16K-aligned MTLIO!) */
-typedef struct {
-    uint32_t magic;            /* PR_EXPERTS_Q_MAGIC */
-    uint32_t version;          /* 1 */
-    uint32_t w1_fmt;           /* PR_EXP_MAT_Q3 (1) or PR_EXP_MAT_Q2 (2) */
-    uint32_t w2_fmt;           /* PR_EXP_MAT_Q3 (1) or PR_EXP_MAT_Q2 (2) */
-    uint32_t expert_bytes;     /* 2752512 (A), 2359296 (B), or 1966080 (C) */
-    uint32_t slots_per_chunk;  /* 96 (A), 112 (B), or 136 (C) */
-    uint32_t layer_mask;       /* Bitmask of which MoE layers (0..27) are stored */
-    uint32_t n_layers;         /* Number of stored MoE layers */
-    int8_t   layer_to_slot[28];/* Maps moe_idx (0..27) -> compact layer slot in file, or -1 */
-    uint32_t _pad;
-} PrExpertsQHeader;
-
-_Static_assert(sizeof(PrExpertsQHeader) == 64, "PrExpertsQHeader must be 64 bytes");
 #define PR_TRUNK_NAME_MAX     80u
 #define PR_NUM_BLOCKS         44u         /* Distinct layers.<idx> blocks in checkpoint */
 

@@ -188,11 +188,6 @@ struct PrModel {
     PrMetalCtx    *mctx;
     PrKernelCtx   *kctx;
     PrExpertCache *cache;
-    PrExpertCache *pilot_cache;      /* Non-NULL only for partial-layer sub-4-bit pilots */
-    uint32_t       exp_q_layer_mask; /* Bitmask of MoE layers using Q3/Q2 kernels */
-    uint32_t       exp_q_w1_fmt;
-    uint32_t       exp_q_w2_fmt;
-    int8_t         exp_q_layer_slot[PR_NUM_MOE_LAYERS];
     PrTrunkHeader  hdr;
     uint64_t       trunk_fingerprint;
     PrEmbedHeader  embed_hdr;
@@ -333,24 +328,6 @@ static bool req_layer_mat(const PrTensorEntry *entries, uint32_t n, uint32_t lay
     return req_mat(entries, n, key, out_ref);
 }
 
-static void get_combined_cache_stats(const PrModel *m, PrCacheStats *out) {
-    memset(out, 0, sizeof(*out));
-    if (!m || !m->cache) return;
-    pr_cache_get_stats(m->cache, out);
-    if (m->pilot_cache) {
-        PrCacheStats ps;
-        pr_cache_get_stats(m->pilot_cache, &ps);
-        out->hits += ps.hits;
-        out->misses += ps.misses;
-        out->evictions += ps.evictions;
-        out->salvaged_slots += ps.salvaged_slots;
-        out->volatile_reclaimed_chunks += ps.volatile_reclaimed_chunks;
-        out->io_bytes_read += ps.io_bytes_read;
-        out->io_ms_total += ps.io_ms_total;
-        out->sparse_remap_ms_total += ps.sparse_remap_ms_total;
-    }
-}
-
 static void pressure_cb(PrPressureLevel level, void *user_ctx) {
     PrModel *m = (PrModel *)user_ctx;
     if (m && m->cache) {
@@ -359,7 +336,6 @@ static void pressure_cb(PrPressureLevel level, void *user_ctx) {
         }
         uint32_t before = pr_cache_live_chunks(m->cache);
         pr_cache_handle_pressure(m->cache, level);
-        if (m->pilot_cache) pr_cache_handle_pressure(m->pilot_cache, level);
         uint32_t after = pr_cache_live_chunks(m->cache);
         if (after != before) {
             fprintf(stderr, "[mem_pressure] OS level=%d -> shrunk Tier-2 cache %u -> %u chunks (%.2f GiB)\n",
@@ -575,58 +551,18 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
         return NULL;
     }
 
-    /* 3. Attach Tier 2 Dynamic Expert Cache (native experts.bin OR sub-4-bit experts_q.bin) */
-    char exp_q_auto[512];
-    const char *exp_q_path = cfg->experts_q_path;
-    if (!exp_q_path) {
-        snprintf(exp_q_auto, sizeof(exp_q_auto), "%s/experts_q.bin", cfg->model_dir);
-        if (access(exp_q_auto, R_OK) == 0) exp_q_path = exp_q_auto;
-    }
-
-    PrExpertsQHeader qhdr = {0};
-    bool has_q_file = false;
-    uint32_t eff_q_mask = 0;
-    if (exp_q_path && exp_q_path[0] != '\0') {
-        int qfd = open(exp_q_path, O_RDONLY);
-        if (qfd < 0 || !pread_exact(qfd, &qhdr, sizeof(qhdr), 0) ||
-            qhdr.magic != PR_EXPERTS_Q_MAGIC || qhdr.version != 1u ||
-            qhdr.expert_bytes == 0 || qhdr.slots_per_chunk == 0) {
-            fprintf(stderr, "[model] invalid sub-4-bit experts file '%s'\n", exp_q_path);
-            if (qfd >= 0) close(qfd);
-            pr_model_destroy(m);
-            return NULL;
-        }
-        close(qfd);
-        eff_q_mask = qhdr.layer_mask & (cfg->experts_q_mask ? cfg->experts_q_mask : 0x0FFFFFFFu);
-        if (eff_q_mask != 0) {
-            has_q_file = true;
-            m->exp_q_layer_mask = eff_q_mask;
-            m->exp_q_w1_fmt = qhdr.w1_fmt;
-            m->exp_q_w2_fmt = qhdr.w2_fmt;
-            memcpy(m->exp_q_layer_slot, qhdr.layer_to_slot, sizeof(m->exp_q_layer_slot));
-        }
-    }
-
-    const bool full_q_primary = (has_q_file && eff_q_mask == 0x0FFFFFFFu);
+    /* 3. Attach Tier 2 Dynamic Expert Cache (native MXFP4 experts.bin) */
     off_t exp_size = 0;
-    uint32_t prim_exp_bytes = full_q_primary ? qhdr.expert_bytes : PR_EXPERT_BYTES;
-    uint32_t prim_slots_ch  = full_q_primary ? qhdr.slots_per_chunk : PR_SLOTS_PER_CHUNK;
-    uint64_t prim_base_off  = full_q_primary ? PR_PAGE_16K : 0u;
-    const char *prim_path   = full_q_primary ? exp_q_path : experts_path;
     {
-        int efd = open(prim_path, O_RDONLY);
+        int efd = open(experts_path, O_RDONLY);
         if (efd >= 0) {
             exp_size = lseek(efd, 0, SEEK_END);
             close(efd);
         }
     }
-    if (exp_size > (off_t)prim_base_off) {
-        m->available_experts_cap = (uint32_t)(((uint64_t)exp_size - prim_base_off) / prim_exp_bytes);
-    } else {
-        m->available_experts_cap = 0;
-    }
+    m->available_experts_cap = (exp_size > 0) ? (uint32_t)((uint64_t)exp_size / PR_EXPERT_BYTES) : 0;
     if (m->available_experts_cap == 0 && !cfg->allow_missing_experts) {
-        fprintf(stderr, "[model] missing or empty experts file at '%s'\n", prim_path);
+        fprintf(stderr, "[model] missing or empty experts.bin at '%s'\n", experts_path);
         pr_model_destroy(m);
         return NULL;
     }
@@ -644,10 +580,7 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
         .pread_threads        = 4,
         .io_scratch_cap_bytes = 64ULL << 20,
         .io_priority          = PR_IO_PRIO_NORMAL,
-        .experts_path         = (exp_size > (off_t)prim_base_off) ? prim_path : NULL,
-        .expert_bytes         = prim_exp_bytes,
-        .slots_per_chunk      = prim_slots_ch,
-        .file_base_offset     = prim_base_off,
+        .experts_path         = (exp_size > 0) ? experts_path : NULL,
     };
     /* Startup Mach VM admission guard (inspired by Lunelette):
      *   If other apps are already occupying RAM, auto-clamp initial_chunks to leave >= 3.0 GiB
@@ -657,9 +590,8 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
     if (ccfg.initial_chunks > 1 && pr_vm_available_bytes(&avail_bytes)) {
         uint64_t kv_bytes = (uint64_t)m->n_mqa_layers * m->max_seq_len *
                             (PR_DSA_IDX_DIM + 2u * PR_MQA_HEAD_DIM) * sizeof(uint16_t);
-        uint64_t pilot_res = (has_q_file && !full_q_primary) ? (1200ULL << 20) : 0ULL;
-        uint64_t fixed_reserve = kv_bytes + pilot_res + (350ULL << 20) + (3ULL << 30);
-        uint64_t chunk_bytes   = (uint64_t)prim_slots_ch * prim_exp_bytes;
+        uint64_t fixed_reserve = kv_bytes + (350ULL << 20) + (3ULL << 30);
+        uint64_t chunk_bytes   = PR_CHUNK_BYTES;
         uint32_t safe_chunks   = (avail_bytes > fixed_reserve)
                                      ? (uint32_t)((avail_bytes - fixed_reserve) / chunk_bytes)
                                      : ccfg.min_chunks;
@@ -677,36 +609,6 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
 
     m->cache = pr_cache_create(m->mctx, &ccfg);
     if (!m->cache) { pr_model_destroy(m); return NULL; }
-    if (has_q_file && !full_q_primary) {
-        PrCacheConfig pcfg = {
-            .backend              = PR_BACKEND_PATH_A,
-            .evict_policy         = PR_EVICT_CLOCK_LFU,
-            .shrink_mode          = cfg->shrink_mode,
-            .sparse_page_size     = PR_SPARSE_16K,
-            .initial_chunks       = 4,
-            .max_chunks           = 4,
-            .min_chunks           = 1,
-            .age_interval_tokens  = 256,
-            .use_mtlio_for_path_a = true,
-            .pread_threads        = 4,
-            .io_scratch_cap_bytes = 32ULL << 20,
-            .io_priority          = PR_IO_PRIO_NORMAL,
-            .experts_path         = exp_q_path,
-            .expert_bytes         = qhdr.expert_bytes,
-            .slots_per_chunk      = qhdr.slots_per_chunk,
-            .file_base_offset     = PR_PAGE_16K,
-        };
-        m->pilot_cache = pr_cache_create(m->mctx, &pcfg);
-        if (!m->pilot_cache) { pr_model_destroy(m); return NULL; }
-        fprintf(stderr, "[experts_q] pilot '%s': w1_fmt=%u w2_fmt=%u slot=%.3f MiB (%u/chunk) active_mask=0x%07x\n",
-                exp_q_path, qhdr.w1_fmt, qhdr.w2_fmt,
-                (double)qhdr.expert_bytes / (1024.0 * 1024.0), qhdr.slots_per_chunk, eff_q_mask);
-    } else if (full_q_primary) {
-        fprintf(stderr, "[experts_q] full '%s': w1_fmt=%u w2_fmt=%u slot=%.3f MiB (%u/chunk = %u total slots)\n",
-                exp_q_path, qhdr.w1_fmt, qhdr.w2_fmt,
-                (double)qhdr.expert_bytes / (1024.0 * 1024.0), qhdr.slots_per_chunk,
-                ccfg.initial_chunks * qhdr.slots_per_chunk);
-    }
     m->cache_max_chunks = ccfg.max_chunks;
     {
         PrDeviceInfo di;
@@ -1045,7 +947,6 @@ void pr_model_destroy(PrModel *m) {
     pr_metal_buf_destroy(m->x_norm_buf);
     pr_metal_buf_destroy(m->streams_buf);
     pr_metal_buf_destroy(m->embed_row_buf);
-    pr_cache_destroy(m->pilot_cache);
     pr_cache_destroy(m->cache);
     if (m->embed_fd >= 0) close(m->embed_fd);
     pr_metal_buf_destroy(m->trunk_buf);
@@ -1189,7 +1090,7 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
     PrWideResArgs wargs = { .dim = D, .num_streams = PR_WIDE_STREAMS, .max_forget = 0.1f, .norm_eps = 1e-5f };
 
     PrCacheStats st_before;
-    get_combined_cache_stats(m, &st_before);
+    pr_cache_get_stats(m->cache, &st_before);
 
     /* Fused Command-Buffer Pipeline:
      *   Instead of 72 separate command buffers + 56 CPU waits per token, we keep ONE
@@ -1202,10 +1103,9 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
     pr_enc_embed_streams(b, m->embed_row_buf, &wargs, m->streams_buf);
     pr_batch_barrier(b);
 
-    bool           has_prev_acq   = false;
-    PrLayerAcquire prev_acq       = {0};
-    PrExpertCache *prev_acq_cache = NULL;
-    double         t_stage0       = now_ms();
+    bool           has_prev_acq = false;
+    PrLayerAcquire prev_acq     = {0};
+    double         t_stage0     = now_ms();
 
     /* 2. Walk all 44 blocks */
     for (uint32_t bi = 0; bi < m->n_blocks; bi++) {
@@ -1255,9 +1155,8 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
         bool cb_ok = pr_batch_commit(b, true, NULL);
         b = NULL;
         if (has_prev_acq) {
-            pr_cache_release_layer(prev_acq_cache, &prev_acq);
+            pr_cache_release_layer(m->cache, &prev_acq);
             has_prev_acq = false;
-            prev_acq_cache = NULL;
             tel.overlap_block_ms += (now_ms() - t_stage0);
         } else {
             tel.router_ms += (now_ms() - t_stage0);
@@ -1267,18 +1166,11 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
         /* Convert layer-local expert IDs [0..511] to global IDs [0..14335] and kick off ASYNC NVMe reads! */
         const uint32_t *local_ids = (const uint32_t *)pr_metal_buf_contents(m->router_ids);
         const float    *rweights  = (const float *)pr_metal_buf_contents(m->router_weights);
-        uint32_t moe_idx = (uint32_t)bw->desc.moe_idx;
-        bool use_q = ((m->exp_q_layer_mask & (1u << moe_idx)) != 0u);
-        PrExpertCache *ec = (use_q && m->pilot_cache) ? m->pilot_cache : m->cache;
-        uint32_t w1f = use_q ? m->exp_q_w1_fmt : PR_EXP_MAT_MXFP4;
-        uint32_t w2f = use_q ? m->exp_q_w2_fmt : PR_EXP_MAT_MXFP4;
-        uint32_t mapped_layer = (use_q && m->pilot_cache) ? (uint32_t)m->exp_q_layer_slot[moe_idx] : moe_idx;
-
         uint32_t global_ids[PR_ACTIVE_EXPERTS_PER_TOK];
-        uint32_t moe_base = mapped_layer * PR_EXPERTS_PER_LAYER;
+        uint32_t moe_base = (uint32_t)bw->desc.moe_idx * PR_EXPERTS_PER_LAYER;
         for (uint32_t k = 0; k < PR_ACTIVE_EXPERTS_PER_TOK; k++) {
             uint32_t g = moe_base + local_ids[k];
-            if (!use_q && m->available_experts_cap > 0 && g >= m->available_experts_cap) {
+            if (m->available_experts_cap > 0 && g >= m->available_experts_cap) {
                 g = g % m->available_experts_cap; /* Synthetic mini-file wrap */
             }
             global_ids[k] = g;
@@ -1287,8 +1179,8 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
         t_stage0 = now_ms();
         PrLayerAcquire acq;
         bool acq_ok = is_prefill
-            ? pr_cache_acquire_prefill_layer(ec, global_ids, PR_ACTIVE_EXPERTS_PER_TOK, true, &acq)
-            : pr_cache_acquire_layer(ec, global_ids, PR_ACTIVE_EXPERTS_PER_TOK, true, &acq);
+            ? pr_cache_acquire_prefill_layer(m->cache, global_ids, PR_ACTIVE_EXPERTS_PER_TOK, true, &acq)
+            : pr_cache_acquire_layer(m->cache, global_ids, PR_ACTIVE_EXPERTS_PER_TOK, true, &acq);
         if (!acq_ok) {
             fprintf(stderr, "[model] expert cache acquire failed at block %u\n", bi);
             return false;
@@ -1298,7 +1190,7 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
          * Left OPEN at end of block so standalone blocks & CB1(L+1) (or lm_head) fuse into `b`! */
         b = pr_batch_begin(m->kctx);
         if (!b) {
-            pr_cache_release_layer(ec, &acq);
+            pr_cache_release_layer(m->cache, &acq);
             return false;
         }
         if (kind == PR_BLOCK_GDP_MOE) {
@@ -1320,7 +1212,7 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
 
         /* GPU-timeline sync on MTLSharedEvent ONLY if there were NVMe misses! */
         if (acq.miss_count > 0 && acq.io_signal_val > 0) {
-            pr_batch_wait_event(b, pr_cache_io_event(ec), acq.io_signal_val);
+            pr_batch_wait_event(b, pr_cache_io_event(m->cache), acq.io_signal_val);
         } else {
             pr_batch_barrier(b);
         }
@@ -1335,8 +1227,8 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
             margs.gpu_addrs[k] = acq.gpu_addrs[k];
             margs.router_weights[k] = rweights[k];
         }
-        pr_enc_latent_moe_fmt(b, m->latent_in_buf, m->moe_hid_buf, m->latent_out_buf,
-                              &margs, acq.chunks, acq.unique_chunk_count, w1f, w2f);
+        pr_enc_latent_moe(b, m->latent_in_buf, m->moe_hid_buf, m->latent_out_buf,
+                          &margs, acq.chunks, acq.unique_chunk_count);
         pr_batch_barrier(b);
 
         PrNormArgs rn = { .dim = PR_EXPERT_LATENT_DIM, .eps = 1e-5f };
@@ -1352,7 +1244,6 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
         pr_batch_barrier(b);
 
         prev_acq = acq;
-        prev_acq_cache = ec;
         has_prev_acq = true;
     }
 
@@ -1367,9 +1258,8 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
 
     bool final_ok = pr_batch_commit(b, true, NULL);
     if (has_prev_acq) {
-        pr_cache_release_layer(prev_acq_cache, &prev_acq);
+        pr_cache_release_layer(m->cache, &prev_acq);
         has_prev_acq = false;
-        prev_acq_cache = NULL;
     }
     tel.lm_head_ms = now_ms() - t_stage0;
     if (!final_ok) return false;
@@ -1377,7 +1267,6 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
     m->pos++;
     if (!is_prefill) {
         pr_cache_on_token_done(m->cache);
-        if (m->pilot_cache) pr_cache_on_token_done(m->pilot_cache);
         m->decode_step_count++;
         /* Elastic Tier-2 auto-growth: gently expand +1 chunk (255 MiB) when OS pressure is Normal
          * and headroom >= 2.5 GiB below recommendedMaxWorkingSetSize (30s cooldown after WARN). */
@@ -1409,7 +1298,7 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
     }
     if (out_tel) {
         PrCacheStats st_after;
-        get_combined_cache_stats(m, &st_after);
+        pr_cache_get_stats(m->cache, &st_after);
         tel.expert_hits = st_after.hits - st_before.hits;
         tel.expert_misses = st_after.misses - st_before.misses;
         tel.live_cache_chunks = pr_cache_live_chunks(m->cache);
@@ -1679,8 +1568,7 @@ typedef struct {
 } PackedMoeSlice;
 
 static void enc_grouped_moe_wave(PrCmdBatch *b, PrPrefillScratch *pf,
-                                 const PackedMoeSlice *slices, uint32_t n,
-                                 uint32_t w1_fmt, uint32_t w2_fmt) {
+                                 const PackedMoeSlice *slices, uint32_t n) {
     if (n == 0) return;
     const uint64_t row_bytes = (uint64_t)PR_EXPERT_HIDDEN_DIM * sizeof(float);
     for (uint32_t i = 0; i < n; i++) {
@@ -1692,8 +1580,8 @@ static void enc_grouped_moe_wave(PrCmdBatch *b, PrPrefillScratch *pf,
             .hidden_dim      = PR_EXPERT_HIDDEN_DIM,
             .clamp_scale     = 16.0f,
         };
-        pr_enc_grouped_moe_w1_fmt(b, pf->latent_in, pf->task_tok_ids,
-                                  pf->moe_hid, (uint64_t)slices[i].hid_row_off * row_bytes, &ga, w1_fmt);
+        pr_enc_grouped_moe_w1(b, pf->latent_in, pf->task_tok_ids,
+                              pf->moe_hid, (uint64_t)slices[i].hid_row_off * row_bytes, &ga);
     }
     pr_batch_barrier(b);
     for (uint32_t i = 0; i < n; i++) {
@@ -1705,16 +1593,15 @@ static void enc_grouped_moe_wave(PrCmdBatch *b, PrPrefillScratch *pf,
             .hidden_dim      = PR_EXPERT_HIDDEN_DIM,
             .clamp_scale     = 16.0f,
         };
-        pr_enc_grouped_moe_w2_fmt(b, pf->moe_hid, (uint64_t)slices[i].hid_row_off * row_bytes,
-                                  pf->task_tok_ids, pf->task_weights, pf->latent_out, &ga, w1_fmt, w2_fmt);
+        pr_enc_grouped_moe_w2(b, pf->moe_hid, (uint64_t)slices[i].hid_row_off * row_bytes,
+                              pf->task_tok_ids, pf->task_weights, pf->latent_out, &ga);
     }
     pr_batch_barrier(b);
 }
 
 static void enc_grouped_moe_list(PrCmdBatch *b, PrPrefillScratch *pf,
                                  const uint64_t *gpu_addrs, const uint32_t *tok_offs,
-                                 const uint32_t *tok_cnts, uint32_t count,
-                                 uint32_t w1_fmt, uint32_t w2_fmt) {
+                                 const uint32_t *tok_cnts, uint32_t count) {
     PackedMoeSlice wave[PR_EXPERTS_PER_LAYER];
     uint32_t wn = 0, used_rows = 0;
 
@@ -1725,7 +1612,7 @@ static void enc_grouped_moe_list(PrCmdBatch *b, PrPrefillScratch *pf,
             uint32_t take = rem;
             if (take > PR_PREFILL_MOE_TILE) take = PR_PREFILL_MOE_TILE;
             if (used_rows + take > PR_PREFILL_MOE_TILE) {
-                enc_grouped_moe_wave(b, pf, wave, wn, w1_fmt, w2_fmt);
+                enc_grouped_moe_wave(b, pf, wave, wn);
                 wn = 0;
                 used_rows = 0;
             }
@@ -1735,7 +1622,7 @@ static void enc_grouped_moe_list(PrCmdBatch *b, PrPrefillScratch *pf,
             rem -= take;
         }
     }
-    if (wn > 0) enc_grouped_moe_wave(b, pf, wave, wn, w1_fmt, w2_fmt);
+    if (wn > 0) enc_grouped_moe_wave(b, pf, wave, wn);
 }
 
 static bool ensure_verify_scratch(PrModel *m) {
@@ -1820,7 +1707,7 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
     }
 
     PrCacheStats st_before;
-    get_combined_cache_stats(m, &st_before);
+    pr_cache_get_stats(m->cache, &st_before);
 
     const bool do_prof = ((B >= 64 && getenv("PR_PROFILE") != NULL) || getenv("PR_PROFILE_ALL") != NULL);
     PrPrefillProf pdet = {0};
@@ -1944,24 +1831,18 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
         PrefillExpertRef res_list[PR_EXPERTS_PER_LAYER];
         PrefillExpertRef miss_list[PR_EXPERTS_PER_LAYER];
         uint32_t res_n = 0, miss_n = 0;
-        uint32_t moe_idx = (uint32_t)bw->desc.moe_idx;
-        bool use_q = ((m->exp_q_layer_mask & (1u << moe_idx)) != 0u);
-        PrExpertCache *ec = (use_q && m->pilot_cache) ? m->pilot_cache : m->cache;
-        uint32_t w1f = use_q ? m->exp_q_w1_fmt : PR_EXP_MAT_MXFP4;
-        uint32_t w2f = use_q ? m->exp_q_w2_fmt : PR_EXP_MAT_MXFP4;
-        uint32_t mapped_layer = (use_q && m->pilot_cache) ? (uint32_t)m->exp_q_layer_slot[moe_idx] : moe_idx;
-        uint32_t moe_base = mapped_layer * PR_EXPERTS_PER_LAYER;
+        uint32_t moe_base = (uint32_t)bw->desc.moe_idx * PR_EXPERTS_PER_LAYER;
 
         for (uint32_t e = 0; e < PR_EXPERTS_PER_LAYER; e++) {
             if (exp_cnt[e] == 0) continue;
             uint32_t gid = moe_base + e;
-            if (!use_q && m->available_experts_cap > 0 && gid >= m->available_experts_cap) {
+            if (m->available_experts_cap > 0 && gid >= m->available_experts_cap) {
                 gid = gid % m->available_experts_cap;
             }
             uint64_t gaddr = 0;
             PrMetalBuf *cbuf = NULL;
             int32_t packed = -1;
-            if (pr_cache_pin_if_resident(ec, gid, &gaddr, &cbuf, &packed)) {
+            if (pr_cache_pin_if_resident(m->cache, gid, &gaddr, &cbuf, &packed)) {
                 res_list[res_n++] = (PrefillExpertRef){ e, gid, gaddr, cbuf, packed };
             } else {
                 miss_list[miss_n++] = (PrefillExpertRef){ e, gid, 0, NULL, -1 };
@@ -1984,7 +1865,7 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
         if (verify_all_logits && fused_small && miss_n > 0) {
             uint32_t gids[PR_PREFILL_RING_HALF];
             for (uint32_t k = 0; k < miss_n; k++) gids[k] = miss_list[k].global_e;
-            if (pr_cache_admit_and_load_batch(ec, gids, miss_n, true,
+            if (pr_cache_admit_and_load_batch(m->cache, gids, miss_n, true,
                                               ring_addrs[0], admit_bufs, admit_packed, &ring_sig[0])) {
                 admit_n = miss_n;
             }
@@ -1996,9 +1877,9 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
                 uint32_t bn = (miss_n - off0 < PR_PREFILL_RING_HALF) ? (miss_n - off0) : PR_PREFILL_RING_HALF;
                 uint32_t gids[PR_PREFILL_RING_HALF];
                 for (uint32_t k = 0; k < bn; k++) gids[k] = miss_list[off0 + k].global_e;
-                if (!pr_cache_load_prefill_ring_batch(ec, gids, bn, h, true,
+                if (!pr_cache_load_prefill_ring_batch(m->cache, gids, bn, h, true,
                                                       ring_addrs[h], &ring_buf, &ring_sig[h])) {
-                    for (uint32_t r = 0; r < res_n; r++) pr_cache_unpin_packed(ec, res_list[r].packed);
+                    for (uint32_t r = 0; r < res_n; r++) pr_cache_unpin_packed(m->cache, res_list[r].packed);
                     return false;
                 }
             }
@@ -2007,8 +1888,8 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
             double tp_m0 = do_prof ? now_ms() : 0.0;
             PrCmdBatch *b = pr_batch_begin(m->kctx);
             if (!b) {
-                for (uint32_t r = 0; r < res_n; r++) pr_cache_unpin_packed(ec, res_list[r].packed);
-                for (uint32_t k = 0; k < admit_n; k++) pr_cache_unpin_packed(ec, admit_packed[k]);
+                for (uint32_t r = 0; r < res_n; r++) pr_cache_unpin_packed(m->cache, res_list[r].packed);
+                for (uint32_t k = 0; k < admit_n; k++) pr_cache_unpin_packed(m->cache, admit_packed[k]);
                 return false;
             }
             for (uint32_t sub0 = 0; sub0 < B; sub0 += PR_PREFILL_SUB_MAX) {
@@ -2017,16 +1898,16 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
                     ? encode_gdp_mixer_batch(m, &b, bw, sub0, S, verify_all_logits, pp)
                     : encode_sparse_mqa_mixer_batch(m, &b, bw, sub0, S, chunk_start_pos + sub0, pp);
                 if (!mok) {
-                    for (uint32_t r = 0; r < res_n; r++) pr_cache_unpin_packed(ec, res_list[r].packed);
-                    for (uint32_t k = 0; k < admit_n; k++) pr_cache_unpin_packed(ec, admit_packed[k]);
+                    for (uint32_t r = 0; r < res_n; r++) pr_cache_unpin_packed(m->cache, res_list[r].packed);
+                    for (uint32_t k = 0; k < admit_n; k++) pr_cache_unpin_packed(m->cache, admit_packed[k]);
                     return false;
                 }
                 pr_batch_barrier(b);
             }
             if (do_prof) {
                 if (!pr_batch_commit(b, true, NULL)) {
-                    for (uint32_t r = 0; r < res_n; r++) pr_cache_unpin_packed(ec, res_list[r].packed);
-                    for (uint32_t k = 0; k < admit_n; k++) pr_cache_unpin_packed(ec, admit_packed[k]);
+                    for (uint32_t r = 0; r < res_n; r++) pr_cache_unpin_packed(m->cache, res_list[r].packed);
+                    for (uint32_t k = 0; k < admit_n; k++) pr_cache_unpin_packed(m->cache, admit_packed[k]);
                     return false;
                 }
                 double dt_m = now_ms() - tp_m0;
@@ -2034,8 +1915,8 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
                 tp_m0 = now_ms();
                 b = pr_batch_begin(m->kctx);
                 if (!b) {
-                    for (uint32_t r = 0; r < res_n; r++) pr_cache_unpin_packed(ec, res_list[r].packed);
-                    for (uint32_t k = 0; k < admit_n; k++) pr_cache_unpin_packed(ec, admit_packed[k]);
+                    for (uint32_t r = 0; r < res_n; r++) pr_cache_unpin_packed(m->cache, res_list[r].packed);
+                    for (uint32_t k = 0; k < admit_n; k++) pr_cache_unpin_packed(m->cache, admit_packed[k]);
                     return false;
                 }
             }
@@ -2070,7 +1951,7 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
                     if (res_cnts[r] <= 8u) pdet.res_micro++; else pdet.res_mpp++;
                 }
             }
-            enc_grouped_moe_list(b, pf, res_addrs, res_offs, res_cnts, res_n, w1f, w2f);
+            enc_grouped_moe_list(b, pf, res_addrs, res_offs, res_cnts, res_n);
             if (do_prof) pdet.res_encode_ms += (now_ms() - t_re0);
 
             if (fused_small) {
@@ -2080,7 +1961,7 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
 
                 if (miss_n > 0) {
                     if (ring_sig[0] > 0) {
-                        pr_batch_wait_event(b, pr_cache_prefill_io_event(ec, 0u), ring_sig[0]);
+                        pr_batch_wait_event(b, pr_cache_prefill_io_event(m->cache, 0u), ring_sig[0]);
                     }
                     if (admit_n > 0) {
                         PrMetalBuf *mseen[PR_MAX_CHUNKS];
@@ -2105,7 +1986,7 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
                         m_offs[k] = exp_off[le];
                         m_cnts[k] = exp_cnt[le];
                     }
-                    enc_grouped_moe_list(b, pf, ring_addrs[0], m_offs, m_cnts, miss_n, w1f, w2f);
+                    enc_grouped_moe_list(b, pf, ring_addrs[0], m_offs, m_cnts, miss_n);
                 }
 
                 encode_moe_up_write_batch(m, b, mo, 0, 0, B, &wargs, pf->sub_out, 0);
@@ -2113,8 +1994,8 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
 
             double res_gms = 0.0;
             bool ok = pr_batch_commit(b, (res_n > 0 || admit_n > 0 || !fused_small), do_prof ? &res_gms : NULL);
-            for (uint32_t r = 0; r < res_n; r++) pr_cache_unpin_packed(ec, res_list[r].packed);
-            for (uint32_t k = 0; k < admit_n; k++) pr_cache_unpin_packed(ec, admit_packed[k]);
+            for (uint32_t r = 0; r < res_n; r++) pr_cache_unpin_packed(m->cache, res_list[r].packed);
+            for (uint32_t k = 0; k < admit_n; k++) pr_cache_unpin_packed(m->cache, admit_packed[k]);
             if (do_prof) {
                 pdet.res_gpu_ms += res_gms;
                 t_res_moe += (now_ms() - tp_m0);
@@ -2167,7 +2048,7 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
                     double tw0 = now_ms();
                     PrCmdBatch *bw_io = pr_batch_begin(m->kctx);
                     if (!bw_io) return false;
-                    pr_batch_wait_event(bw_io, pr_cache_prefill_io_event(ec, cur_half), ring_sig[cur_half]);
+                    pr_batch_wait_event(bw_io, pr_cache_prefill_io_event(m->cache, cur_half), ring_sig[cur_half]);
                     if (!pr_batch_commit(bw_io, true, NULL)) return false;
                     pdet.miss_io_wait_ms += (now_ms() - tw0);
                 }
@@ -2187,7 +2068,7 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
                     shared_sub_idx += sh_take;
                 }
                 if (ring_sig[cur_half] > 0) {
-                    pr_batch_wait_event(b, pr_cache_prefill_io_event(ec, cur_half), ring_sig[cur_half]);
+                    pr_batch_wait_event(b, pr_cache_prefill_io_event(m->cache, cur_half), ring_sig[cur_half]);
                 }
             }
             pr_enc_use_resource_read(b, ring_buf);
@@ -2204,7 +2085,7 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
                 }
             }
             double t_me0 = do_prof ? now_ms() : 0.0;
-            enc_grouped_moe_list(b, pf, ring_addrs[cur_half], m_offs, m_cnts, bn, w1f, w2f);
+            enc_grouped_moe_list(b, pf, ring_addrs[cur_half], m_offs, m_cnts, bn);
             if (do_prof) pdet.miss_encode_ms += (now_ms() - t_me0);
             double miss_gms = 0.0;
             if (!pr_batch_commit(b, true, do_prof ? &miss_gms : NULL)) return false;
@@ -2219,7 +2100,7 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
                 uint32_t gids[PR_PREFILL_RING_HALF];
                 for (uint32_t k = 0; k < rbn; k++) gids[k] = miss_list[refill_mi + k].global_e;
                 double t_enq0 = do_prof ? now_ms() : 0.0;
-                if (!pr_cache_load_prefill_ring_batch(ec, gids, rbn, cur_half, true,
+                if (!pr_cache_load_prefill_ring_batch(m->cache, gids, rbn, cur_half, true,
                                                       ring_addrs[cur_half], &ring_buf, &ring_sig[cur_half])) {
                     return false;
                 }
@@ -2315,7 +2196,7 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
 
     if (out_tel) {
         PrCacheStats st_after;
-        get_combined_cache_stats(m, &st_after);
+        pr_cache_get_stats(m->cache, &st_after);
         tel.expert_hits   = st_after.hits - st_before.hits;
         tel.expert_misses = st_after.misses - st_before.misses;
         tel.live_cache_chunks = pr_cache_live_chunks(m->cache);
@@ -2374,7 +2255,7 @@ uint32_t pr_model_preloaded_experts(const PrModel *m) {
 }
 
 void pr_model_get_cache_stats(const PrModel *m, PrCacheStats *out) {
-    if (m && m->cache && out) get_combined_cache_stats(m, out);
+    if (m && m->cache && out) pr_cache_get_stats(m->cache, out);
 }
 
 static void hash_token_prefix(const uint32_t *toks, uint32_t n, uint64_t *h_lo, uint64_t *h_hi) {
@@ -2715,10 +2596,7 @@ bool pr_model_verify_batch(PrModel *m, const uint32_t *token_ids, uint32_t B,
                            PrStepTelemetry *out_tel) {
     if (!m || !token_ids || B == 0 || B > PR_VERIFY_MAX_BATCH) return false;
     bool ok = prefill_chunk_batched(m, token_ids, B, false, true, out_tel);
-    if (ok) {
-        pr_cache_on_token_done(m->cache);
-        if (m->pilot_cache) pr_cache_on_token_done(m->pilot_cache);
-    }
+    if (ok) pr_cache_on_token_done(m->cache);
     return ok;
 }
 

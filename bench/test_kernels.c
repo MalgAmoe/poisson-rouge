@@ -707,40 +707,143 @@ static int cmp_f32_desc(const void *a, const void *b) {
 }
 
 static void test_dsa_topk(PrKernelCtx *kctx, bool *all_ok) {
+    uint32_t max_t = 0, tg_mem = 0;
+    pr_kctx_dsa_topk_info(kctx, &max_t, &tg_mem);
+    printf("  [INFO] dsa_topk_select (B=1 decode radix): static_tg_mem=%u B (%.2f KiB), max_threads_per_tg=%u\n",
+           tg_mem, (double)tg_mem / 1024.0, max_t);
+
     uint64_t rng = 0x5555666677778888ULL;
-    const uint32_t N = 65536; /* 64K context test */
     const uint32_t K = PR_DSA_TOPK; /* 2048 */
+    const uint32_t MAX_N = 131072u; /* 128K context */
+    const uint32_t test_ns[7] = { 1, 31, 2048, 2049, 32768, 65536, 131072 };
 
-    PrMetalBuf *scores = pr_kbuf_alloc(kctx, N * sizeof(float), false);
-    PrMetalBuf *sel    = pr_kbuf_alloc(kctx, K * sizeof(uint32_t), false);
+    PrMetalBuf *scores  = pr_kbuf_alloc(kctx, (uint64_t)MAX_N * sizeof(float), false);
+    PrMetalBuf *sel_new = pr_kbuf_alloc(kctx, (uint64_t)K * sizeof(uint32_t), false);
+    PrMetalBuf *sel_old = pr_kbuf_alloc(kctx, (uint64_t)K * sizeof(uint32_t), false);
     float *sp = (float *)pr_kbuf_ptr(scores);
-    float *sorted = malloc(N * sizeof(float));
-    for (uint32_t i = 0; i < N; i++) {
-        sp[i] = rand_f(&rng, -10.0f, 10.0f);
-        sorted[i] = sp[i];
+
+    /* 1. Single-token decode parity across short/boundary/32K/64K/128K vs legacy & CPU sort */
+    for (int ti = 0; ti < 7; ti++) {
+        uint32_t N = test_ns[ti];
+        uint32_t eff_k = (N < K) ? N : K;
+        float *sorted = malloc((size_t)N * sizeof(float));
+        for (uint32_t i = 0; i < N; i++) {
+            sp[i] = rand_f(&rng, -10.0f, 10.0f) + (float)i * 1e-6f;
+            sorted[i] = sp[i];
+        }
+        qsort(sorted, N, sizeof(float), cmp_f32_desc);
+        float kth_val = sorted[eff_k - 1u];
+
+        PrTopkArgs args = { .seq_len = N, .top_k = K };
+        double ms_new = 0.0, ms_old = 0.0;
+        PrCmdBatch *cb = pr_batch_begin(kctx);
+        pr_enc_dsa_topk(cb, scores, &args, sel_new);
+        pr_batch_commit(cb, true, &ms_new);
+        cb = pr_batch_begin(kctx);
+        pr_enc_dsa_topk_legacy(cb, scores, &args, sel_old);
+        pr_batch_commit(cb, true, &ms_old);
+
+        const uint32_t *sn = (const uint32_t *)pr_kbuf_ptr(sel_new);
+        const uint32_t *so = (const uint32_t *)pr_kbuf_ptr(sel_old);
+        uint8_t *seen_n = calloc(N, 1);
+        uint8_t *seen_o = calloc(N, 1);
+        uint32_t bad = 0;
+        for (uint32_t i = 0; i < eff_k; i++) {
+            if (so[i] < N) seen_o[so[i]] = 1;
+            if (sn[i] >= N || seen_n[sn[i]] || sp[sn[i]] < kth_val) bad++;
+            else seen_n[sn[i]] = 1;
+        }
+        if (N <= K) {
+            for (uint32_t i = 0; i < N; i++) if (sn[i] != i || so[i] != i) bad++;
+        } else {
+            for (uint32_t i = 0; i < N; i++) {
+                if (seen_n[i] != seen_o[i] && sp[i] != kth_val) bad++;
+            }
+        }
+        free(seen_o); free(seen_n); free(sorted);
+        if (bad > 0) *all_ok = false;
+        printf("  [%-4s] B=1 Decode Top-K N=%-6u | bad=%u | radix=%.3f ms (legacy=%.3f ms)\n",
+               bad == 0 ? "PASS" : "FAIL", N, bad, ms_new, ms_old);
     }
-    qsort(sorted, N, sizeof(float), cmp_f32_desc);
-    float kth_val = sorted[K - 1];
 
-    PrTopkArgs args = { .seq_len = N, .top_k = K };
-    double gpu_ms = 0.0;
-    pr_krun_dsa_topk(kctx, scores, &args, sel, &gpu_ms);
+    /* 2. Adversarial ties at 128K (threshold cluster, all-0.0f, all--5.25f) */
+    uint32_t adv_bad = 0;
+    for (int mode = 0; mode < 3; mode++) {
+        for (uint32_t i = 0; i < MAX_N; i++) {
+            if (mode == 0) {
+                sp[i] = (i < 1200u) ? (4.0f + (float)i * 0.001f)
+                                    : ((i < 5200u) ? 3.5f : -1.0f);
+            } else if (mode == 1) {
+                sp[i] = 0.0f;
+            } else {
+                sp[i] = -5.25f;
+            }
+        }
+        PrTopkArgs args = { .seq_len = MAX_N, .top_k = K };
+        PrCmdBatch *cb = pr_batch_begin(kctx);
+        pr_enc_dsa_topk(cb, scores, &args, sel_new);
+        pr_batch_commit(cb, true, NULL);
+        cb = pr_batch_begin(kctx);
+        pr_enc_dsa_topk_legacy(cb, scores, &args, sel_old);
+        pr_batch_commit(cb, true, NULL);
 
-    const uint32_t *got = (const uint32_t *)pr_kbuf_ptr(sel);
-    uint8_t *seen = calloc(N, 1);
-    uint32_t bad = 0;
-    for (uint32_t i = 0; i < K; i++) {
-        uint32_t idx = got[i];
-        if (idx >= N || seen[idx] || sp[idx] < kth_val) bad++;
-        if (idx < N) seen[idx] = 1;
+        const uint32_t *outs[2] = {
+            (const uint32_t *)pr_kbuf_ptr(sel_new),
+            (const uint32_t *)pr_kbuf_ptr(sel_old)
+        };
+        for (int impl = 0; impl < 2; impl++) {
+            uint8_t *seen = calloc(MAX_N, 1);
+            uint32_t gt_cnt = 0, eq_cnt = 0;
+            for (uint32_t i = 0; i < K; i++) {
+                uint32_t idx = outs[impl][i];
+                if (idx >= MAX_N || seen[idx]) { adv_bad++; continue; }
+                seen[idx] = 1;
+                if (mode == 0) {
+                    if (sp[idx] > 3.5f) gt_cnt++;
+                    else if (sp[idx] == 3.5f) eq_cnt++;
+                    else adv_bad++;
+                }
+            }
+            if (mode == 0 && (gt_cnt != 1200u || eq_cnt != K - 1200u)) adv_bad++;
+            free(seen);
+        }
     }
-    bool pass = (bad == 0);
-    if (!pass) *all_ok = false;
-    printf("  [%-4s] %-36s | bad_indices=%u / %u (64K->2048) | gpu=%6.3f ms\n",
-           pass ? "PASS" : "FAIL", "DSA GPU Top-2048 Select (64K ctx)", bad, K, gpu_ms);
+    if (adv_bad > 0) *all_ok = false;
+    printf("  [%-4s] B=1 Decode Top-K 128K adversarial ties (cluster + all-0 + all-neg) | bad=%u\n",
+           adv_bad == 0 ? "PASS" : "FAIL", adv_bad);
 
-    free(seen); free(sorted);
-    pr_kbuf_free(sel); pr_kbuf_free(scores);
+    /* 3. Single-token decode A/B timing benchmark across 2K / 32K / 64K / 128K */
+    for (uint32_t i = 0; i < MAX_N; i++) sp[i] = rand_f(&rng, 0.0f, 5.0f);
+    const uint32_t bench_ns[4] = { 2048u, 32768u, 65536u, 131072u };
+    for (int bi = 0; bi < 4; bi++) {
+        uint32_t N = bench_ns[bi];
+        PrTopkArgs args = { .seq_len = N, .top_k = K };
+        double ms = 0.0, sum_old = 0.0, sum_new = 0.0;
+        for (int it = 0; it < 5; it++) {
+            PrCmdBatch *cb = pr_batch_begin(kctx);
+            pr_enc_dsa_topk_legacy(cb, scores, &args, sel_old);
+            pr_batch_commit(cb, true, &ms);
+            cb = pr_batch_begin(kctx);
+            pr_enc_dsa_topk(cb, scores, &args, sel_new);
+            pr_batch_commit(cb, true, &ms);
+        }
+        for (int it = 0; it < 20; it++) {
+            PrCmdBatch *cb = pr_batch_begin(kctx);
+            pr_enc_dsa_topk_legacy(cb, scores, &args, sel_old);
+            pr_batch_commit(cb, true, &ms);
+            sum_old += ms;
+            cb = pr_batch_begin(kctx);
+            pr_enc_dsa_topk(cb, scores, &args, sel_new);
+            pr_batch_commit(cb, true, &ms);
+            sum_new += ms;
+        }
+        double avg_old = sum_old / 20.0;
+        double avg_new = sum_new / 20.0;
+        printf("  [BENCH] B=1 Decode Top-K N=%-6u: legacy=%.3f ms -> radix=%.3f ms (%.2fx)\n",
+               N, avg_old, avg_new, avg_old / (avg_new > 1e-6 ? avg_new : 1e-6));
+    }
+
+    pr_kbuf_free(sel_old); pr_kbuf_free(sel_new); pr_kbuf_free(scores);
 }
 
 /* ---------- 15. Official MXFP8 (OCP FP8 E4M3FN + UE8M0 block-32) Matvec ---------- */
@@ -919,174 +1022,6 @@ static void test_fp4_trunk_kernels(PrKernelCtx *kctx, bool *all_ok) {
 
         free(ref); free(sc_f64);
         pr_kbuf_free(y); pr_kbuf_free(x); pr_kbuf_free(W);
-    }
-}
-
-static void test_sub4bit_expert_kernels(PrKernelCtx *kctx, bool *all_ok) {
-    static const double kQ3_f64[8] = { -2.152, -1.344, -0.756, -0.245, 0.245, 0.756, 1.344, 2.152 };
-    static const double kQ2_f64[4] = { -1.510, -0.453, 0.453, 1.510 };
-    uint64_t rng = 0xDEADBEEF12345678ULL;
-    const uint32_t L = PR_EXPERT_LATENT_DIM, H = PR_EXPERT_HIDDEN_DIM;
-    const uint32_t nb1 = L / 32u, nb2 = H / 32u;
-
-    /* Test all 5 Lever-2 formats: A (Q3+Q3), B (Q2+Q3), C (Q2+Q2), D (Q2+MXFP4), E (Q3+MXFP4) */
-    const uint32_t fmts[5][2] = {
-        { PR_EXP_MAT_Q3, PR_EXP_MAT_Q3 },
-        { PR_EXP_MAT_Q2, PR_EXP_MAT_Q3 },
-        { PR_EXP_MAT_Q2, PR_EXP_MAT_Q2 },
-        { PR_EXP_MAT_Q2, PR_EXP_MAT_MXFP4 },
-        { PR_EXP_MAT_Q3, PR_EXP_MAT_MXFP4 },
-    };
-    const char *names[5] = {
-        "Format A (Q3+Q3 3.5b)", "Format B (Q2+Q3 3.0b)", "Format C (Q2+Q2 2.5b)",
-        "Format D (Q2+FP4 3.4b)", "Format E (Q3+FP4 3.9b)",
-    };
-
-    for (int fi = 0; fi < 5; fi++) {
-        uint32_t f1 = fmts[fi][0], f2 = fmts[fi][1];
-        uint32_t w1_wb = (f1 == PR_EXP_MAT_Q2) ? PR_EXP_Q2_W_BYTES : PR_EXP_Q3_W_BYTES;
-        uint32_t w1_mb = (f1 == PR_EXP_MAT_Q2) ? PR_EXP_Q2_MAT_BYTES : PR_EXP_Q3_MAT_BYTES;
-        uint32_t w2_wb = (f2 == PR_EXP_MAT_MXFP4) ? PR_EXPERT_W2_BYTES
-                       : (f2 == PR_EXP_MAT_Q2)    ? PR_EXP_Q2_W_BYTES : PR_EXP_Q3_W_BYTES;
-        uint32_t w2_mb = (f2 == PR_EXP_MAT_MXFP4) ? (PR_EXPERT_W2_BYTES + PR_EXPERT_W2_SCALE_BYTES)
-                       : (f2 == PR_EXP_MAT_Q2)    ? PR_EXP_Q2_MAT_BYTES : PR_EXP_Q3_MAT_BYTES;
-
-        PrMetalBuf *exp_buf = pr_kbuf_alloc(kctx, (uint64_t)w1_mb + w2_mb, false);
-        uint8_t *eb = (uint8_t *)pr_kbuf_ptr(exp_buf);
-        uint32_t *w1u = (uint32_t *)eb;
-        _Float16 *s1h = (_Float16 *)(eb + w1_wb);
-        uint32_t *w2u = (uint32_t *)(eb + w1_mb);
-        uint8_t  *w2b = eb + w1_mb;
-        uint8_t  *s2u = eb + w1_mb + PR_EXPERT_W2_BYTES;
-        _Float16 *s2h = (_Float16 *)(eb + w1_mb + w2_wb);
-
-        for (uint32_t i = 0; i < w1_wb / 4u; i++) w1u[i] = (uint32_t)xorshift64(&rng);
-        for (uint32_t i = 0; i < H * nb1; i++) s1h[i] = (_Float16)rand_f(&rng, 0.005f, 0.04f);
-        if (f2 == PR_EXP_MAT_MXFP4) {
-            for (uint32_t i = 0; i < PR_EXPERT_W2_BYTES; i++) w2b[i] = (uint8_t)(xorshift64(&rng) & 0xFFu);
-            for (uint32_t i = 0; i < L * nb2; i++) s2u[i] = (uint8_t)(120u + (xorshift64(&rng) % 7u));
-        } else {
-            for (uint32_t i = 0; i < w2_wb / 4u; i++) w2u[i] = (uint32_t)xorshift64(&rng);
-            for (uint32_t i = 0; i < L * nb2; i++) s2h[i] = (_Float16)rand_f(&rng, 0.005f, 0.04f);
-        }
-
-        /* Input batch [B=36, L] covers B=1 decode, B=4 microbatch, and B=36 MPP batch */
-        const uint32_t B = 36;
-        PrMetalBuf *x_buf   = pr_kbuf_alloc(kctx, (uint64_t)B * L * sizeof(float), false);
-        PrMetalBuf *hid_buf = pr_kbuf_alloc(kctx, (uint64_t)B * H * sizeof(float), false);
-        PrMetalBuf *out_buf = pr_kbuf_alloc(kctx, (uint64_t)B * L * sizeof(float), false);
-        PrMetalBuf *tids_b  = pr_kbuf_alloc(kctx, (uint64_t)B * sizeof(uint32_t), false);
-        PrMetalBuf *twts_b  = pr_kbuf_alloc(kctx, (uint64_t)B * sizeof(float), false);
-
-        float    *xp = (float *)pr_kbuf_ptr(x_buf);
-        uint32_t *tp = (uint32_t *)pr_kbuf_ptr(tids_b);
-        float    *wp = (float *)pr_kbuf_ptr(twts_b);
-        for (uint32_t i = 0; i < B * L; i++) xp[i] = rand_f(&rng, -0.3f, 0.3f);
-        for (uint32_t t = 0; t < B; t++) { tp[t] = t; wp[t] = 0.42f; }
-
-        /* Independent FP64 reference for token 0 (and token 3 for microbatch) */
-        double *ref_h = calloc((size_t)4 * H, sizeof(double));
-        double *ref_o = calloc((size_t)4 * L, sizeof(double));
-        for (uint32_t t = 0; t < 4; t++) {
-            for (uint32_t r = 0; r < H; r++) {
-                double acc = 0.0;
-                uint32_t rw = nb1 * (f1 == PR_EXP_MAT_Q2 ? 2u : 3u);
-                const uint32_t *wr = w1u + (size_t)r * rw;
-                for (uint32_t b = 0; b < nb1; b++) {
-                    double sc = (double)s1h[(size_t)r * nb1 + b];
-                    double bs = 0.0;
-                    for (uint32_t h = 0; h < 2u; h++) {
-                        uint32_t lo = wr[b * (f1 == PR_EXP_MAT_Q2 ? 2u : 3u) + h];
-                        uint32_t hi = (f1 == PR_EXP_MAT_Q2) ? 0u : (wr[b * 3u + 2u] >> (h * 16u));
-                        for (uint32_t j = 0; j < 16u; j++) {
-                            uint32_t c = ((lo >> (2u * j)) & 3u) | (((hi >> j) & 1u) << 2u);
-                            double wv = (f1 == PR_EXP_MAT_Q2) ? kQ2_f64[c & 3u] : kQ3_f64[c];
-                            bs += wv * (double)xp[t * L + b * 32u + h * 16u + j];
-                        }
-                    }
-                    acc += sc * bs;
-                }
-                ref_h[(size_t)t * H + r] = clamped_sq_relu_f64(acc, 16.0);
-            }
-            for (uint32_t r = 0; r < L; r++) {
-                double acc = 0.0;
-                if (f2 == PR_EXP_MAT_MXFP4) {
-                    const uint8_t *wr = w2b + (size_t)r * (H / 2u);
-                    for (uint32_t b = 0; b < nb2; b++) {
-                        double sc = ue8m0_f64(s2u[(size_t)r * nb2 + b]);
-                        double bs = 0.0;
-                        for (uint32_t j = 0; j < 16u; j++) {
-                            uint8_t pk = wr[b * 16u + j];
-                            bs += kE2M1_f64[pk & 0x0Fu] * ref_h[(size_t)t * H + b * 32u + 2u * j];
-                            bs += kE2M1_f64[pk >> 4u]   * ref_h[(size_t)t * H + b * 32u + 2u * j + 1u];
-                        }
-                        acc += sc * bs;
-                    }
-                } else {
-                    uint32_t rw = nb2 * (f2 == PR_EXP_MAT_Q2 ? 2u : 3u);
-                    const uint32_t *wr = w2u + (size_t)r * rw;
-                    for (uint32_t b = 0; b < nb2; b++) {
-                        double sc = (double)s2h[(size_t)r * nb2 + b];
-                        double bs = 0.0;
-                        for (uint32_t h = 0; h < 2u; h++) {
-                            uint32_t lo = wr[b * (f2 == PR_EXP_MAT_Q2 ? 2u : 3u) + h];
-                            uint32_t hi = (f2 == PR_EXP_MAT_Q2) ? 0u : (wr[b * 3u + 2u] >> (h * 16u));
-                            for (uint32_t j = 0; j < 16u; j++) {
-                                uint32_t c = ((lo >> (2u * j)) & 3u) | (((hi >> j) & 1u) << 2u);
-                                double wv = (f2 == PR_EXP_MAT_Q2) ? kQ2_f64[c & 3u] : kQ3_f64[c];
-                                bs += wv * ref_h[(size_t)t * H + b * 32u + h * 16u + j];
-                            }
-                        }
-                        acc += sc * bs;
-                    }
-                }
-                ref_o[(size_t)t * L + r] = (double)wp[t] * acc;
-            }
-        }
-
-        /* 1. B=1 decode */
-        PrLatentMoeArgs da = {0};
-        da.num_experts = 1; da.latent_dim = L; da.hidden_dim = H; da.clamp_scale = 16.0f;
-        da.gpu_addrs[0] = pr_kbuf_gpu_addr(exp_buf);
-        da.router_weights[0] = wp[0];
-        double ms = 0.0;
-        PrCmdBatch *cb = pr_batch_begin(kctx);
-        pr_enc_latent_moe_fmt(cb, x_buf, hid_buf, out_buf, &da, &exp_buf, 1, f1, f2);
-        pr_batch_commit(cb, true, &ms);
-        char lbl[96];
-        snprintf(lbl, sizeof(lbl), "%s Decode B=1", names[fi]);
-        compare_vec(lbl, (const float *)pr_kbuf_ptr(out_buf), ref_o, L, 1e-4, ms, 0.0, all_ok);
-
-        /* 2. B=4 grouped microbatch */
-        PrGroupedMoeArgs gm = {
-            .expert_gpu_addr = pr_kbuf_gpu_addr(exp_buf),
-            .tok_offset = 0, .tok_count = 4, .latent_dim = L, .hidden_dim = H, .clamp_scale = 16.0f
-        };
-        memset(pr_kbuf_ptr(out_buf), 0, (size_t)4 * L * sizeof(float));
-        cb = pr_batch_begin(kctx);
-        pr_enc_use_resource_read(cb, exp_buf);
-        pr_enc_grouped_moe_w1_fmt(cb, x_buf, tids_b, hid_buf, 0, &gm, f1);
-        pr_batch_barrier(cb);
-        pr_enc_grouped_moe_w2_fmt(cb, hid_buf, 0, tids_b, twts_b, out_buf, &gm, f1, f2);
-        pr_batch_commit(cb, true, &ms);
-        snprintf(lbl, sizeof(lbl), "%s Micro B=4", names[fi]);
-        compare_vec(lbl, (const float *)pr_kbuf_ptr(out_buf), ref_o, (size_t)4 * L, 1e-4, ms, 0.0, all_ok);
-
-        /* 3. B=36 grouped MPP Neural Accelerator batch (check first 4 tokens vs FP64 ref) */
-        gm.tok_count = B;
-        memset(pr_kbuf_ptr(out_buf), 0, (size_t)B * L * sizeof(float));
-        cb = pr_batch_begin(kctx);
-        pr_enc_use_resource_read(cb, exp_buf);
-        pr_enc_grouped_moe_w1_fmt(cb, x_buf, tids_b, hid_buf, 0, &gm, f1);
-        pr_batch_barrier(cb);
-        pr_enc_grouped_moe_w2_fmt(cb, hid_buf, 0, tids_b, twts_b, out_buf, &gm, f1, f2);
-        pr_batch_commit(cb, true, &ms);
-        snprintf(lbl, sizeof(lbl), "%s MPP B=36", names[fi]);
-        compare_vec(lbl, (const float *)pr_kbuf_ptr(out_buf), ref_o, (size_t)4 * L, 5e-2, ms, 0.0, all_ok);
-
-        free(ref_o); free(ref_h);
-        pr_kbuf_free(twts_b); pr_kbuf_free(tids_b); pr_kbuf_free(out_buf);
-        pr_kbuf_free(hid_buf); pr_kbuf_free(x_buf); pr_kbuf_free(exp_buf);
     }
 }
 
@@ -1594,7 +1529,6 @@ int main(void) {
     test_bf16_matvec(kctx, &all_ok);
     test_fp8_matvec(kctx, &all_ok);
     test_fp4_trunk_kernels(kctx, &all_ok);
-    test_sub4bit_expert_kernels(kctx, &all_ok);
     test_gdp_prep(kctx, &all_ok);
     test_norms(kctx, &all_ok);
     test_dsa_topk(kctx, &all_ok);

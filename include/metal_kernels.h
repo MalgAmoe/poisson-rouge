@@ -229,6 +229,9 @@ void pr_enc_kv_append(PrCmdBatch *b, PrMetalBuf *k_idx, PrMetalBuf *k, PrMetalBu
 void pr_enc_dsa_indexer(PrCmdBatch *b, PrMetalBuf *q_idx, PrMetalBuf *w_idx, PrMetalBuf *k_idx_cache,
                         const PrDsaIndexerArgs *args, PrMetalBuf *scores);
 void pr_enc_dsa_topk(PrCmdBatch *b, PrMetalBuf *scores, const PrTopkArgs *args, PrMetalBuf *sel_idx);
+void pr_enc_dsa_topk_legacy(PrCmdBatch *b, PrMetalBuf *scores, const PrTopkArgs *args, PrMetalBuf *sel_idx);
+void pr_kctx_dsa_topk_info(PrKernelCtx *k, uint32_t *out_max_threads_per_tg,
+                           uint32_t *out_static_tg_mem_bytes);
 void pr_enc_sparse_mqa(PrCmdBatch *b, PrMetalBuf *q, PrMetalBuf *k_cache, PrMetalBuf *v_cache,
                        PrMetalBuf *sel_idx, const PrSparseMqaArgs *args, PrMetalBuf *out);
 void pr_enc_latent_moe(PrCmdBatch *b, PrMetalBuf *x_latent, PrMetalBuf *hidden_scratch,
@@ -325,19 +328,6 @@ void pr_enc_fp4_matvec(PrCmdBatch *b, PrMetalBuf *trunk, uint64_t W_off, PrMetal
 void pr_enc_fp4_matmul_batch(PrCmdBatch *b, PrMetalBuf *trunk, uint64_t W_off,
                              PrMetalBuf *x, uint64_t x_off, const PrMatmulBatchArgs *args,
                              PrMetalBuf *out, uint64_t out_off, bool f16_scale);
-
-/* Sub-4-bit Lloyd-Max FP16-scale Expert Encoders (w1_fmt / w2_fmt: PR_EXP_MAT_MXFP4/Q3/Q2) */
-void pr_enc_latent_moe_fmt(PrCmdBatch *b, PrMetalBuf *x_latent, PrMetalBuf *hidden_scratch,
-                           PrMetalBuf *latent_out, const PrLatentMoeArgs *args,
-                           PrMetalBuf *const *resident_slabs, size_t slab_count,
-                           uint32_t w1_fmt, uint32_t w2_fmt);
-void pr_enc_grouped_moe_w1_fmt(PrCmdBatch *b, PrMetalBuf *latent_in, PrMetalBuf *task_tok_ids,
-                               PrMetalBuf *moe_hid, uint64_t moe_hid_off,
-                               const PrGroupedMoeArgs *args, uint32_t w1_fmt);
-void pr_enc_grouped_moe_w2_fmt(PrCmdBatch *b, PrMetalBuf *moe_hid, uint64_t moe_hid_off,
-                               PrMetalBuf *task_tok_ids, PrMetalBuf *task_weights,
-                               PrMetalBuf *latent_out, const PrGroupedMoeArgs *args,
-                               uint32_t w1_fmt, uint32_t w2_fmt);
 
 #ifdef __cplusplus
 }

@@ -589,8 +589,6 @@ int main(int argc, char **argv) {
     const char *system_tx = NULL;
     const char *profile_p = NULL;
     const char *prefix_dir = NULL;
-    const char *experts_q_p = NULL;
-    uint32_t    experts_q_mask = 0;
     uint32_t    n_tokens  = 8;
     uint32_t    chunks    = 4;
     uint32_t    max_chunks = 0;
@@ -619,8 +617,6 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--system") == 0 && i + 1 < argc) system_tx = argv[++i];
         else if (strcmp(argv[i], "--profile") == 0 && i + 1 < argc) profile_p = argv[++i];
         else if (strcmp(argv[i], "--prefix-cache-dir") == 0 && i + 1 < argc) prefix_dir = argv[++i];
-        else if (strcmp(argv[i], "--experts-q") == 0 && i + 1 < argc) experts_q_p = argv[++i];
-        else if (strcmp(argv[i], "--experts-q-mask") == 0 && i + 1 < argc) experts_q_mask = (uint32_t)strtoul(argv[++i], NULL, 0);
         else if (strcmp(argv[i], "--verify-features") == 0) verify_features = true;
         else if (strcmp(argv[i], "--serve-stdio") == 0) serve_stdio = true;
         else { usage(argv[0]); return 1; }
@@ -645,8 +641,6 @@ int main(int argc, char **argv) {
         .allow_missing_experts = false,
         .profile_path          = profile_p,
         .prefix_cache_dir      = prefix_dir,
-        .experts_q_path        = experts_q_p,
-        .experts_q_mask        = experts_q_mask,
     };
 
     printf("Loading Poisson Rouge model from %s (cache=%u chunks = %.2f GiB)...\n",
