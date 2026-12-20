@@ -1,4 +1,5 @@
 build/
+weights/
 docs/tensor_manifest.json
 *.bin
 *.safetensors
