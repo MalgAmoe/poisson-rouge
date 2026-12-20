@@ -85,6 +85,25 @@ static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> li
     return pso;
 }
 
+static id<MTLComputePipelineState> make_pso_bool_const(id<MTLDevice> dev, id<MTLLibrary> lib,
+                                                       NSString *name, bool val) {
+    MTLFunctionConstantValues *fc = [[MTLFunctionConstantValues alloc] init];
+    [fc setConstantValue:&val type:MTLDataTypeBool atIndex:0];
+    NSError *err = nil;
+    id<MTLFunction> fn = [lib newFunctionWithName:name constantValues:fc error:&err];
+    if (!fn) {
+        fprintf(stderr, "[metal_kernels] missing specialized '%s' (%d): %s\n",
+                name.UTF8String, (int)val, err ? err.localizedDescription.UTF8String : "unknown");
+        return nil;
+    }
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+    if (!pso) {
+        fprintf(stderr, "[metal_kernels] failed compiling '%s' (%d): %s\n",
+                name.UTF8String, (int)val, err ? err.localizedDescription.UTF8String : "unknown");
+    }
+    return pso;
+}
+
 static PrKernelCtx *init_internal(id<MTLDevice> dev, id<MTLCommandQueue> q,
                                   const char *metallib_path, PrMetalCtx *owned_mctx) {
     @autoreleasepool {
@@ -133,9 +152,9 @@ static PrKernelCtx *init_internal(id<MTLDevice> dev, id<MTLCommandQueue> q,
         k->pso_rmsnorm_batch   = make_pso(dev, lib, @"rmsnorm_1d_bf16_batch");
         k->pso_layernorm_batch = make_pso(dev, lib, @"layernorm_bias_bf16_batch");
         k->pso_router_batch    = make_pso(dev, lib, @"moe_router_topk_sigmoid_batch");
-        k->pso_gdp_conv_batch  = make_pso(dev, lib, @"gdp_conv_norm_batch");
+        k->pso_gdp_conv_batch  = make_pso_bool_const(dev, lib, @"gdp_conv_norm_batch", false);
         k->pso_gdp_gate_batch  = make_pso(dev, lib, @"gdp_gate_decay_batch");
-        k->pso_gdp_batch       = make_pso(dev, lib, @"gdp_recurrent_batch_r3_bf16");
+        k->pso_gdp_batch       = make_pso_bool_const(dev, lib, @"gdp_recurrent_batch_r3_bf16", false);
         k->pso_kv_append_batch = make_pso(dev, lib, @"kv_cache_append_batch");
         k->pso_dsa_idx_batch   = make_pso(dev, lib, @"dsa_indexer_score_batch");
         k->pso_dsa_topk_batch  = make_pso(dev, lib, @"dsa_topk_select_batch");
@@ -147,8 +166,8 @@ static PrKernelCtx *init_internal(id<MTLDevice> dev, id<MTLCommandQueue> q,
         k->pso_fp8_micro       = make_pso(dev, lib, @"fp8_e4m3_microbatch");
         k->pso_moe_w1_micro    = make_pso(dev, lib, @"mxfp4_expert_w1_microbatch");
         k->pso_moe_w2_micro    = make_pso(dev, lib, @"mxfp4_expert_w2_microbatch_accum");
-        k->pso_gdp_conv_verify = make_pso(dev, lib, @"gdp_conv_norm_verify");
-        k->pso_gdp_verify      = make_pso(dev, lib, @"gdp_recurrent_verify_r3_bf16");
+        k->pso_gdp_conv_verify = make_pso_bool_const(dev, lib, @"gdp_conv_norm_batch", true);
+        k->pso_gdp_verify      = make_pso_bool_const(dev, lib, @"gdp_recurrent_batch_r3_bf16", true);
 
         if (!k->pso_moe_w1 || !k->pso_moe_w2 || !k->pso_router || !k->pso_gdp ||
             !k->pso_gdp_bf16 || !k->pso_dsa_idx || !k->pso_sparse_mqa || !k->pso_wide_read ||

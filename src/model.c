@@ -1506,6 +1506,38 @@ static bool ensure_verify_scratch(PrModel *m) {
             m->verify_q_conv_hist && m->verify_k_conv_hist && m->verify_v_conv_hist);
 }
 
+static void encode_moe_shared_batch(PrModel *m, PrCmdBatch *b, const MoeOffsets *mo,
+                                    uint64_t st_off, uint32_t S, const PrWideResArgs *wargs) {
+    PrPrefillScratch *pf = &m->pf;
+    const uint32_t D = m->hdr.dim;
+    pr_enc_wide_read_norm_bf16_batch(b, pf->streams, st_off, m->trunk_buf,
+                                     mo->ffn_read_logit, mo->ffn_norm, S, wargs, pf->x_norm, 0);
+    pr_batch_barrier(b);
+    PrMatmulBatchArgs sw1 = { .M = PR_SHARED_HIDDEN_DIM, .K = D, .B = S, .mode = PR_MATVEC_CLAMPED_RELU2, .clamp_scale = 16.0f };
+    PrMatmulBatchArgs sw2 = { .M = D, .K = PR_SHARED_HIDDEN_DIM, .B = S, .mode = PR_MATVEC_PLAIN };
+    enc_trunk_matmul_batch(b, m->trunk_buf, mo->shared_w1, pf->x_norm,  0, &sw1, pf->ffn_hid, 0);
+    pr_batch_barrier(b);
+    enc_trunk_matmul_batch(b, m->trunk_buf, mo->shared_w2, pf->ffn_hid, 0, &sw2, pf->sub_out, 0);
+    pr_batch_barrier(b);
+}
+
+static void encode_moe_up_write_batch(PrModel *m, PrCmdBatch *b, const MoeOffsets *mo,
+                                      uint64_t st_off, uint64_t lat_off, uint32_t S,
+                                      const PrWideResArgs *wargs) {
+    PrPrefillScratch *pf = &m->pf;
+    const uint32_t D = m->hdr.dim;
+    PrNormArgs rn = { .dim = PR_EXPERT_LATENT_DIM, .eps = 1e-5f };
+    pr_enc_rmsnorm_bf16_batch(b, pf->latent_out, lat_off, m->trunk_buf, mo->routed_norm,
+                              S, &rn, pf->latent_norm, lat_off);
+    pr_batch_barrier(b);
+    PrMatmulBatchArgs mup = { .M = D, .K = PR_EXPERT_LATENT_DIM, .B = S, .mode = PR_MATVEC_ACCUM };
+    enc_trunk_matmul_batch(b, m->trunk_buf, mo->up_proj, pf->latent_norm, lat_off, &mup, pf->sub_out, 0);
+    pr_batch_barrier(b);
+    pr_enc_wide_write_bf16_batch(b, pf->streams, st_off, pf->sub_out, 0,
+                                 m->trunk_buf, mo->ffn_ret_logit, mo->ffn_write_logit, S, wargs);
+    pr_batch_barrier(b);
+}
+
 static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_t B,
                                   bool compute_last_logits, bool verify_all_logits,
                                   PrStepTelemetry *out_tel) {
@@ -1760,15 +1792,7 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
             if (fused_small) {
                 /* Small-batch fused path (verify / small prefill): overlap Shared Expert with NVMe I/O,
                  * then wait on ring_sig[0], run missing experts, routed_norm + up_proj + wide_write in ONE CB! */
-                pr_enc_wide_read_norm_bf16_batch(b, pf->streams, 0, m->trunk_buf,
-                                                 mo->ffn_read_logit, mo->ffn_norm, B, &wargs, pf->x_norm, 0);
-                pr_batch_barrier(b);
-                PrMatmulBatchArgs sw1 = { .M = PR_SHARED_HIDDEN_DIM, .K = D, .B = B, .mode = PR_MATVEC_CLAMPED_RELU2, .clamp_scale = 16.0f };
-                PrMatmulBatchArgs sw2 = { .M = D, .K = PR_SHARED_HIDDEN_DIM, .B = B, .mode = PR_MATVEC_PLAIN };
-                enc_trunk_matmul_batch(b, m->trunk_buf, mo->shared_w1, pf->x_norm,  0, &sw1, pf->ffn_hid, 0);
-                pr_batch_barrier(b);
-                enc_trunk_matmul_batch(b, m->trunk_buf, mo->shared_w2, pf->ffn_hid, 0, &sw2, pf->sub_out, 0);
-                pr_batch_barrier(b);
+                encode_moe_shared_batch(m, b, mo, 0, B, &wargs);
 
                 if (miss_n > 0) {
                     if (ring_sig[0] > 0) {
@@ -1785,16 +1809,7 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
                     enc_grouped_moe_list(b, pf, ring_addrs[0], m_offs, m_cnts, miss_n);
                 }
 
-                PrNormArgs rn = { .dim = PR_EXPERT_LATENT_DIM, .eps = 1e-5f };
-                pr_enc_rmsnorm_bf16_batch(b, pf->latent_out, 0, m->trunk_buf, mo->routed_norm,
-                                          B, &rn, pf->latent_norm, 0);
-                pr_batch_barrier(b);
-                PrMatmulBatchArgs mup = { .M = D, .K = PR_EXPERT_LATENT_DIM, .B = B, .mode = PR_MATVEC_ACCUM };
-                enc_trunk_matmul_batch(b, m->trunk_buf, mo->up_proj, pf->latent_norm, 0, &mup, pf->sub_out, 0);
-                pr_batch_barrier(b);
-                pr_enc_wide_write_bf16_batch(b, pf->streams, 0, pf->sub_out, 0,
-                                             m->trunk_buf, mo->ffn_ret_logit, mo->ffn_write_logit, B, &wargs);
-                pr_batch_barrier(b);
+                encode_moe_up_write_batch(m, b, mo, 0, 0, B, &wargs);
             }
 
             bool ok = pr_batch_commit(b, (res_n > 0 || !fused_small), NULL);
@@ -1854,30 +1869,8 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
                 uint32_t S = (B - sub0 < PR_PREFILL_SUB_MAX) ? (B - sub0) : PR_PREFILL_SUB_MAX;
                 uint64_t st_off  = (uint64_t)sub0 * PR_WIDE_STREAMS * D * sizeof(float);
                 uint64_t lat_off = (uint64_t)sub0 * PR_EXPERT_LATENT_DIM * sizeof(float);
-
-                pr_enc_wide_read_norm_bf16_batch(b, pf->streams, st_off, m->trunk_buf,
-                                                 mo->ffn_read_logit, mo->ffn_norm, S, &wargs, pf->x_norm, 0);
-                pr_batch_barrier(b);
-
-                PrMatmulBatchArgs sw1 = { .M = PR_SHARED_HIDDEN_DIM, .K = D, .B = S, .mode = PR_MATVEC_CLAMPED_RELU2, .clamp_scale = 16.0f };
-                PrMatmulBatchArgs sw2 = { .M = D, .K = PR_SHARED_HIDDEN_DIM, .B = S, .mode = PR_MATVEC_PLAIN };
-                enc_trunk_matmul_batch(b, m->trunk_buf, mo->shared_w1, pf->x_norm,  0, &sw1, pf->ffn_hid, 0);
-                pr_batch_barrier(b);
-                enc_trunk_matmul_batch(b, m->trunk_buf, mo->shared_w2, pf->ffn_hid, 0, &sw2, pf->sub_out, 0);
-                pr_batch_barrier(b);
-
-                PrNormArgs rn = { .dim = PR_EXPERT_LATENT_DIM, .eps = 1e-5f };
-                pr_enc_rmsnorm_bf16_batch(b, pf->latent_out, lat_off, m->trunk_buf, mo->routed_norm,
-                                          S, &rn, pf->latent_norm, lat_off);
-                pr_batch_barrier(b);
-
-                PrMatmulBatchArgs mup = { .M = D, .K = PR_EXPERT_LATENT_DIM, .B = S, .mode = PR_MATVEC_ACCUM };
-                enc_trunk_matmul_batch(b, m->trunk_buf, mo->up_proj, pf->latent_norm, lat_off, &mup, pf->sub_out, 0);
-                pr_batch_barrier(b);
-
-                pr_enc_wide_write_bf16_batch(b, pf->streams, st_off, pf->sub_out, 0,
-                                             m->trunk_buf, mo->ffn_ret_logit, mo->ffn_write_logit, S, &wargs);
-                pr_batch_barrier(b);
+                encode_moe_shared_batch(m, b, mo, st_off, S, &wargs);
+                encode_moe_up_write_batch(m, b, mo, st_off, lat_off, S, &wargs);
             }
             if (!pr_batch_commit(b, do_prof, NULL)) return false;
         }
@@ -2249,31 +2242,29 @@ static uint64_t xorshift64(uint64_t *s) {
     return x;
 }
 
-uint32_t pr_sample_min_p(const float *logits, uint32_t vocab_size, float temperature,
-                         float top_p, float min_p, uint64_t *rng_state) {
-    if (!logits || vocab_size == 0) return 0;
-
+/* Shared min_p + top_p candidate truncation used by both standard and speculative sampling.
+ * Returns heap-allocated sorted ProbIdx array (caller frees), or NULL when greedy/degenerate. */
+static ProbIdx *build_filtered_probs(const float *logits, uint32_t vocab_size, float temperature,
+                                     float top_p, float min_p, uint32_t *out_best_id,
+                                     uint32_t *out_keep, double *out_cum) {
     uint32_t best_id = 0;
     float max_l = logits[0];
     for (uint32_t i = 1; i < vocab_size; i++) {
         if (logits[i] > max_l) { max_l = logits[i]; best_id = i; }
     }
-    if (temperature <= 0.0f) return best_id;
+    *out_best_id = best_id;
+    if (temperature <= 0.0f) return NULL;
 
     float inv_t = 1.0f / temperature;
     /* min_p filters any token with p < min_p * p_max <=> logit < max_l + temp * log(min_p) */
     float logit_floor = (min_p > 0.0f) ? (max_l + temperature * logf(min_p)) : -1e30f;
 
-    /* Collect surviving candidates (typically < 100 tokens for min_p=0.005!) */
     uint32_t cap = 256, n = 0;
     ProbIdx *cands = malloc(cap * sizeof(ProbIdx));
     double sum = 0.0;
     for (uint32_t i = 0; i < vocab_size; i++) {
         if (logits[i] >= logit_floor) {
-            if (n == cap) {
-                cap *= 2;
-                cands = realloc(cands, cap * sizeof(ProbIdx));
-            }
+            if (n == cap) { cap *= 2; cands = realloc(cands, cap * sizeof(ProbIdx)); }
             float e = expf((logits[i] - max_l) * inv_t);
             cands[n].id = i;
             cands[n].prob = e;
@@ -2281,7 +2272,7 @@ uint32_t pr_sample_min_p(const float *logits, uint32_t vocab_size, float tempera
             n++;
         }
     }
-    if (n == 0 || sum <= 0.0) { free(cands); return best_id; }
+    if (n == 0 || sum <= 0.0) { free(cands); return NULL; }
 
     qsort(cands, n, sizeof(ProbIdx), cmp_prob_desc);
     double cum = 0.0;
@@ -2289,11 +2280,21 @@ uint32_t pr_sample_min_p(const float *logits, uint32_t vocab_size, float tempera
     for (uint32_t i = 0; i < n; i++) {
         cands[i].prob = (float)((double)cands[i].prob / sum);
         cum += (double)cands[i].prob;
-        if (top_p < 1.0f && cum >= (double)top_p) {
-            keep = i + 1;
-            break;
-        }
+        if (top_p < 1.0f && cum >= (double)top_p) { keep = i + 1; break; }
     }
+    *out_keep = keep;
+    *out_cum  = cum;
+    return cands;
+}
+
+uint32_t pr_sample_min_p(const float *logits, uint32_t vocab_size, float temperature,
+                         float top_p, float min_p, uint64_t *rng_state) {
+    if (!logits || vocab_size == 0) return 0;
+    uint32_t best_id = 0, keep = 0;
+    double cum = 0.0;
+    ProbIdx *cands = build_filtered_probs(logits, vocab_size, temperature, top_p, min_p,
+                                          &best_id, &keep, &cum);
+    if (!cands) return best_id;
 
     double u = (double)(xorshift64(rng_state) >> 11) * (1.0 / 9007199254740992.0) * cum;
     double acc = 0.0;
@@ -2350,45 +2351,13 @@ bool pr_sample_verify_step(const float *logits, uint32_t vocab_size, uint32_t dr
                            float temperature, float top_p, float min_p,
                            uint64_t *rng_state, uint32_t *out_tok) {
     if (!logits || vocab_size == 0 || !out_tok) return false;
-    uint32_t best_id = 0;
-    float max_l = logits[0];
-    for (uint32_t i = 1; i < vocab_size; i++) {
-        if (logits[i] > max_l) { max_l = logits[i]; best_id = i; }
-    }
-    if (temperature <= 0.0f) {
-        *out_tok = best_id;
-        return best_id == draft_tok;
-    }
-
-    float inv_t = 1.0f / temperature;
-    float logit_floor = (min_p > 0.0f) ? (max_l + temperature * logf(min_p)) : -1e30f;
-
-    uint32_t cap = 256, n = 0;
-    ProbIdx *cands = malloc(cap * sizeof(ProbIdx));
-    double sum = 0.0;
-    for (uint32_t i = 0; i < vocab_size; i++) {
-        if (logits[i] >= logit_floor) {
-            if (n == cap) { cap *= 2; cands = realloc(cands, cap * sizeof(ProbIdx)); }
-            float e = expf((logits[i] - max_l) * inv_t);
-            cands[n].id = i;
-            cands[n].prob = e;
-            sum += (double)e;
-            n++;
-        }
-    }
-    if (n == 0 || sum <= 0.0) {
-        free(cands);
-        *out_tok = best_id;
-        return best_id == draft_tok;
-    }
-
-    qsort(cands, n, sizeof(ProbIdx), cmp_prob_desc);
+    uint32_t best_id = 0, keep = 0;
     double cum = 0.0;
-    uint32_t keep = n;
-    for (uint32_t i = 0; i < n; i++) {
-        cands[i].prob = (float)((double)cands[i].prob / sum);
-        cum += (double)cands[i].prob;
-        if (top_p < 1.0f && cum >= (double)top_p) { keep = i + 1; break; }
+    ProbIdx *cands = build_filtered_probs(logits, vocab_size, temperature, top_p, min_p,
+                                          &best_id, &keep, &cum);
+    if (!cands) {
+        *out_tok = best_id;
+        return best_id == draft_tok;
     }
 
     /* Find normalized target probability p(draft_tok) in truncated distribution */

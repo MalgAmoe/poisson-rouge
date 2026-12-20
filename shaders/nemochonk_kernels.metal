@@ -1443,14 +1443,18 @@ kernel void moe_router_topk_sigmoid_batch(
     }
 }
 
+constant bool kGdpSaveHist [[function_constant(0)]];
+
 /* 29. Batched GDP Causal Conv1D (k=4) + SiLU + Optional Per-Head L2-Norm
- *     Keeps 3-tap history in registers across all B tokens! Grid (n_heads, 1, 1), TG (head_dim, 1, 1) */
+ *     Keeps 3-tap history in registers across all B tokens! Grid (n_heads, 1, 1), TG (head_dim, 1, 1)
+ *     Specialized via kGdpSaveHist: saves per-step conv_state into state_hist[t, 3, C] for verify rollback. */
 kernel void gdp_conv_norm_batch(
     device       float              *conv_state [[buffer(0)]], /* [3, channels] */
     const device bfloat             *conv_w     [[buffer(1)]], /* [channels, 4] */
     const device float              *x_in       [[buffer(2)]], /* [B, channels] */
     constant     PrGdpConvBatchArgs &args       [[buffer(3)]],
     device       float              *out        [[buffer(4)]], /* [B, channels] */
+    device       float              *state_hist [[buffer(5), function_constant(kGdpSaveHist)]],
     uint                             head_id    [[threadgroup_position_in_grid]],
     uint                             tid        [[thread_position_in_threadgroup]]
 ) {
@@ -1470,6 +1474,13 @@ kernel void gdp_conv_norm_batch(
         float v  = w0 * h0 + w1 * h1 + w2 * h2 + w3 * x3;
         h0 = h1; h1 = h2; h2 = x3;
         float act = v / (1.0f + exp(-v));
+
+        if (kGdpSaveHist) {
+            device float *sh = state_hist + (uint64_t)t * 3u * C;
+            sh[0u * C + ch] = h0;
+            sh[1u * C + ch] = h1;
+            sh[2u * C + ch] = h2;
+        }
 
         if (args.apply_l2norm != 0u) {
             float ss = simd_sum(act * act);
@@ -1518,26 +1529,29 @@ kernel void gdp_gate_decay_batch(
 
 /* 31. Batched GDP P=3 Recurrent Update (128x64 state held in float4 registers across all B tokens!)
  *     4x fewer barriers via simd_sum(float4), reads/writes 768 KiB state ONCE per batch!
+ *     Specialized via kGdpSaveHist: saves per-step state into state_hist[t, 24, 128, 64] for verify rollback.
  *     Grid: (n_heads=24, 1, 1), TG: (128, 1, 1) */
 kernel void gdp_recurrent_batch_r3_bf16(
-    device       float          *state [[buffer(0)]], /* [24, 128, 64]    */
-    const device float          *q     [[buffer(1)]], /* [B, 24, 128]     */
-    const device float          *k     [[buffer(2)]], /* [B, 24, 3, 128]  */
-    const device float          *v     [[buffer(3)]], /* [B, 24, 3, 64]   */
-    const device float          *beta  [[buffer(4)]], /* [B, 24, 3]       */
-    const device float          *decay [[buffer(5)]], /* [B, 24]          */
-    const device float          *gate  [[buffer(6)]], /* [B, 24, 64]      */
-    const device bfloat         *onorm [[buffer(7)]], /* [24, 64]         */
-    constant     PrGdpBatchArgs &args  [[buffer(8)]],
-    device       float          *out   [[buffer(9)]], /* [B, 24, 64]      */
-    uint                         head  [[threadgroup_position_in_grid]],
-    uint                         tid   [[thread_position_in_threadgroup]]
+    device       float          *state      [[buffer(0)]], /* [24, 128, 64]    */
+    const device float          *q          [[buffer(1)]], /* [B, 24, 128]     */
+    const device float          *k          [[buffer(2)]], /* [B, 24, 3, 128]  */
+    const device float          *v          [[buffer(3)]], /* [B, 24, 3, 64]   */
+    const device float          *beta       [[buffer(4)]], /* [B, 24, 3]       */
+    const device float          *decay      [[buffer(5)]], /* [B, 24]          */
+    const device float          *gate       [[buffer(6)]], /* [B, 24, 64]      */
+    const device bfloat         *onorm      [[buffer(7)]], /* [24, 64]         */
+    constant     PrGdpBatchArgs &args       [[buffer(8)]],
+    device       float          *out        [[buffer(9)]], /* [B, 24, 64]      */
+    device       float          *state_hist [[buffer(10), function_constant(kGdpSaveHist)]],
+    uint                         head       [[threadgroup_position_in_grid]],
+    uint                         tid        [[thread_position_in_threadgroup]]
 ) {
     if (head >= args.n_heads) return;
 
     const uint Dk = args.qk_dim; /* 128 */
     const uint Dv = args.v_dim;  /* 64  */
     const uint Dv4 = Dv >> 2u;   /* 16  */
+    const uint64_t layer_elems4 = (uint64_t)args.n_heads * Dk * Dv4;
     device float4 *S_h4 = reinterpret_cast<device float4 *>(state + (uint64_t)head * Dk * Dv);
 
     float4 s_row4[16];
@@ -1581,6 +1595,13 @@ kernel void gdp_recurrent_batch_r3_bf16(
             for (uint j4 = 0u; j4 < Dv4; j4++) {
                 s_row4[j4] += bk * (v_p4[j4] - pred4[j4]);
             }
+        }
+
+        if (kGdpSaveHist) {
+            device float4 *hist_row4 = reinterpret_cast<device float4 *>(state_hist) +
+                                       (uint64_t)t * layer_elems4 +
+                                       ((uint64_t)head * Dk + tid) * Dv4;
+            for (uint j4 = 0u; j4 < Dv4; j4++) hist_row4[j4] = s_row4[j4];
         }
 
         const device float *q_h = q + (uint64_t)t * q_stride + (uint64_t)head * Dk;
@@ -2109,165 +2130,7 @@ kernel void fp8_e4m3_microbatch(
     if (B > 7u) { float s = simd_sum(a7); if (lane == 0u) write_micro_out(out, 7u, args.M, row, s, args); }
 }
 
-/* 41. Speculative Verify GDP Conv1D (saves per-step conv_state into state_hist[t, 3, C]!) */
-kernel void gdp_conv_norm_verify(
-    device       float              *conv_state [[buffer(0)]], /* [3, C]       */
-    const device bfloat             *conv_w     [[buffer(1)]], /* [C, 4]       */
-    const device float              *x_in       [[buffer(2)]], /* [B, C]       */
-    constant     PrGdpConvBatchArgs &args       [[buffer(3)]],
-    device       float              *out        [[buffer(4)]], /* [B, C]       */
-    device       float              *state_hist [[buffer(5)]], /* [B, 3, C]    */
-    uint                             head_id    [[threadgroup_position_in_grid]],
-    uint                             tid        [[thread_position_in_threadgroup]]
-) {
-    const uint ch = head_id * args.head_dim + tid;
-    if (ch >= args.channels) return;
-    const uint C = args.channels;
-
-    float h0 = conv_state[0u * C + ch];
-    float h1 = conv_state[1u * C + ch];
-    float h2 = conv_state[2u * C + ch];
-    const device bfloat *w = conv_w + (uint64_t)ch * 4u;
-    float w0 = float(w[0]), w1 = float(w[1]), w2 = float(w[2]), w3 = float(w[3]);
-
-    threadgroup float red[4];
-    for (uint t = 0u; t < args.B; t++) {
-        float x3 = x_in[(uint64_t)t * C + ch];
-        float v  = w0 * h0 + w1 * h1 + w2 * h2 + w3 * x3;
-        h0 = h1; h1 = h2; h2 = x3;
-        float act = v / (1.0f + exp(-v));
-
-        device float *sh = state_hist + (uint64_t)t * 3u * C;
-        sh[0u * C + ch] = h0;
-        sh[1u * C + ch] = h1;
-        sh[2u * C + ch] = h2;
-
-        if (args.apply_l2norm != 0u) {
-            float ss = simd_sum(act * act);
-            if ((tid & 31u) == 0u) red[tid >> 5u] = ss;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            uint n_simds = (args.head_dim + 31u) >> 5u;
-            float tot = 0.0f;
-            for (uint s = 0u; s < n_simds; s++) tot += red[s];
-            act *= rsqrt(tot + args.eps);
-            if (args.apply_l2norm == 2u) act *= rsqrt(float(args.head_dim));
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        out[(uint64_t)t * C + ch] = act;
-    }
-
-    conv_state[0u * C + ch] = h0;
-    conv_state[1u * C + ch] = h1;
-    conv_state[2u * C + ch] = h2;
-}
-
-/* 42. Speculative Verify GDP P=3 (saves per-step state into state_hist[t, 24, 128, 64]!) */
-kernel void gdp_recurrent_verify_r3_bf16(
-    device       float          *state      [[buffer(0)]], /* [24, 128, 64]    */
-    const device float          *q          [[buffer(1)]],
-    const device float          *k          [[buffer(2)]],
-    const device float          *v          [[buffer(3)]],
-    const device float          *beta       [[buffer(4)]],
-    const device float          *decay      [[buffer(5)]],
-    const device float          *gate       [[buffer(6)]],
-    const device bfloat         *onorm      [[buffer(7)]],
-    constant     PrGdpBatchArgs &args       [[buffer(8)]],
-    device       float          *out        [[buffer(9)]],
-    device       float          *state_hist [[buffer(10)]], /* [B, 24, 128, 64] */
-    uint                         head       [[threadgroup_position_in_grid]],
-    uint                         tid        [[thread_position_in_threadgroup]]
-) {
-    if (head >= args.n_heads) return;
-
-    const uint Dk  = args.qk_dim;
-    const uint Dv  = args.v_dim;
-    const uint Dv4 = Dv >> 2u;
-    const uint64_t layer_elems4 = (uint64_t)args.n_heads * Dk * Dv4;
-    device float4 *S_h4 = reinterpret_cast<device float4 *>(state + (uint64_t)head * Dk * Dv);
-
-    float4 s_row4[16];
-    device float4 *my_row4 = S_h4 + (uint64_t)tid * Dv4;
-    for (uint j4 = 0u; j4 < Dv4; j4++) s_row4[j4] = my_row4[j4];
-
-    threadgroup float4 pred4[16];
-    threadgroup float4 red4[4][16];
-    threadgroup float  norm_red[4];
-
-    const uint q_stride = args.n_heads * Dk;
-    const uint k_stride = args.n_heads * args.num_p * Dk;
-    const uint v_stride = args.n_heads * args.num_p * Dv;
-    const uint b_stride = args.n_heads * args.num_p;
-    const uint o_stride = args.n_heads * Dv;
-    const uint simd_id  = tid >> 5u;
-    const uint lane     = tid & 31u;
-
-    for (uint t = 0u; t < args.B; t++) {
-        float g = decay[(uint64_t)t * args.n_heads + head];
-        for (uint j4 = 0u; j4 < Dv4; j4++) s_row4[j4] *= g;
-
-        for (uint p = 0u; p < args.num_p; p++) {
-            const device float  *k_p  = k + (uint64_t)t * k_stride + ((uint64_t)head * args.num_p + p) * Dk;
-            const device float4 *v_p4 = reinterpret_cast<const device float4 *>(
-                v + (uint64_t)t * v_stride + ((uint64_t)head * args.num_p + p) * Dv);
-            float b_p = beta[(uint64_t)t * b_stride + head * args.num_p + p];
-
-            float ki = k_p[tid];
-            for (uint j4 = 0u; j4 < Dv4; j4++) {
-                float4 ss = simd_sum(s_row4[j4] * ki);
-                if (lane == 0u) red4[simd_id][j4] = ss;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid < Dv4) {
-                pred4[tid] = red4[0][tid] + red4[1][tid] + red4[2][tid] + red4[3][tid];
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            float bk = b_p * ki;
-            for (uint j4 = 0u; j4 < Dv4; j4++) {
-                s_row4[j4] += bk * (v_p4[j4] - pred4[j4]);
-            }
-        }
-
-        /* Save post-token GDP state for exact O(1) rollback on speculative mismatch! */
-        device float4 *hist_row4 = reinterpret_cast<device float4 *>(state_hist) +
-                                   (uint64_t)t * layer_elems4 +
-                                   ((uint64_t)head * Dk + tid) * Dv4;
-        for (uint j4 = 0u; j4 < Dv4; j4++) hist_row4[j4] = s_row4[j4];
-
-        const device float *q_h = q + (uint64_t)t * q_stride + (uint64_t)head * Dk;
-        float qi = q_h[tid];
-        for (uint j4 = 0u; j4 < Dv4; j4++) {
-            float4 ss = simd_sum(s_row4[j4] * qi);
-            if (lane == 0u) red4[simd_id][j4] = ss;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < Dv4) {
-            pred4[tid] = red4[0][tid] + red4[1][tid] + red4[2][tid] + red4[3][tid];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        float u_val = 0.0f;
-        uint off = head * Dv + tid;
-        if (tid < Dv) {
-            float g_in = gate[(uint64_t)t * o_stride + off];
-            float silu_g = g_in / (1.0f + exp(-g_in));
-            const threadgroup float *pred_f = reinterpret_cast<const threadgroup float *>(pred4);
-            u_val = pred_f[tid] * silu_g;
-        }
-        float sq_sum = simd_sum(u_val * u_val);
-        if (lane == 0u) norm_red[simd_id] = sq_sum;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < Dv) {
-            float inv_rms = rsqrt((norm_red[0] + norm_red[1]) / float(Dv) + args.norm_eps);
-            out[(uint64_t)t * o_stride + off] = (u_val * inv_rms) * float(onorm[off]);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    for (uint j4 = 0u; j4 < Dv4; j4++) my_row4[j4] = s_row4[j4];
-}
-
-/* 43. Grouped-Token Single-Expert MXFP4 W1 Micro-Batch (1 <= tok_count <= 8):
+/* 41. Grouped-Token Single-Expert MXFP4 W1 Micro-Batch (1 <= tok_count <= 8):
  *     Exact FP32 register-tiled GEMV — reads each 4-bit weight ONCE across 1..8 tokens!
  *     Eliminates 32-row MPP padding waste AND bfloat activation truncation during verify/sparse prefill.
  *     Grid: (ceil(hidden_dim / 4), 1, 1), TG: (128, 1, 1) */
