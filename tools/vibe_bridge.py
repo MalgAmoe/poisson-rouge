@@ -50,6 +50,7 @@ class EngineClient:
         chunks: int,
         max_seq: int,
         profile: Path | None = None,
+        prefix_cache_dir: Path | None = None,
     ) -> None:
         self._lock = threading.Lock()
         cmd = [
@@ -66,6 +67,8 @@ class EngineClient:
         ]
         if profile is not None:
             cmd.extend(["--profile", str(profile)])
+        if prefix_cache_dir is not None:
+            cmd.extend(["--prefix-cache-dir", str(prefix_cache_dir)])
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -98,15 +101,28 @@ class EngineClient:
             csv_ids = ",".join(str(i) for i in prompt_ids)
             self.proc.stdin.write(f"GEN {csv_ids} {max_tokens} {temperature:.4f} {min_p:.5f} {eos_id}\n")
             self.proc.stdin.flush()
-            for line in self.proc.stdout:
-                line = line.strip()
-                if line.startswith("TOK "):
-                    yield int(line[4:])
-                elif line.startswith("DONE "):
-                    print(f"[vibe_bridge] {line}", file=sys.stderr)
-                    break
-                elif line.startswith("ERR "):
-                    raise RuntimeError(f"Engine error: {line}")
+            done_seen = False
+            try:
+                for line in self.proc.stdout:
+                    line = line.strip()
+                    if line.startswith("TOK "):
+                        tid = int(line[4:])
+                        if tid != eos_id:
+                            yield tid
+                    elif line.startswith("DONE "):
+                        print(f"[vibe_bridge] {line}", file=sys.stderr, flush=True)
+                        done_seen = True
+                        break
+                    elif line.startswith("ERR "):
+                        done_seen = True
+                        raise RuntimeError(f"Engine error: {line}")
+            finally:
+                # Always drain up to DONE so the stdio pipe never desyncs across turns
+                if not done_seen:
+                    for line in self.proc.stdout:
+                        line = line.strip()
+                        if line.startswith("DONE ") or line.startswith("ERR "):
+                            break
 
     def close(self) -> None:
         if self.proc.poll() is None and self.proc.stdin:
@@ -442,8 +458,6 @@ def make_handler(engine: EngineClient, tokenizer, model_name: str, eos_id: int):
                             file=sys.stderr,
                             flush=True,
                         )
-                    if tid == eos_id:
-                        break
                     gen_ids.append(tid)
                     full_text = decode_keep_special(tokenizer, gen_ids)
                     piece = full_text[len(prev_text) :]
@@ -582,6 +596,12 @@ def main() -> int:
     ap.add_argument("--binary", type=Path, default=Path("build/poisson_rouge"))
     ap.add_argument("--metallib", type=Path, default=Path("build/nemochonk_kernels.metallib"))
     ap.add_argument("--profile", type=Path, default=None, help="Optional warm-start expert profile file")
+    ap.add_argument(
+        "--prefix-cache-dir",
+        type=Path,
+        default=None,
+        help="Optional persistent on-disk prefix state cache directory (.prstate)",
+    )
     ap.add_argument("--chunks", type=int, default=44, help="Tier 2 cache chunks (255 MiB each; 44 ~= 11 GiB)")
     ap.add_argument("--max-seq", type=int, default=16384)
     ap.add_argument("--host", default="127.0.0.1")
@@ -603,7 +623,15 @@ def main() -> int:
 
     tokenizer = MistralTokenizer.from_file(str(args.tekken))
     eos_id = tokenizer.instruct_tokenizer.tokenizer.eos_id
-    engine = EngineClient(args.binary, args.model_dir, args.metallib, args.chunks, args.max_seq, args.profile)
+    engine = EngineClient(
+        args.binary,
+        args.model_dir,
+        args.metallib,
+        args.chunks,
+        args.max_seq,
+        args.profile,
+        args.prefix_cache_dir,
+    )
 
     server = ThreadingHTTPServer((args.host, args.port), make_handler(engine, tokenizer, args.model_name, eos_id))
     print(

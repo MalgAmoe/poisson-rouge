@@ -2,12 +2,14 @@
  * Poisson Rouge — CLI Entrypoint for NemoChonk-Nano-95B-A7B-Preview (M3)
  */
 
+#include <dirent.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "metal_backend.h"
 #include "model.h"
@@ -27,7 +29,8 @@ static void usage(const char *prog) {
             "  --prompt TEXT       Text prompt (requires --tekken; wraps in [INST]...[/INST])\n"
             "  --system TEXT       Optional system prompt (requires --tekken)\n"
             "  --profile PATH      Load/preload hot expert profile on start & save updated counts on exit\n"
-            "  --verify-features   Run prefill-isolation parity + warm-start profile self-test on model\n"
+            "  --prefix-cache-dir D Persistent on-disk prefix state cache directory (.prstate)\n"
+            "  --verify-features   Run prefill-isolation + prefix-cache + warm-start self-test on model\n"
             "  --serve-stdio       Run persistent line-oriented token server on stdin/stdout\n"
             "  --metallib PATH     Path to nemochonk_kernels.metallib\n",
             prog);
@@ -82,18 +85,11 @@ static int run_stdio_server(PrModel *m, uint64_t seed) {
             }
             if (n_prompt == 0) { free(pids); printf("ERR empty_prompt\n"); fflush(stdout); continue; }
 
-            uint32_t skipped = pr_model_restore_prefix_if_match(m, pids, n_prompt);
-            uint32_t rem = n_prompt - skipped;
-            const uint32_t *sub = pids + skipped;
-            bool ok = (rem > 1)
-                ? pr_model_prefill(m, sub, rem, NULL, NULL)
-                : pr_model_forward_token(m, sub[0], NULL, NULL);
-            if (ok && !is_top) {
-                pr_model_save_prefix_snapshot(m, pids, n_prompt);
-            }
+            uint32_t skipped = 0;
+            bool ok = pr_model_prefill_smart(m, pids, n_prompt, !is_top, &skipped);
             if (skipped > 0) {
                 fprintf(stderr, "[prefix_cache] reused %u/%u prompt tokens (prefilled %u new)\n",
-                        skipped, n_prompt, rem);
+                        skipped, n_prompt, n_prompt - skipped);
             }
             free(pids);
             if (!ok) { printf("ERR forward_failed\n"); fflush(stdout); continue; }
@@ -191,13 +187,59 @@ static int run_feature_verification(const PrModelConfig *base_cfg, PrModel *m) {
     uint64_t prefill_evictions = st_after.evictions - st_before.evictions;
     printf("  [Prefill Parity]   max_logit_diff=%.3e | prefill_4tok=%.1f ms | Tier-2 evictions=%llu\n",
            max_diff, ptel.total_ms, (unsigned long long)prefill_evictions);
-    free(ref_logits);
     if (max_diff > 1e-4 || prefill_evictions != 0) {
+        free(ref_logits);
         fprintf(stderr, "  [FAIL] Prefill parity/isolation check failed!\n");
         return 1;
     }
 
-    /* 3. Warm-start profile: save -> load into fresh PrModel -> verify preload & cache hits */
+    /* 3. On-disk prefix state cache: save 2-token prefix -> fresh PrModel -> restore -> finish 2 tokens -> exact parity! */
+    const char *tmp_pcdir = "/tmp/pr_verify_prefix_cache";
+    PrModelConfig pc_cfg = *base_cfg;
+    pc_cfg.profile_path = NULL;
+    pc_cfg.prefix_cache_dir = tmp_pcdir;
+    pc_cfg.enable_pressure_hook = false;
+    PrModel *mp1 = pr_model_load(&pc_cfg);
+    if (!mp1) { free(ref_logits); return 1; }
+    bool p1_ok = pr_model_prefill(mp1, seq, 2, NULL, NULL) &&
+                 pr_model_save_prefix_snapshot(mp1, seq, 2, true);
+    pr_model_destroy(mp1);
+    if (!p1_ok) { free(ref_logits); fprintf(stderr, "  [FAIL] prefix disk save failed\n"); return 1; }
+
+    PrModel *mp2 = pr_model_load(&pc_cfg);
+    if (!mp2) { free(ref_logits); return 1; }
+    uint32_t skipped = 0;
+    bool p2_ok = pr_model_prefill_smart(mp2, seq, 4, false, &skipped);
+    double pc_diff = 0.0;
+    if (p2_ok) {
+        const float *pc_logits = pr_model_logits_ptr(mp2);
+        for (uint32_t v = 0; v < vocab; v++) {
+            double d = fabs((double)pc_logits[v] - (double)ref_logits[v]);
+            if (d > pc_diff) pc_diff = d;
+        }
+    }
+    pr_model_destroy(mp2);
+    free(ref_logits);
+    /* Clean up temporary .prstate files & directory */
+    DIR *dp = opendir(tmp_pcdir);
+    if (dp) {
+        struct dirent *de;
+        while ((de = readdir(dp)) != NULL) {
+            if (de->d_name[0] == '.') continue;
+            char fpath[512];
+            snprintf(fpath, sizeof(fpath), "%s/%s", tmp_pcdir, de->d_name);
+            remove(fpath);
+        }
+        closedir(dp);
+        rmdir(tmp_pcdir);
+    }
+    printf("  [Disk PrefixCache] skipped=%u/4 tokens | max_logit_diff=%.3e\n", skipped, pc_diff);
+    if (!p2_ok || skipped != 2 || pc_diff > 1e-4) {
+        fprintf(stderr, "  [FAIL] On-disk prefix state restore parity check failed!\n");
+        return 1;
+    }
+
+    /* 4. Warm-start profile: save -> load into fresh PrModel -> verify preload & cache hits */
     const char *tmp_prof = "/tmp/pr_verify_profile.bin";
     if (!pr_model_save_profile(m, tmp_prof)) {
         fprintf(stderr, "  [FAIL] pr_model_save_profile failed\n");
@@ -241,6 +283,7 @@ int main(int argc, char **argv) {
     const char *prompt_tx = NULL;
     const char *system_tx = NULL;
     const char *profile_p = NULL;
+    const char *prefix_dir = NULL;
     uint32_t    n_tokens  = 8;
     uint32_t    chunks    = 4;
     uint32_t    max_seq   = 4096;
@@ -264,6 +307,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt_tx = argv[++i];
         else if (strcmp(argv[i], "--system") == 0 && i + 1 < argc) system_tx = argv[++i];
         else if (strcmp(argv[i], "--profile") == 0 && i + 1 < argc) profile_p = argv[++i];
+        else if (strcmp(argv[i], "--prefix-cache-dir") == 0 && i + 1 < argc) prefix_dir = argv[++i];
         else if (strcmp(argv[i], "--verify-features") == 0) verify_features = true;
         else if (strcmp(argv[i], "--serve-stdio") == 0) serve_stdio = true;
         else { usage(argv[0]); return 1; }
@@ -286,6 +330,7 @@ int main(int argc, char **argv) {
         .enable_pressure_hook  = true,
         .allow_missing_experts = false,
         .profile_path          = profile_p,
+        .prefix_cache_dir      = prefix_dir,
     };
 
     printf("Loading Poisson Rouge model from %s (cache=%u chunks = %.2f GiB)...\n",

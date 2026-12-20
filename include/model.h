@@ -19,6 +19,7 @@ typedef struct {
     bool               enable_pressure_hook;
     bool               allow_missing_experts; /* For lightweight smoke tests with fewer experts */
     const char        *profile_path;          /* Optional warm-start expert frequency profile */
+    const char        *prefix_cache_dir;      /* Optional on-disk content-addressed prefix state cache */
 } PrModelConfig;
 
 typedef struct {
@@ -62,12 +63,17 @@ bool     pr_model_save_profile(const PrModel *m, const char *path);
 uint32_t pr_model_preloaded_experts(const PrModel *m);
 void     pr_model_get_cache_stats(const PrModel *m, PrCacheStats *out);
 
-/* Multi-turn prefix state cache (~30 MiB GDP+conv snapshot; SparseMQA KV rewinds in O(1)):
- *   - Save snapshot right after prompt prefill (before generating assistant tokens).
- *   - On the next turn, if `token_ids` strictly extends the saved prefix, restores state
- *     in ~0.2 ms and returns the number of skipped prefix tokens (0 on miss -> resets state). */
-bool     pr_model_save_prefix_snapshot(PrModel *m, const uint32_t *token_ids, uint32_t n_tokens);
+/* Multi-turn prefix state cache (in-RAM + optional content-addressed on-disk `.prstate`):
+ *   - `pr_model_restore_prefix_if_match` picks the LONGEST matching prefix across RAM & Disk
+ *     (strictly shorter than `n_tokens` so at least the final token runs lm_head) and restores
+ *     GDP + SparseMQA KV states in ~0.2 ms (RAM) or ~20 ms (NVMe).
+ *   - `pr_model_save_prefix_snapshot` saves current state in RAM (and optionally to disk).
+ *   - `pr_model_prefill_smart` combines longest-prefix restore + automatic boundary checkpointing
+ *     (e.g., before first `[INST]` when >= 512 tokens, and at prompt end when delta >= 1024). */
+bool     pr_model_save_prefix_snapshot(PrModel *m, const uint32_t *token_ids, uint32_t n_tokens, bool persist_disk);
 uint32_t pr_model_restore_prefix_if_match(PrModel *m, const uint32_t *token_ids, uint32_t n_tokens);
+bool     pr_model_prefill_smart(PrModel *m, const uint32_t *token_ids, uint32_t n_tokens,
+                                bool allow_save, uint32_t *out_skipped);
 
 /* Recommended NemoChonk sampler: temperature=1.0, top_p=1.0, min_p=0.005 (temp<=0 => greedy) */
 uint32_t pr_sample_min_p(

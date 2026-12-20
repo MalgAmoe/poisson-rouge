@@ -289,7 +289,33 @@ Repacked all `60,861` official `mistralai/NemoChonk-Nano-95B-A7B-Preview` tensor
 
 **Key M3.5 Takeaway**: With only **24.6%** of the 14,336 routed experts resident in RAM (`3,520` experts via warm-start Clock-LFU), real NemoChonk-Nano routing achieves an **`87.0%` cache hit rate** and **`11.32 tok/s`** while using just **`16.01 GiB`** total RAM (`16 GiB` free for macOS, `OS pressure = 1`).
 
-Verified end-to-end via `make smoke-44` (`tools/make_synth_model.py`, exact `dim=3072`, 1,055 tensors across all 44 blocks, 280 active MXFP4 experts/token):
-- **All 14 FP64 kernel parity tests**: `PASS` (zero compiler warnings).
-- **`tools/repack.py --self-test`**: `PASS`.
-- **44-block end-to-end generation (`make smoke-44`)**: `finite=OK` (`0` NaNs across all steps), **`0.00–0.01 ms`** for disk-offloaded embedding `pread`, **`94.4 ms/tok` (`10.60 tok/s`)** unoptimized first-pass decode (breakdown: `rtr=28.3 ms`, `ovlp=59.8 ms`, `lm=5.5 ms`).
+---
+
+## 11. M4 (`exp/fast-prefill`) — Fast Batched Prefill, Generalized Prefix Cache & Live Multi-Turn Mistral Vibe Proof
+
+Stress-testing with **Mistral Vibe** (full system prompt + 8 tools + repo context = `7,846` tokens) exposed token-by-token prefill (`~12 tok/s` = ~11 min cold) as the primary latency bottleneck. Three generalizable architectural levers were implemented and measured on real 95.2B MXFP8 weights (Balanced profile: `44` chunks = `10.96 GiB` cache, `3,520` preloaded experts, `OS pressure = 1`):
+
+### Prefill Acceleration Progression (Real 95.2B MXFP8 on Base M5 32 GiB)
+
+| Stage | Optimization | Measured Prefill Rate | 7,846-Tok Prompt | Parity vs. `B=1` |
+| --- | --- | --- | --- | --- |
+| Baseline (`B=1`) | Token-by-token isolated ring | `~12 tok/s` | ~650 s (~11 min) | reference |
+| Batched v1 (`0d3f2b5`) | Grouped-expert sweep (`B=1024`), scalar `4×8` GEMM | `47.9 tok/s` | ~164 s | `0.0000` (`18.1613`) |
+| **Lever 3** | M5 **`32×32×32` `simdgroup_matrix<float,8,8>`** GEMMs (BF16, MXFP8, grouped MXFP4) | **`119.4 tok/s`** (`B=1024`) | ~66 s | `0.000005` (`18.1613`) |
+| **Lever 1** | Single-pass full-prompt sweep (`B_outer` up to `6,144`, fixed 16 MiB tiled `moe_hid`) | **`144.3–151.2 tok/s`** (`B=4096–6144`) | **`58.5 s`** (`7,819` tok) | `0.000005` (`18.1613`) |
+| **Lever 2** | Content-addressed RAM + on-disk `.prstate` Prefix State Cache (GDP `30.2 MiB` + SparseMQA KV `20 KiB/tok`) + auto `[INST]` & `>=1024`-tok boundary checkpoints | **Disk restore: `30–79 ms`** (`183 MiB`); **RAM restore: `~0.2 ms`** | **`2.73–3.02 s` TTFT** (`240×` faster!) | **`5.96e-08`** (bit-exact FP32 state) |
+
+*(Note: tested `simdgroup_half8x8 -> float32` accumulation on `B=4096`; only `0.6%` faster (`26.92 s` vs `27.09 s`) while shifting logits by `0.06`, so exact `simdgroup_float8x8` was retained.)*
+
+### Live End-to-End Multi-Turn Mistral Vibe Agent Sessions (Real 95.2B MXFP8, Balanced 44 Chunks)
+
+1. **Cold Session — `read_file("Makefile")`** (`7,846` → `9,632` tokens):
+   - Turn 1 cold prefill: `7,819` tokens prefilled in **`58.54 s`** (`133.6 tok/s`, first `6,144` tok at **`144.3 tok/s`**) → saved `183 MiB` `.prstate` to disk in **`62.8 ms`** → `TTFT = 59.90 s` → generated `51` tokens (reasoning + exact `file_system.read_file({"filePath": "Makefile"})` tool call) at `9.16 tok/s` (`75.9%` cache hit).
+   - Turn 2 (`9,632` tokens = Turn 1 + 120-line `Makefile`): reused `7,846/9,632` tokens from RAM, prefilled `1,786` new `Makefile` tokens in **`16.54 s`** (`108.0 tok/s`), saved `218 MiB` post-file `.prstate` in **`68.8 ms`**.
+2. **Fresh Process Restart — `read_file("Makefile")`** (full 2-turn completion in **`35 s` total**):
+   - Startup indexed both `.prstate` files from `weights/prefix_cache/`.
+   - Turn 1 (`7,846` tok): restored `7,819` tokens from disk in **`30.0 ms`** → **`TTFT = 2.73 s`** → called `read_file("Makefile")`.
+   - Turn 2 (`9,632` tok): reused `7,846` tokens from RAM → prefilled `1,786` `Makefile` tokens in **`16.68 s` (`107.1 tok/s`)** → generated `71` tokens at **`9.51 tok/s` (`78.4%` hit)** with exact 2-sentence answer (`xcrun clang`, `-std=c11`, Objective-C ARC, `-std=metal4.0`).
+3. **Brand-New Session (Different Prompt) — `read_file("README.md")`** (full 2-turn completion in **`39 s` total**):
+   - Turn 1 (`7,844` tok): restored `7,819` shared tokens from disk in **`78.8 ms`** → **`TTFT = 3.02 s`** → generated `58` tokens at **`11.21 tok/s` (`81.5%` hit)** invoking `read_file("README.md")`.
+   - Turn 2 (`8,852` tok): reused `7,844` tokens from RAM → prefilled `1,008` `README.md` tokens in **`10.80 s` (`93.3 tok/s`)** → generated `173` tokens at **`9.67 tok/s`** listing the exact 3 goals of Poisson Rouge.

@@ -12,6 +12,7 @@
 
 #include "model.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
@@ -19,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "metal_backend.h"
@@ -78,23 +80,25 @@ static inline void enc_trunk_matmul_batch(PrCmdBatch *b, PrMetalBuf *trunk, PrMa
     }
 }
 
-#define PR_PREFILL_OUTER_MAX 1024u
+#define PR_PREFILL_OUTER_CAP 6144u
+#define PR_PREFILL_MOE_TILE  1024u
 #define PR_PREFILL_SUB_MAX   128u
 
-/* Lazily allocated Tier 3 batched prefill scratch (~104 MiB total for B_outer=1024, S=128) */
+/* Lazily allocated Tier 3 batched prefill scratch (outer buffers grow dynamically up to 6144 tokens) */
 typedef struct {
     bool        ready;
-    /* Outer [B_outer] buffers */
-    PrMetalBuf *embed_rows;     /* [1024, 3072] BF16 Shared */
-    PrMetalBuf *streams;        /* [1024, 3, 3072] FP32 */
-    PrMetalBuf *latent_in;      /* [1024, 768] FP32 */
-    PrMetalBuf *latent_out;     /* [1024, 768] FP32 */
-    PrMetalBuf *latent_norm;    /* [1024, 768] FP32 */
-    PrMetalBuf *router_ids;     /* [1024, 10] U32 Shared */
-    PrMetalBuf *router_weights; /* [1024, 10] FP32 Shared */
-    PrMetalBuf *task_tok_ids;   /* [1024 * 10] U32 Shared */
-    PrMetalBuf *task_weights;   /* [1024 * 10] FP32 Shared */
-    PrMetalBuf *moe_hid;        /* [1024, 4096] FP32 */
+    uint32_t    outer_cap;      /* Currently allocated outer token capacity (1024..6144) */
+    /* Outer [outer_cap] buffers */
+    PrMetalBuf *embed_rows;     /* [outer_cap, 3072] BF16 Shared */
+    PrMetalBuf *streams;        /* [outer_cap, 3, 3072] FP32 */
+    PrMetalBuf *latent_in;      /* [outer_cap, 768] FP32 */
+    PrMetalBuf *latent_out;     /* [outer_cap, 768] FP32 */
+    PrMetalBuf *latent_norm;    /* [outer_cap, 768] FP32 */
+    PrMetalBuf *router_ids;     /* [outer_cap, 10] U32 Shared */
+    PrMetalBuf *router_weights; /* [outer_cap, 10] FP32 Shared */
+    PrMetalBuf *task_tok_ids;   /* [outer_cap * 10] U32 Shared */
+    PrMetalBuf *task_weights;   /* [outer_cap * 10] FP32 Shared */
+    PrMetalBuf *moe_hid;        /* [PR_PREFILL_MOE_TILE=1024, 4096] FP32 (16 MiB fixed!) */
     /* Sub-chunk [S=128] buffers */
     PrMetalBuf *x_norm, *sub_out, *sc_norm;
     PrMetalBuf *ffn_hid, *router_logits;
@@ -147,6 +151,28 @@ typedef struct {
     DenseOffsets     dense;
     MoeOffsets       moe;
 } BlockWeights;
+
+#define PR_PREFIX_DISK_MAX_SLOTS 16u
+#define PR_PREFIX_MAGIC          0x43535250u /* "PRSC" */
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t n_tokens;
+    uint32_t n_gdp_layers;
+    uint32_t n_mqa_layers;
+    uint32_t trunk_quant_mode;
+    uint64_t hash_lo;
+    uint64_t hash_hi;
+} PrPrefixFileHdr;
+
+typedef struct {
+    char      path[768];
+    uint32_t  n_tokens;
+    uint64_t  hash_lo;
+    uint64_t  hash_hi;
+    uint32_t *tokens;
+} PrDiskPrefixEntry;
 
 struct PrModel {
     PrMetalCtx    *mctx;
@@ -213,15 +239,20 @@ struct PrModel {
     uint32_t       available_experts_cap; /* For tiny synthetic tests */
 
     /* Multi-turn prefix snapshot (~30.2 MiB GDP + conv1d states; SparseMQA KV is append-only) */
-    uint32_t       snap_pos;
-    uint32_t      *snap_tokens;
-    void          *snap_gdp_states;
-    void          *snap_q_conv;
-    void          *snap_k_conv;
-    void          *snap_v_conv;
+    uint32_t          snap_pos;
+    uint32_t         *snap_tokens;
+    void             *snap_gdp_states;
+    void             *snap_q_conv;
+    void             *snap_k_conv;
+    void             *snap_v_conv;
+
+    /* Generalized on-disk content-addressed prefix state cache */
+    char              prefix_cache_dir[384];
+    PrDiskPrefixEntry disk_prefixes[PR_PREFIX_DISK_MAX_SLOTS];
+    uint32_t          n_disk_prefixes;
 
     /* Lazily allocated batched prefill scratch */
-    PrPrefillScratch pf;
+    PrPrefillScratch  pf;
 };
 
 /* Binary search sorted PrTensorEntry directory */
@@ -566,10 +597,52 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
     m->gdp_k_conv_st = pr_metal_alloc_buffer(m->mctx, (uint64_t)m->n_gdp_layers * 3u * 9216u * sizeof(float), false);
     m->gdp_v_conv_st = pr_metal_alloc_buffer(m->mctx, (uint64_t)m->n_gdp_layers * 3u * 4608u * sizeof(float), false);
 
+    /* Shared unified memory on Apple Silicon -> 0 extra RAM & direct CPU prefix-state save/load! */
     for (uint32_t i = 0; i < m->n_mqa_layers && i < 8; i++) {
-        m->kv_k_idx[i] = pr_metal_alloc_buffer(m->mctx, (uint64_t)m->max_seq_len * PR_DSA_IDX_DIM * sizeof(float), true);
-        m->kv_k[i]     = pr_metal_alloc_buffer(m->mctx, (uint64_t)m->max_seq_len * PR_MQA_HEAD_DIM * sizeof(float), true);
-        m->kv_v[i]     = pr_metal_alloc_buffer(m->mctx, (uint64_t)m->max_seq_len * PR_MQA_HEAD_DIM * sizeof(float), true);
+        m->kv_k_idx[i] = pr_metal_alloc_buffer(m->mctx, (uint64_t)m->max_seq_len * PR_DSA_IDX_DIM * sizeof(float), false);
+        m->kv_k[i]     = pr_metal_alloc_buffer(m->mctx, (uint64_t)m->max_seq_len * PR_MQA_HEAD_DIM * sizeof(float), false);
+        m->kv_v[i]     = pr_metal_alloc_buffer(m->mctx, (uint64_t)m->max_seq_len * PR_MQA_HEAD_DIM * sizeof(float), false);
+    }
+
+    if (cfg->prefix_cache_dir && cfg->prefix_cache_dir[0] != '\0') {
+        snprintf(m->prefix_cache_dir, sizeof(m->prefix_cache_dir), "%s", cfg->prefix_cache_dir);
+        mkdir(m->prefix_cache_dir, 0755);
+        DIR *dir = opendir(m->prefix_cache_dir);
+        if (dir) {
+            struct dirent *de;
+            while ((de = readdir(dir)) != NULL && m->n_disk_prefixes < PR_PREFIX_DISK_MAX_SLOTS) {
+                size_t nl = strlen(de->d_name);
+                if (nl < 9 || strcmp(de->d_name + nl - 8, ".prstate") != 0) continue;
+                char fpath[768];
+                snprintf(fpath, sizeof(fpath), "%s/%s", m->prefix_cache_dir, de->d_name);
+                FILE *f = fopen(fpath, "rb");
+                if (!f) continue;
+                PrPrefixFileHdr fh;
+                if (fread(&fh, sizeof(fh), 1, f) == 1 &&
+                    fh.magic == PR_PREFIX_MAGIC && fh.version == 1 &&
+                    fh.n_tokens > 0 && fh.n_tokens < m->max_seq_len &&
+                    fh.n_gdp_layers == m->n_gdp_layers && fh.n_mqa_layers == m->n_mqa_layers &&
+                    fh.trunk_quant_mode == m->hdr.trunk_quant_mode) {
+                    uint32_t *toks = malloc((size_t)fh.n_tokens * sizeof(uint32_t));
+                    if (toks && fread(toks, sizeof(uint32_t), fh.n_tokens, f) == fh.n_tokens) {
+                        PrDiskPrefixEntry *e = &m->disk_prefixes[m->n_disk_prefixes++];
+                        snprintf(e->path, sizeof(e->path), "%s", fpath);
+                        e->n_tokens = fh.n_tokens;
+                        e->hash_lo  = fh.hash_lo;
+                        e->hash_hi  = fh.hash_hi;
+                        e->tokens   = toks;
+                    } else {
+                        free(toks);
+                    }
+                }
+                fclose(f);
+            }
+            closedir(dir);
+            if (m->n_disk_prefixes > 0) {
+                fprintf(stderr, "[prefix_cache] indexed %u on-disk prefix state(s) in '%s'\n",
+                        m->n_disk_prefixes, m->prefix_cache_dir);
+            }
+        }
     }
 
     pr_model_reset_state(m);
@@ -579,6 +652,7 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
 void pr_model_reset_state(PrModel *m) {
     if (!m) return;
     m->pos = 0;
+    m->snap_pos = 0;
     if (m->gdp_states) {
         memset(pr_metal_buf_contents(m->gdp_states), 0, (size_t)pr_metal_buf_allocated_size(m->gdp_states));
     }
@@ -636,64 +710,94 @@ static void free_prefill_scratch(PrPrefillScratch *pf) {
     memset(pf, 0, sizeof(*pf));
 }
 
-static bool ensure_prefill_scratch(PrModel *m) {
+static void free_prefill_outer_bufs(PrPrefillScratch *pf) {
+    pr_metal_buf_destroy(pf->task_weights);   pf->task_weights   = NULL;
+    pr_metal_buf_destroy(pf->task_tok_ids);   pf->task_tok_ids   = NULL;
+    pr_metal_buf_destroy(pf->router_weights); pf->router_weights = NULL;
+    pr_metal_buf_destroy(pf->router_ids);     pf->router_ids     = NULL;
+    pr_metal_buf_destroy(pf->latent_norm);    pf->latent_norm    = NULL;
+    pr_metal_buf_destroy(pf->latent_out);     pf->latent_out     = NULL;
+    pr_metal_buf_destroy(pf->latent_in);      pf->latent_in      = NULL;
+    pr_metal_buf_destroy(pf->streams);        pf->streams        = NULL;
+    pr_metal_buf_destroy(pf->embed_rows);     pf->embed_rows     = NULL;
+    pf->outer_cap = 0;
+}
+
+static bool ensure_prefill_scratch(PrModel *m, uint32_t need_outer) {
     PrPrefillScratch *pf = &m->pf;
-    if (pf->ready) return true;
-    const uint64_t BO = PR_PREFILL_OUTER_MAX;
     const uint64_t BS = PR_PREFILL_SUB_MAX;
     const uint64_t D  = m->hdr.dim;
 
-    pf->embed_rows     = pr_metal_alloc_buffer(m->mctx, BO * D * sizeof(uint16_t), false);
-    pf->streams        = pr_metal_alloc_buffer(m->mctx, BO * PR_WIDE_STREAMS * D * sizeof(float), true);
-    pf->latent_in      = pr_metal_alloc_buffer(m->mctx, BO * PR_EXPERT_LATENT_DIM * sizeof(float), true);
-    pf->latent_out     = pr_metal_alloc_buffer(m->mctx, BO * PR_EXPERT_LATENT_DIM * sizeof(float), true);
-    pf->latent_norm    = pr_metal_alloc_buffer(m->mctx, BO * PR_EXPERT_LATENT_DIM * sizeof(float), true);
-    pf->router_ids     = pr_metal_alloc_buffer(m->mctx, BO * PR_ACTIVE_EXPERTS_PER_TOK * sizeof(uint32_t), false);
-    pf->router_weights = pr_metal_alloc_buffer(m->mctx, BO * PR_ACTIVE_EXPERTS_PER_TOK * sizeof(float), false);
-    pf->task_tok_ids   = pr_metal_alloc_buffer(m->mctx, BO * PR_ACTIVE_EXPERTS_PER_TOK * sizeof(uint32_t), false);
-    pf->task_weights   = pr_metal_alloc_buffer(m->mctx, BO * PR_ACTIVE_EXPERTS_PER_TOK * sizeof(float), false);
-    pf->moe_hid        = pr_metal_alloc_buffer(m->mctx, BO * PR_EXPERT_HIDDEN_DIM * sizeof(float), true);
+    uint32_t target_outer = (need_outer < 1024u) ? 1024u : need_outer;
+    if (target_outer > PR_PREFILL_OUTER_CAP) target_outer = PR_PREFILL_OUTER_CAP;
+    /* Round up to multiple of 1024 so we don't reallocate on slight growth */
+    target_outer = ((target_outer + 1023u) / 1024u) * 1024u;
+    if (target_outer > PR_PREFILL_OUTER_CAP) target_outer = PR_PREFILL_OUTER_CAP;
 
-    pf->x_norm         = pr_metal_alloc_buffer(m->mctx, BS * D * sizeof(float), true);
-    pf->sub_out        = pr_metal_alloc_buffer(m->mctx, BS * D * sizeof(float), true);
-    pf->sc_norm        = pr_metal_alloc_buffer(m->mctx, BS * D * sizeof(float), true);
-    pf->ffn_hid        = pr_metal_alloc_buffer(m->mctx, BS * PR_DENSE_FFN_DIM * sizeof(float), true);
-    pf->router_logits  = pr_metal_alloc_buffer(m->mctx, BS * PR_EXPERTS_PER_LAYER * sizeof(float), true);
+    if (!pf->ready) {
+        pf->moe_hid        = pr_metal_alloc_buffer(m->mctx, (uint64_t)PR_PREFILL_MOE_TILE * PR_EXPERT_HIDDEN_DIM * sizeof(float), true);
+        pf->x_norm         = pr_metal_alloc_buffer(m->mctx, BS * D * sizeof(float), true);
+        pf->sub_out        = pr_metal_alloc_buffer(m->mctx, BS * D * sizeof(float), true);
+        pf->sc_norm        = pr_metal_alloc_buffer(m->mctx, BS * D * sizeof(float), true);
+        pf->ffn_hid        = pr_metal_alloc_buffer(m->mctx, BS * PR_DENSE_FFN_DIM * sizeof(float), true);
+        pf->router_logits  = pr_metal_alloc_buffer(m->mctx, BS * PR_EXPERTS_PER_LAYER * sizeof(float), true);
 
-    pf->gdp_q_raw      = pr_metal_alloc_buffer(m->mctx, BS * 3072u * sizeof(float), true);
-    pf->gdp_k_raw      = pr_metal_alloc_buffer(m->mctx, BS * 9216u * sizeof(float), true);
-    pf->gdp_v_raw      = pr_metal_alloc_buffer(m->mctx, BS * 4608u * sizeof(float), true);
-    pf->gdp_q          = pr_metal_alloc_buffer(m->mctx, BS * 3072u * sizeof(float), true);
-    pf->gdp_k          = pr_metal_alloc_buffer(m->mctx, BS * 9216u * sizeof(float), true);
-    pf->gdp_v          = pr_metal_alloc_buffer(m->mctx, BS * 4608u * sizeof(float), true);
-    pf->gdp_beta_raw   = pr_metal_alloc_buffer(m->mctx, BS * 72u   * sizeof(float), true);
-    pf->gdp_decay_raw  = pr_metal_alloc_buffer(m->mctx, BS * 24u   * sizeof(float), true);
-    pf->gdp_beta       = pr_metal_alloc_buffer(m->mctx, BS * 72u   * sizeof(float), true);
-    pf->gdp_decay      = pr_metal_alloc_buffer(m->mctx, BS * 24u   * sizeof(float), true);
-    pf->gdp_gate       = pr_metal_alloc_buffer(m->mctx, BS * 1536u * sizeof(float), true);
-    pf->gdp_o          = pr_metal_alloc_buffer(m->mctx, BS * 1536u * sizeof(float), true);
+        pf->gdp_q_raw      = pr_metal_alloc_buffer(m->mctx, BS * 3072u * sizeof(float), true);
+        pf->gdp_k_raw      = pr_metal_alloc_buffer(m->mctx, BS * 9216u * sizeof(float), true);
+        pf->gdp_v_raw      = pr_metal_alloc_buffer(m->mctx, BS * 4608u * sizeof(float), true);
+        pf->gdp_q          = pr_metal_alloc_buffer(m->mctx, BS * 3072u * sizeof(float), true);
+        pf->gdp_k          = pr_metal_alloc_buffer(m->mctx, BS * 9216u * sizeof(float), true);
+        pf->gdp_v          = pr_metal_alloc_buffer(m->mctx, BS * 4608u * sizeof(float), true);
+        pf->gdp_beta_raw   = pr_metal_alloc_buffer(m->mctx, BS * 72u   * sizeof(float), true);
+        pf->gdp_decay_raw  = pr_metal_alloc_buffer(m->mctx, BS * 24u   * sizeof(float), true);
+        pf->gdp_beta       = pr_metal_alloc_buffer(m->mctx, BS * 72u   * sizeof(float), true);
+        pf->gdp_decay      = pr_metal_alloc_buffer(m->mctx, BS * 24u   * sizeof(float), true);
+        pf->gdp_gate       = pr_metal_alloc_buffer(m->mctx, BS * 1536u * sizeof(float), true);
+        pf->gdp_o          = pr_metal_alloc_buffer(m->mctx, BS * 1536u * sizeof(float), true);
 
-    pf->mqa_q          = pr_metal_alloc_buffer(m->mctx, BS * PR_MQA_Q_HEADS * PR_MQA_HEAD_DIM * sizeof(float), true);
-    pf->mqa_k          = pr_metal_alloc_buffer(m->mctx, BS * PR_MQA_HEAD_DIM * sizeof(float), true);
-    pf->mqa_v          = pr_metal_alloc_buffer(m->mctx, BS * PR_MQA_HEAD_DIM * sizeof(float), true);
-    pf->mqa_o          = pr_metal_alloc_buffer(m->mctx, BS * PR_MQA_Q_HEADS * PR_MQA_HEAD_DIM * sizeof(float), true);
-    pf->idx_qn         = pr_metal_alloc_buffer(m->mctx, BS * D * sizeof(float), true);
-    pf->idx_q          = pr_metal_alloc_buffer(m->mctx, BS * PR_DSA_IDX_HEADS * PR_DSA_IDX_DIM * sizeof(float), true);
-    pf->idx_k_raw      = pr_metal_alloc_buffer(m->mctx, BS * PR_DSA_IDX_DIM * sizeof(float), true);
-    pf->idx_k          = pr_metal_alloc_buffer(m->mctx, BS * PR_DSA_IDX_DIM * sizeof(float), true);
-    pf->idx_w          = pr_metal_alloc_buffer(m->mctx, BS * PR_DSA_IDX_HEADS * sizeof(float), true);
-    pf->dsa_scores     = pr_metal_alloc_buffer(m->mctx, BS * (uint64_t)m->max_seq_len * sizeof(float), true);
-    pf->dsa_sel_idx    = pr_metal_alloc_buffer(m->mctx, BS * PR_DSA_TOPK * sizeof(uint32_t), true);
+        pf->mqa_q          = pr_metal_alloc_buffer(m->mctx, BS * PR_MQA_Q_HEADS * PR_MQA_HEAD_DIM * sizeof(float), true);
+        pf->mqa_k          = pr_metal_alloc_buffer(m->mctx, BS * PR_MQA_HEAD_DIM * sizeof(float), true);
+        pf->mqa_v          = pr_metal_alloc_buffer(m->mctx, BS * PR_MQA_HEAD_DIM * sizeof(float), true);
+        pf->mqa_o          = pr_metal_alloc_buffer(m->mctx, BS * PR_MQA_Q_HEADS * PR_MQA_HEAD_DIM * sizeof(float), true);
+        pf->idx_qn         = pr_metal_alloc_buffer(m->mctx, BS * D * sizeof(float), true);
+        pf->idx_q          = pr_metal_alloc_buffer(m->mctx, BS * PR_DSA_IDX_HEADS * PR_DSA_IDX_DIM * sizeof(float), true);
+        pf->idx_k_raw      = pr_metal_alloc_buffer(m->mctx, BS * PR_DSA_IDX_DIM * sizeof(float), true);
+        pf->idx_k          = pr_metal_alloc_buffer(m->mctx, BS * PR_DSA_IDX_DIM * sizeof(float), true);
+        pf->idx_w          = pr_metal_alloc_buffer(m->mctx, BS * PR_DSA_IDX_HEADS * sizeof(float), true);
+        pf->dsa_scores     = pr_metal_alloc_buffer(m->mctx, BS * (uint64_t)m->max_seq_len * sizeof(float), true);
+        pf->dsa_sel_idx    = pr_metal_alloc_buffer(m->mctx, BS * PR_DSA_TOPK * sizeof(uint32_t), true);
+        pf->ready = (pf->moe_hid && pf->dsa_scores && pf->dsa_sel_idx);
+        if (!pf->ready) { free_prefill_scratch(pf); return false; }
+    }
 
-    pf->ready = (pf->embed_rows && pf->streams && pf->moe_hid && pf->dsa_scores && pf->dsa_sel_idx);
-    if (!pf->ready) free_prefill_scratch(pf);
-    return pf->ready;
+    if (pf->outer_cap < target_outer) {
+        free_prefill_outer_bufs(pf);
+        const uint64_t BO = target_outer;
+        pf->embed_rows     = pr_metal_alloc_buffer(m->mctx, BO * D * sizeof(uint16_t), false);
+        pf->streams        = pr_metal_alloc_buffer(m->mctx, BO * PR_WIDE_STREAMS * D * sizeof(float), true);
+        pf->latent_in      = pr_metal_alloc_buffer(m->mctx, BO * PR_EXPERT_LATENT_DIM * sizeof(float), true);
+        pf->latent_out     = pr_metal_alloc_buffer(m->mctx, BO * PR_EXPERT_LATENT_DIM * sizeof(float), true);
+        pf->latent_norm    = pr_metal_alloc_buffer(m->mctx, BO * PR_EXPERT_LATENT_DIM * sizeof(float), true);
+        pf->router_ids     = pr_metal_alloc_buffer(m->mctx, BO * PR_ACTIVE_EXPERTS_PER_TOK * sizeof(uint32_t), false);
+        pf->router_weights = pr_metal_alloc_buffer(m->mctx, BO * PR_ACTIVE_EXPERTS_PER_TOK * sizeof(float), false);
+        pf->task_tok_ids   = pr_metal_alloc_buffer(m->mctx, BO * PR_ACTIVE_EXPERTS_PER_TOK * sizeof(uint32_t), false);
+        pf->task_weights   = pr_metal_alloc_buffer(m->mctx, BO * PR_ACTIVE_EXPERTS_PER_TOK * sizeof(float), false);
+        if (!pf->embed_rows || !pf->streams || !pf->task_weights) {
+            free_prefill_outer_bufs(pf);
+            return false;
+        }
+        pf->outer_cap = target_outer;
+    }
+    return true;
 }
 
 void pr_model_destroy(PrModel *m) {
     if (!m) return;
     if (m->mctx) pr_metal_pressure_stop(m->mctx);
     free_prefill_scratch(&m->pf);
+    for (uint32_t i = 0; i < m->n_disk_prefixes; i++) {
+        free(m->disk_prefixes[i].tokens);
+    }
     free(m->snap_tokens);
     free(m->snap_gdp_states);
     free(m->snap_q_conv);
@@ -1216,12 +1320,30 @@ typedef struct {
     int32_t     packed;
 } PrefillExpertRef;
 
+/* Tile an expert's token list in slices of PR_PREFILL_MOE_TILE (1024) so moe_hid stays fixed at 16 MiB */
+static inline void enc_grouped_moe_expert_tiled(PrCmdBatch *b, PrPrefillScratch *pf,
+                                                uint64_t gpu_addr, uint32_t tok_off, uint32_t tok_cnt) {
+    for (uint32_t s = 0; s < tok_cnt; s += PR_PREFILL_MOE_TILE) {
+        uint32_t n = (tok_cnt - s < PR_PREFILL_MOE_TILE) ? (tok_cnt - s) : PR_PREFILL_MOE_TILE;
+        PrGroupedMoeArgs ga = {
+            .expert_gpu_addr = gpu_addr,
+            .tok_offset      = tok_off + s,
+            .tok_count       = n,
+            .latent_dim      = PR_EXPERT_LATENT_DIM,
+            .hidden_dim      = PR_EXPERT_HIDDEN_DIM,
+            .clamp_scale     = 16.0f,
+        };
+        pr_enc_grouped_moe_expert(b, pf->latent_in, pf->task_tok_ids, pf->task_weights,
+                                  pf->moe_hid, pf->latent_out, &ga);
+    }
+}
+
 static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_t B,
                                   bool compute_last_logits, PrStepTelemetry *out_tel) {
-    if (!m || !token_ids || B == 0 || B > PR_PREFILL_OUTER_MAX || m->pos + B > m->max_seq_len) {
+    if (!m || !token_ids || B == 0 || B > PR_PREFILL_OUTER_CAP || m->pos + B > m->max_seq_len) {
         return false;
     }
-    if (!ensure_prefill_scratch(m)) return false;
+    if (!ensure_prefill_scratch(m, B)) return false;
 
     double t_total0 = now_ms();
     PrStepTelemetry tel = {0};
@@ -1429,16 +1551,7 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
                     pr_enc_use_resource_read(b, res_list[r].chunk_buf);
                 }
                 uint32_t le = res_list[r].local_e;
-                PrGroupedMoeArgs ga = {
-                    .expert_gpu_addr = res_list[r].gpu_addr,
-                    .tok_offset      = exp_off[le],
-                    .tok_count       = exp_cnt[le],
-                    .latent_dim      = PR_EXPERT_LATENT_DIM,
-                    .hidden_dim      = PR_EXPERT_HIDDEN_DIM,
-                    .clamp_scale     = 16.0f,
-                };
-                pr_enc_grouped_moe_expert(b, pf->latent_in, pf->task_tok_ids, pf->task_weights,
-                                          pf->moe_hid, pf->latent_out, &ga);
+                enc_grouped_moe_expert_tiled(b, pf, res_list[r].gpu_addr, exp_off[le], exp_cnt[le]);
             }
             bool ok = pr_batch_commit(b, true, NULL);
             for (uint32_t r = 0; r < res_n; r++) pr_cache_unpin_packed(m->cache, res_list[r].packed);
@@ -1473,16 +1586,7 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
             pr_enc_use_resource_read(b, ring_buf);
             for (uint32_t k = 0; k < bn; k++) {
                 uint32_t le = miss_list[mi + k].local_e;
-                PrGroupedMoeArgs ga = {
-                    .expert_gpu_addr = cur_gpu_addrs[k],
-                    .tok_offset      = exp_off[le],
-                    .tok_count       = exp_cnt[le],
-                    .latent_dim      = PR_EXPERT_LATENT_DIM,
-                    .hidden_dim      = PR_EXPERT_HIDDEN_DIM,
-                    .clamp_scale     = 16.0f,
-                };
-                pr_enc_grouped_moe_expert(b, pf->latent_in, pf->task_tok_ids, pf->task_weights,
-                                          pf->moe_hid, pf->latent_out, &ga);
+                enc_grouped_moe_expert_tiled(b, pf, cur_gpu_addrs[k], exp_off[le], exp_cnt[le]);
             }
             if (!pr_batch_commit(b, true, NULL)) return false;
 
@@ -1568,8 +1672,8 @@ bool pr_model_prefill(PrModel *m, const uint32_t *token_ids, uint32_t n_tokens,
 
     PrStepTelemetry acc = {0};
     double t_start = now_ms();
-    for (uint32_t off = 0; off < n_tokens; off += PR_PREFILL_OUTER_MAX) {
-        uint32_t B = (n_tokens - off < PR_PREFILL_OUTER_MAX) ? (n_tokens - off) : PR_PREFILL_OUTER_MAX;
+    for (uint32_t off = 0; off < n_tokens; off += PR_PREFILL_OUTER_CAP) {
+        uint32_t B = (n_tokens - off < PR_PREFILL_OUTER_CAP) ? (n_tokens - off) : PR_PREFILL_OUTER_CAP;
         bool is_last = (off + B == n_tokens);
         PrStepTelemetry ctel = {0};
         if (!prefill_chunk_batched(m, token_ids + off, B, is_last, &ctel)) {
@@ -1611,7 +1715,134 @@ void pr_model_get_cache_stats(const PrModel *m, PrCacheStats *out) {
     if (m && m->cache && out) pr_cache_get_stats(m->cache, out);
 }
 
-bool pr_model_save_prefix_snapshot(PrModel *m, const uint32_t *token_ids, uint32_t n_tokens) {
+static void hash_token_prefix(const uint32_t *toks, uint32_t n, uint64_t *h_lo, uint64_t *h_hi) {
+    uint64_t a = 0xCBF29CE484222325ULL;
+    uint64_t b = 0x9E3779B97F4A7C15ULL ^ (uint64_t)n;
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t x = (uint64_t)toks[i] + 0x517CC1B727220A95ULL;
+        a ^= x; a *= 0x100000001B3ULL;
+        b ^= (x << 13) | (x >> 51); b *= 0xBF58476D1CE4E5B9ULL;
+    }
+    *h_lo = a;
+    *h_hi = b;
+}
+
+static bool write_exact_file(FILE *f, const void *buf, size_t nbytes) {
+    return fwrite(buf, 1, nbytes, f) == nbytes;
+}
+
+static bool read_exact_file(FILE *f, void *buf, size_t nbytes) {
+    return fread(buf, 1, nbytes, f) == nbytes;
+}
+
+static bool save_prefix_to_disk(PrModel *m, const uint32_t *token_ids, uint32_t n_tokens) {
+    if (m->prefix_cache_dir[0] == '\0' || n_tokens == 0) return false;
+    uint64_t h_lo = 0, h_hi = 0;
+    hash_token_prefix(token_ids, n_tokens, &h_lo, &h_hi);
+
+    /* Already cached on disk? */
+    for (uint32_t i = 0; i < m->n_disk_prefixes; i++) {
+        PrDiskPrefixEntry *e = &m->disk_prefixes[i];
+        if (e->n_tokens == n_tokens && e->hash_lo == h_lo && e->hash_hi == h_hi &&
+            memcmp(e->tokens, token_ids, (size_t)n_tokens * sizeof(uint32_t)) == 0) {
+            return true;
+        }
+    }
+
+    /* Evict oldest slot if at capacity (max 8 files on disk to keep disk usage bounded) */
+    const uint32_t max_files = 8u;
+    if (m->n_disk_prefixes >= max_files) {
+        remove(m->disk_prefixes[0].path);
+        free(m->disk_prefixes[0].tokens);
+        memmove(&m->disk_prefixes[0], &m->disk_prefixes[1],
+                (m->n_disk_prefixes - 1u) * sizeof(PrDiskPrefixEntry));
+        m->n_disk_prefixes--;
+    }
+
+    char fpath[768], tmp_path[784];
+    snprintf(fpath, sizeof(fpath), "%s/%016llx_%u.prstate",
+             m->prefix_cache_dir, (unsigned long long)h_lo, n_tokens);
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", fpath);
+
+    double t0 = now_ms();
+    FILE *f = fopen(tmp_path, "wb");
+    if (!f) return false;
+
+    PrPrefixFileHdr fh = {
+        .magic            = PR_PREFIX_MAGIC,
+        .version          = 1,
+        .n_tokens         = n_tokens,
+        .n_gdp_layers     = m->n_gdp_layers,
+        .n_mqa_layers     = m->n_mqa_layers,
+        .trunk_quant_mode = m->hdr.trunk_quant_mode,
+        .hash_lo          = h_lo,
+        .hash_hi          = h_hi,
+    };
+
+    bool ok = write_exact_file(f, &fh, sizeof(fh)) &&
+              write_exact_file(f, token_ids, (size_t)n_tokens * sizeof(uint32_t)) &&
+              write_exact_file(f, pr_metal_buf_contents(m->gdp_states),    (size_t)pr_metal_buf_allocated_size(m->gdp_states)) &&
+              write_exact_file(f, pr_metal_buf_contents(m->gdp_q_conv_st), (size_t)pr_metal_buf_allocated_size(m->gdp_q_conv_st)) &&
+              write_exact_file(f, pr_metal_buf_contents(m->gdp_k_conv_st), (size_t)pr_metal_buf_allocated_size(m->gdp_k_conv_st)) &&
+              write_exact_file(f, pr_metal_buf_contents(m->gdp_v_conv_st), (size_t)pr_metal_buf_allocated_size(m->gdp_v_conv_st));
+
+    for (uint32_t i = 0; ok && i < m->n_mqa_layers && i < 8u; i++) {
+        ok = ok &&
+             write_exact_file(f, pr_metal_buf_contents(m->kv_k_idx[i]), (size_t)n_tokens * PR_DSA_IDX_DIM * sizeof(float)) &&
+             write_exact_file(f, pr_metal_buf_contents(m->kv_k[i]),     (size_t)n_tokens * PR_MQA_HEAD_DIM * sizeof(float)) &&
+             write_exact_file(f, pr_metal_buf_contents(m->kv_v[i]),     (size_t)n_tokens * PR_MQA_HEAD_DIM * sizeof(float));
+    }
+    fclose(f);
+    if (!ok) { remove(tmp_path); return false; }
+    if (rename(tmp_path, fpath) != 0) { remove(tmp_path); return false; }
+
+    uint32_t *copy_toks = malloc((size_t)n_tokens * sizeof(uint32_t));
+    if (copy_toks) {
+        memcpy(copy_toks, token_ids, (size_t)n_tokens * sizeof(uint32_t));
+        PrDiskPrefixEntry *e = &m->disk_prefixes[m->n_disk_prefixes++];
+        snprintf(e->path, sizeof(e->path), "%s", fpath);
+        e->n_tokens = n_tokens;
+        e->hash_lo  = h_lo;
+        e->hash_hi  = h_hi;
+        e->tokens   = copy_toks;
+    }
+    fprintf(stderr, "[prefix_cache] saved %u-tok state to disk in %.1f ms\n", n_tokens, now_ms() - t0);
+    return true;
+}
+
+static bool load_prefix_from_disk(PrModel *m, const PrDiskPrefixEntry *e) {
+    double t0 = now_ms();
+    FILE *f = fopen(e->path, "rb");
+    if (!f) return false;
+    PrPrefixFileHdr fh;
+    if (!read_exact_file(f, &fh, sizeof(fh)) || fh.magic != PR_PREFIX_MAGIC || fh.n_tokens != e->n_tokens) {
+        fclose(f);
+        return false;
+    }
+    if (fseek(f, (long)(sizeof(fh) + (size_t)e->n_tokens * sizeof(uint32_t)), SEEK_SET) != 0) {
+        fclose(f);
+        return false;
+    }
+    bool ok = read_exact_file(f, pr_metal_buf_contents(m->gdp_states),    (size_t)pr_metal_buf_allocated_size(m->gdp_states)) &&
+              read_exact_file(f, pr_metal_buf_contents(m->gdp_q_conv_st), (size_t)pr_metal_buf_allocated_size(m->gdp_q_conv_st)) &&
+              read_exact_file(f, pr_metal_buf_contents(m->gdp_k_conv_st), (size_t)pr_metal_buf_allocated_size(m->gdp_k_conv_st)) &&
+              read_exact_file(f, pr_metal_buf_contents(m->gdp_v_conv_st), (size_t)pr_metal_buf_allocated_size(m->gdp_v_conv_st));
+    for (uint32_t i = 0; ok && i < m->n_mqa_layers && i < 8u; i++) {
+        ok = ok &&
+             read_exact_file(f, pr_metal_buf_contents(m->kv_k_idx[i]), (size_t)e->n_tokens * PR_DSA_IDX_DIM * sizeof(float)) &&
+             read_exact_file(f, pr_metal_buf_contents(m->kv_k[i]),     (size_t)e->n_tokens * PR_MQA_HEAD_DIM * sizeof(float)) &&
+             read_exact_file(f, pr_metal_buf_contents(m->kv_v[i]),     (size_t)e->n_tokens * PR_MQA_HEAD_DIM * sizeof(float));
+    }
+    fclose(f);
+    if (!ok) return false;
+    m->pos = e->n_tokens;
+    /* Also mirror into fast in-RAM snapshot so subsequent turns take 0.2 ms */
+    pr_model_save_prefix_snapshot(m, e->tokens, e->n_tokens, false);
+    fprintf(stderr, "[prefix_cache] restored %u-tok state from disk in %.1f ms!\n", e->n_tokens, now_ms() - t0);
+    return true;
+}
+
+bool pr_model_save_prefix_snapshot(PrModel *m, const uint32_t *token_ids, uint32_t n_tokens, bool persist_disk) {
     if (!m || !token_ids || n_tokens == 0 || n_tokens != m->pos) return false;
     size_t sz_st = (size_t)pr_metal_buf_allocated_size(m->gdp_states);
     size_t sz_qc = (size_t)pr_metal_buf_allocated_size(m->gdp_q_conv_st);
@@ -1636,13 +1867,34 @@ bool pr_model_save_prefix_snapshot(PrModel *m, const uint32_t *token_ids, uint32
     memcpy(m->snap_k_conv,     pr_metal_buf_contents(m->gdp_k_conv_st), sz_kc);
     memcpy(m->snap_v_conv,     pr_metal_buf_contents(m->gdp_v_conv_st), sz_vc);
     m->snap_pos = n_tokens;
+
+    if (persist_disk && m->prefix_cache_dir[0] != '\0') {
+        save_prefix_to_disk(m, token_ids, n_tokens);
+    }
     return true;
 }
 
 uint32_t pr_model_restore_prefix_if_match(PrModel *m, const uint32_t *token_ids, uint32_t n_tokens) {
     if (!m || !token_ids || n_tokens == 0) return 0;
+
+    uint32_t best_ram = 0;
     if (m->snap_pos > 0 && n_tokens > m->snap_pos &&
         memcmp(token_ids, m->snap_tokens, (size_t)m->snap_pos * sizeof(uint32_t)) == 0) {
+        best_ram = m->snap_pos;
+    }
+
+    int      best_disk_idx = -1;
+    uint32_t best_disk_len = 0;
+    for (uint32_t i = 0; i < m->n_disk_prefixes; i++) {
+        const PrDiskPrefixEntry *e = &m->disk_prefixes[i];
+        if (e->n_tokens < n_tokens && e->n_tokens > best_disk_len &&
+            memcmp(token_ids, e->tokens, (size_t)e->n_tokens * sizeof(uint32_t)) == 0) {
+            best_disk_len = e->n_tokens;
+            best_disk_idx = (int)i;
+        }
+    }
+
+    if (best_ram >= best_disk_len && best_ram > 0) {
         size_t sz_st = (size_t)pr_metal_buf_allocated_size(m->gdp_states);
         size_t sz_qc = (size_t)pr_metal_buf_allocated_size(m->gdp_q_conv_st);
         size_t sz_kc = (size_t)pr_metal_buf_allocated_size(m->gdp_k_conv_st);
@@ -1654,8 +1906,55 @@ uint32_t pr_model_restore_prefix_if_match(PrModel *m, const uint32_t *token_ids,
         m->pos = m->snap_pos;
         return m->snap_pos;
     }
+    if (best_disk_idx >= 0) {
+        if (load_prefix_from_disk(m, &m->disk_prefixes[best_disk_idx])) {
+            return m->disk_prefixes[best_disk_idx].n_tokens;
+        }
+    }
+
     pr_model_reset_state(m);
     return 0;
+}
+
+bool pr_model_prefill_smart(PrModel *m, const uint32_t *token_ids, uint32_t n_tokens,
+                            bool allow_save, uint32_t *out_skipped) {
+    if (!m || !token_ids || n_tokens == 0) return false;
+    uint32_t skipped = pr_model_restore_prefix_if_match(m, token_ids, n_tokens);
+    if (out_skipped) *out_skipped = skipped;
+
+    /* Generalized automatic boundary checkpointing:
+     *   If starting cold on a long prompt (>= 512 tokens) that contains a Mistral [INST] (id=3)
+     *   boundary after >= 512 tokens (e.g., system prompt + tools + repo context before the
+     *   user turn), checkpoint right BEFORE [INST] to disk so future sessions with ANY user
+     *   question restore that entire prefix in ~20 ms! */
+    uint32_t cur = skipped;
+    if (allow_save && cur == 0 && m->prefix_cache_dir[0] != '\0' && n_tokens >= 512u) {
+        uint32_t split_pos = 0;
+        for (uint32_t i = 512u; i + 16u < n_tokens; i++) {
+            if (token_ids[i] == 3u) { /* [INST] */
+                split_pos = i;
+                break;
+            }
+        }
+        if (split_pos >= 512u) {
+            if (!pr_model_prefill(m, token_ids, split_pos, NULL, NULL)) return false;
+            pr_model_save_prefix_snapshot(m, token_ids, split_pos, true);
+            cur = split_pos;
+        }
+    }
+
+    uint32_t rem = n_tokens - cur;
+    bool ok = (rem > 1u)
+        ? pr_model_prefill(m, token_ids + cur, rem, NULL, NULL)
+        : pr_model_forward_token(m, token_ids[cur], NULL, NULL);
+    if (!ok) return false;
+
+    if (allow_save) {
+        /* Always cache in RAM for Turn N+1; also persist to disk if >= 1024 new tokens (e.g. big file read!) */
+        bool save_disk = (m->prefix_cache_dir[0] != '\0') && (n_tokens - skipped >= 1024u) && (cur == skipped);
+        pr_model_save_prefix_snapshot(m, token_ids, n_tokens, save_disk);
+    }
+    return true;
 }
 
 /* ---------- Recommended NemoChonk min_p / top_p Sampler ---------- */

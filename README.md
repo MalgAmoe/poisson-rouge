@@ -36,8 +36,9 @@ make repack-mxfp8        # Optional: Official MXFP8 trunk (~4.8 GiB) for +1,000 
 # Inspect top-10 logits & greedy output (M3.5 parity check)
 uv run --with mistral-common python3 tools/verify_parity.py --model-dir weights/repacked --tekken weights/hf/tekken.json
 
-# Start OpenAI /v1/chat/completions server (with streaming [THINK] + [TOOL_CALLS]) for Mistral Vibe (M4)
-uv run --with mistral-common python3 tools/vibe_bridge.py \
-    --model-dir weights/repacked --tekken weights/hf/tekken.json \
-    --profile weights/cache_profile.bin --chunks 44
+# Start OpenAI /v1/chat/completions server (with streaming [THINK] + [TOOL_CALLS] + on-disk prefix cache) for Mistral Vibe (M4)
+uv run --no-project --with mistral-common python3 tools/vibe_bridge.py \
+    --model-dir weights/repacked-mxfp8 --tekken weights/hf/tekken.json \
+    --profile weights/cache_profile.bin --prefix-cache-dir weights/prefix_cache \
+    --chunks 44 --max-seq 16384 --port 8080
 ```
