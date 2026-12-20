@@ -143,26 +143,42 @@ Both sit behind `include/metal_backend.h` and run the exact same trace:
 
 ```text
 poisson-rouge/
-├── SPEC.md                 # This living spec & experiment log
-├── Makefile                # xcrun clang (Apple Clang) + xcrun metal + ASan/TSan targets
+├── README.md               # Quick build, repack, eval, and bridge launch commands
+├── SPEC.md                 # Living research spec & M0–M7 experiment log
+├── Makefile                # xcrun clang (Apple Clang) + xcrun metal + make check + ASan/TSan
+├── docs/
+│   ├── DECISIONS.md        # Measured architecture decisions & reproduction fingerprints
+│   ├── params.json         # Upstream NemoChonk-Nano config
+│   └── tensor_manifest.json# Full 60,861-tensor safetensors manifest
 ├── include/
 │   ├── shared_types.h      # Plain C11 structs shared across .c, .m, and .metal
-│   └── metal_backend.h     # Swappable Tier 2 ABI (Path A + Path B), MTLIO, pressure hooks
+│   ├── model_format.h      # On-disk trunk.bin / tok_embeddings.bin / experts.bin ABI
+│   ├── metal_backend.h     # Swappable Tier 2 ABI (Path A + Path B), MTLIO, pressure hooks
+│   ├── metal_kernels.h     # Batched GPU compute encoder & pipeline declarations
+│   ├── vm_slab.h / cache.h / tokenizer.h / model.h
 ├── src/
 │   ├── metal_backend.m     # Objective-C (-fobjc-arc) Metal 4 / MTLIO / libdispatch driver
+│   ├── metal_kernels.m     # Objective-C (-fobjc-arc) compute pipelines & command batching
 │   ├── vm_slab.c           # Path A: Mach VM allocation, MAP_NOCACHE, F_NOCACHE pread
 │   ├── cache.c             # Clock-LFU state machine, slab/tile scheduler, prefill ring
-│   ├── model.c             # 72-sublayer execution graph, WideResidual, sampling (M2+)
-│   └── main.c              # CLI + benchmark / inference entrypoints
+│   ├── tokenizer.c         # Native C11 n4-v6 Tekken tokenizer (ICU regex + BPE)
+│   ├── model.c             # 44-block execution graph, WideResidual, .prstate v3, sampling
+│   └── main.c              # CLI + --serve-stdio + --verify-features entrypoints
 ├── shaders/
-│   └── kernels.metal       # MXFP4 matvec/matmul, GDP r=3, SparseMQA + indexer, Latent MoE
+│   ├── bench_kernels.metal     # M1 I/O & sparse-cache verification kernels
+│   └── nemochonk_kernels.metal # Production Metal 4.0 kernels (BF16/MXFP8/FP4/MXFP4/MPP/WY-GDP/Radix)
 ├── bench/
-│   └── bench_io_cache.c    # M1 harness for Experiments E1–E5
+│   ├── bench_io_cache.c    # M1 harness for Experiments E1–E6
+│   ├── test_kernels.c      # 15-suite FP64 parity + M5 microbenchmarks + 128K radix A/B gate
+│   └── test_tokenizer.c    # C11 Tekken round-trip verification
 └── tools/
+    ├── fetch_weights.sh    # Official HF checkpoint downloader
     ├── inspect_hf.py       # Fetch params.json + safetensors index (no 60 GB download)
-    ├── repack.py           # Build trunk.bin + contiguous aligned experts.bin
-    ├── verify_parity.py    # Layer-by-layer parity against llama.cpp
-    └── vibe_bridge.py      # OpenAI /v1/chat/completions + mistral-common shim for Vibe
+    ├── repack.py           # Build BF16 / MXFP8 / surgical FP4-F16 trunk.bin + experts.bin
+    ├── make_synth_model.py # Tiny 44-block synthetic model generator for smoke tests
+    ├── eval_precision.py   # Exact full-vocab FP64 NLL/KL + fresh-process speed + C11/tool gate
+    ├── verify_parity.py    # Single-prompt top-10 logit & greedy inspector
+    └── vibe_bridge.py      # OpenAI /v1/chat/completions + mistral-common shim (128K default)
 ```
 
 ### Milestones
@@ -360,3 +376,41 @@ Adapted three concepts from the dense 3B predecessor (`Lunelette`) to the physic
     - **140-token Makefile edit (`T=0.0`, mostly `[THINK]`)**: `10.91 tok/s` → **`12.93 tok/s` (`1.19×`, `63.5%` acceptance, `140/140` exact match)**.
     - **120-token Makefile edit (`T=0.7`, stochastic residual rejection)**: `11.94 tok/s` → **`12.97 tok/s` (`1.09×`, `60.5%` acceptance)**.
     - **120-token novel prose (`T=0.0`)**: `9.52 tok/s` → **`10.28 tok/s` (`1.08×`, `28/28 = 100%` acceptance)**.
+
+---
+
+## 14. M7 — Surgical FP4-F16 Trunk (`2.85 GiB`) & 128K Prefill / Decode Acceleration (Measured on 95.2B)
+
+### Surgical Trunk Compression (vs Official BF16, Frozen `long_ids = 4577cbf6d963e852`, `tools/eval_precision.py`)
+Direct BF16→4-bit quantization (exact IEEE ties-to-even rounding) tested by tensor family while leaving all 14,336 routed experts in native MXFP4:
+
+| Trunk Variant | Size | Chunks | Short Top-1 | Long Top-1 (`pos 2400..2459`) | Long `avg_KL` | Long `max_KL` | `dPPL` | Fresh Code Gen | Tool / C11 SPSC |
+| --- | ---: | ---: | :---: | :---: | ---: | ---: | ---: | ---: | :---: |
+| Official BF16 ref (`repacked`) | `7.85 GiB` | 44 | ref | ref | `0.0000` | `0.0000` | `+0.00%` | `9.61 tok/s` | PASS |
+| Mixed MXFP8 (`repacked-mxfp8`) | `4.77 GiB` | 44 | `7/7` | `60/60` | `0.0035` | `0.0370` | `+0.96%` | — | PASS |
+| Surgical `ffn,gdp` UE8M0 MSE (`de∈{-4..+2}`) | `2.77 GiB` | 48 | `7/7` | `58/60 (96.7%)` | `0.0273` | `0.2823` | `+1.61%` | `11.98 tok/s` | PASS |
+| **Surgical `ffn,gdp` FP4-F16 + MXFP8 head (`repacked-fp4-trunk`)** | **`2.85 GiB`** | **48** | **`7/7`** | **`60/60 (100.0%)`** | **`0.0148`** | **`0.0918`** | **`+2.26%`** | **`16.35 tok/s` (`1.70×`)** | **PASS** |
+| Surgical `ffn,gdp,mqa` FP4-F16 *(rejected)* | `2.76 GiB` | 48 | `7/7` | — | — | `0.2520` | `+5.17%` | — | — |
+
+- **Tradeoff**: `fp4_f16` (`4.50 bpw`) is selected as daily default for `1.89×` lower avg KL, `3.24×` lower max KL, `60/60` Top-1, and faster fresh decode at `+80 MiB`; UE8M0 (`4.25 bpw`) had slightly lower dPPL and `-80 MiB`.
+- **Sub-4-bit routed expert pilot (parked on `exp/sub4bit-experts-pilot` at `a24226a`)**: 2×3 factorial on `{L0, L13}` showed `W2` dominates MoE quantization error (`Q3+Q3`: `0.0188 KL`, `Q2+Q3`: `0.0207`, `Q2+Q2`: `0.0498`, `Q2+MXFP4`: `+0.0086` inc KL / `+1.20%` inc dPPL, `Q3+MXFP4`: `+0.0027` inc KL / `+0.21%` inc dPPL). Daily engine keeps 100% native MXFP4 experts.
+
+### 128K Prefill & Single-Token Decode Kernel Acceleration (Real 95.2B, Near-Lossless Within Tolerance)
+All five optimizations keep legacy fallbacks behind `PR_LEGACY_PREFILL=1` (`0`/unset = fast path):
+
+| Kernel / Stage | Mechanism | Measured Speedup | Parity / Accuracy Gate |
+| --- | --- | --- | --- |
+| `sparse_mqa_batch_shared_kv` | Shared FP16 KV tile across 16 Q heads (`16.06 KiB` TG) | **`4.57×`** (`6.03s → 1.32s` at 24K–30K) | `max_abs ≤ 4.58e-08` vs FP64 |
+| `dsa_indexer_score_batch_mpp` | Native FP16 `half×half→float` MPP `64×64×32` (`21.00 KiB` TG) | **`10.8×`** (`4.10s → 0.38s` at 24K–30K) | **`2048/2048` (100%)** Top-K overlap |
+| `dsa_topk_select_batch_radix` | 4-pass 8-bit radix histogram + single-pass compaction (`1.05 KiB` TG) | **`6.1–6.5×`** (`1.15s → 0.19s`, `144 GB/s`) | `bad = 0` (`N=1..32K` + ties) |
+| `dsa_topk_select` (`B=1` decode) | Single-token 4-pass radix (`dsa_topk_select_legacy` fallback) | **`4.84×`** at 128K (`1.628 → 0.336 ms`) | `bad = 0` (`N=1..128K` + 128K ties) |
+| Shared-expert NVMe overlap | Interleave `shared_w1/w2` inside `Step D` NVMe waits | **`-85–94%`** NVMe `io_wait` | Identical math |
+| Chunkwise WY-DeltaProduct GDP | Pure-FP32 `C=16, M=48`, log-decay cumsum (`12 KiB` scan TG) | **`2.17×`** (`2.78s → 1.28s` at 24K–30K) | `st_diff ≤ 2.09e-07`, `out_diff ≤ 3.34e-06` |
+
+- **32K Prefill (`PR_PROFILE=1`)**: **`143.16 s (228.9 tok/s) → 88.35 s (370.9 tok/s)`** (`1.62×`, `-54.8 s`); uninstrumented 6K chunk: **`396.6 tok/s`** (`15.49 s`).
+- **Full Uninstrumented 128K Validation (`127,953` tokens, `--max-seq 131072 --chunks 48`)**:
+  - Total prefill: **`371.19 s` (`344.7 tok/s` sustained)** (`0 → 64K`: `378.1 tok/s`; `116K → 123K`: `333.4 tok/s`).
+  - **128K Needle-in-a-Haystack Retrieval**: exact PASS (`7492813`).
+  - **Footprint & Politeness**: `phys_footprint = 15.5–16.6 GiB`, **`OS pressure = 1` (Normal)** throughout (host swap delta `+1.17 GiB`).
+  - **128K `.prstate` v3 (`1.25 GiB`)**: save `242.3 ms`, fresh-process restore **`207.5 ms`**, warm 128K follow-up TTFT **`1,065.2 ms`** with exact greedy match.
+  - **95.2B Kernel Parity vs pre-change baseline (`pos 2400..2459`)**: **`60/60` (100.0%) Top-1**, `dPPL = -0.01%`, `avg_KL = 0.000679`, `max_KL = 0.0106` (near-lossless within tolerance).

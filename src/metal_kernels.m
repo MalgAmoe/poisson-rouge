@@ -18,12 +18,9 @@ struct PrKernelCtx {
     id<MTLComputePipelineState> pso_moe_w1;
     id<MTLComputePipelineState> pso_moe_w2;
     id<MTLComputePipelineState> pso_router;
-    id<MTLComputePipelineState> pso_gdp;
     id<MTLComputePipelineState> pso_gdp_bf16;
     id<MTLComputePipelineState> pso_dsa_idx;
     id<MTLComputePipelineState> pso_sparse_mqa;
-    id<MTLComputePipelineState> pso_wide_read;
-    id<MTLComputePipelineState> pso_wide_write;
     id<MTLComputePipelineState> pso_wide_read_bf16;
     id<MTLComputePipelineState> pso_wide_write_bf16;
     id<MTLComputePipelineState> pso_bf16_mv;
@@ -142,12 +139,9 @@ static PrKernelCtx *init_internal(id<MTLDevice> dev, id<MTLCommandQueue> q,
         k->pso_moe_w1          = make_pso(dev, lib, @"mxfp4_latent_moe_w1");
         k->pso_moe_w2          = make_pso(dev, lib, @"mxfp4_latent_moe_w2_reduce");
         k->pso_router          = make_pso(dev, lib, @"moe_router_topk_sigmoid");
-        k->pso_gdp             = make_pso(dev, lib, @"gdp_recurrent_step_r3");
         k->pso_gdp_bf16        = make_pso(dev, lib, @"gdp_recurrent_step_r3_bf16");
         k->pso_dsa_idx         = make_pso(dev, lib, @"dsa_indexer_score");
         k->pso_sparse_mqa      = make_pso(dev, lib, @"sparse_mqa_decode");
-        k->pso_wide_read       = make_pso(dev, lib, @"wide_residual_read_norm");
-        k->pso_wide_write      = make_pso(dev, lib, @"wide_residual_write");
         k->pso_wide_read_bf16  = make_pso(dev, lib, @"wide_residual_read_norm_bf16");
         k->pso_wide_write_bf16 = make_pso(dev, lib, @"wide_residual_write_bf16");
         k->pso_bf16_mv         = make_pso(dev, lib, @"bf16_matvec");
@@ -201,9 +195,9 @@ static PrKernelCtx *init_internal(id<MTLDevice> dev, id<MTLCommandQueue> q,
             k->use_legacy_prefill = (leg != NULL && leg[0] != '\0' && strcmp(leg, "0") != 0);
         }
 
-        if (!k->pso_moe_w1 || !k->pso_moe_w2 || !k->pso_router || !k->pso_gdp ||
-            !k->pso_gdp_bf16 || !k->pso_dsa_idx || !k->pso_sparse_mqa || !k->pso_wide_read ||
-            !k->pso_wide_write || !k->pso_wide_read_bf16 || !k->pso_wide_write_bf16 ||
+        if (!k->pso_moe_w1 || !k->pso_moe_w2 || !k->pso_router ||
+            !k->pso_gdp_bf16 || !k->pso_dsa_idx || !k->pso_sparse_mqa ||
+            !k->pso_wide_read_bf16 || !k->pso_wide_write_bf16 ||
             !k->pso_bf16_mv || !k->pso_gdp_conv || !k->pso_gdp_gate || !k->pso_rmsnorm ||
             !k->pso_layernorm || !k->pso_dsa_topk || !k->pso_dsa_topk_legacy || !k->pso_embed_streams || !k->pso_kv_append ||
             !k->pso_fp8_mv || !k->pso_embed_batch || !k->pso_wide_read_batch ||
@@ -245,11 +239,9 @@ void pr_kernels_destroy(PrKernelCtx *k) {
     PrMetalCtx *owned = k->owned_mctx;
     @autoreleasepool {
         k->pso_moe_w1 = nil;          k->pso_moe_w2 = nil;
-        k->pso_router = nil;          k->pso_gdp = nil;
-        k->pso_gdp_bf16 = nil;        k->pso_dsa_idx = nil;
-        k->pso_sparse_mqa = nil;      k->pso_wide_read = nil;
-        k->pso_wide_write = nil;      k->pso_wide_read_bf16 = nil;
-        k->pso_wide_write_bf16 = nil; k->pso_bf16_mv = nil;
+        k->pso_router = nil;          k->pso_gdp_bf16 = nil;
+        k->pso_dsa_idx = nil;         k->pso_sparse_mqa = nil;
+        k->pso_wide_read_bf16 = nil;  k->pso_wide_write_bf16 = nil; k->pso_bf16_mv = nil;
         k->pso_gdp_conv = nil;        k->pso_gdp_gate = nil;
         k->pso_rmsnorm = nil;         k->pso_layernorm = nil;
         k->pso_dsa_topk = nil;        k->pso_dsa_topk_legacy = nil;
@@ -336,25 +328,10 @@ bool pr_krun_gdp_step(PrKernelCtx *k, PrMetalBuf *state, PrMetalBuf *q, PrMetalB
                       PrMetalBuf *v, PrMetalBuf *beta, PrMetalBuf *decay, PrMetalBuf *gate,
                       PrMetalBuf *onorm, const PrGdpStepArgs *args, PrMetalBuf *out,
                       double *out_gpu_ms) {
-    @autoreleasepool {
-        id<MTLCommandBuffer> cb = [k->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:k->pso_gdp];
-        [enc setBuffer:pr_metal_buf_objc(state) offset:0 atIndex:0];
-        [enc setBuffer:pr_metal_buf_objc(q)     offset:0 atIndex:1];
-        [enc setBuffer:pr_metal_buf_objc(kk)    offset:0 atIndex:2];
-        [enc setBuffer:pr_metal_buf_objc(v)     offset:0 atIndex:3];
-        [enc setBuffer:pr_metal_buf_objc(beta)  offset:0 atIndex:4];
-        [enc setBuffer:pr_metal_buf_objc(decay) offset:0 atIndex:5];
-        [enc setBuffer:pr_metal_buf_objc(gate)  offset:0 atIndex:6];
-        [enc setBuffer:pr_metal_buf_objc(onorm) offset:0 atIndex:7];
-        [enc setBytes:args length:sizeof(*args) atIndex:8];
-        [enc setBuffer:pr_metal_buf_objc(out)   offset:0 atIndex:9];
-        [enc dispatchThreadgroups:MTLSizeMake(args->n_heads, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        [enc endEncoding];
-        return commit_and_time(cb, out_gpu_ms);
-    }
+    PrCmdBatch *b = pr_batch_begin(k);
+    if (!b) return false;
+    pr_enc_gdp_step_bf16(b, state, 0, q, kk, v, beta, decay, gate, onorm, 0, args, out);
+    return pr_batch_commit(b, true, out_gpu_ms);
 }
 
 bool pr_krun_dsa_indexer(PrKernelCtx *k, PrMetalBuf *q_idx, PrMetalBuf *w_idx, PrMetalBuf *k_cache,
@@ -380,7 +357,7 @@ bool pr_krun_wide_read_norm(PrKernelCtx *k, PrMetalBuf *streams, PrMetalBuf *rea
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [k->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:k->pso_wide_read];
+        [enc setComputePipelineState:k->pso_wide_read_bf16];
         [enc setBuffer:pr_metal_buf_objc(streams)    offset:0 atIndex:0];
         [enc setBuffer:pr_metal_buf_objc(read_logit) offset:0 atIndex:1];
         [enc setBuffer:pr_metal_buf_objc(norm_w)     offset:0 atIndex:2];
@@ -398,7 +375,7 @@ bool pr_krun_wide_write(PrKernelCtx *k, PrMetalBuf *streams, PrMetalBuf *sublaye
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [k->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:k->pso_wide_write];
+        [enc setComputePipelineState:k->pso_wide_write_bf16];
         [enc setBuffer:pr_metal_buf_objc(streams)         offset:0 atIndex:0];
         [enc setBuffer:pr_metal_buf_objc(sublayer_out)    offset:0 atIndex:1];
         [enc setBuffer:pr_metal_buf_objc(retention_logit) offset:0 atIndex:2];
@@ -472,14 +449,6 @@ bool pr_krun_layernorm_bias(PrKernelCtx *k, PrMetalBuf *x, PrMetalBuf *weight_bf
         [enc endEncoding];
         return commit_and_time(cb, out_gpu_ms);
     }
-}
-
-bool pr_krun_dsa_topk(PrKernelCtx *k, PrMetalBuf *scores, const PrTopkArgs *args,
-                      PrMetalBuf *sel_idx, double *out_gpu_ms) {
-    PrCmdBatch *b = pr_batch_begin(k);
-    if (!b) return false;
-    pr_enc_dsa_topk(b, scores, args, sel_idx);
-    return pr_batch_commit(b, true, out_gpu_ms);
 }
 
 bool pr_krun_fp8_matvec(PrKernelCtx *k, PrMetalBuf *W_mxfp8, uint64_t W_offset, PrMetalBuf *x,

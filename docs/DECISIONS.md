@@ -23,13 +23,13 @@ Concise record of why the engine is shaped the way it is, backed by direct measu
   - Hits **`6.20 TFLOPS`** (`2.41×` faster than `simdgroup_float8x8`), driving real 95.2B prefill from `12 tok/s` (`B=1`) → **`199.3 tok/s`** (`B=1536`, `7.71 s`) and **`281.9 tok/s`** (`B=4096`, `14.53 s`) with `0.0019` real logit diff.
   - Rejected `simdgroup_half8x8`: measured only `0.6%` faster while shifting real logits by `0.06`.
 
-## 5. SparseMQA KV Cache & Prefix State: 16-Bit FP16 (`10 KiB/tok`) + `.prstate` v2
-- **Choice**: Store all 8 SparseMQA layers' `kv_k_idx`, `kv_k`, `kv_v` as IEEE FP16 (`half4`) in Shared unified memory, and persist content-addressed prefix states (GDP `30.2 MiB` FP32 + FP16 KV) to disk as `.prstate` v2 (`--prefix-cache-dir`), auto-pruning obsolete-version files on startup.
-- **Why**: Halves KV RAM and disk cache (`64K` context = **`640 MiB`**, `128K` = **`1.25 GiB`**), speeds up 8K DSA indexer **`3.57×`** (`0.061 ms`) and SparseMQA decode **`1.53×`** (`0.146 ms`), keeps real 95B logit drift to **`0.0001`**, and restores a 7,819-token prefix from NVMe in **`30–79 ms`**.
+## 5. SparseMQA KV Cache & Prefix State: 16-Bit FP16 (`10 KiB/tok`) + `.prstate` v3
+- **Choice**: Store all 8 SparseMQA layers' `kv_k_idx`, `kv_k`, `kv_v` as IEEE FP16 (`half4`) in Shared unified memory, and persist content-addressed prefix states (GDP `30.2 MiB` FP32 + FP16 KV) to disk as `.prstate` v3 (`--prefix-cache-dir`), embedding a `trunk_fingerprint` (header + tensor directory hash) to auto-prune stale caches after repacking.
+- **Why**: Halves KV RAM and disk cache (`64K` context = **`640 MiB`**, `128K` = **`1.25 GiB`**), speeds up 8K DSA indexer **`3.57×`** (`0.061 ms`) and SparseMQA decode **`1.53×`** (`0.146 ms`), keeps real 95B logit drift to **`0.0001`**, and restores a full `128K` (`1.25 GiB`) prefix from NVMe in **`207.5 ms`** (`30–79 ms` at `8K`).
 
 ## 6. Multitasking Politeness: Elastic Tier-2 Cache + `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`
-- **Choice**: Start at Balanced (`44` chunks = `10.96 GiB`, `~16 GiB` total process footprint, `OS pressure = 1`), gently auto-grow up to `--max-chunks 56` when OS pressure is Normal with `>= 2.5 GiB` headroom below `recommendedMaxWorkingSetSize`, and hard-release coldest chunks immediately on `WARN`/`CRITICAL`.
-- **Why**: Gives near-Dedicated speed when the laptop is idle without ever pushing macOS into SSD swap (which would starve both other apps and expert streaming).
+- **Choice**: With the `2.85 GiB` surgical FP4-F16 trunk, start at **`48` chunks** (`11.95 GiB` = `3,840` experts, `~15.5–16.6 GiB` total footprint even at `128K` context, `OS pressure = 1`), gently auto-grow up to `--max-chunks 56` when OS pressure is Normal with `>= 2.5 GiB` headroom below `recommendedMaxWorkingSetSize`, and hard-release coldest chunks immediately on `WARN`/`CRITICAL`.
+- **Why**: Gives near-Dedicated speed when the laptop is idle while keeping `128K` context comfortably inside `32 GiB` without starving macOS.
 
 ## 7. Agent Bridge Boundary: Thin Python `vibe_bridge.py` (`mistral-common`) + `SIGUSR1` Cancel
 - **Choice**: Keep the OpenAI `/v1/chat/completions` + SSE bridge in [tools/vibe_bridge.py](tools/vibe_bridge.py) over a persistent `--serve-stdio` child (`4096` default `max_tokens`, `SIGUSR1` abort in `94 ms`, `"developer"` role & 9-char `tool_call_id` normalization), while keeping a standalone zero-Python C11 `tekken.json` CLI in [src/tokenizer.c](src/tokenizer.c).
@@ -40,3 +40,23 @@ Concise record of why the engine is shaped the way it is, backed by direct measu
 - **Why**:
   - A naive dense-style port (`32`-row BF16 MPP tiles + 3-gram drafting) regressed on 95.2B MoE (`~370 ms` per `B=5` verify step, `0.83×` at `T=0.7`, greedy drift from BF16 activation truncation).
   - Switching `tok_count <= 8` experts to exact-FP32 register-tiled micro-batch kernels + single-CB overlap cut `B=5` verify **`2.2×`** (`~370 ms → ~171 ms`), restored **400/400 exact greedy token parity**, and delivered real 95.2B speedups across every workload: **`1.58×`** (`10.25 → 16.18 tok/s`, `86.9%` acceptance) on a 400-token Makefile edit, **`1.08×`** on novel prose, and **`1.09×`** at `T=0.7`.
+
+## 9. Surgical FP4-F16 Trunk (`2.85 GiB`) & Parked Sub-4-Bit Experts
+- **Choice**: Keep all 14,336 routed experts in **100% native MXFP4** (`44.625 GiB`), and surgically quantize only `ffn` (shared + dense MLPs) + `gdp` projections directly from BF16 to **4-bit E2M1 with FP16 block-32 scales** (`fp4_f16`, 4.50 bpw, exact IEEE ties-to-even rounding) plus `output.weight` (`lm_head`) to MXFP8, while keeping SparseMQA (`wq/wk/wv/wo`), DSA indexer, routers, `w_decay`/`w_beta`, and norms in BF16/MXFP8 (`make repack-fp4-trunk`).
+- **Why**:
+  - Cuts pinned trunk from `4.77 GiB → 2.85 GiB` (`-1.92 GiB`, funding both the `1.25 GiB` 128K FP16 KV cache and `+4` extra Tier-2 chunks at `48` chunks), boosting fresh decode to **`12.3–16.4 tok/s`** (`1.70×` vs BF16 `9.61 tok/s`) with **`7/7` short Top-1, `60/60 (100.0%)` long-context Top-1, `avg_KL = 0.0148`, `max_KL = 0.0918`, `dPPL = +2.26%`**, and passing JSON tool-call + compiled/executed C11 SPSC functional gates.
+  - **FP16-scale vs UE8M0 tradeoff (controlled vs official BF16)**: `fp4_f16` (`2.85 GiB`) beat bounded-MSE UE8M0 (`2.77 GiB`, `de ∈ {-4..+2}`) on ranking fidelity (`avg_KL 0.0144 vs 0.0273`, `max_KL 0.0872 vs 0.2823`, `60/60 vs 58/60` Top-1) and fresh speed for `+80 MiB`; UE8M0 was slightly lower on dPPL (`+1.61% vs +2.08%`) and `-80 MiB`. Including SparseMQA jumped dPPL to `+5.17%` / `max_KL 0.252`, so SparseMQA stays protected.
+  - **Why sub-4-bit routed experts were parked** (preserved on branch `exp/sub4bit-experts-pilot` at `a24226a`): A controlled 2×3 factorial on `{L0, L13}` proved `W2` dominates sensitivity (`Q3+Q3`: `0.0188 KL`, `Q2+Q3`: `0.0207`, `Q2+Q2`: `0.0498`, `Q2+MXFP4`: `+0.0086` incremental KL / `+1.20%` dPPL on just 2 layers). Keeping native MXFP4 experts protects quality without the cache-geometry complexity.
+
+## 10. 128K Prefill & Decode Kernel Suite (Near-Lossless Within Tolerance + `PR_LEGACY_PREFILL=1` Fallback)
+- **Choice**: Add five targeted Metal 4.0 kernels while preserving legacy fallbacks behind `PR_LEGACY_PREFILL=1` (`0` / unset = fast path):
+  1. `sparse_mqa_batch_shared_kv`: Exact FP32 Q × FP16 KV (`16.06 KiB` TG, `max_abs ≤ 4.58e-08`), cutting MQA attention at `24K–30K` **`4.57×`** (`6.03s → 1.32s`).
+  2. `dsa_indexer_score_batch_mpp`: Native FP16 `half × half → float` MPP `64×64×32` (`21.00 KiB` TG, **`2048/2048` 100% Top-K overlap**), cutting indexer scoring **`10.8×`** (`4.10s → 0.38s`).
+  3. `dsa_topk_select_batch_radix` + single-token `dsa_topk_select`: 4-pass 8-bit radix histogram + single-pass disjoint compaction (`1.05 KiB` TG, exact `N ≤ 2048` identity early exit), speeding up batch Top-K **`6.1–6.5×`** and single-token 128K decode Top-K **`4.84×`** (`1.628 ms → 0.336 ms`, `-10.3 ms/tok` across 8 layers).
+  4. Shared-expert NVMe overlap inside `Step D` (`pf->shared_out`), cutting NVMe `io_wait` by **85–94%**.
+  5. Pure-FP32 chunkwise parallel WY-DeltaProduct GDP (`C=16, M=48`, log-decay cumsum, `12 KiB` scan TG), cutting GDP recurrence **`2.17×`** (`2.78s → 1.28s`, `st_diff ≤ 2.09e-07`).
+- **Why**: Together they cut `32K` prefill **`1.62×`** (`143.16s → 88.35s`, `370.9 tok/s`), sustain **`344.7 tok/s`** across a full uninstrumented **`128K` (`127,953`-token)** prompt (`371.19 s`, `128K` needle retrieval PASS, `15.5–16.6 GiB` footprint, `OS pressure = 1`), and match pre-change outputs near-losslessly within tolerance (`60/60` Top-1, `dPPL = -0.01%`, `avg_KL = 0.000679`, `max_KL = 0.0106`).
+- **Reproduction Fingerprints**:
+  - Repack daily trunk: `make repack-fp4-trunk` (`weights/repacked-fp4-trunk/trunk.bin`, `2.85 GiB`, `trunk_sha16 = 303dc08b2ad971cf`).
+  - Frozen eval doc hash (`long_prefix=2400, long_score=60`): `long_ids_sha16 = 4577cbf6d963e852`.
+  - Fallback toggle: `PR_LEGACY_PREFILL=1` selects `sparse_mqa_batch`, `dsa_indexer_score_batch`, `dsa_topk_select_batch`, `dsa_topk_select_legacy`, and sequential `gdp_recurrent_batch_r3_bf16`; `PR_LEGACY_PREFILL=0` or unset uses the fast kernels.

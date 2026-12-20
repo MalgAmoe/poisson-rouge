@@ -49,7 +49,7 @@ bool pr_krun_router_topk(
     double             *out_gpu_ms
 );
 
-/* 4. Gated DeltaProduct P=3 Recurrent Decode Step */
+/* 4. Gated DeltaProduct P=3 Recurrent Decode Step (BF16 onorm) */
 bool pr_krun_gdp_step(
     PrKernelCtx         *kctx,
     PrMetalBuf          *state,
@@ -88,7 +88,7 @@ bool pr_krun_sparse_mqa(
     double                *out_gpu_ms
 );
 
-/* 7. 3-Stream WideResidual Read + Fused RMSNorm */
+/* 7. 3-Stream WideResidual Read + Fused RMSNorm (BF16 weights) */
 bool pr_krun_wide_read_norm(
     PrKernelCtx         *kctx,
     PrMetalBuf          *streams,
@@ -99,7 +99,7 @@ bool pr_krun_wide_read_norm(
     double              *out_gpu_ms
 );
 
-/* 8. 3-Stream WideResidual Write */
+/* 8. 3-Stream WideResidual Write (BF16 logits) */
 bool pr_krun_wide_write(
     PrKernelCtx         *kctx,
     PrMetalBuf          *streams,
@@ -166,16 +166,7 @@ bool pr_krun_layernorm_bias(
     double           *out_gpu_ms
 );
 
-/* 14. Exact GPU Top-K Selection (DSA Lightning Indexer top-2048) */
-bool pr_krun_dsa_topk(
-    PrKernelCtx      *kctx,
-    PrMetalBuf       *scores,
-    const PrTopkArgs *args,
-    PrMetalBuf       *sel_idx,
-    double           *out_gpu_ms
-);
-
-/* 15. Official MXFP8 (FP8 E4M3 + UE8M0 block-32) Trunk Matvec */
+/* 14. Official MXFP8 (FP8 E4M3 + UE8M0 block-32) Trunk Matvec */
 bool pr_krun_fp8_matvec(
     PrKernelCtx            *kctx,
     PrMetalBuf             *W_mxfp8,

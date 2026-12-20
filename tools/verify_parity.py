@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Parity & generation inspector for Poisson Rouge (M3.5 Truth Gate).
+"""Single-prompt top-K logit & greedy generation inspector for Poisson Rouge.
 
-Runs `poisson_rouge --serve-stdio` to inspect:
+Runs `poisson_rouge --serve-stdio` to print:
   1. Top-10 next-token IDs + logits for a prompt (decodable via tekken.json / mistral-common)
-  2. Greedy generation (temp=0) for deterministic comparison against llama.cpp
+  2. Greedy generation (temp=0) for quick manual inspection
+
+For exact full-vocabulary NLL/KL regression checks against a saved reference, use
+`tools/eval_precision.py`.
 """
 
 from __future__ import annotations

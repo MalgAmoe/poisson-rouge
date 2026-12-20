@@ -50,6 +50,20 @@ static double clamped_sq_relu_f64(double x, double scale) {
     return c * c;
 }
 
+static uint16_t f32_to_bf16(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    u += 0x7FFFu + ((u >> 16) & 1u); /* round-to-nearest-even */
+    return (uint16_t)(u >> 16);
+}
+
+static float bf16_to_f32(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
 static void compare_vec(const char *name, const float *got, const double *ref,
                         size_t n, double tol, double gpu_ms, double extra_gbs, bool *all_ok) {
     double max_abs = 0.0;
@@ -260,17 +274,17 @@ static void test_gdp_step(PrKernelCtx *kctx, bool *all_ok) {
     PrMetalBuf *beta  = pr_kbuf_alloc(kctx, P * H * sizeof(float), false);
     PrMetalBuf *decay = pr_kbuf_alloc(kctx, H * sizeof(float), false);
     PrMetalBuf *gate  = pr_kbuf_alloc(kctx, H * Dv * sizeof(float), false);
-    PrMetalBuf *onorm = pr_kbuf_alloc(kctx, H * Dv * sizeof(float), false);
+    PrMetalBuf *onorm = pr_kbuf_alloc(kctx, H * Dv * sizeof(uint16_t), false);
     PrMetalBuf *out   = pr_kbuf_alloc(kctx, H * Dv * sizeof(float), false);
 
-    float *sp = (float *)pr_kbuf_ptr(state);
-    float *qp = (float *)pr_kbuf_ptr(q);
-    float *kp = (float *)pr_kbuf_ptr(k);
-    float *vp = (float *)pr_kbuf_ptr(v);
-    float *bp = (float *)pr_kbuf_ptr(beta);
-    float *dp = (float *)pr_kbuf_ptr(decay);
-    float *gp = (float *)pr_kbuf_ptr(gate);
-    float *np = (float *)pr_kbuf_ptr(onorm);
+    float    *sp = (float *)pr_kbuf_ptr(state);
+    float    *qp = (float *)pr_kbuf_ptr(q);
+    float    *kp = (float *)pr_kbuf_ptr(k);
+    float    *vp = (float *)pr_kbuf_ptr(v);
+    float    *bp = (float *)pr_kbuf_ptr(beta);
+    float    *dp = (float *)pr_kbuf_ptr(decay);
+    float    *gp = (float *)pr_kbuf_ptr(gate);
+    uint16_t *np = (uint16_t *)pr_kbuf_ptr(onorm);
 
     for (uint32_t i = 0; i < H * Dk * Dv; i++) sp[i] = rand_f(&rng, -0.2f, 0.2f);
     for (uint32_t i = 0; i < H * Dk; i++)      qp[i] = rand_f(&rng, -0.2f, 0.2f);
@@ -279,7 +293,7 @@ static void test_gdp_step(PrKernelCtx *kctx, bool *all_ok) {
     for (uint32_t i = 0; i < P * H; i++)       bp[i] = rand_f(&rng, 0.05f, 0.95f);
     for (uint32_t i = 0; i < H; i++)           dp[i] = rand_f(&rng, 0.85f, 0.999f);
     for (uint32_t i = 0; i < H * Dv; i++)      gp[i] = rand_f(&rng, -1.5f, 1.5f);
-    for (uint32_t i = 0; i < H * Dv; i++)      np[i] = rand_f(&rng, 0.5f, 1.5f);
+    for (uint32_t i = 0; i < H * Dv; i++)      np[i] = f32_to_bf16(rand_f(&rng, 0.5f, 1.5f));
 
     /* FP64 CPU Reference */
     double *ref_state = calloc((size_t)H * Dk * Dv, sizeof(double));
@@ -318,7 +332,7 @@ static void test_gdp_step(PrKernelCtx *kctx, bool *all_ok) {
         }
         double inv_rms = 1.0 / sqrt(sq / (double)Dv + 1e-5);
         for (uint32_t j = 0; j < Dv; j++) {
-            ref_out[h * Dv + j] = (u[j] * inv_rms) * (double)np[h * Dv + j];
+            ref_out[h * Dv + j] = (u[j] * inv_rms) * (double)bf16_to_f32(np[h * Dv + j]);
         }
     }
 
@@ -452,36 +466,36 @@ static void test_wide_residual(PrKernelCtx *kctx, bool *all_ok) {
     const uint32_t S = PR_WIDE_STREAMS;
 
     PrMetalBuf *streams = pr_kbuf_alloc(kctx, S * D * sizeof(float), false);
-    PrMetalBuf *r_logit = pr_kbuf_alloc(kctx, S * sizeof(float), false);
-    PrMetalBuf *norm_w  = pr_kbuf_alloc(kctx, D * sizeof(float), false);
+    PrMetalBuf *r_logit = pr_kbuf_alloc(kctx, S * sizeof(uint16_t), false);
+    PrMetalBuf *norm_w  = pr_kbuf_alloc(kctx, D * sizeof(uint16_t), false);
     PrMetalBuf *out_r   = pr_kbuf_alloc(kctx, D * sizeof(float), false);
     PrMetalBuf *sub_out = pr_kbuf_alloc(kctx, D * sizeof(float), false);
-    PrMetalBuf *ret_l   = pr_kbuf_alloc(kctx, S * sizeof(float), false);
-    PrMetalBuf *wrt_l   = pr_kbuf_alloc(kctx, S * sizeof(float), false);
+    PrMetalBuf *ret_l   = pr_kbuf_alloc(kctx, S * sizeof(uint16_t), false);
+    PrMetalBuf *wrt_l   = pr_kbuf_alloc(kctx, S * sizeof(uint16_t), false);
 
-    float *stp = (float *)pr_kbuf_ptr(streams);
-    float *rlp = (float *)pr_kbuf_ptr(r_logit);
-    float *nwp = (float *)pr_kbuf_ptr(norm_w);
-    float *sop = (float *)pr_kbuf_ptr(sub_out);
-    float *retp = (float *)pr_kbuf_ptr(ret_l);
-    float *wrtp = (float *)pr_kbuf_ptr(wrt_l);
+    float    *stp  = (float *)pr_kbuf_ptr(streams);
+    uint16_t *rlp  = (uint16_t *)pr_kbuf_ptr(r_logit);
+    uint16_t *nwp  = (uint16_t *)pr_kbuf_ptr(norm_w);
+    float    *sop  = (float *)pr_kbuf_ptr(sub_out);
+    uint16_t *retp = (uint16_t *)pr_kbuf_ptr(ret_l);
+    uint16_t *wrtp = (uint16_t *)pr_kbuf_ptr(wrt_l);
 
     for (uint32_t i = 0; i < S * D; i++) stp[i] = rand_f(&rng, -1.0f, 1.0f);
     for (uint32_t i = 0; i < D; i++) {
-        nwp[i] = rand_f(&rng, 0.5f, 1.5f);
+        nwp[i] = f32_to_bf16(rand_f(&rng, 0.5f, 1.5f));
         sop[i] = rand_f(&rng, -0.5f, 0.5f);
     }
     for (uint32_t s = 0; s < S; s++) {
-        rlp[s]  = rand_f(&rng, -1.0f, 1.0f);
-        retp[s] = rand_f(&rng, 1.0f, 5.0f);
-        wrtp[s] = rand_f(&rng, -0.2f, 0.2f);
+        rlp[s]  = f32_to_bf16(rand_f(&rng, -1.0f, 1.0f));
+        retp[s] = f32_to_bf16(rand_f(&rng, 1.0f, 5.0f));
+        wrtp[s] = f32_to_bf16(rand_f(&rng, -0.2f, 0.2f));
     }
 
     /* Reference Read + RMSNorm (WideResidualReader uses sigmoid(read_logit)!) */
     double ref_read[PR_MODEL_DIM];
-    double w0 = 1.0 / (1.0 + exp(-(double)rlp[0]));
-    double w1 = 1.0 / (1.0 + exp(-(double)rlp[1]));
-    double w2 = 1.0 / (1.0 + exp(-(double)rlp[2]));
+    double w0 = 1.0 / (1.0 + exp(-(double)bf16_to_f32(rlp[0])));
+    double w1 = 1.0 / (1.0 + exp(-(double)bf16_to_f32(rlp[1])));
+    double w2 = 1.0 / (1.0 + exp(-(double)bf16_to_f32(rlp[2])));
     double sq = 0.0;
     for (uint32_t d = 0; d < D; d++) {
         double v = w0 * stp[d] + w1 * stp[D + d] + w2 * stp[2 * D + d];
@@ -489,13 +503,13 @@ static void test_wide_residual(PrKernelCtx *kctx, bool *all_ok) {
         sq += v * v;
     }
     double inv_rms = 1.0 / sqrt(sq / (double)D + 1e-5);
-    for (uint32_t d = 0; d < D; d++) ref_read[d] *= inv_rms * (double)nwp[d];
+    for (uint32_t d = 0; d < D; d++) ref_read[d] *= inv_rms * (double)bf16_to_f32(nwp[d]);
 
     /* Reference Write (WideResidualWriter uses 2.0 * sigmoid(write_logit)!) */
     double ref_streams[PR_WIDE_STREAMS * PR_MODEL_DIM];
     for (uint32_t s = 0; s < S; s++) {
-        double ret = 1.0 - 0.1 / (1.0 + exp((double)retp[s]));
-        double ww  = 2.0 / (1.0 + exp(-(double)wrtp[s]));
+        double ret = 1.0 - 0.1 / (1.0 + exp((double)bf16_to_f32(retp[s])));
+        double ww  = 2.0 / (1.0 + exp(-(double)bf16_to_f32(wrtp[s])));
         for (uint32_t d = 0; d < D; d++) {
             ref_streams[s * D + d] = ret * (double)stp[s * D + d] + ww * (double)sop[d];
         }
@@ -513,21 +527,6 @@ static void test_wide_residual(PrKernelCtx *kctx, bool *all_ok) {
 
     pr_kbuf_free(wrt_l); pr_kbuf_free(ret_l); pr_kbuf_free(sub_out);
     pr_kbuf_free(out_r); pr_kbuf_free(norm_w); pr_kbuf_free(r_logit); pr_kbuf_free(streams);
-}
-
-/* BF16 helpers for FP64 CPU reference */
-static uint16_t f32_to_bf16(float f) {
-    uint32_t u;
-    memcpy(&u, &f, 4);
-    u += 0x7FFFu + ((u >> 16) & 1u); /* round-to-nearest-even */
-    return (uint16_t)(u >> 16);
-}
-
-static float bf16_to_f32(uint16_t b) {
-    uint32_t u = (uint32_t)b << 16;
-    float f;
-    memcpy(&f, &u, 4);
-    return f;
 }
 
 /* ---------- 9. Trunk BF16 Matvec (e.g. shared_experts.w1 [4096, 3072] + clamped ReLU^2) ---------- */

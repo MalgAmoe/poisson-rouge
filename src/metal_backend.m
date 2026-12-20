@@ -802,10 +802,6 @@ id<MTLSharedEvent> pr_metal_event_objc(const PrMetalEvent *ev) {
     return ev ? ev->ev : nil;
 }
 
-id<MTLHeap> pr_metal_heap_objc(const PrMetalHeap *heap) {
-    return heap ? heap->heap : nil;
-}
-
 /* ---------- ICU Regex Splitter for tekken.json Pre-Tokenization ---------- */
 
 bool pr_regex_find_ranges(

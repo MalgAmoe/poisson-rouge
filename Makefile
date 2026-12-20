@@ -38,7 +38,7 @@ HEADERS   := include/shared_types.h include/model_format.h include/metal_backend
              include/metal_backend_internal.h include/metal_kernels.h include/vm_slab.h \
              include/cache.h include/tokenizer.h include/model.h
 
-.PHONY: all clean asan tsan test-kernels test-tokenizer test-python smoke-44 smoke-44-mxfp8 fetch-weights repack repack-mxfp8
+.PHONY: all clean asan tsan check test-kernels test-tokenizer test-python smoke-44 smoke-44-mxfp8 fetch-weights repack repack-mxfp8 repack-fp4-trunk
 
 all: $(M1_BIN) $(M1_SHADER) $(M2_BIN) $(M2_SHADER) $(M3_BIN) $(TOK_BIN)
 
@@ -103,6 +103,14 @@ repack:
 
 repack-mxfp8:
 	uv run --no-project --with numpy python3 tools/repack.py --src weights/hf --out weights/repacked-mxfp8 --trunk-dtype mxfp8
+
+repack-fp4-trunk:
+	uv run --no-project --with numpy python3 tools/repack.py --src weights/hf --out weights/repacked-fp4-trunk \
+		--trunk-dtype mxfp8 --lm-head-dtype mxfp8 --fp4-families ffn,gdp --fp4-mode fp4_f16
+
+check: all test-kernels smoke-44 smoke-44-mxfp8 test-python test-tokenizer
+	PR_LEGACY_PREFILL=1 ./$(M2_BIN) > /dev/null
+	@echo "ALL CHECKS PASSED (normal + PR_LEGACY_PREFILL=1)"
 
 asan:
 	$(MAKE) clean
