@@ -8,8 +8,9 @@
 
 ## Documentation & Results
 
-- [docs/DECISIONS.md](docs/DECISIONS.md) — Measured architecture decisions (Path A vs B, surgical FP4-F16 trunk & UE8M0 tradeoff, parked sub-4-bit expert factorial, 128K prefill/decode kernels, FP16 KV + `.prstate` v3, elastic cache, reproduction fingerprints).
-- [SPEC.md](SPEC.md) — Hardware baseline, verified M0 model geometry, 4-tier memory design, experiment matrix (E1–E6), and measured M1–M7 benchmark logs.
+- [SPEC.md](SPEC.md) — Current-state architecture specification (hardware baseline, exact model geometry, 4-tier memory & binary formats, Metal 4.0 pipeline, and 128K performance baseline).
+- [docs/DECISIONS.md](docs/DECISIONS.md) — Measured architecture decisions, tradeoffs, and reproduction fingerprints.
+- [docs/LOG.md](docs/LOG.md) — Full chronological M0–M7 experiment & benchmark journal.
 - [docs/params.json](docs/params.json) & [docs/tensor_manifest.json](docs/tensor_manifest.json) — Upstream config and full 60,861-tensor manifest fetched via HTTP Range requests.
 
 ## Quick Build & Run (macOS 26+, Apple Silicon)

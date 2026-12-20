@@ -1,0 +1,189 @@
+# Poisson Rouge — M0–M7 Experiment & Benchmark Log
+
+Chronological research journal recording every experiment, hardware probe, and milestone benchmark run on **Apple M5 (32 GiB Unified Memory, 153.6 GB/s, macOS 26.2)** against **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** (95.2B total / 6.7B active).
+
+For the current architecture specification, see [SPEC.md](../SPEC.md). For concise architecture rationales and reproduction fingerprints, see [docs/DECISIONS.md](DECISIONS.md).
+
+---
+
+## Experiment Matrix (E1–E6)
+
+- **E1 — Storage Alignment & NVMe I/O Path**: Compare `16/64/256 KiB` alignment and `F_NOCACHE pread` (1–8 threads) vs `MTLIOCommandQueue` (`Normal`/`Low`, Shared vs Private) on 280 × `3.1875 MiB` random expert reads.
+- **E2 — Tier 2 Expert Cache Backend (Path A vs Path B)**: Compare Path A (Mach VM zero-copy `255 MiB` `MTLStorageModeShared` chunks + `gpuAddress` table) vs Path B (Metal 4 `44.625 GiB` `MTLHeapTypePlacement` virtual sparse buffer + `MTL4UpdateSparseBufferMappingOperation`).
+- **E3 — Eviction Policy & Prefill Isolation**: Measure Clock-LFU (`freq >>= 1`) vs LRU on Zipfian routing traces and verify 0 decode evictions during prefill ring streaming.
+- **E4 — macOS Multitasking Politeness (`MEMORYPRESSURE`)**: Compare Hard Release (`drain → vm_deallocate / MTLPurgeableStateEmpty → nil`) vs Lazy Volatile (`MADV_FREE_REUSABLE` / `MTLPurgeableStateVolatile`) under `WARN`/`CRITICAL`.
+- **E5 — Shortcut-MoE Compute / I/O Overlap**: Measure `MTLSharedEvent` async NVMe hiding behind ~1 ms/layer mixer + shared-expert compute.
+- **E6 — Precision & Compression Tradeoffs (Post-Parity)**: Measure full-vocabulary NLL/KL, tool-call JSON validity, compiled C11 tests, and real throughput for trunk and routed-expert compression.
+
+---
+
+## M0 — Model Geometry Audit
+
+Fetched [docs/params.json](params.json) and all 4 safetensors shard headers ([docs/tensor_manifest.json](tensor_manifest.json), `60,861` tensors total) via HTTP Range requests without downloading the 59 GiB checkpoint.
+
+- Verified exact single routed expert size: **`3,342,336` B (`3.1875 MiB`) = `204 × 16 KiB` = `51 × 64 KiB`** (zero padding!).
+- Verified total text checkpoint: `44.625 GiB` routed MXFP4 experts (`14,336` experts) + `9.454 GiB` raw BF16 trunk (`1.500 GiB` offloadable `tok_embeddings.weight`); stripped `3.110 GiB` vision tower and `1.749 GiB` MTP head.
+- Discovered that the 72-sublayer `hybrid_layer_pattern` packs onto **44 `layers.<idx>` blocks** (28 paired `Mixer + Shortcut MoE`, 12 standalone `GDP`, 4 standalone `Dense`).
+
+---
+
+## M1 — Memory & I/O Lab (Apple M5, 32 GiB, macOS 26.2)
+
+Benchmark file: 2,048 non-sparse synthetic experts (`6.375 GiB`, `3,342,336` B/expert, head+tail sentinels verified on GPU with `err = 0`).
+
+### E1 — NVMe Random-Read Bandwidth (`10 experts × 60 batches = 2.01 GB`)
+
+| I/O Path | Throughput | p50 | p95 | p99 | Scratch Peak | Errors |
+| --- | --- | --- | --- | --- | --- | --- |
+| `MTLIO Normal (Shared)` | **7.54 GB/s** | **4.56 ms** | 5.17 ms | 6.59 ms | **0.0 MiB** | 0 |
+| `F_NOCACHE pread (8 thr)` | 6.94 GB/s | 4.81 ms | **4.87 ms** | **4.92 ms** | 0.0 MiB | 0 |
+| `F_NOCACHE pread (4 thr)` | 6.93 GB/s | 4.81 ms | 4.91 ms | 5.09 ms | 0.0 MiB | 0 |
+| `MTLIO Normal (Private)` | 6.58 GB/s | 4.79 ms | 7.81 ms | 9.56 ms | 31.9 MiB | 0 |
+| `F_NOCACHE pread (1 thr)` | 5.66 GB/s | 5.80 ms | 6.74 ms | 8.47 ms | 0.0 MiB | 0 |
+| `MTLIO Low (Private)` | 4.71 GB/s | 7.10 ms | 11.70 ms | 13.10 ms | 31.9 MiB | 0 |
+
+### E2 — Path A (Mach VM Shared) vs Path B (Metal 4 `44.625 GiB` Placement Sparse)
+*(4 chunks = 320 slots = 1.02 GiB, 60 layers × 10 experts, full 31.9 MiB GPU sweep + sentinel check)*
+
+| Variant | Wall | I/O | Sparse Remap | GPU Sweep | Hit Rate | Δ `phys_footprint` | Errors |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **Path B (Metal 4 Sparse 16K)** | **217.0 ms** | 159.0 ms | **0.62 ms** (~10 µs/lyr) | **43.2 ms (46.4 GB/s)** | 40.8% | 1,084 MiB | 0 |
+| **Path A (Mach VM + MTLIO)** | **226.5 ms** | **119.2 ms** | 0.00 ms | 67.9 ms (29.5 GB/s) | 40.8% | 1,021 MiB | 0 |
+| Path A (Mach VM + pread 4T) | 269.8 ms | 124.4 ms | 0.00 ms | 87.7 ms (22.9 GB/s) | 40.8% | 957 MiB | 0 |
+| Path B (Metal 4 Sparse 64K) | 395.9 ms | 310.2 ms | 0.57 ms | 66.3 ms (30.2 GB/s) | 40.8% | 751 MiB | 0 |
+
+### E3 — Eviction Policy & Prefill Isolation (39% Capacity = 800 / 2,048 Experts)
+- Zipf $\alpha = 0.85$: LRU `69.81%` → **Clock-LFU `74.31%`** (+4.50 pp, -15% misses)
+- Zipf $\alpha = 1.05$: LRU `79.93%` → **Clock-LFU `82.62%`** (+2.69 pp, -13% misses)
+- Zipf $\alpha = 1.25$: LRU `87.22%` → **Clock-LFU `88.60%`** (+1.38 pp, -11% misses)
+- Real-I/O prefill ring isolation (ASan-verified): `0` Tier-2 decode slots evicted.
+
+### E4 — Memory-Pressure Reclamation (`phys_footprint` in MiB, 8 Chunks = 2.04 GiB)
+
+| Mode | Warm (8 ch) | `WARN` (6 ch) | `CRITICAL` (1 ch) | Regrow (4 ch) |
+| --- | --- | --- | --- | --- |
+| **Path A + Hard Release** | 2,104 MiB | **1,594 MiB (2.4 ms)** | **318 MiB (5.5 ms)** | 318 MiB (0.1 ms) |
+| **Path A + Lazy Volatile** | 2,104 MiB | **1,594 MiB (2.2 ms)** | **319 MiB (5.0 ms)** | 1,084 MiB (15.5 ms) |
+| Path B + Hard Release | 2,146 MiB | 2,114 MiB (11.8 ms) | 1,349 MiB (241.1 ms) | 1,349 MiB (0.1 ms) |
+| Path B + Lazy Volatile | 2,147 MiB | 2,115 MiB (3.8 ms) | 1,350 MiB (284.7 ms) | 2,115 MiB (0.0 ms) |
+
+### E5 — Shortcut-MoE Compute / NVMe Overlap (Disjoint Cold Offsets)
+- Calibrated synthetic GDP + Shared mixer: **`1.19 ms/layer`**
+- **Sequential (`Mixer → 3-expert NVMe`)**: **`2.47 ms/layer`** (`69.1 ms` / 28-layer token)
+- **Overlapped (`NVMe || Mixer` via `MTLSharedEvent`)**: **`1.31 ms/layer`** (`36.8 ms` / 28-layer token) — **97.5% overlap efficiency, 46.8% speedup**.
+
+---
+
+## M2 — Core Metal 4 Kernel Parity & M5 Microbenchmarks
+
+All core NemoChonk-Nano Metal 4 kernels (`shaders/nemochonk_kernels.metal`) verified against exact C11 FP64 references (`make test-kernels`):
+
+| Kernel (Exact NemoChonk-Nano Dimensions) | Max Abs Err vs FP64 | M5 GPU Time | Notes |
+| --- | --- | --- | --- |
+| **MXFP4 Latent MoE (`w1` + clamped $\text{ReLU}^2$ + `w2` reduce, 10 exp = 33.4 MB)** | `6.87e-07` | **0.593 ms** | `56.4 GB/s` vectorized `uchar4`; `16.6 ms` across 28 MoE layers |
+| **MoE Router Top-10 (`512 → 10`, `NORMALIZED_SIGMOID` × `3.16`)** | `2.22e-08` | **0.227 ms** | Exact top-10 ID match |
+| **Gated DeltaProduct $P=3$ Step (`24` heads × `128 × 64` + Mamba2 gated RMSNorm)** | `4.58e-07` | **0.079 ms** | `2.5 ms` across 32 GDP layers; total 32-layer state = `27.1 MiB` |
+| **DSA Lightning Indexer (`4 × 128`, 8K context, FP16 KV)** | `2.11e-08` | **0.061 ms** | `3.57×` faster after FP16 KV switch |
+| **SparseMQA Decode (`16Q / 1KV`, `dim=256`, `top_k=2048`, FP16 KV)** | `8.21e-09` | **0.146 ms** | `1.53×` faster after FP16 KV switch |
+| **3-Stream WideResidual Read + Fused RMSNorm (`dim=3072`)** | `3.65e-07` | **0.007 ms** | `0.5 ms` across 72 sublayers |
+| **3-Stream WideResidual Write (`max_forget=0.1`, `dim=3072`)** | `8.05e-08` | **0.003 ms** | `0.2 ms` across 72 sublayers |
+
+---
+
+## M3 & M3.5 — Full 44-Block Engine, Native Tekken Tokenizer & First Real-Weight 95.2B Proof
+
+- **Native C11 `tekken.json` tokenizer (`src/tokenizer.c`)**: Loads 262,144-token `tekken.json` in `~61 ms`; 100% token-for-token match against `mistral-common` across English, code, accents, emoji, and CJK.
+- **Fused 29-CB Decode Loop**: Fused `CB2(L) + standalone blocks + CB1(L+1)`, reducing per-token command buffers from `72` to `29`.
+- **Top-10 Next-Token Logit Parity (`"The capital of France is"`, Greedy)**:
+  - **BF16 trunk (`7.85 GiB`)**: `#1 ' Paris' (18.2879)`, `#2 ' **' (16.4910)`, `#3 ' the' (15.0764)`.
+  - **MXFP8 trunk (`4.77 GiB`)**: **10/10 exact rank match** (`#1 ' Paris' = 18.1613`, `#2 ' **' = 16.3019`, `#3 ' the' = 14.9023`) and **32/32 identical greedy tokens**.
+- **Initial Real 95.2B Single-Token Throughput (Pre-FP4 Trunk, Pre-Spec)**:
+
+| Profile | Trunk | Cache Chunks | Preloaded Experts | Real Cache Hit | Avg Decode | `phys_footprint` | OS Pressure |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Cold BF16 | BF16 (`7.85 GiB`) | 44 (`10.96 GiB`) | 0 (cold) | 71.3% | `136.1 ms/tok` (`7.35 tok/s`) | ~18.8 GiB | `1` |
+| Cold MXFP8 | MXFP8 (`4.77 GiB`) | 56 (`13.95 GiB`) | 0 (cold) | 71.1% | `118.0 ms/tok` (`8.47 tok/s`) | ~18.7 GiB | `1` |
+| Balanced MXFP8 (Warm) | MXFP8 (`4.77 GiB`) | 44 (`10.96 GiB`) | 3,520 (`24.6%`) | **87.0%** | **`88.4 ms/tok` (`11.32 tok/s`)** | **`16.01 GiB`** | **`1`** |
+| Dedicated MXFP8 (Warm) | MXFP8 (`4.77 GiB`) | 56 (`13.95 GiB`) | 4,480 (`31.3%`) | ~88–90% | `84.6 ms/tok` (`11.82 tok/s`) | `18.78 GiB` | `2` |
+
+---
+
+## M4 — Batched Prefill, `.prstate` Prefix Cache & Live Multi-Turn Mistral Vibe Proof
+
+| Stage | Optimization | Measured Prefill Rate | 7,846-Tok Prompt | Parity vs `B=1` |
+| --- | --- | --- | --- | --- |
+| Baseline (`B=1`) | Token-by-token isolated ring | `~12 tok/s` | ~650 s | reference |
+| Batched v1 | Grouped-expert sweep (`B=1024`), scalar `4×8` GEMM | `47.9 tok/s` | ~164 s | `0.0000` |
+| `simdgroup_float8x8` | M5 `32×32×32` `simdgroup_matrix<float,8,8>` GEMMs | `119.4 tok/s` (`B=1024`) | ~66 s | `0.000005` |
+| Single-pass outer chunk | `B_outer` up to `6,144`, fixed `16 MiB` tiled `moe_hid` | `144.3–151.2 tok/s` | `58.5 s` | `0.000005` |
+| `.prstate` Prefix Cache | Content-addressed RAM + NVMe state cache | Disk restore `30–79 ms` | **`2.73–3.02 s` TTFT** | `5.96e-08` |
+
+*(Rejected `simdgroup_half8x8`: only `0.6%` faster while shifting real logits by `0.06`.)*
+
+Verified live multi-turn Mistral Vibe sessions (`read_file("Makefile")` and `read_file("README.md")`, `7,846 → 9,632` tokens): warm prefix restore dropped Turn-1 TTFT from `59.9 s` to `2.73–3.02 s` with exact tool calls and answers.
+
+---
+
+## M5 — Tandem M5 Acceleration (Metal 4 MPP Neural Accelerators, FP16 KV, Elastic Cache & `SIGUSR1`)
+
+- **M5 GPU Neural Accelerators (`mpp::tensor_ops::matmul2d` `64×64×32` BF16×BF16→FP32)**: `2.57 → 6.20 TFLOPS` (`2.41×` over `simdgroup_float8x8`), real 95.2B logit diff `0.0019` (`10/10` rank match, `16/16` greedy match).
+- **16-Bit FP16 SparseMQA KV Cache (`10 KiB/tok`)**: `64K = 640 MiB`, `128K = 1.25 GiB`; real 95.2B single-turn logit diff `0.0001`.
+- **Packed `atomic<float>` MoE Waves + `2×48`-Slot (`306 MiB`) Double-Half Prefill Ring**:
+  - `B = 1536` (typical file read): **`7.71 s` (`199.3 tok/s`)**.
+  - `B = 4096`: **`14.53 s` (`281.9 tok/s`)**.
+- **`SIGUSR1` Cancel-on-Disconnect**: Aborts 95.2B decode in **`94.2 ms`** (`< 1` token).
+- **Hardening Pass (`05b1de6`, `e23f925`, `8d12899`)**: Fixed independent per-ring-half `MTLSharedEvent`s (eliminating concurrent-queue cumulative wait race), threadgroup shader barriers, incremental split-UTF-8 streaming, real-I/O ASan E3/E6 tests, exact Tier-2 admission rollback, and `.prstate` v3 `trunk_fingerprint` auto-pruning.
+
+---
+
+## M6 — Speculative Decoding (4–5-Gram Micro-Batch FP32 Kernels), FP8 LUT & Mach VM Guard
+
+- **Startup Mach VM Admission Guard (`pr_vm_available_bytes`)**: Auto-clamps initial `--chunks` leaving `>= 3 GiB` OS headroom; elastic growth expands back when RAM frees up.
+- **256-Entry Constant FP8 E4M3 LUT**: `+3.6%` (`5.93 → 6.14 TFLOPS`).
+- **Prompt-Lookup Speculative Decoding (`--spec-draft 4`)**:
+  - Replaced `32×64` BF16 MPP tiles on `tok_count <= 8` with exact-FP32 register-tiled micro-batch kernels + fused single-CB verify (admitting misses into Tier 2) + O(1) GDP/conv rollback.
+  - `B=5` verify latency: `~371 ms → ~171 ms` (`2.17×`, peak burst `29.2 tok/s`).
+  - **400-token Makefile edit (`T=0.0`)**: `10.25 → 16.18 tok/s` (**`1.58×`**, `86.9%` acceptance, `400/400` exact greedy match).
+  - **140-token Makefile edit (`T=0.0`, mostly `[THINK]`)**: `10.91 → 12.93 tok/s` (`1.19×`, `140/140` exact match).
+  - **120-token Makefile edit (`T=0.7`)**: `11.94 → 12.97 tok/s` (`1.09×`).
+  - **120-token novel prose (`T=0.0`)**: `9.52 → 10.28 tok/s` (`1.08×`).
+
+---
+
+## M7 — Surgical FP4-F16 Trunk (`2.85 GiB`), Parked Sub-4-Bit Expert Factorial & 128K Prefill/Decode Acceleration
+
+### Surgical Trunk Compression (vs Official BF16, Frozen `long_ids = 4577cbf6d963e852`)
+
+| Trunk Variant | Size | Chunks | Short Top-1 | Long Top-1 (`pos 2400..2459`) | Long `avg_KL` | Long `max_KL` | `dPPL` | Fresh Code Gen | Tool / C11 SPSC |
+| --- | ---: | ---: | :---: | :---: | ---: | ---: | ---: | ---: | :---: |
+| Official BF16 ref (`repacked`) | `7.85 GiB` | 44 | ref | ref | `0.0000` | `0.0000` | `+0.00%` | `9.61 tok/s` | PASS |
+| Mixed MXFP8 (`repacked-mxfp8`) | `4.77 GiB` | 44 | `7/7` | `60/60` | `0.0035` | `0.0370` | `+0.96%` | — | PASS |
+| Surgical `ffn,gdp` UE8M0 MSE (`de∈{-4..+2}`) | `2.77 GiB` | 48 | `7/7` | `58/60 (96.7%)` | `0.0273` | `0.2823` | `+1.61%` | `11.98 tok/s` | PASS |
+| **Surgical `ffn,gdp` FP4-F16 + MXFP8 head (`repacked-fp4-trunk`)** | **`2.85 GiB`** | **48** | **`7/7`** | **`60/60 (100.0%)`** | **`0.0148`** | **`0.0918`** | **`+2.26%`** | **`16.35 tok/s` (`1.70×`)** | **PASS** |
+| Surgical `ffn,gdp,mqa` FP4-F16 *(rejected)* | `2.76 GiB` | 48 | `7/7` | — | — | `0.2520` | `+5.17%` | — | — |
+
+### Parked Sub-4-Bit Routed Expert Pilot (`exp/sub4bit-experts-pilot` @ `a24226a`)
+2×3 factorial on `{L0, L13}` (`repacked-mxfp8-head`, `chunks=44`) proved `W2` dominates MoE quantization sensitivity:
+- `A (Q3+Q3)`: `0.0188 KL`; `B (Q2+Q3)`: `0.0207 KL`; `C (Q2+Q2)`: `0.0498 KL`
+- `D (Q2+MXFP4)`: `0.0095` total / `+0.0086` incremental KL / `+1.20%` inc dPPL on 2 layers
+- `E (Q3+MXFP4)`: `0.0059` total / `+0.0027` incremental KL / `+0.21%` inc dPPL on 2 layers
+- **Decision**: Parked; daily engine keeps all 14,336 routed experts in 100% native MXFP4.
+
+### 128K Prefill & Single-Token Decode Kernel Acceleration (Real 95.2B, Near-Lossless Within Tolerance)
+
+| Kernel / Stage | Mechanism | Measured Speedup | Parity / Accuracy Gate |
+| --- | --- | --- | --- |
+| `sparse_mqa_batch_shared_kv` | Shared FP16 KV tile across 16 Q heads (`16.06 KiB` TG) | **`4.57×`** (`6.03s → 1.32s` at 24K–30K) | `max_abs ≤ 4.58e-08` vs FP64 |
+| `dsa_indexer_score_batch_mpp` | Native FP16 `half×half→float` MPP `64×64×32` (`21.00 KiB` TG) | **`10.8×`** (`4.10s → 0.38s` at 24K–30K) | **`2048/2048` (100%)** Top-K overlap |
+| `dsa_topk_select_batch_radix` | 4-pass 8-bit radix histogram + single-pass compaction (`1.05 KiB` TG) | **`6.1–6.5×`** (`1.15s → 0.19s`, `144 GB/s`) | `bad = 0` (`N=1..32K` + ties) |
+| `dsa_topk_select` (`B=1` decode) | Single-token 4-pass radix (`1.05 KiB` TG) | **`4.84×`** at 128K (`1.628 → 0.336 ms`) | `bad = 0` (`N=1..128K` + 128K ties) |
+| Shared-expert NVMe overlap | Interleave `shared_w1/w2` inside `Step D` NVMe waits | **`-85–94%`** NVMe `io_wait` | Identical math |
+| Chunkwise WY-DeltaProduct GDP | Pure-FP32 `C=16, M=48`, log-decay cumsum (`12 KiB` scan TG) | **`2.17×`** (`2.78s → 1.28s` at 24K–30K) | `st_diff ≤ 2.09e-07`, `out_diff ≤ 3.34e-06` |
+
+- **32K Prefill (`PR_PROFILE=1`)**: **`143.16 s (228.9 tok/s) → 88.35 s (370.9 tok/s)`** (`1.62×`, `-54.8 s`); uninstrumented 6K chunk: **`396.6 tok/s`** (`15.49 s`).
+- **Full Uninstrumented 128K Validation (`127,953` tokens, `--max-seq 131072 --chunks 48`)**:
+  - Total prefill: **`371.19 s` (`344.7 tok/s` sustained)** (`0 → 64K`: `378.1 tok/s`; `116K → 123K`: `333.4 tok/s`).
+  - **128K Needle-in-a-Haystack Retrieval**: exact PASS (`7492813`).
+  - **Footprint & Politeness**: `phys_footprint = 15.5–16.6 GiB`, **`OS pressure = 1` (Normal)** throughout (host swap delta `+1.17 GiB`).
+  - **128K `.prstate` v3 (`1.25 GiB`)**: save `242.3 ms`, fresh-process restore **`207.5 ms`**, warm 128K follow-up TTFT **`1,065.2 ms`** with exact greedy match.
+  - **95.2B Kernel Parity vs pre-change baseline (`pos 2400..2459`)**: **`60/60` (100.0%) Top-1**, `dPPL = -0.01%`, `avg_KL = 0.000679`, `max_KL = 0.0106`.
