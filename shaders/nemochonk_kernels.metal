@@ -41,9 +41,15 @@ static inline float dot8_mxfp4(uchar4 pk, float4 x0, float4 x1) {
     return dot(w0, x0) + dot(w1, x1);
 }
 
+/* Unpack 8 packed MXFP4 bytes (16 E2M1 weights) and dot against four float4 activations */
+static inline float dot16_mxfp4(uchar4 p0, uchar4 p1, float4 x0, float4 x1, float4 x2, float4 x3) {
+    return dot8_mxfp4(p0, x0, x1) + dot8_mxfp4(p1, x2, x3);
+}
+
 /* ============================================================================
- * 1. MXFP4 Latent Shortcut MoE — W1 Projection + Clamped ReLU^2 (2 rows/SIMD, L1 x reuse)
+ * 1. MXFP4 Latent Shortcut MoE — W1 Projection + Clamped ReLU^2 (2 rows/SIMD, 2 lanes/block)
  *    Grid: (ceil(hidden_dim / 8), num_experts, 1), TG: (128, 1, 1) -> 8 rows per TG
+ *    2 lanes cover 1 block (32 weights = 16 bytes -> 8 bytes/lane = 256B coalesced/SIMD).
  *    Zero threadgroup memory / barriers; x_latent (3 KiB) stays hot in M5 L1 cache.
  * ============================================================================ */
 kernel void mxfp4_latent_moe_w1(
@@ -57,8 +63,7 @@ kernel void mxfp4_latent_moe_w1(
     const uint e    = tg_id.y;
     const uint row0 = tg_id.x * 8u + simd_id * 2u;
     if (e >= args.num_experts || row0 >= args.hidden_dim) return;
-    const uint row1 = row0 + 1u;
-    const bool has1 = (row1 < args.hidden_dim);
+    const uint row1 = min(row0 + 1u, args.hidden_dim - 1u);
 
     const uint64_t base = args.gpu_addrs[e];
     const uint k_bytes  = args.latent_dim / 2u;    /* 384 bytes/row */
@@ -69,46 +74,43 @@ kernel void mxfp4_latent_moe_w1(
     const device uchar  *s0_row = reinterpret_cast<const device uchar *>(
         base + PR_EXPERT_OFF_W1_SCALE + (uint64_t)row0 * n_blocks);
     const device uchar4 *w1_row = reinterpret_cast<const device uchar4 *>(
-        base + PR_EXPERT_OFF_W1 + (uint64_t)(has1 ? row1 : row0) * k_bytes);
+        base + PR_EXPERT_OFF_W1 + (uint64_t)row1 * k_bytes);
     const device uchar  *s1_row = reinterpret_cast<const device uchar *>(
-        base + PR_EXPERT_OFF_W1_SCALE + (uint64_t)(has1 ? row1 : row0) * n_blocks);
+        base + PR_EXPERT_OFF_W1_SCALE + (uint64_t)row1 * n_blocks);
 
-    const uint blk_in_wave = lane >> 2u; /* 0..7 */
-    const uint q_in_blk    = lane & 3u;  /* 0..3 */
+    const uint blk_in_wave = lane >> 1u; /* 0..15 */
+    const uint half_in_blk = lane & 1u;  /* 0..1  */
 
     float acc0 = 0.0f;
     float acc1 = 0.0f;
-    for (uint blk = blk_in_wave; blk < n_blocks; blk += 8u) {
-        uint   xi4 = blk * 8u + q_in_blk * 2u;
+    for (uint blk = blk_in_wave; blk < n_blocks; blk += 16u) {
+        uint   xi4 = blk * 8u + half_in_blk * 4u;
         float4 x0  = x_latent4[xi4];
         float4 x1  = x_latent4[xi4 + 1u];
+        float4 x2  = x_latent4[xi4 + 2u];
+        float4 x3  = x_latent4[xi4 + 3u];
 
-        uint   wi  = blk * 4u + q_in_blk;
-        uchar4 pk0 = w0_row[wi];
+        uint   wi  = blk * 4u + half_in_blk * 2u;
         float  sc0 = ue8m0_to_float(s0_row[blk]);
-        acc0 += sc0 * dot8_mxfp4(pk0, x0, x1);
-
-        if (has1) {
-            uchar4 pk1 = w1_row[wi];
-            float  sc1 = ue8m0_to_float(s1_row[blk]);
-            acc1 += sc1 * dot8_mxfp4(pk1, x0, x1);
-        }
+        float  sc1 = ue8m0_to_float(s1_row[blk]);
+        acc0 += sc0 * dot16_mxfp4(w0_row[wi], w0_row[wi + 1u], x0, x1, x2, x3);
+        acc1 += sc1 * dot16_mxfp4(w1_row[wi], w1_row[wi + 1u], x0, x1, x2, x3);
     }
 
     float sum0 = simd_sum(acc0);
     float sum1 = simd_sum(acc1);
     if (lane == 0u) {
         hidden_out[e * args.hidden_dim + row0] = clamped_squared_relu(sum0, args.clamp_scale);
-        if (has1) {
+        if (row0 + 1u < args.hidden_dim) {
             hidden_out[e * args.hidden_dim + row1] = clamped_squared_relu(sum1, args.clamp_scale);
         }
     }
 }
 
 /* ============================================================================
- * 2. MXFP4 Latent Shortcut MoE — W2 Projection + Weighted Reduce (2 rows/SIMD, h reuse)
+ * 2. MXFP4 Latent Shortcut MoE — W2 Projection + Weighted Reduce (2 rows/SIMD, 2 lanes/block)
  *    Grid: (ceil(latent_dim / 8), 1, 1), TG: (128, 1, 1) -> 8 output dims per TG
- *    Reuses h_e4 across 2 consecutive weight rows -> 2x less hidden bandwidth + higher MLP.
+ *    Reuses h_e4 across 2 consecutive weight rows with 256B coalesced weight reads per SIMD.
  * ============================================================================ */
 kernel void mxfp4_latent_moe_w2_reduce(
     const device float4          *hidden_in4 [[buffer(0)]],
@@ -120,13 +122,12 @@ kernel void mxfp4_latent_moe_w2_reduce(
 ) {
     const uint row0 = tg_id * 8u + simd_id * 2u;
     if (row0 >= args.latent_dim) return;
-    const uint row1 = row0 + 1u;
-    const bool has1 = (row1 < args.latent_dim);
+    const uint row1 = min(row0 + 1u, args.latent_dim - 1u);
 
     const uint k_bytes     = args.hidden_dim / 2u;  /* 2048 bytes/row */
     const uint n_blocks    = args.hidden_dim / 32u; /* 128 blocks/row */
-    const uint blk_in_wave = lane >> 2u;            /* 0..7 */
-    const uint q_in_blk    = lane & 3u;             /* 0..3 */
+    const uint blk_in_wave = lane >> 1u;            /* 0..15 */
+    const uint half_in_blk = lane & 1u;             /* 0..1  */
 
     float total0 = 0.0f;
     float total1 = 0.0f;
@@ -137,29 +138,26 @@ kernel void mxfp4_latent_moe_w2_reduce(
         const device uchar  *s0_row = reinterpret_cast<const device uchar *>(
             base + PR_EXPERT_OFF_W2_SCALE + (uint64_t)row0 * n_blocks);
         const device uchar4 *w1_row = reinterpret_cast<const device uchar4 *>(
-            base + PR_EXPERT_OFF_W2 + (uint64_t)(has1 ? row1 : row0) * k_bytes);
+            base + PR_EXPERT_OFF_W2 + (uint64_t)row1 * k_bytes);
         const device uchar  *s1_row = reinterpret_cast<const device uchar *>(
-            base + PR_EXPERT_OFF_W2_SCALE + (uint64_t)(has1 ? row1 : row0) * n_blocks);
+            base + PR_EXPERT_OFF_W2_SCALE + (uint64_t)row1 * n_blocks);
         const device float4 *h_e4 = hidden_in4 + (uint64_t)e * (args.hidden_dim >> 2u);
 
         float rw = args.router_weights[e];
         float acc0 = 0.0f;
         float acc1 = 0.0f;
-        for (uint blk = blk_in_wave; blk < n_blocks; blk += 8u) {
-            uint   hi4 = blk * 8u + q_in_blk * 2u;
+        for (uint blk = blk_in_wave; blk < n_blocks; blk += 16u) {
+            uint   hi4 = blk * 8u + half_in_blk * 4u;
             float4 h0  = h_e4[hi4];
             float4 h1  = h_e4[hi4 + 1u];
+            float4 h2  = h_e4[hi4 + 2u];
+            float4 h3  = h_e4[hi4 + 3u];
 
-            uint   wi  = blk * 4u + q_in_blk;
-            uchar4 pk0 = w0_row[wi];
+            uint   wi  = blk * 4u + half_in_blk * 2u;
             float  sc0 = ue8m0_to_float(s0_row[blk]);
-            acc0 += sc0 * dot8_mxfp4(pk0, h0, h1);
-
-            if (has1) {
-                uchar4 pk1 = w1_row[wi];
-                float  sc1 = ue8m0_to_float(s1_row[blk]);
-                acc1 += sc1 * dot8_mxfp4(pk1, h0, h1);
-            }
+            float  sc1 = ue8m0_to_float(s1_row[blk]);
+            acc0 += sc0 * dot16_mxfp4(w0_row[wi], w0_row[wi + 1u], h0, h1, h2, h3);
+            acc1 += sc1 * dot16_mxfp4(w1_row[wi], w1_row[wi + 1u], h0, h1, h2, h3);
         }
         total0 += rw * acc0;
         total1 += rw * acc1;
@@ -169,7 +167,7 @@ kernel void mxfp4_latent_moe_w2_reduce(
     float out1 = simd_sum(total1);
     if (lane == 0u) {
         latent_out[row0] = out0;
-        if (has1) latent_out[row1] = out1;
+        if (row0 + 1u < args.latent_dim) latent_out[row1] = out1;
     }
 }
 

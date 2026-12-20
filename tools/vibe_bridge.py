@@ -207,7 +207,7 @@ def parse_tool_calls_payload(raw_after_first_marker: str) -> list[dict]:
                         args_str = args if isinstance(args, str) else json.dumps(args)
                         calls.append(
                             {
-                                "id": item.get("id", f"call_{uuid.uuid4().hex[:9]}"),
+                                "id": item.get("id", uuid.uuid4().hex[:9]),
                                 "type": "function",
                                 "function": {"name": item["name"], "arguments": args_str},
                                 "index": i,
@@ -224,7 +224,7 @@ def parse_tool_calls_payload(raw_after_first_marker: str) -> list[dict]:
         if "[ARGS]" not in seg:
             continue
         head, args_part = seg.split("[ARGS]", 1)
-        call_id = f"call_{uuid.uuid4().hex[:9]}"
+        call_id = uuid.uuid4().hex[:9]
         if "[CALL_ID]" in head:
             name_part, cid_part = head.split("[CALL_ID]", 1)
             name = name_part.strip()
