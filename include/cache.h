@@ -110,10 +110,12 @@ bool pr_cache_acquire_prefill_layer(
     PrLayerAcquire *out
 );
 
+#define PR_PREFILL_RING_HALF 48u
+
 /* Grouped-expert batched prefill helpers:
  *   - `pr_cache_pin_if_resident` pins an already-hot Tier 2 expert with 0 SSD I/O.
- *   - `pr_cache_load_prefill_ring_batch` streams up to 10 missing experts into ring_half (0 or 1)
- *     of the dedicated 20-slot Tier 3 ring via async MTLIO (0 Tier 2 evictions!). */
+ *   - `pr_cache_load_prefill_ring_batch` streams up to PR_PREFILL_RING_HALF (48) missing experts
+ *     into ring_half (0 or 1) of the dedicated 96-slot Tier 3 ring via async MTLIO (0 Tier 2 evictions!). */
 bool pr_cache_pin_if_resident(
     PrExpertCache *cache,
     uint32_t       expert_id,

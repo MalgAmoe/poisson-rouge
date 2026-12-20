@@ -319,3 +319,25 @@ Stress-testing with **Mistral Vibe** (full system prompt + 8 tools + repo contex
 3. **Brand-New Session (Different Prompt) — `read_file("README.md")`** (full 2-turn completion in **`39 s` total**):
    - Turn 1 (`7,844` tok): restored `7,819` shared tokens from disk in **`78.8 ms`** → **`TTFT = 3.02 s`** → generated `58` tokens at **`11.21 tok/s` (`81.5%` hit)** invoking `read_file("README.md")`.
    - Turn 2 (`8,852` tok): reused `7,844` tokens from RAM → prefilled `1,008` `README.md` tokens in **`10.80 s` (`93.3 tok/s`)** → generated `173` tokens at **`9.67 tok/s`** listing the exact 3 goals of Poisson Rouge.
+
+---
+
+## 12. M5 Tandem Acceleration (`exp/tandem-m5`) — Metal 4 Neural Accelerators, FP16 64K–128K KV, Deep NVMe Overlap & Elastic RAM
+
+Unlocked Apple M5's dedicated per-core **GPU Neural Accelerators** (`MetalPerformancePrimitives` `mpp::tensor_ops::matmul2d`), halved KV cache & `.prstate` size with **16-bit FP16 KV storage**, eliminated ~13,500 per-expert GPU barriers via native Metal `atomic<float>` packed waves, doubled pre-mixer async NVMe prefetch to `96` experts (`306 MiB`), and added elastic Tier-2 RAM growth + `SIGUSR1` cancel-on-disconnect:
+
+- **Apple M5 GPU Neural Accelerators (`mpp::tensor_ops::matmul2d`)**:
+  - Microbenchmark (`[12288 × 3072] × [256 × 3072]^T`, MXFP8): `simdgroup_float8x8` **`2.57 TFLOPS` (`7.52 ms`)** → **`mpp::tensor_ops::matmul2d` `64×64×32` BF16×BF16→FP32: `6.20 TFLOPS` (`3.12 ms`, `2.41×` faster!)**.
+  - Wired into `bf16_matmul_batch`, `fp8_e4m3_matmul_batch` (`64×64×32`, `PR_PREFILL_SUB_MAX = 256`), and grouped `mxfp4_expert_w1/w2_batch` (`32×64×32`, 6 KiB TG RAM).
+  - Real 95.2B MXFP8 parity: `#1 ' Paris' = 18.1594` (vs `18.1613`, `0.0019` diff), **10/10 exact rank match**, **16/16 identical greedy tokens**.
+- **16-Bit FP16 SparseMQA KV Cache + `.prstate` v2**:
+  - Cuts KV RAM and disk cache size in half: **`10 KiB/tok`** across all 8 SparseMQA layers (**`64K` context = `640 MiB`**, **`128K` context = `1.25 GiB`**).
+  - Vectorized `half4` reads sped up 8K DSA Indexer **`3.57×`** (`0.218 ms → 0.061 ms`) and SparseMQA Decode **`1.53×`** (`0.224 ms → 0.146 ms`); real 95.2B logit diff = `0.0001` (`18.1612` vs `18.1613`).
+- **True GPU + NVMe Tandem Prefill**:
+  - Packed concurrent MoE `W1` → single barrier → concurrent `atomic<float>` `W2` (`4,096`-row `moe_hid` waves), `16×`-fewer-barriers `gdp_recurrent_batch_r3_bf16` (`128 → 8` barriers/tok), and `2 × 48 = 96`-slot (`306 MiB`) Tier-3 ring with **double-half pre-mixer prefetch** (streams `96` missing experts in parallel with the mixer + resident experts).
+- **Measured Real 95.2B MXFP8 Prefill (with `65,536`-Token FP16 KV Cache, 44 Initial / 56 Elastic Chunks)**:
+  - **`B = 1536` (typical file read)**: **`7.71 s` (`199.3 tok/s`)** — **`16.6×`** faster than `B=1`, **`~2×`** faster than `exp/fast-prefill` (`~15 s`).
+  - **`B = 4096`**: **`14.53 s` (`281.9 tok/s`)** — **`23.5×`** faster than `B=1`, **`1.86×`** faster than `exp/fast-prefill` (`27.09 s`).
+- **UX Polish (`--max-chunks` + `SIGUSR1` cancel)**:
+  - Elastic Tier-2 cache auto-grows `+1` chunk (up to `56` = `13.95 GiB`) when `OS pressure == 1` with `>= 2.5 GiB` headroom below `recommendedMaxWorkingSetSize`, and shrinks immediately on `MEMORYPRESSURE_WARN`/`CRITICAL`.
+  - Disconnecting an SSE client (e.g. pressing `Esc` in Mistral Vibe) triggers `SIGUSR1` in `vibe_bridge.py`, aborting 95B decode in **`94.2 ms`** (`< 1` token).

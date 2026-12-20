@@ -81,8 +81,8 @@ static inline void enc_trunk_matmul_batch(PrCmdBatch *b, PrMetalBuf *trunk, PrMa
 }
 
 #define PR_PREFILL_OUTER_CAP 6144u
-#define PR_PREFILL_MOE_TILE  1024u
-#define PR_PREFILL_SUB_MAX   128u
+#define PR_PREFILL_MOE_TILE  4096u
+#define PR_PREFILL_SUB_MAX   256u
 
 /* Lazily allocated Tier 3 batched prefill scratch (outer buffers grow dynamically up to 6144 tokens) */
 typedef struct {
@@ -251,6 +251,13 @@ struct PrModel {
     PrDiskPrefixEntry disk_prefixes[PR_PREFIX_DISK_MAX_SLOTS];
     uint32_t          n_disk_prefixes;
 
+    /* Elastic Tier-2 cache auto-growth & OS pressure tracking */
+    uint32_t          cache_max_chunks;
+    uint64_t          decode_step_count;
+    double            last_pressure_warn_ms;
+    double            last_grow_ms;
+    uint64_t          rec_max_working_set;
+
     /* Lazily allocated batched prefill scratch */
     PrPrefillScratch  pf;
 };
@@ -306,7 +313,16 @@ static bool req_layer_mat(const PrTensorEntry *entries, uint32_t n, uint32_t lay
 static void pressure_cb(PrPressureLevel level, void *user_ctx) {
     PrModel *m = (PrModel *)user_ctx;
     if (m && m->cache) {
+        if (level >= PR_PRESSURE_WARN) {
+            m->last_pressure_warn_ms = now_ms();
+        }
+        uint32_t before = pr_cache_live_chunks(m->cache);
         pr_cache_handle_pressure(m->cache, level);
+        uint32_t after = pr_cache_live_chunks(m->cache);
+        if (after != before) {
+            fprintf(stderr, "[mem_pressure] OS level=%d -> shrunk Tier-2 cache %u -> %u chunks (%.2f GiB)\n",
+                    (int)level, before, after, (double)after * 255.0 / 1024.0);
+        }
     }
 }
 
@@ -539,6 +555,12 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
     };
     m->cache = pr_cache_create(m->mctx, &ccfg);
     if (!m->cache) { pr_model_destroy(m); return NULL; }
+    m->cache_max_chunks = ccfg.max_chunks;
+    {
+        PrDeviceInfo di;
+        pr_metal_get_device_info(m->mctx, &di);
+        m->rec_max_working_set = di.recommended_max_working_set;
+    }
     if (cfg->enable_pressure_hook) {
         pr_metal_pressure_start(m->mctx, pressure_cb, m);
     }
@@ -597,11 +619,11 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
     m->gdp_k_conv_st = pr_metal_alloc_buffer(m->mctx, (uint64_t)m->n_gdp_layers * 3u * 9216u * sizeof(float), false);
     m->gdp_v_conv_st = pr_metal_alloc_buffer(m->mctx, (uint64_t)m->n_gdp_layers * 3u * 4608u * sizeof(float), false);
 
-    /* Shared unified memory on Apple Silicon -> 0 extra RAM & direct CPU prefix-state save/load! */
+    /* FP16 KV cache in Shared unified memory -> 10 KiB/tok total across all 8 layers (128K = 1.25 GiB!) */
     for (uint32_t i = 0; i < m->n_mqa_layers && i < 8; i++) {
-        m->kv_k_idx[i] = pr_metal_alloc_buffer(m->mctx, (uint64_t)m->max_seq_len * PR_DSA_IDX_DIM * sizeof(float), false);
-        m->kv_k[i]     = pr_metal_alloc_buffer(m->mctx, (uint64_t)m->max_seq_len * PR_MQA_HEAD_DIM * sizeof(float), false);
-        m->kv_v[i]     = pr_metal_alloc_buffer(m->mctx, (uint64_t)m->max_seq_len * PR_MQA_HEAD_DIM * sizeof(float), false);
+        m->kv_k_idx[i] = pr_metal_alloc_buffer(m->mctx, (uint64_t)m->max_seq_len * PR_DSA_IDX_DIM * sizeof(uint16_t), false);
+        m->kv_k[i]     = pr_metal_alloc_buffer(m->mctx, (uint64_t)m->max_seq_len * PR_MQA_HEAD_DIM * sizeof(uint16_t), false);
+        m->kv_v[i]     = pr_metal_alloc_buffer(m->mctx, (uint64_t)m->max_seq_len * PR_MQA_HEAD_DIM * sizeof(uint16_t), false);
     }
 
     if (cfg->prefix_cache_dir && cfg->prefix_cache_dir[0] != '\0') {
@@ -619,7 +641,7 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
                 if (!f) continue;
                 PrPrefixFileHdr fh;
                 if (fread(&fh, sizeof(fh), 1, f) == 1 &&
-                    fh.magic == PR_PREFIX_MAGIC && fh.version == 1 &&
+                    fh.magic == PR_PREFIX_MAGIC && fh.version == 2 &&
                     fh.n_tokens > 0 && fh.n_tokens < m->max_seq_len &&
                     fh.n_gdp_layers == m->n_gdp_layers && fh.n_mqa_layers == m->n_mqa_layers &&
                     fh.trunk_quant_mode == m->hdr.trunk_quant_mode) {
@@ -1169,6 +1191,29 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
     m->pos++;
     if (!is_prefill) {
         pr_cache_on_token_done(m->cache);
+        m->decode_step_count++;
+        /* Elastic Tier-2 auto-growth: gently expand +1 chunk (255 MiB) when OS pressure is Normal
+         * and headroom >= 2.5 GiB below recommendedMaxWorkingSetSize (30s cooldown after WARN). */
+        if ((m->decode_step_count & 63u) == 0u &&
+            pr_cache_live_chunks(m->cache) < m->cache_max_chunks) {
+            double tnow = now_ms();
+            if ((tnow - m->last_pressure_warn_ms) >= 30000.0 &&
+                (tnow - m->last_grow_ms) >= 5000.0 &&
+                pr_os_pressure_level() == PR_PRESSURE_NORMAL) {
+                PrProcMemStats pm = {0};
+                uint64_t margin = (uint64_t)2560 * 1024ULL * 1024ULL;
+                if (pr_proc_mem_stats(&pm) &&
+                    (m->rec_max_working_set == 0 ||
+                     pm.phys_footprint + margin < m->rec_max_working_set)) {
+                    if (pr_cache_try_grow_chunk(m->cache)) {
+                        m->last_grow_ms = tnow;
+                        uint32_t live = pr_cache_live_chunks(m->cache);
+                        fprintf(stderr, "[elastic_cache] grew Tier-2 cache -> %u/%u chunks (%.2f GiB, OS pressure=1)\n",
+                                live, m->cache_max_chunks, (double)live * 255.0 / 1024.0);
+                    }
+                }
+            }
+        }
     }
 
     if (compute_logits && out_logits) {
@@ -1320,22 +1365,75 @@ typedef struct {
     int32_t     packed;
 } PrefillExpertRef;
 
-/* Tile an expert's token list in slices of PR_PREFILL_MOE_TILE (1024) so moe_hid stays fixed at 16 MiB */
-static inline void enc_grouped_moe_expert_tiled(PrCmdBatch *b, PrPrefillScratch *pf,
-                                                uint64_t gpu_addr, uint32_t tok_off, uint32_t tok_cnt) {
-    for (uint32_t s = 0; s < tok_cnt; s += PR_PREFILL_MOE_TILE) {
-        uint32_t n = (tok_cnt - s < PR_PREFILL_MOE_TILE) ? (tok_cnt - s) : PR_PREFILL_MOE_TILE;
+/* Pack a wave of experts side-by-side into pf->moe_hid (up to PR_PREFILL_MOE_TILE=4096 rows = 64 MiB):
+ *   1. All W1 dispatches execute CONCURRENTLY with ZERO barriers between them
+ *   2. ONE single GPU barrier
+ *   3. All W2 dispatches execute CONCURRENTLY via native Metal atomic<float> add (ZERO barriers!)
+ *   4. ONE single GPU barrier before reusing pf->moe_hid for the next wave.
+ * Cuts ~14,000 per-expert GPU pipeline flushes down to ~150! */
+typedef struct {
+    uint64_t gpu_addr;
+    uint32_t tok_off;
+    uint32_t tok_cnt;
+    uint32_t hid_row_off;
+} PackedMoeSlice;
+
+static void enc_grouped_moe_wave(PrCmdBatch *b, PrPrefillScratch *pf,
+                                 const PackedMoeSlice *slices, uint32_t n) {
+    if (n == 0) return;
+    const uint64_t row_bytes = (uint64_t)PR_EXPERT_HIDDEN_DIM * sizeof(float);
+    for (uint32_t i = 0; i < n; i++) {
         PrGroupedMoeArgs ga = {
-            .expert_gpu_addr = gpu_addr,
-            .tok_offset      = tok_off + s,
-            .tok_count       = n,
+            .expert_gpu_addr = slices[i].gpu_addr,
+            .tok_offset      = slices[i].tok_off,
+            .tok_count       = slices[i].tok_cnt,
             .latent_dim      = PR_EXPERT_LATENT_DIM,
             .hidden_dim      = PR_EXPERT_HIDDEN_DIM,
             .clamp_scale     = 16.0f,
         };
-        pr_enc_grouped_moe_expert(b, pf->latent_in, pf->task_tok_ids, pf->task_weights,
-                                  pf->moe_hid, pf->latent_out, &ga);
+        pr_enc_grouped_moe_w1(b, pf->latent_in, pf->task_tok_ids,
+                              pf->moe_hid, (uint64_t)slices[i].hid_row_off * row_bytes, &ga);
     }
+    pr_batch_barrier(b);
+    for (uint32_t i = 0; i < n; i++) {
+        PrGroupedMoeArgs ga = {
+            .expert_gpu_addr = slices[i].gpu_addr,
+            .tok_offset      = slices[i].tok_off,
+            .tok_count       = slices[i].tok_cnt,
+            .latent_dim      = PR_EXPERT_LATENT_DIM,
+            .hidden_dim      = PR_EXPERT_HIDDEN_DIM,
+            .clamp_scale     = 16.0f,
+        };
+        pr_enc_grouped_moe_w2(b, pf->moe_hid, (uint64_t)slices[i].hid_row_off * row_bytes,
+                              pf->task_tok_ids, pf->task_weights, pf->latent_out, &ga);
+    }
+    pr_batch_barrier(b);
+}
+
+static void enc_grouped_moe_list(PrCmdBatch *b, PrPrefillScratch *pf,
+                                 const uint64_t *gpu_addrs, const uint32_t *tok_offs,
+                                 const uint32_t *tok_cnts, uint32_t count) {
+    PackedMoeSlice wave[PR_EXPERTS_PER_LAYER];
+    uint32_t wn = 0, used_rows = 0;
+
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t off = tok_offs[i];
+        uint32_t rem = tok_cnts[i];
+        while (rem > 0) {
+            uint32_t take = rem;
+            if (take > PR_PREFILL_MOE_TILE) take = PR_PREFILL_MOE_TILE;
+            if (used_rows + take > PR_PREFILL_MOE_TILE) {
+                enc_grouped_moe_wave(b, pf, wave, wn);
+                wn = 0;
+                used_rows = 0;
+            }
+            wave[wn++] = (PackedMoeSlice){ gpu_addrs[i], off, take, used_rows };
+            used_rows += take;
+            off += take;
+            rem -= take;
+        }
+    }
+    if (wn > 0) enc_grouped_moe_wave(b, pf, wave, wn);
 }
 
 static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_t B,
@@ -1374,12 +1472,17 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
     PrCacheStats st_before;
     pr_cache_get_stats(m->cache, &st_before);
 
+    const bool do_prof = (B >= 64 && getenv("PR_PROFILE") != NULL);
+    double t_std_gdp = 0.0, t_std_dense = 0.0, t_pair_gdp = 0.0, t_pair_mqa = 0.0;
+    double t_res_moe = 0.0, t_miss_moe = 0.0, t_shared_up = 0.0;
+
     /* 2. Walk all 44 blocks with grouped-expert batched execution */
     for (uint32_t bi = 0; bi < m->n_blocks; bi++) {
         const BlockWeights *bw = &m->blocks[bi];
         PrBlockKind kind = (PrBlockKind)bw->desc.kind;
 
         if (kind == PR_BLOCK_GDP_ONLY) {
+            double tp0 = do_prof ? now_ms() : 0.0;
             PrCmdBatch *b = pr_batch_begin(m->kctx);
             if (!b) return false;
             for (uint32_t sub0 = 0; sub0 < B; sub0 += PR_PREFILL_SUB_MAX) {
@@ -1387,11 +1490,13 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
                 encode_gdp_mixer_batch(m, b, bw, sub0, S);
                 pr_batch_barrier(b);
             }
-            if (!pr_batch_commit(b, false, NULL)) return false;
+            if (!pr_batch_commit(b, do_prof, NULL)) return false;
+            if (do_prof) t_std_gdp += (now_ms() - tp0);
             continue;
         }
 
         if (kind == PR_BLOCK_DENSE_ONLY) {
+            double tp0 = do_prof ? now_ms() : 0.0;
             const DenseOffsets *d = &bw->dense;
             PrCmdBatch *b = pr_batch_begin(m->kctx);
             if (!b) return false;
@@ -1411,7 +1516,8 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
                                              m->trunk_buf, d->ret_logit, d->write_logit, S, &wargs);
                 pr_batch_barrier(b);
             }
-            if (!pr_batch_commit(b, false, NULL)) return false;
+            if (!pr_batch_commit(b, do_prof, NULL)) return false;
+            if (do_prof) t_std_dense += (now_ms() - tp0);
             continue;
         }
 
@@ -1504,23 +1610,27 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
             }
         }
 
-        /* Step C: Kick off FIRST 10 missing experts asynchronously into Tier 3 ring half 0
-         * while GPU executes the full Mixer (GDP/SparseMQA) + all resident Tier-2 experts! */
-        uint64_t    cur_gpu_addrs[PR_ACTIVE_EXPERTS_PER_TOK] = {0};
+        /* Step C: Double-Half Pre-Mixer NVMe Prefetch — kick off BOTH batch 0 (0..47 -> half 0)
+         * AND batch 1 (48..95 -> half 1) = up to 96 experts (~306 MiB!) asynchronously BEFORE
+         * GPU starts the Mixer + packed resident experts so NVMe streams continuously! */
+        uint64_t    ring_addrs[2][PR_PREFILL_RING_HALF];
+        uint64_t    ring_sig[2] = {0, 0};
         PrMetalBuf *ring_buf = NULL;
-        uint64_t    cur_sig  = 0;
-        if (miss_n > 0) {
-            uint32_t bn = (miss_n < PR_ACTIVE_EXPERTS_PER_TOK) ? miss_n : PR_ACTIVE_EXPERTS_PER_TOK;
-            uint32_t gids[PR_ACTIVE_EXPERTS_PER_TOK];
-            for (uint32_t k = 0; k < bn; k++) gids[k] = miss_list[k].global_e;
-            if (!pr_cache_load_prefill_ring_batch(m->cache, gids, bn, 0, true,
-                                                  cur_gpu_addrs, &ring_buf, &cur_sig)) {
+        for (uint32_t h = 0; h < 2u; h++) {
+            uint32_t off0 = h * PR_PREFILL_RING_HALF;
+            if (off0 >= miss_n) break;
+            uint32_t bn = (miss_n - off0 < PR_PREFILL_RING_HALF) ? (miss_n - off0) : PR_PREFILL_RING_HALF;
+            uint32_t gids[PR_PREFILL_RING_HALF];
+            for (uint32_t k = 0; k < bn; k++) gids[k] = miss_list[off0 + k].global_e;
+            if (!pr_cache_load_prefill_ring_batch(m->cache, gids, bn, h, true,
+                                                  ring_addrs[h], &ring_buf, &ring_sig[h])) {
                 for (uint32_t r = 0; r < res_n; r++) pr_cache_unpin_packed(m->cache, res_list[r].packed);
                 return false;
             }
         }
 
         {
+            double tp_m0 = do_prof ? now_ms() : 0.0;
             PrCmdBatch *b = pr_batch_begin(m->kctx);
             if (!b) {
                 for (uint32_t r = 0; r < res_n; r++) pr_cache_unpin_packed(m->cache, res_list[r].packed);
@@ -1535,12 +1645,29 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
                 }
                 pr_batch_barrier(b);
             }
+            if (do_prof) {
+                if (!pr_batch_commit(b, true, NULL)) {
+                    for (uint32_t r = 0; r < res_n; r++) pr_cache_unpin_packed(m->cache, res_list[r].packed);
+                    return false;
+                }
+                double dt_m = now_ms() - tp_m0;
+                if (kind == PR_BLOCK_GDP_MOE) t_pair_gdp += dt_m; else t_pair_mqa += dt_m;
+                tp_m0 = now_ms();
+                b = pr_batch_begin(m->kctx);
+                if (!b) {
+                    for (uint32_t r = 0; r < res_n; r++) pr_cache_unpin_packed(m->cache, res_list[r].packed);
+                    return false;
+                }
+            }
             pr_enc_zero_f32(b, pf->latent_out, 0, B * PR_EXPERT_LATENT_DIM);
             pr_batch_barrier(b);
 
-            /* Mark unique resident Tier-2 chunk buffers and compute all resident experts now! */
+            /* Mark unique resident Tier-2 chunk buffers and compute ALL resident experts in packed waves! */
             PrMetalBuf *seen_bufs[PR_MAX_CHUNKS];
             uint32_t seen_n = 0;
+            uint64_t res_addrs[PR_EXPERTS_PER_LAYER];
+            uint32_t res_offs[PR_EXPERTS_PER_LAYER];
+            uint32_t res_cnts[PR_EXPERTS_PER_LAYER];
             for (uint32_t r = 0; r < res_n; r++) {
                 bool dup = false;
                 for (uint32_t s = 0; s < seen_n; s++) {
@@ -1551,50 +1678,58 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
                     pr_enc_use_resource_read(b, res_list[r].chunk_buf);
                 }
                 uint32_t le = res_list[r].local_e;
-                enc_grouped_moe_expert_tiled(b, pf, res_list[r].gpu_addr, exp_off[le], exp_cnt[le]);
+                res_addrs[r] = res_list[r].gpu_addr;
+                res_offs[r]  = exp_off[le];
+                res_cnts[r]  = exp_cnt[le];
             }
+            enc_grouped_moe_list(b, pf, res_addrs, res_offs, res_cnts, res_n);
+
             bool ok = pr_batch_commit(b, true, NULL);
             for (uint32_t r = 0; r < res_n; r++) pr_cache_unpin_packed(m->cache, res_list[r].packed);
+            if (do_prof) t_res_moe += (now_ms() - tp_m0);
             if (!ok) return false;
         }
 
-        /* Step D: Double-buffered NVMe-overlapped grouped streaming for all missing experts! */
-        for (uint32_t mi = 0; mi < miss_n; mi += PR_ACTIVE_EXPERTS_PER_TOK) {
-            uint32_t bn = (miss_n - mi < PR_ACTIVE_EXPERTS_PER_TOK) ? (miss_n - mi) : PR_ACTIVE_EXPERTS_PER_TOK;
-            uint32_t cur_half = (mi / PR_ACTIVE_EXPERTS_PER_TOK) & 1u;
-
-            /* Prefetch NEXT 10 missing experts into opposite ring half while GPU computes cur_half! */
-            uint64_t next_gpu_addrs[PR_ACTIVE_EXPERTS_PER_TOK] = {0};
-            uint64_t next_sig = 0;
-            uint32_t next_mi  = mi + PR_ACTIVE_EXPERTS_PER_TOK;
-            if (next_mi < miss_n) {
-                uint32_t nbn = (miss_n - next_mi < PR_ACTIVE_EXPERTS_PER_TOK)
-                                   ? (miss_n - next_mi) : PR_ACTIVE_EXPERTS_PER_TOK;
-                uint32_t gids[PR_ACTIVE_EXPERTS_PER_TOK];
-                for (uint32_t k = 0; k < nbn; k++) gids[k] = miss_list[next_mi + k].global_e;
-                if (!pr_cache_load_prefill_ring_batch(m->cache, gids, nbn, cur_half ^ 1u, true,
-                                                      next_gpu_addrs, &ring_buf, &next_sig)) {
-                    return false;
-                }
-            }
+        /* Step D: Double-buffered NVMe-overlapped grouped streaming (48 experts/batch; 2 batches ahead!) */
+        double tp_miss0 = do_prof ? now_ms() : 0.0;
+        for (uint32_t mi = 0; mi < miss_n; mi += PR_PREFILL_RING_HALF) {
+            uint32_t bn = (miss_n - mi < PR_PREFILL_RING_HALF) ? (miss_n - mi) : PR_PREFILL_RING_HALF;
+            uint32_t cur_half = (mi / PR_PREFILL_RING_HALF) & 1u;
 
             PrCmdBatch *b = pr_batch_begin(m->kctx);
             if (!b) return false;
-            if (cur_sig > 0) {
-                pr_batch_wait_event(b, pr_cache_io_event(m->cache), cur_sig);
+            if (ring_sig[cur_half] > 0) {
+                pr_batch_wait_event(b, pr_cache_io_event(m->cache), ring_sig[cur_half]);
             }
             pr_enc_use_resource_read(b, ring_buf);
+            uint32_t m_offs[PR_PREFILL_RING_HALF];
+            uint32_t m_cnts[PR_PREFILL_RING_HALF];
             for (uint32_t k = 0; k < bn; k++) {
                 uint32_t le = miss_list[mi + k].local_e;
-                enc_grouped_moe_expert_tiled(b, pf, cur_gpu_addrs[k], exp_off[le], exp_cnt[le]);
+                m_offs[k] = exp_off[le];
+                m_cnts[k] = exp_cnt[le];
             }
+            enc_grouped_moe_list(b, pf, ring_addrs[cur_half], m_offs, m_cnts, bn);
             if (!pr_batch_commit(b, true, NULL)) return false;
 
-            memcpy(cur_gpu_addrs, next_gpu_addrs, sizeof(cur_gpu_addrs));
-            cur_sig = next_sig;
+            /* cur_half is now completely consumed by GPU -> immediately refill it 2 batches ahead
+             * while GPU starts computing the opposite half (already prefetched!) */
+            uint32_t refill_mi = mi + 2u * PR_PREFILL_RING_HALF;
+            if (refill_mi < miss_n) {
+                uint32_t rbn = (miss_n - refill_mi < PR_PREFILL_RING_HALF)
+                                   ? (miss_n - refill_mi) : PR_PREFILL_RING_HALF;
+                uint32_t gids[PR_PREFILL_RING_HALF];
+                for (uint32_t k = 0; k < rbn; k++) gids[k] = miss_list[refill_mi + k].global_e;
+                if (!pr_cache_load_prefill_ring_batch(m->cache, gids, rbn, cur_half, true,
+                                                      ring_addrs[cur_half], &ring_buf, &ring_sig[cur_half])) {
+                    return false;
+                }
+            }
         }
+        if (do_prof) t_miss_moe += (now_ms() - tp_miss0);
 
         /* Step E: Shared Expert + routed_expert_norm + up_proj + WideResidual Write for ALL B tokens */
+        double tp_sh0 = do_prof ? now_ms() : 0.0;
         {
             PrCmdBatch *b = pr_batch_begin(m->kctx);
             if (!b) return false;
@@ -1627,9 +1762,18 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
                                              m->trunk_buf, mo->ffn_ret_logit, mo->ffn_write_logit, S, &wargs);
                 pr_batch_barrier(b);
             }
-            if (!pr_batch_commit(b, false, NULL)) return false;
+            if (!pr_batch_commit(b, do_prof, NULL)) return false;
         }
+        if (do_prof) t_shared_up += (now_ms() - tp_sh0);
         tel.overlap_block_ms += (now_ms() - t_ov0);
+    }
+
+    if (do_prof) {
+        fprintf(stderr,
+                "[PR_PROFILE B=%u] std_gdp=%.2fs pair_gdp=%.2fs pair_mqa=%.2fs std_dense=%.2fs "
+                "router=%.2fs res_moe=%.2fs miss_moe=%.2fs shared+up=%.2fs\n",
+                B, t_std_gdp / 1000.0, t_pair_gdp / 1000.0, t_pair_mqa / 1000.0, t_std_dense / 1000.0,
+                tel.router_ms / 1000.0, t_res_moe / 1000.0, t_miss_moe / 1000.0, t_shared_up / 1000.0);
     }
 
     /* 3. Compute final logits ONLY for the last token (B - 1) when requested! */
@@ -1770,7 +1914,7 @@ static bool save_prefix_to_disk(PrModel *m, const uint32_t *token_ids, uint32_t 
 
     PrPrefixFileHdr fh = {
         .magic            = PR_PREFIX_MAGIC,
-        .version          = 1,
+        .version          = 2,
         .n_tokens         = n_tokens,
         .n_gdp_layers     = m->n_gdp_layers,
         .n_mqa_layers     = m->n_mqa_layers,
@@ -1788,9 +1932,9 @@ static bool save_prefix_to_disk(PrModel *m, const uint32_t *token_ids, uint32_t 
 
     for (uint32_t i = 0; ok && i < m->n_mqa_layers && i < 8u; i++) {
         ok = ok &&
-             write_exact_file(f, pr_metal_buf_contents(m->kv_k_idx[i]), (size_t)n_tokens * PR_DSA_IDX_DIM * sizeof(float)) &&
-             write_exact_file(f, pr_metal_buf_contents(m->kv_k[i]),     (size_t)n_tokens * PR_MQA_HEAD_DIM * sizeof(float)) &&
-             write_exact_file(f, pr_metal_buf_contents(m->kv_v[i]),     (size_t)n_tokens * PR_MQA_HEAD_DIM * sizeof(float));
+             write_exact_file(f, pr_metal_buf_contents(m->kv_k_idx[i]), (size_t)n_tokens * PR_DSA_IDX_DIM * sizeof(uint16_t)) &&
+             write_exact_file(f, pr_metal_buf_contents(m->kv_k[i]),     (size_t)n_tokens * PR_MQA_HEAD_DIM * sizeof(uint16_t)) &&
+             write_exact_file(f, pr_metal_buf_contents(m->kv_v[i]),     (size_t)n_tokens * PR_MQA_HEAD_DIM * sizeof(uint16_t));
     }
     fclose(f);
     if (!ok) { remove(tmp_path); return false; }
@@ -1815,7 +1959,7 @@ static bool load_prefix_from_disk(PrModel *m, const PrDiskPrefixEntry *e) {
     FILE *f = fopen(e->path, "rb");
     if (!f) return false;
     PrPrefixFileHdr fh;
-    if (!read_exact_file(f, &fh, sizeof(fh)) || fh.magic != PR_PREFIX_MAGIC || fh.n_tokens != e->n_tokens) {
+    if (!read_exact_file(f, &fh, sizeof(fh)) || fh.magic != PR_PREFIX_MAGIC || fh.version != 2 || fh.n_tokens != e->n_tokens) {
         fclose(f);
         return false;
     }
@@ -1829,9 +1973,9 @@ static bool load_prefix_from_disk(PrModel *m, const PrDiskPrefixEntry *e) {
               read_exact_file(f, pr_metal_buf_contents(m->gdp_v_conv_st), (size_t)pr_metal_buf_allocated_size(m->gdp_v_conv_st));
     for (uint32_t i = 0; ok && i < m->n_mqa_layers && i < 8u; i++) {
         ok = ok &&
-             read_exact_file(f, pr_metal_buf_contents(m->kv_k_idx[i]), (size_t)e->n_tokens * PR_DSA_IDX_DIM * sizeof(float)) &&
-             read_exact_file(f, pr_metal_buf_contents(m->kv_k[i]),     (size_t)e->n_tokens * PR_MQA_HEAD_DIM * sizeof(float)) &&
-             read_exact_file(f, pr_metal_buf_contents(m->kv_v[i]),     (size_t)e->n_tokens * PR_MQA_HEAD_DIM * sizeof(float));
+             read_exact_file(f, pr_metal_buf_contents(m->kv_k_idx[i]), (size_t)e->n_tokens * PR_DSA_IDX_DIM * sizeof(uint16_t)) &&
+             read_exact_file(f, pr_metal_buf_contents(m->kv_k[i]),     (size_t)e->n_tokens * PR_MQA_HEAD_DIM * sizeof(uint16_t)) &&
+             read_exact_file(f, pr_metal_buf_contents(m->kv_v[i]),     (size_t)e->n_tokens * PR_MQA_HEAD_DIM * sizeof(uint16_t));
     }
     fclose(f);
     if (!ok) return false;

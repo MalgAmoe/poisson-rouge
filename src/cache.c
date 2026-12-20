@@ -292,8 +292,8 @@ PrExpertCache *pr_cache_create(PrMetalCtx *mctx, const PrCacheConfig *cfg) {
         }
     }
 
-    /* Dedicated Tier 3 prefill isolation ring (20 slots = 63.75 MiB) */
-    c->prefill_ring_slots = 20;
+    /* Dedicated Tier 3 prefill isolation ring (2 x PR_PREFILL_RING_HALF = 96 slots = 306 MiB) */
+    c->prefill_ring_slots = 2u * PR_PREFILL_RING_HALF;
     uint64_t prefill_bytes = (uint64_t)c->prefill_ring_slots * PR_EXPERT_BYTES;
     if (c->cfg.backend == PR_BACKEND_PATH_A) {
         if (pr_vm_slab_alloc(&c->prefill_slab, prefill_bytes, PR_VM_ALLOC_VM_ALLOCATE)) {
@@ -878,16 +878,16 @@ bool pr_cache_load_prefill_ring_batch(PrExpertCache *c, const uint32_t *expert_i
                                       uint32_t count, uint32_t ring_half, bool async_io,
                                       uint64_t *out_gpu_addrs, PrMetalBuf **out_ring_buf,
                                       uint64_t *out_sig_val) {
-    if (!c || !expert_ids || count == 0 || count > PR_ACTIVE_EXPERTS_PER_TOK || !c->prefill_buf) {
+    if (!c || !expert_ids || count == 0 || count > PR_PREFILL_RING_HALF || !c->prefill_buf) {
         return false;
     }
-    uint32_t ring_base = (ring_half & 1u) * PR_ACTIVE_EXPERTS_PER_TOK;
+    uint32_t ring_base = (ring_half & 1u) * PR_PREFILL_RING_HALF;
     uint64_t ring_gpu  = pr_metal_buf_gpu_addr(c->prefill_buf);
     if (out_ring_buf) *out_ring_buf = c->prefill_buf;
     if (out_sig_val)  *out_sig_val  = 0;
 
-    PrIOReadReq reqs[PR_ACTIVE_EXPERTS_PER_TOK];
-    PrPreadReq  preqs[PR_ACTIVE_EXPERTS_PER_TOK];
+    PrIOReadReq reqs[PR_PREFILL_RING_HALF];
+    PrPreadReq  preqs[PR_PREFILL_RING_HALF];
     for (uint32_t i = 0; i < count; i++) {
         uint32_t rslot = ring_base + i;
         if (out_gpu_addrs) out_gpu_addrs[i] = ring_gpu + (uint64_t)rslot * PR_EXPERT_BYTES;

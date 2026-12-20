@@ -347,18 +347,18 @@ static void test_sparse_mqa(PrKernelCtx *kctx, bool *all_ok) {
     const uint32_t seq_len = 8192;
     const uint32_t n_sel   = PR_DSA_TOPK; /* 2048 */
 
-    /* 5. DSA Indexer */
+    /* 5. DSA Indexer (FP16 K cache) */
     PrMetalBuf *q_idx  = pr_kbuf_alloc(kctx, PR_DSA_IDX_HEADS * PR_DSA_IDX_DIM * sizeof(float), false);
     PrMetalBuf *w_idx  = pr_kbuf_alloc(kctx, PR_DSA_IDX_HEADS * sizeof(float), false);
-    PrMetalBuf *k_idx  = pr_kbuf_alloc(kctx, (uint64_t)seq_len * PR_DSA_IDX_DIM * sizeof(float), false);
+    PrMetalBuf *k_idx  = pr_kbuf_alloc(kctx, (uint64_t)seq_len * PR_DSA_IDX_DIM * sizeof(_Float16), false);
     PrMetalBuf *scores = pr_kbuf_alloc(kctx, seq_len * sizeof(float), false);
 
-    float *qip = (float *)pr_kbuf_ptr(q_idx);
-    float *wip = (float *)pr_kbuf_ptr(w_idx);
-    float *kip = (float *)pr_kbuf_ptr(k_idx);
+    float    *qip = (float    *)pr_kbuf_ptr(q_idx);
+    float    *wip = (float    *)pr_kbuf_ptr(w_idx);
+    _Float16 *kip = (_Float16 *)pr_kbuf_ptr(k_idx);
     for (uint32_t i = 0; i < PR_DSA_IDX_HEADS * PR_DSA_IDX_DIM; i++) qip[i] = rand_f(&rng, -0.5f, 0.5f);
     for (uint32_t i = 0; i < PR_DSA_IDX_HEADS; i++)                  wip[i] = rand_f(&rng, 0.1f, 1.0f);
-    for (uint32_t i = 0; i < seq_len * PR_DSA_IDX_DIM; i++)          kip[i] = rand_f(&rng, -0.5f, 0.5f);
+    for (uint32_t i = 0; i < seq_len * PR_DSA_IDX_DIM; i++)          kip[i] = (_Float16)rand_f(&rng, -0.5f, 0.5f);
 
     double *ref_scores = calloc(seq_len, sizeof(double));
     double w_scale = 1.0 / sqrt((double)(PR_DSA_IDX_HEADS * PR_DSA_IDX_DIM));
@@ -380,25 +380,25 @@ static void test_sparse_mqa(PrKernelCtx *kctx, bool *all_ok) {
     };
     double idx_ms = 0.0;
     pr_krun_dsa_indexer(kctx, q_idx, w_idx, k_idx, &iargs, scores, &idx_ms);
-    compare_vec("DSA Lightning Indexer (8K ctx)", (const float *)pr_kbuf_ptr(scores),
+    compare_vec("DSA Lightning Indexer FP16 (8K ctx)", (const float *)pr_kbuf_ptr(scores),
                 ref_scores, seq_len, 1e-4, idx_ms, 0.0, all_ok);
 
-    /* 6. SparseMQA (16 Q / 1 KV, dim=256, top-2048 selected) */
+    /* 6. SparseMQA (16 Q / 1 KV, dim=256, top-2048 selected, FP16 KV) */
     PrMetalBuf *q_mqa  = pr_kbuf_alloc(kctx, PR_MQA_Q_HEADS * PR_MQA_HEAD_DIM * sizeof(float), false);
-    PrMetalBuf *k_kv   = pr_kbuf_alloc(kctx, (uint64_t)seq_len * PR_MQA_HEAD_DIM * sizeof(float), false);
-    PrMetalBuf *v_kv   = pr_kbuf_alloc(kctx, (uint64_t)seq_len * PR_MQA_HEAD_DIM * sizeof(float), false);
+    PrMetalBuf *k_kv   = pr_kbuf_alloc(kctx, (uint64_t)seq_len * PR_MQA_HEAD_DIM * sizeof(_Float16), false);
+    PrMetalBuf *v_kv   = pr_kbuf_alloc(kctx, (uint64_t)seq_len * PR_MQA_HEAD_DIM * sizeof(_Float16), false);
     PrMetalBuf *sel_id = pr_kbuf_alloc(kctx, n_sel * sizeof(uint32_t), false);
     PrMetalBuf *out_m  = pr_kbuf_alloc(kctx, PR_MQA_Q_HEADS * PR_MQA_HEAD_DIM * sizeof(float), false);
 
-    float *qmp = (float *)pr_kbuf_ptr(q_mqa);
-    float *kmp = (float *)pr_kbuf_ptr(k_kv);
-    float *vmp = (float *)pr_kbuf_ptr(v_kv);
-    uint32_t *sp = (uint32_t *)pr_kbuf_ptr(sel_id);
+    float    *qmp = (float    *)pr_kbuf_ptr(q_mqa);
+    _Float16 *kmp = (_Float16 *)pr_kbuf_ptr(k_kv);
+    _Float16 *vmp = (_Float16 *)pr_kbuf_ptr(v_kv);
+    uint32_t *sp  = (uint32_t *)pr_kbuf_ptr(sel_id);
 
     for (uint32_t i = 0; i < PR_MQA_Q_HEADS * PR_MQA_HEAD_DIM; i++) qmp[i] = rand_f(&rng, -0.5f, 0.5f);
     for (uint32_t i = 0; i < seq_len * PR_MQA_HEAD_DIM; i++) {
-        kmp[i] = rand_f(&rng, -0.5f, 0.5f);
-        vmp[i] = rand_f(&rng, -0.5f, 0.5f);
+        kmp[i] = (_Float16)rand_f(&rng, -0.5f, 0.5f);
+        vmp[i] = (_Float16)rand_f(&rng, -0.5f, 0.5f);
     }
     for (uint32_t i = 0; i < n_sel; i++) sp[i] = (i * 3u + 7u) % seq_len;
 

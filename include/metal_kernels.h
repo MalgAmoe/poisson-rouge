@@ -283,9 +283,11 @@ void pr_enc_dsa_indexer_batch(PrCmdBatch *b, PrMetalBuf *q_idx, PrMetalBuf *w_id
 void pr_enc_dsa_topk_batch(PrCmdBatch *b, PrMetalBuf *scores, const PrDsaBatchArgs *args, PrMetalBuf *sel_idx);
 void pr_enc_sparse_mqa_batch(PrCmdBatch *b, PrMetalBuf *q, PrMetalBuf *k_cache, PrMetalBuf *v_cache,
                              PrMetalBuf *sel_idx, const PrSparseMqaBatchArgs *args, PrMetalBuf *out);
-void pr_enc_grouped_moe_expert(PrCmdBatch *b, PrMetalBuf *latent_in, PrMetalBuf *task_tok_ids,
-                               PrMetalBuf *task_weights, PrMetalBuf *moe_hid,
-                               PrMetalBuf *latent_out, const PrGroupedMoeArgs *args);
+void pr_enc_grouped_moe_w1(PrCmdBatch *b, PrMetalBuf *latent_in, PrMetalBuf *task_tok_ids,
+                           PrMetalBuf *moe_hid, uint64_t moe_hid_off, const PrGroupedMoeArgs *args);
+void pr_enc_grouped_moe_w2(PrCmdBatch *b, PrMetalBuf *moe_hid, uint64_t moe_hid_off,
+                           PrMetalBuf *task_tok_ids, PrMetalBuf *task_weights,
+                           PrMetalBuf *latent_out, const PrGroupedMoeArgs *args);
 
 #ifdef __cplusplus
 }

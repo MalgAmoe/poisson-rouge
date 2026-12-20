@@ -16,7 +16,9 @@ from __future__ import annotations
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import threading
@@ -48,6 +50,7 @@ class EngineClient:
         model_dir: Path,
         metallib: Path,
         chunks: int,
+        max_chunks: int,
         max_seq: int,
         profile: Path | None = None,
         prefix_cache_dir: Path | None = None,
@@ -61,6 +64,8 @@ class EngineClient:
             str(metallib),
             "--chunks",
             str(chunks),
+            "--max-chunks",
+            str(max(chunks, max_chunks)),
             "--max-seq",
             str(max_seq),
             "--serve-stdio",
@@ -117,12 +122,20 @@ class EngineClient:
                         done_seen = True
                         raise RuntimeError(f"Engine error: {line}")
             finally:
-                # Always drain up to DONE so the stdio pipe never desyncs across turns
+                # Always interrupt & drain up to DONE so the stdio pipe never desyncs across turns
                 if not done_seen:
+                    self.cancel()
                     for line in self.proc.stdout:
                         line = line.strip()
                         if line.startswith("DONE ") or line.startswith("ERR "):
                             break
+
+    def cancel(self) -> None:
+        if self.proc.poll() is None:
+            try:
+                os.kill(self.proc.pid, signal.SIGUSR1)
+            except OSError:
+                pass
 
     def close(self) -> None:
         if self.proc.poll() is None and self.proc.stdin:
@@ -451,51 +464,54 @@ def make_handler(engine: EngineClient, tokenizer, model_name: str, eos_id: int):
                         }
                     )
 
-                for tid in engine.generate_stream(prompt_ids, max_tokens, temperature, min_p, eos_id):
-                    if not gen_ids:
-                        print(
-                            f"[vibe_bridge] TTFT={time.monotonic() - t_req0:.2f}s (prompt={len(prompt_ids)} tok)",
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                    gen_ids.append(tid)
-                    full_text = decode_keep_special(tokenizer, gen_ids)
-                    piece = full_text[len(prev_text) :]
-                    prev_text = full_text
-                    for d in parser.feed(piece):
+                try:
+                    for tid in engine.generate_stream(prompt_ids, max_tokens, temperature, min_p, eos_id):
+                        if not gen_ids:
+                            print(
+                                f"[vibe_bridge] TTFT={time.monotonic() - t_req0:.2f}s (prompt={len(prompt_ids)} tok)",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        gen_ids.append(tid)
+                        full_text = decode_keep_special(tokenizer, gen_ids)
+                        piece = full_text[len(prev_text) :]
+                        prev_text = full_text
+                        for d in parser.feed(piece):
+                            send_delta(d)
+
+                    tail_deltas, tool_calls, finish_reason = parser.finish()
+                    for d in tail_deltas:
                         send_delta(d)
+                    for tc in tool_calls:
+                        send_delta({"tool_calls": [tc]})
 
-                tail_deltas, tool_calls, finish_reason = parser.finish()
-                for d in tail_deltas:
-                    send_delta(d)
-                for tc in tool_calls:
-                    send_delta({"tool_calls": [tc]})
-
-                self._emit_sse(
-                    {
-                        "id": req_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_name,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
-                    }
-                )
-                self._emit_sse(
-                    {
-                        "id": req_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_name,
-                        "choices": [],
-                        "usage": {
-                            "prompt_tokens": len(prompt_ids),
-                            "completion_tokens": len(gen_ids),
-                            "total_tokens": len(prompt_ids) + len(gen_ids),
-                        },
-                    }
-                )
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
+                    self._emit_sse(
+                        {
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                        }
+                    )
+                    self._emit_sse(
+                        {
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [],
+                            "usage": {
+                                "prompt_tokens": len(prompt_ids),
+                                "completion_tokens": len(gen_ids),
+                                "total_tokens": len(prompt_ids) + len(gen_ids),
+                            },
+                        }
+                    )
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    print("[vibe_bridge] Client disconnected; generation cancelled cleanly", file=sys.stderr, flush=True)
             else:
                 gen_ids = [
                     tid
@@ -602,8 +618,9 @@ def main() -> int:
         default=None,
         help="Optional persistent on-disk prefix state cache directory (.prstate)",
     )
-    ap.add_argument("--chunks", type=int, default=44, help="Tier 2 cache chunks (255 MiB each; 44 ~= 11 GiB)")
-    ap.add_argument("--max-seq", type=int, default=32768)
+    ap.add_argument("--chunks", type=int, default=44, help="Initial Tier 2 cache chunks (255 MiB each; 44 ~= 11 GiB)")
+    ap.add_argument("--max-chunks", type=int, default=56, help="Elastic Tier 2 cache cap (grows when OS pressure=Normal)")
+    ap.add_argument("--max-seq", type=int, default=65536)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--model-name", default="nemochonk-nano")
@@ -628,6 +645,7 @@ def main() -> int:
         args.model_dir,
         args.metallib,
         args.chunks,
+        args.max_chunks,
         args.max_seq,
         args.profile,
         args.prefix_cache_dir,

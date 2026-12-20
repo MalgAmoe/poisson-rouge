@@ -737,7 +737,7 @@ void pr_enc_bf16_matmul_batch(PrCmdBatch *b, PrMetalBuf *trunk, uint64_t W_off,
     [b->enc setBuffer:pr_metal_buf_objc(x)     offset:(NSUInteger)x_off   atIndex:1];
     [b->enc setBytes:args length:sizeof(*args) atIndex:2];
     [b->enc setBuffer:pr_metal_buf_objc(out)   offset:(NSUInteger)out_off atIndex:3];
-    [b->enc dispatchThreadgroups:MTLSizeMake((args->M + 31u) / 32u, (args->B + 31u) / 32u, 1)
+    [b->enc dispatchThreadgroups:MTLSizeMake((args->M + 63u) / 64u, (args->B + 63u) / 64u, 1)
            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
@@ -749,7 +749,7 @@ void pr_enc_fp8_matmul_batch(PrCmdBatch *b, PrMetalBuf *trunk, uint64_t W_off,
     [b->enc setBuffer:pr_metal_buf_objc(x)     offset:(NSUInteger)x_off   atIndex:1];
     [b->enc setBytes:args length:sizeof(*args) atIndex:2];
     [b->enc setBuffer:pr_metal_buf_objc(out)   offset:(NSUInteger)out_off atIndex:3];
-    [b->enc dispatchThreadgroups:MTLSizeMake((args->M + 31u) / 32u, (args->B + 31u) / 32u, 1)
+    [b->enc dispatchThreadgroups:MTLSizeMake((args->M + 63u) / 64u, (args->B + 63u) / 64u, 1)
            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
@@ -889,28 +889,28 @@ void pr_enc_sparse_mqa_batch(PrCmdBatch *b, PrMetalBuf *q, PrMetalBuf *k_cache, 
            threadsPerThreadgroup:MTLSizeMake(args->head_dim, 1, 1)];
 }
 
-void pr_enc_grouped_moe_expert(PrCmdBatch *b, PrMetalBuf *latent_in, PrMetalBuf *task_tok_ids,
-                               PrMetalBuf *task_weights, PrMetalBuf *moe_hid,
-                               PrMetalBuf *latent_out, const PrGroupedMoeArgs *args) {
+void pr_enc_grouped_moe_w1(PrCmdBatch *b, PrMetalBuf *latent_in, PrMetalBuf *task_tok_ids,
+                           PrMetalBuf *moe_hid, uint64_t moe_hid_off, const PrGroupedMoeArgs *args) {
     uint32_t ty = (args->tok_count + 31u) / 32u;
     [b->enc setComputePipelineState:b->k->pso_moe_w1_batch];
     [b->enc setBuffer:pr_metal_buf_objc(latent_in)    offset:0 atIndex:0];
     [b->enc setBuffer:pr_metal_buf_objc(task_tok_ids) offset:0 atIndex:1];
     [b->enc setBytes:args length:sizeof(*args) atIndex:2];
-    [b->enc setBuffer:pr_metal_buf_objc(moe_hid)      offset:0 atIndex:3];
-    [b->enc dispatchThreadgroups:MTLSizeMake((args->hidden_dim + 31u) / 32u, ty, 1)
+    [b->enc setBuffer:pr_metal_buf_objc(moe_hid)      offset:(NSUInteger)moe_hid_off atIndex:3];
+    [b->enc dispatchThreadgroups:MTLSizeMake((args->hidden_dim + 63u) / 64u, ty, 1)
            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
 
-    [b->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-
+void pr_enc_grouped_moe_w2(PrCmdBatch *b, PrMetalBuf *moe_hid, uint64_t moe_hid_off,
+                           PrMetalBuf *task_tok_ids, PrMetalBuf *task_weights,
+                           PrMetalBuf *latent_out, const PrGroupedMoeArgs *args) {
+    uint32_t ty = (args->tok_count + 31u) / 32u;
     [b->enc setComputePipelineState:b->k->pso_moe_w2_batch];
-    [b->enc setBuffer:pr_metal_buf_objc(moe_hid)      offset:0 atIndex:0];
+    [b->enc setBuffer:pr_metal_buf_objc(moe_hid)      offset:(NSUInteger)moe_hid_off atIndex:0];
     [b->enc setBuffer:pr_metal_buf_objc(task_tok_ids) offset:0 atIndex:1];
     [b->enc setBuffer:pr_metal_buf_objc(task_weights) offset:0 atIndex:2];
     [b->enc setBytes:args length:sizeof(*args) atIndex:3];
     [b->enc setBuffer:pr_metal_buf_objc(latent_out)   offset:0 atIndex:4];
-    [b->enc dispatchThreadgroups:MTLSizeMake((args->latent_dim + 31u) / 32u, ty, 1)
+    [b->enc dispatchThreadgroups:MTLSizeMake((args->latent_dim + 63u) / 64u, ty, 1)
            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-    [b->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }

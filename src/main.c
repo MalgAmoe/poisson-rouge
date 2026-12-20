@@ -4,12 +4,20 @@
 
 #include <dirent.h>
 #include <math.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+static volatile sig_atomic_t g_cancel_gen = 0;
+
+static void on_sigusr1(int sig) {
+    (void)sig;
+    g_cancel_gen = 1;
+}
 
 #include "metal_backend.h"
 #include "model.h"
@@ -20,6 +28,7 @@ static void usage(const char *prog) {
             "Usage: %s --model-dir <dir> [options]\n"
             "  --tokens N          Tokens to generate (default: 8)\n"
             "  --chunks C          Initial Tier 2 expert cache chunks (255 MiB each, default: 4)\n"
+            "  --max-chunks C      Elastic Tier 2 cache upper bound (auto-grows on Normal OS pressure)\n"
             "  --max-seq N         SparseMQA KV cache length (default: 4096)\n"
             "  --temp T            Sampling temperature (default: 1.0, 0 = greedy)\n"
             "  --min-p P           min_p threshold (default: 0.005)\n"
@@ -45,6 +54,12 @@ static void usage(const char *prog) {
  *   QUIT
  */
 static int run_stdio_server(PrModel *m, uint64_t seed) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_sigusr1;
+    sa.sa_flags   = SA_RESTART;
+    sigaction(SIGUSR1, &sa, NULL);
+
     uint32_t vocab = pr_model_vocab_size(m);
     printf("READY vocab=%u\n", vocab);
     fflush(stdout);
@@ -124,16 +139,21 @@ static int run_stdio_server(PrModel *m, uint64_t seed) {
             uint32_t max_toks = 64, eos_id = 2;
             float temp = 1.0f, min_p = 0.005f;
             sscanf(rest, "%u %f %f %u", &max_toks, &temp, &min_p, &eos_id);
+            g_cancel_gen = 0;
 
             double sum_ms = 0.0;
             uint64_t hits = 0, misses = 0;
             uint32_t generated = 0;
             for (uint32_t g = 0; g < max_toks; g++) {
+                if (g_cancel_gen) {
+                    fprintf(stderr, "[stdio] generation cancelled via SIGUSR1 after %u tokens\n", generated);
+                    break;
+                }
                 uint32_t next_tok = pr_sample_min_p(logits, vocab, temp, 1.0f, min_p, &seed);
                 printf("TOK %u\n", next_tok);
                 fflush(stdout);
                 generated++;
-                if (next_tok == eos_id) break;
+                if (next_tok == eos_id || g_cancel_gen) break;
                 if (g + 1 < max_toks) {
                     PrStepTelemetry tel;
                     if (!pr_model_forward_token(m, next_tok, NULL, &tel)) break;
@@ -286,6 +306,7 @@ int main(int argc, char **argv) {
     const char *prefix_dir = NULL;
     uint32_t    n_tokens  = 8;
     uint32_t    chunks    = 4;
+    uint32_t    max_chunks = 0;
     uint32_t    max_seq   = 4096;
     float       temp      = 1.0f;
     float       min_p     = 0.005f;
@@ -298,6 +319,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--metallib") == 0 && i + 1 < argc) metallib = argv[++i];
         else if (strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) n_tokens = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--chunks") == 0 && i + 1 < argc) chunks = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--max-chunks") == 0 && i + 1 < argc) max_chunks = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--max-seq") == 0 && i + 1 < argc) max_seq = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) temp = strtof(argv[++i], NULL);
         else if (strcmp(argv[i], "--min-p") == 0 && i + 1 < argc) min_p = strtof(argv[++i], NULL);
@@ -318,12 +340,13 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (max_chunks < chunks) max_chunks = chunks;
     PrModelConfig cfg = {
         .model_dir             = model_dir,
         .metallib_path         = metallib,
         .max_seq_len           = max_seq,
         .cache_chunks          = chunks,
-        .cache_max_chunks      = chunks,
+        .cache_max_chunks      = max_chunks,
         .cache_min_chunks      = 1,
         .cache_backend         = PR_BACKEND_PATH_A,
         .shrink_mode           = PR_SHRINK_HARD_RELEASE,
