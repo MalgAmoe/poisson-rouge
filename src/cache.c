@@ -705,12 +705,13 @@ bool pr_cache_stream_prefill_batch(
     uint32_t        count
 ) {
     if (!c || !expert_ids || count == 0 || !c->prefill_buf) return false;
-    uint32_t ring = c->prefill_ring_slots;
+    uint32_t step = c->prefill_ring_slots;
+    if (step == 0 || step > PR_PREFILL_RING_HALF) step = PR_PREFILL_RING_HALF;
 
-    for (uint32_t off = 0; off < count; off += ring) {
-        uint32_t batch = (count - off < ring) ? (count - off) : ring;
+    for (uint32_t off = 0; off < count; off += step) {
+        uint32_t batch = (count - off < step) ? (count - off) : step;
         if (c->metal_io) {
-            PrIOReadReq reqs[20];
+            PrIOReadReq reqs[PR_PREFILL_RING_HALF];
             for (uint32_t i = 0; i < batch; i++) {
                 reqs[i].dst_buf = c->prefill_buf;
                 reqs[i].dst_offset = (uint64_t)i * PR_EXPERT_BYTES;
@@ -721,7 +722,7 @@ bool pr_cache_stream_prefill_batch(
                 return false;
             }
         } else if (c->pread_pool && c->prefill_slab.ptr) {
-            PrPreadReq reqs[20];
+            PrPreadReq reqs[PR_PREFILL_RING_HALF];
             uint8_t *base = (uint8_t *)c->prefill_slab.ptr;
             for (uint32_t i = 0; i < batch; i++) {
                 reqs[i].dst = base + (uint64_t)i * PR_EXPERT_BYTES;
@@ -933,6 +934,14 @@ bool pr_cache_admit_and_load_batch(PrExpertCache *c, const uint32_t *expert_ids,
 
     PrIOReadReq reqs[PR_PREFILL_RING_HALF];
     PrPreadReq  preqs[PR_PREFILL_RING_HALF];
+    typedef struct {
+        bool     was_new;     /* true: newly admitted slot; false: pinned pre-existing resident hit */
+        bool     had_victim;  /* true: displaced a previously resident victim (restorable if no DMA ran) */
+        SlotMeta prev_meta;
+        int32_t  new_eid;
+    } AdmitUndo;
+    AdmitUndo undo[PR_PREFILL_RING_HALF];
+    bool dma_started = false;
 
     os_unfair_lock_lock(&c->lock);
     uint32_t admitted = 0;
@@ -940,7 +949,7 @@ bool pr_cache_admit_and_load_batch(PrExpertCache *c, const uint32_t *expert_ids,
     for (uint32_t i = 0; i < count; i++) {
         uint32_t eid = expert_ids[i];
         if (eid >= PR_TOTAL_EXPERTS) goto fail_rollback;
-        /* Handle duplicate global IDs (synthetic wrapped-expert models): reuse already-admitted slot */
+        /* Handle pre-existing or duplicate global IDs: pin without modifying metadata */
         int32_t existing = c->expert_to_slot[eid];
         if (existing >= 0) {
             uint32_t ecid = unpack_chunk(existing);
@@ -954,6 +963,7 @@ bool pr_cache_admit_and_load_batch(PrExpertCache *c, const uint32_t *expert_ids,
                 out_packed[i] = existing;
                 if (out_gpu_addrs)  out_gpu_addrs[i]  = ech->gpu_base + (uint64_t)esid * PR_EXPERT_BYTES;
                 if (out_chunk_bufs) out_chunk_bufs[i] = ech->metal_buf;
+                undo[i] = (AdmitUndo){ .was_new = false, .had_victim = false, .new_eid = (int32_t)eid };
                 admitted++;
                 continue;
             }
@@ -963,7 +973,14 @@ bool pr_cache_admit_and_load_batch(PrExpertCache *c, const uint32_t *expert_ids,
 
         SlabChunk *ch = &c->chunks[vcid];
         SlotMeta  *s  = &ch->slots[vsid];
-        if (s->state == SLOT_RESIDENT && s->expert_id >= 0) {
+        bool had_victim = (s->state == SLOT_RESIDENT && s->expert_id >= 0);
+        undo[i] = (AdmitUndo){
+            .was_new    = true,
+            .had_victim = had_victim,
+            .prev_meta  = *s,
+            .new_eid    = (int32_t)eid,
+        };
+        if (had_victim) {
             if (c->expert_to_slot[s->expert_id] == pack_slot(vcid, vsid)) {
                 c->expert_to_slot[s->expert_id] = -1;
             }
@@ -1001,6 +1018,7 @@ bool pr_cache_admit_and_load_batch(PrExpertCache *c, const uint32_t *expert_ids,
 
     bool io_ok = true;
     if (io_n > 0) {
+        dma_started = true;
         if (c->metal_io) {
             PrMetalEvent *ev = c->prefill_io_event[0];
             uint64_t sig = pr_metal_event_next_value(ev);
@@ -1018,24 +1036,38 @@ bool pr_cache_admit_and_load_batch(PrExpertCache *c, const uint32_t *expert_ids,
     return true;
 
 fail_rollback:
-    for (uint32_t j = 0; j < admitted; j++) {
-        if (out_packed[j] < 0) continue;
-        uint32_t cid = unpack_chunk(out_packed[j]);
-        uint32_t sid = unpack_slot(out_packed[j]);
+    /* Reverse-order exact undo:
+     *   - Pre-existing resident hits: only release our pin (never clear or evict!).
+     *   - Newly admitted slots before DMA started: restore displaced victim metadata & mapping intact.
+     *   - Newly admitted slots after DMA failed: clear slot to SLOT_EMPTY (bytes may be partially written). */
+    for (uint32_t j = admitted; j-- > 0;) {
+        int32_t pk = out_packed[j];
+        out_packed[j] = -1;
+        if (pk < 0) continue;
+        uint32_t cid = unpack_chunk(pk);
+        uint32_t sid = unpack_slot(pk);
         SlabChunk *ch = &c->chunks[cid];
         SlotMeta  *s  = &ch->slots[sid];
         if (s->pin_count > 0) s->pin_count--;
         if (ch->pinned_refs > 0) ch->pinned_refs--;
-        if (s->pin_count == 0) {
-            if (s->expert_id >= 0 && c->expert_to_slot[s->expert_id] == out_packed[j]) {
-                c->expert_to_slot[s->expert_id] = -1;
-            }
+
+        if (!undo[j].was_new) {
+            continue;
+        }
+        if (undo[j].new_eid >= 0 && c->expert_to_slot[undo[j].new_eid] == pk) {
+            c->expert_to_slot[undo[j].new_eid] = -1;
+        }
+        if (!dma_started && undo[j].had_victim) {
+            *s = undo[j].prev_meta;
+            s->pin_count = 0;
+            if (s->expert_id >= 0) c->expert_to_slot[s->expert_id] = pk;
+            if (c->stats.evictions > 0) c->stats.evictions--;
+        } else {
             s->expert_id = -1;
             s->state     = SLOT_EMPTY;
             s->freq      = 0;
             if (ch->live_slots > 0) ch->live_slots--;
         }
-        out_packed[j] = -1;
     }
     os_unfair_lock_unlock(&c->lock);
     return false;

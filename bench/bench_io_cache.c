@@ -465,14 +465,54 @@ static void run_e3_policy(PrMetalCtx *mctx, const char *label, PrEvictPolicy pol
     pr_cache_destroy(cache);
 }
 
-static void run_e3(PrMetalCtx *mctx) {
-    printf("\n=== E3: Eviction Policy (LRU vs Clock-LFU Aging) + Prefill Ring Isolation ===\n");
+static int run_e3(PrMetalCtx *mctx, const char *path) {
+    printf("\n=== E3: Eviction Policy (LRU vs Clock-LFU Aging) + Real-I/O Prefill Ring Isolation ===\n");
     printf("  (Scaled 39%% cache capacity = 800/2048 experts, matching ~17 GiB / 44.6 GiB on M5)\n");
     double alphas[] = {0.85, 1.05, 1.25};
     for (int i = 0; i < 3; i++) {
         run_e3_policy(mctx, "LRU",       PR_EVICT_LRU,       alphas[i], 10, 400);
         run_e3_policy(mctx, "Clock-LFU", PR_EVICT_CLOCK_LFU, alphas[i], 10, 400);
     }
+    if (!path) return 0;
+
+    /* Real-I/O 64-expert prefill ring isolation regression test (exercises >20 batch size with MTLIO!) */
+    uint32_t n = file_expert_count(path);
+    if (n < 80) return 0;
+    PrCacheConfig cfg = {
+        .backend              = PR_BACKEND_PATH_A,
+        .evict_policy         = PR_EVICT_CLOCK_LFU,
+        .shrink_mode          = PR_SHRINK_HARD_RELEASE,
+        .initial_chunks       = 1,
+        .max_chunks           = 1,
+        .min_chunks           = 1,
+        .io_priority          = PR_IO_PRIO_NORMAL,
+        .use_mtlio_for_path_a = true,
+        .experts_path         = path,
+    };
+    PrExpertCache *cache = pr_cache_create(mctx, &cfg);
+    if (!cache) return 1;
+
+    /* Warm Tier 2 with 10 experts */
+    uint32_t warm_ids[10] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    PrLayerAcquire acq;
+    bool ok = pr_cache_acquire_layer(cache, warm_ids, 10, false, &acq);
+    if (ok) pr_cache_release_layer(cache, &acq);
+
+    uint32_t prefill_ids[64];
+    for (uint32_t i = 0; i < 64; i++) prefill_ids[i] = 16u + i;
+    uint32_t res_before = pr_cache_resident_experts(cache);
+    PrCacheStats st0, st1;
+    pr_cache_get_stats(cache, &st0);
+    ok = ok && pr_cache_stream_prefill_batch(cache, prefill_ids, 64);
+    uint32_t res_after = pr_cache_resident_experts(cache);
+    pr_cache_get_stats(cache, &st1);
+    pr_cache_destroy(cache);
+
+    uint64_t ev = st1.evictions - st0.evictions;
+    bool pass = ok && (res_after == res_before) && (ev == 0);
+    printf("  [%s] Real-I/O 64-expert prefill stream | resident=%u->%u | Tier-2 evictions=%llu\n",
+           pass ? "PASS" : "FAIL", res_before, res_after, (unsigned long long)ev);
+    return pass ? 0 : 1;
 }
 
 /* ---------- Experiment E4: Memory Pressure Reclamation (Hard Release vs Volatile) ---------- */
@@ -725,7 +765,55 @@ static int run_e6_mtlio_race(PrMetalCtx *mctx, const char *path) {
     pr_cache_destroy(cache);
     printf("  [%s] %d asymmetric concurrent iterations (48x3.2MiB vs 1x3.2MiB) | sentinel_errors=%llu\n",
            total_errs == 0 ? "PASS" : "FAIL", iters, (unsigned long long)total_errs);
-    return (total_errs == 0) ? 0 : 1;
+
+    /* Also verify forced-saturation pr_cache_admit_and_load_batch exact rollback:
+     *   Fill all 80 slots of a 1-chunk cache, pin 79 of them (leaving slot 79 = eid 79 as the sole
+     *   unpinned victim), then request admission of [eid 0 (already resident!), eid 80, eid 81].
+     *   Admission must fail cleanly AND preserve BOTH eid 0 (pre-existing) AND eid 79 (displaced victim)! */
+    PrExpertCache *rc = pr_cache_create(mctx, &cfg);
+    if (!rc) return 1;
+    for (uint32_t b = 0; b < PR_SLOTS_PER_CHUNK; b += 10u) {
+        uint32_t ids[10];
+        for (uint32_t k = 0; k < 10u; k++) ids[k] = b + k;
+        PrLayerAcquire acq;
+        if (!pr_cache_acquire_layer(rc, ids, 10u, false, &acq)) { pr_cache_destroy(rc); return 1; }
+        pr_cache_release_layer(rc, &acq);
+    }
+    int32_t pinned[PR_SLOTS_PER_CHUNK];
+    for (uint32_t i = 0; i < PR_SLOTS_PER_CHUNK - 1u; i++) {
+        if (!pr_cache_pin_if_resident(rc, i, NULL, NULL, &pinned[i])) {
+            pr_cache_destroy(rc);
+            return 1;
+        }
+    }
+    /* Unpin eid 0 so its pin_count drops to 0 on rollback if erroneously treated as new,
+     * while pinning eid 1..78 + keeping eid 79 as the ONLY unpinned victim? Wait: pin 1..78 + pin 0?
+     * Even sharper: leave eid 0 unpinned (1 of 2 unpinned slots, along with eid 79), pin 1..78 (78 pinned),
+     * then request [0, 80, 81, 82]:
+     *   - eid 0 hits pre-existing resident slot (pin_count 0->1!)
+     *   - eid 80 displaces eid 79 (pin_count 0->1!)
+     *   - eid 81 fails pick_victim_locked (all 80 slots pinned!) -> triggers rollback!
+     * Rollback MUST preserve eid 0 (pin_count returns to 0, NOT evicted!) AND restore eid 79! */
+    pr_cache_unpin_packed(rc, pinned[0]);
+    uint32_t req_ids[4] = {0u, 80u, 81u, 82u};
+    uint64_t out_addrs[4];
+    PrMetalBuf *out_bufs[4];
+    int32_t out_pk[4] = {-1, -1, -1, -1};
+    bool admit_ok = pr_cache_admit_and_load_batch(rc, req_ids, 4u, false, out_addrs, out_bufs, out_pk, NULL);
+    int32_t pk0 = -1, pk79 = -1, pk80 = -1;
+    bool has0  = pr_cache_pin_if_resident(rc, 0u,  NULL, NULL, &pk0);
+    bool has79 = pr_cache_pin_if_resident(rc, 79u, NULL, NULL, &pk79);
+    bool has80 = pr_cache_pin_if_resident(rc, 80u, NULL, NULL, &pk80);
+    if (has0)  pr_cache_unpin_packed(rc, pk0);
+    if (has79) pr_cache_unpin_packed(rc, pk79);
+    if (has80) pr_cache_unpin_packed(rc, pk80);
+    for (uint32_t i = 1; i < PR_SLOTS_PER_CHUNK - 1u; i++) pr_cache_unpin_packed(rc, pinned[i]);
+    pr_cache_destroy(rc);
+
+    bool rb_pass = (!admit_ok && has0 && has79 && !has80);
+    printf("  [%s] Forced-saturation admission rollback | admit_ok=%d pre_resident(0)=%d victim(79)=%d new(80)=%d\n",
+           rb_pass ? "PASS" : "FAIL", (int)admit_ok, (int)has0, (int)has79, (int)has80);
+    return (total_errs == 0 && rb_pass) ? 0 : 1;
 }
 
 int main(int argc, char **argv) {
@@ -766,7 +854,9 @@ int main(int argc, char **argv) {
            (int)pr_os_pressure_level());
 
     if (strcmp(cmd, "e3") == 0) {
-        run_e3(mctx);
+        int rc = run_e3(mctx, (argc >= 3) ? argv[2] : NULL);
+        pr_metal_destroy(mctx);
+        return rc;
     } else if (argc < 3) {
         fprintf(stderr, "Command '%s' requires <experts.bin> path\n", cmd);
         pr_metal_destroy(mctx);
@@ -786,12 +876,12 @@ int main(int argc, char **argv) {
     } else if (strcmp(cmd, "all") == 0) {
         run_e1(mctx, argv[2]);
         run_e2(mctx, argv[2]);
-        run_e3(mctx);
+        int rc3 = run_e3(mctx, argv[2]);
         run_e4(mctx, argv[2]);
         run_e5(mctx, argv[2]);
-        int rc = run_e6_mtlio_race(mctx, argv[2]);
+        int rc6 = run_e6_mtlio_race(mctx, argv[2]);
         pr_metal_destroy(mctx);
-        return rc;
+        return (rc3 != 0 || rc6 != 0) ? 1 : 0;
     } else {
         fprintf(stderr, "Unknown command: %s\n", cmd);
         pr_metal_destroy(mctx);
