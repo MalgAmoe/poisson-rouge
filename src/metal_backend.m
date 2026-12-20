@@ -21,6 +21,7 @@
 #include <sys/sysctl.h>
 
 #include "metal_backend.h"
+#include "metal_backend_internal.h"
 
 /* ---------- Custom Bounded MTLIOScratchBufferAllocator ---------- */
 
@@ -771,4 +772,26 @@ bool pr_metal_dispatch_mixer_async(
         }
         return true;
     }
+}
+
+/* ---------- Internal Obj-C accessors for metal_kernels.m ---------- */
+
+id<MTLDevice> pr_metal_ctx_device(PrMetalCtx *ctx) {
+    return ctx ? ctx->device : nil;
+}
+
+id<MTLCommandQueue> pr_metal_ctx_compute_queue(PrMetalCtx *ctx) {
+    return ctx ? ctx->compute_queue : nil;
+}
+
+id<MTLBuffer> pr_metal_buf_objc(const PrMetalBuf *buf) {
+    return buf ? buf->buf : nil;
+}
+
+id<MTLSharedEvent> pr_metal_event_objc(const PrMetalEvent *ev) {
+    return ev ? ev->ev : nil;
+}
+
+id<MTLHeap> pr_metal_heap_objc(const PrMetalHeap *heap) {
+    return heap ? heap->heap : nil;
 }

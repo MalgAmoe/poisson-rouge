@@ -212,4 +212,12 @@ typedef struct {
     uint32_t top_k;       /* 2048 */
 } PrTopkArgs;
 
+/* Append one token's KV & indexer key into SparseMQA caches at slot `pos` */
+typedef struct {
+    uint32_t pos;
+    uint32_t idx_dim;     /* 128 */
+    uint32_t kv_dim;      /* 256 */
+    uint32_t _pad;
+} PrKvAppendArgs;
+
 #endif /* POISSON_ROUGE_SHARED_TYPES_H */

@@ -252,3 +252,14 @@ All 8 core NemoChonk-Nano Metal 4 kernels (`shaders/nemochonk_kernels.metal`) pa
 
 **Key structural discovery from M0 manifest audit**:
 The 72-sublayer `hybrid_layer_pattern` maps onto **44 distinct `layers.<idx>` blocks** in the checkpoint: every MoE (`E`) is fused into its preceding mixer's `layers.<idx>` block (28 paired `Mixer + Shortcut MoE`, 12 standalone `GDP`, 4 standalone `Dense`), with `shortcut_moe_reader` and `shortcut_moe_pre_norm` reading directly from the pre-mixer 3-stream WideResidual.
+
+---
+
+## 9. M3 — Complete 44-Block Forward Pass Smoke Test (Verified on M5)
+
+Wired all 19 Metal 4.0 kernels (`shaders/nemochonk_kernels.metal`) + batched GPU command encoding (`PrCmdBatch` with `MTLSharedEvent` waits) + `PrExpertCache` (Path A Mach VM + `MTLIO`) + disk-offloaded `tok_embeddings.bin` (`6 KiB` `pread`) + `min_p` sampler (`src/model.c`, `src/main.c`).
+
+Verified end-to-end via `make smoke-44` (`tools/make_synth_model.py`, exact `dim=3072`, 1,055 tensors across all 44 blocks, 280 active MXFP4 experts/token):
+- **All 14 FP64 kernel parity tests**: `PASS` (zero compiler warnings).
+- **`tools/repack.py --self-test`**: `PASS`.
+- **44-block end-to-end generation (`make smoke-44`)**: `finite=OK` (`0` NaNs across all steps), **`0.00–0.01 ms`** for disk-offloaded embedding `pread`, **`94.4 ms/tok` (`10.60 tok/s`)** unoptimized first-pass decode (breakdown: `rtr=28.3 ms`, `ovlp=59.8 ms`, `lm=5.5 ms`).

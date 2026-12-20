@@ -19,20 +19,30 @@ M1_SHADER := $(BUILD)/bench_kernels.metallib
 
 # M2: Core NemoChonk Metal 4 kernels & parity suite
 M2_C_SRCS := bench/test_kernels.c
-M2_M_SRCS := src/metal_kernels.m
+M2_M_SRCS := src/metal_backend.m src/metal_kernels.m
 M2_OBJS   := $(patsubst %.c,$(BUILD)/%.o,$(M2_C_SRCS)) $(patsubst %.m,$(BUILD)/%.o,$(M2_M_SRCS))
 M2_BIN    := $(BUILD)/test_kernels
 M2_SHADER := $(BUILD)/nemochonk_kernels.metallib
 
-.PHONY: all clean asan tsan test-kernels
+# M3: Full 44-Block Inference Engine
+M3_C_SRCS := src/vm_slab.c src/cache.c src/model.c src/main.c
+M3_M_SRCS := src/metal_backend.m src/metal_kernels.m
+M3_OBJS   := $(patsubst %.c,$(BUILD)/%.o,$(M3_C_SRCS)) $(patsubst %.m,$(BUILD)/%.o,$(M3_M_SRCS))
+M3_BIN    := $(BUILD)/poisson_rouge
 
-all: $(M1_BIN) $(M1_SHADER) $(M2_BIN) $(M2_SHADER)
+HEADERS   := include/shared_types.h include/model_format.h include/metal_backend.h \
+             include/metal_backend_internal.h include/metal_kernels.h include/vm_slab.h \
+             include/cache.h include/model.h
 
-$(BUILD)/%.o: %.c include/shared_types.h include/metal_backend.h include/metal_kernels.h include/vm_slab.h include/cache.h
+.PHONY: all clean asan tsan test-kernels smoke-44
+
+all: $(M1_BIN) $(M1_SHADER) $(M2_BIN) $(M2_SHADER) $(M3_BIN)
+
+$(BUILD)/%.o: %.c $(HEADERS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/%.o: %.m include/shared_types.h include/metal_backend.h include/metal_kernels.h
+$(BUILD)/%.o: %.m $(HEADERS)
 	@mkdir -p $(dir $@)
 	$(CC) $(OBJCFLAGS) -c $< -o $@
 
@@ -44,6 +54,10 @@ $(M2_BIN): $(M2_OBJS)
 	@mkdir -p $(dir $@)
 	$(CC) $(M2_OBJS) $(LDFLAGS) -o $@
 
+$(M3_BIN): $(M3_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(M3_OBJS) $(LDFLAGS) -o $@
+
 $(BUILD)/%.air: shaders/%.metal include/shared_types.h
 	@mkdir -p $(dir $@)
 	$(METAL) -std=metal4.0 -O2 -Iinclude -c $< -o $@
@@ -53,6 +67,10 @@ $(BUILD)/%.metallib: $(BUILD)/%.air
 
 test-kernels: $(M2_BIN) $(M2_SHADER)
 	./$(M2_BIN)
+
+smoke-44: $(M3_BIN) $(M2_SHADER)
+	python3 tools/make_synth_model.py build/synth_model 8192 64
+	./$(M3_BIN) --model-dir build/synth_model --tokens 6 --chunks 2 --max-seq 256
 
 asan:
 	$(MAKE) clean

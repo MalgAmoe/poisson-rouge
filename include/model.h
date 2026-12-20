@@ -1,0 +1,62 @@
+#ifndef POISSON_ROUGE_MODEL_H
+#define POISSON_ROUGE_MODEL_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "cache.h"
+#include "model_format.h"
+
+typedef struct {
+    const char        *model_dir;        /* Contains trunk.bin, tok_embeddings.bin, experts.bin */
+    const char        *metallib_path;    /* Path to nemochonk_kernels.metallib */
+    uint32_t           max_seq_len;      /* SparseMQA KV cache capacity (e.g. 4096..131072) */
+    uint32_t           cache_chunks;     /* Initial Tier 2 chunks (each = 255 MiB = 80 experts) */
+    uint32_t           cache_max_chunks;
+    uint32_t           cache_min_chunks;
+    PrCacheBackendKind cache_backend;    /* PR_BACKEND_PATH_A (default) or PR_BACKEND_PATH_B */
+    PrShrinkMode       shrink_mode;
+    bool               enable_pressure_hook;
+    bool               allow_missing_experts; /* For lightweight smoke tests with fewer experts */
+} PrModelConfig;
+
+typedef struct {
+    double total_ms;
+    double embed_pread_ms;
+    double router_ms;
+    double overlap_block_ms;
+    double lm_head_ms;
+    uint64_t expert_hits;
+    uint64_t expert_misses;
+    uint32_t live_cache_chunks;
+} PrStepTelemetry;
+
+typedef struct PrModel PrModel;
+
+PrModel *pr_model_load(const PrModelConfig *cfg);
+void     pr_model_destroy(PrModel *m);
+void     pr_model_reset_state(PrModel *m);
+
+/* Run one decode token through all 44 blocks -> writes FP32 logits[vocab_size]. */
+bool pr_model_forward_token(
+    PrModel         *m,
+    uint32_t         token_id,
+    float           *out_logits, /* Optional; if NULL, logits stay in model buffer */
+    PrStepTelemetry *out_tel
+);
+
+/* Recommended NemoChonk sampler: temperature=1.0, top_p=1.0, min_p=0.005 (temp<=0 => greedy) */
+uint32_t pr_sample_min_p(
+    const float *logits,
+    uint32_t     vocab_size,
+    float        temperature,
+    float        top_p,
+    float        min_p,
+    uint64_t    *rng_state
+);
+
+uint32_t pr_model_vocab_size(const PrModel *m);
+uint32_t pr_model_pos(const PrModel *m);
+const float *pr_model_logits_ptr(const PrModel *m);
+
+#endif /* POISSON_ROUGE_MODEL_H */

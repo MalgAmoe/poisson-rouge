@@ -703,3 +703,200 @@ kernel void dsa_topk_select(
         }
     }
 }
+
+/* ============================================================================
+ * 15. Initialize 3-Stream WideResidual from BF16 Token Embedding Row
+ *     wide_embedding = false -> stream 0 gets embedding, streams 1..2 zeroed.
+ *     Grid: (ceil(dim / 256), 1, 1), TG: (256, 1, 1)
+ * ============================================================================ */
+kernel void embed_bf16_to_streams(
+    const device bfloat        *embed_row [[buffer(0)]], /* [dim]    */
+    constant     PrWideResArgs &args      [[buffer(1)]],
+    device       float         *streams   [[buffer(2)]], /* [3, dim] */
+    uint                        gid       [[thread_position_in_grid]]
+) {
+    if (gid >= args.dim) return;
+    float v = float(embed_row[gid]);
+    streams[gid] = v;
+    for (uint s = 1u; s < args.num_streams; s++) {
+        streams[s * args.dim + gid] = 0.0f;
+    }
+}
+
+/* ============================================================================
+ * 16. 3-Stream WideResidual Read + Fused RMSNorm (BF16 weights direct from trunk.bin)
+ *     If norm_w_valid == 0 (readout before final norm), writes unnormalized stream mix.
+ * ============================================================================ */
+kernel void wide_residual_read_norm_bf16(
+    const device float         *streams    [[buffer(0)]],
+    const device bfloat        *read_logit [[buffer(1)]],
+    const device bfloat        *norm_w     [[buffer(2)]],
+    constant     PrWideResArgs &args       [[buffer(3)]],
+    device       float         *out        [[buffer(4)]],
+    uint                        tid        [[thread_position_in_threadgroup]]
+) {
+    float r0 = float(read_logit[0]);
+    float r1 = float(read_logit[1]);
+    float r2 = float(read_logit[2]);
+    float m  = max(r0, max(r1, r2));
+    float e0 = exp(r0 - m);
+    float e1 = exp(r1 - m);
+    float e2 = exp(r2 - m);
+    float inv = 1.0f / (e0 + e1 + e2);
+    float w0 = e0 * inv, w1 = e1 * inv, w2 = e2 * inv;
+
+    float sq_sum = 0.0f;
+    for (uint d = tid; d < args.dim; d += 256u) {
+        float v = w0 * streams[d] + w1 * streams[args.dim + d] + w2 * streams[2u * args.dim + d];
+        out[d] = v;
+        sq_sum += v * v;
+    }
+
+    threadgroup float red[8];
+    float ssum = simd_sum(sq_sum);
+    if ((tid & 31u) == 0u) red[tid >> 5u] = ssum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total_sq = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
+    float inv_rms = rsqrt(total_sq / float(args.dim) + args.norm_eps);
+
+    for (uint d = tid; d < args.dim; d += 256u) {
+        out[d] = out[d] * inv_rms * float(norm_w[d]);
+    }
+}
+
+/* ============================================================================
+ * 17. 3-Stream WideResidual Write (BF16 retention_logit & write_logit from trunk.bin)
+ * ============================================================================ */
+kernel void wide_residual_write_bf16(
+    device       float         *streams         [[buffer(0)]],
+    const device float         *sublayer_out    [[buffer(1)]],
+    const device bfloat        *retention_logit [[buffer(2)]],
+    const device bfloat        *write_logit     [[buffer(3)]],
+    constant     PrWideResArgs &args            [[buffer(4)]],
+    uint                        gid             [[thread_position_in_grid]]
+) {
+    if (gid >= args.dim) return;
+    float x = sublayer_out[gid];
+    for (uint s = 0u; s < args.num_streams; s++) {
+        float forget = args.max_forget / (1.0f + exp(float(retention_logit[s])));
+        float ret = 1.0f - forget;
+        float ww  = float(write_logit[s]);
+        uint idx  = s * args.dim + gid;
+        streams[idx] = ret * streams[idx] + ww * x;
+    }
+}
+
+/* ============================================================================
+ * 18. GDP P=3 Step with BF16 o_norm direct from trunk.bin
+ * ============================================================================ */
+kernel void gdp_recurrent_step_r3_bf16(
+    device       float         *state [[buffer(0)]],
+    const device float         *q     [[buffer(1)]],
+    const device float         *k     [[buffer(2)]],
+    const device float         *v     [[buffer(3)]],
+    const device float         *beta  [[buffer(4)]],
+    const device float         *decay [[buffer(5)]],
+    const device float         *gate  [[buffer(6)]],
+    const device bfloat        *onorm [[buffer(7)]],
+    constant     PrGdpStepArgs &args  [[buffer(8)]],
+    device       float         *out   [[buffer(9)]],
+    uint                        head  [[threadgroup_position_in_grid]],
+    uint                        tid   [[thread_position_in_threadgroup]]
+) {
+    if (head >= args.n_heads) return;
+
+    const uint Dk = args.qk_dim;
+    const uint Dv = args.v_dim;
+    device float *S_h = state + (uint64_t)head * Dk * Dv;
+
+    float s_row[64];
+    float g = decay[head];
+
+    if (tid < Dk) {
+        device float *row_ptr = S_h + (uint64_t)tid * Dv;
+        for (uint j = 0u; j < Dv; j++) s_row[j] = row_ptr[j] * g;
+    }
+
+    threadgroup float sk[128];
+    threadgroup float pred[64];
+    threadgroup float red_buf[128];
+
+    for (uint p = 0u; p < args.num_p; p++) {
+        const device float *k_p = k + ((uint64_t)p * args.n_heads + head) * Dk;
+        const device float *v_p = v + ((uint64_t)p * args.n_heads + head) * Dv;
+        float b_p = beta[p * args.n_heads + head];
+
+        if (tid < Dk) sk[tid] = k_p[tid];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float ki = (tid < Dk) ? sk[tid] : 0.0f;
+        for (uint j = 0u; j < Dv; j++) {
+            float prod = (tid < Dk) ? (s_row[j] * ki) : 0.0f;
+            float ssum = simd_sum(prod);
+            if ((tid & 31u) == 0u) red_buf[tid >> 5u] = ssum;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) pred[j] = red_buf[0] + red_buf[1] + red_buf[2] + red_buf[3];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (tid < Dk) {
+            float bk = b_p * ki;
+            for (uint j = 0u; j < Dv; j++) s_row[j] += bk * (v_p[j] - pred[j]);
+        }
+    }
+
+    const device float *q_h = q + (uint64_t)head * Dk;
+    if (tid < Dk) {
+        sk[tid] = q_h[tid];
+        device float *row_ptr = S_h + (uint64_t)tid * Dv;
+        for (uint j = 0u; j < Dv; j++) row_ptr[j] = s_row[j];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float qi = (tid < Dk) ? sk[tid] : 0.0f;
+    for (uint j = 0u; j < Dv; j++) {
+        float prod = (tid < Dk) ? (s_row[j] * qi) : 0.0f;
+        float ssum = simd_sum(prod);
+        if ((tid & 31u) == 0u) red_buf[tid >> 5u] = ssum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) pred[j] = red_buf[0] + red_buf[1] + red_buf[2] + red_buf[3];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid < Dv) {
+        float o_val = pred[tid];
+        float ssum = simd_sum(o_val * o_val);
+        if ((tid & 31u) == 0u) red_buf[tid >> 5u] = ssum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv_rms = rsqrt((red_buf[0] + red_buf[1]) / float(Dv) + args.norm_eps);
+
+        uint off = head * Dv + tid;
+        float g_in = gate[off];
+        float silu_g = g_in / (1.0f + exp(-g_in));
+        out[off] = (o_val * inv_rms) * float(onorm[off]) * silu_g;
+    }
+}
+
+/* ============================================================================
+ * 19. Append Token's Indexer Key + MQA K/V into SparseMQA Caches at Slot `pos`
+ *     Grid: (1, 1, 1), TG: (256, 1, 1)
+ * ============================================================================ */
+kernel void kv_cache_append(
+    const device float          *k_idx_in    [[buffer(0)]], /* [128] */
+    const device float          *k_in        [[buffer(1)]], /* [256] */
+    const device float          *v_in        [[buffer(2)]], /* [256] */
+    constant     PrKvAppendArgs &args        [[buffer(3)]],
+    device       float          *k_idx_cache [[buffer(4)]], /* [max_seq, 128] */
+    device       float          *k_cache     [[buffer(5)]], /* [max_seq, 256] */
+    device       float          *v_cache     [[buffer(6)]], /* [max_seq, 256] */
+    uint                         tid         [[thread_position_in_threadgroup]]
+) {
+    if (tid < args.idx_dim) {
+        k_idx_cache[(uint64_t)args.pos * args.idx_dim + tid] = k_idx_in[tid];
+    }
+    if (tid < args.kv_dim) {
+        uint64_t off = (uint64_t)args.pos * args.kv_dim + tid;
+        k_cache[off] = k_in[tid];
+        v_cache[off] = v_in[tid];
+    }
+}
