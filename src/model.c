@@ -731,14 +731,23 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
     const uint32_t D = m->hdr.dim;
     PrWideResArgs wargs = { .dim = D, .num_streams = PR_WIDE_STREAMS, .max_forget = 0.1f, .norm_eps = 1e-5f };
 
-    {
-        PrCmdBatch *b = pr_batch_begin(m->kctx);
-        pr_enc_embed_streams(b, m->embed_row_buf, &wargs, m->streams_buf);
-        if (!pr_batch_commit(b, false, NULL)) return false;
-    }
-
     PrCacheStats st_before;
     pr_cache_get_stats(m->cache, &st_before);
+
+    /* Fused Command-Buffer Pipeline:
+     *   Instead of 72 separate command buffers + 56 CPU waits per token, we keep ONE
+     *   command buffer open across `CB2(L) + standalone blocks + CB1(L+1)` so every token
+     *   executes in only 29 command buffers (28 router readbacks + 1 final logits/tail).
+     *   Previous block's cache pins (`prev_acq`) are released right after the fused batch
+     *   completes on GPU — zero async race conditions, zero GPU idle bubbles between blocks! */
+    PrCmdBatch *b = pr_batch_begin(m->kctx);
+    if (!b) return false;
+    pr_enc_embed_streams(b, m->embed_row_buf, &wargs, m->streams_buf);
+    pr_batch_barrier(b);
+
+    bool           has_prev_acq = false;
+    PrLayerAcquire prev_acq     = {0};
+    double         t_stage0     = now_ms();
 
     /* 2. Walk all 44 blocks */
     for (uint32_t bi = 0; bi < m->n_blocks; bi++) {
@@ -746,15 +755,13 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
         PrBlockKind kind = (PrBlockKind)bw->desc.kind;
 
         if (kind == PR_BLOCK_GDP_ONLY) {
-            PrCmdBatch *b = pr_batch_begin(m->kctx);
             encode_gdp_mixer(m, b, bw);
-            if (!pr_batch_commit(b, false, NULL)) return false;
+            pr_batch_barrier(b);
             continue;
         }
 
         if (kind == PR_BLOCK_DENSE_ONLY) {
             const DenseOffsets *d = &bw->dense;
-            PrCmdBatch *b = pr_batch_begin(m->kctx);
             pr_enc_wide_read_norm_bf16(b, m->streams_buf, m->trunk_buf, d->read_logit, d->norm, &wargs, m->x_norm_buf);
             pr_batch_barrier(b);
             PrBf16MatvecArgs mw1 = { .M = PR_DENSE_FFN_DIM, .K = D, .mode = PR_MATVEC_CLAMPED_RELU2, .clamp_scale = 16.0f };
@@ -764,33 +771,39 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
             enc_trunk_matvec(b, m->trunk_buf, d->w2, m->ffn_hid_buf, &mw2, m->sub_out_buf);
             pr_batch_barrier(b);
             pr_enc_wide_write_bf16(b, m->streams_buf, m->sub_out_buf, m->trunk_buf, d->ret_logit, d->write_logit, &wargs);
-            if (!pr_batch_commit(b, false, NULL)) return false;
+            pr_batch_barrier(b);
             continue;
         }
 
-        /* === Paired (Mixer + Shortcut MoE) Block with EXACT Async NVMe Prefetch Overlap! === */
+        /* === Paired (Mixer + Shortcut MoE) Block with Fused CB2(L-1)+CB1(L) & Async NVMe Overlap === */
         const MoeOffsets *mo = &bw->moe;
 
-        /* CB1: Pre-mixer Shortcut Router + Latent Down-Projection (reads PRE-mixer streams!) */
-        double t_r0 = now_ms();
-        {
-            PrCmdBatch *b = pr_batch_begin(m->kctx);
-            pr_enc_wide_read_norm_bf16(b, m->streams_buf, m->trunk_buf, mo->sc_read_logit, mo->sc_pre_norm,
-                                       &wargs, m->sc_norm_buf);
-            pr_batch_barrier(b);
+        /* Append CB1 (Pre-mixer Shortcut Router + Latent Down-Projection) onto the ALREADY-OPEN batch `b`! */
+        pr_enc_wide_read_norm_bf16(b, m->streams_buf, m->trunk_buf, mo->sc_read_logit, mo->sc_pre_norm,
+                                   &wargs, m->sc_norm_buf);
+        pr_batch_barrier(b);
 
-            PrBf16MatvecArgs mgate = { .M = PR_EXPERTS_PER_LAYER, .K = D, .mode = PR_MATVEC_PLAIN };
-            PrBf16MatvecArgs mdown = { .M = PR_EXPERT_LATENT_DIM, .K = D, .mode = PR_MATVEC_PLAIN };
-            enc_trunk_matvec(b, m->trunk_buf, mo->gate,      m->sc_norm_buf, &mgate, m->router_logits);
-            enc_trunk_matvec(b, m->trunk_buf, mo->down_proj, m->sc_norm_buf, &mdown, m->latent_in_buf);
-            pr_batch_barrier(b);
+        PrBf16MatvecArgs mgate = { .M = PR_EXPERTS_PER_LAYER, .K = D, .mode = PR_MATVEC_PLAIN };
+        PrBf16MatvecArgs mdown = { .M = PR_EXPERT_LATENT_DIM, .K = D, .mode = PR_MATVEC_PLAIN };
+        enc_trunk_matvec(b, m->trunk_buf, mo->gate,      m->sc_norm_buf, &mgate, m->router_logits);
+        enc_trunk_matvec(b, m->trunk_buf, mo->down_proj, m->sc_norm_buf, &mdown, m->latent_in_buf);
+        pr_batch_barrier(b);
 
-            PrRouterArgs rargs = { .num_experts = PR_EXPERTS_PER_LAYER, .top_k = PR_ACTIVE_EXPERTS_PER_TOK, .routed_scale = 3.16f };
-            pr_enc_router_topk(b, m->router_logits, m->trunk_buf, mo->router_biases,
-                               &rargs, m->router_ids, m->router_weights);
-            if (!pr_batch_commit(b, true, NULL)) return false;
+        PrRouterArgs rargs = { .num_experts = PR_EXPERTS_PER_LAYER, .top_k = PR_ACTIVE_EXPERTS_PER_TOK, .routed_scale = 3.16f };
+        pr_enc_router_topk(b, m->router_logits, m->trunk_buf, mo->router_biases,
+                           &rargs, m->router_ids, m->router_weights);
+
+        /* Commit & sync ONCE: completes CB2(L-1) + standalone blocks + CB1(L) in one GPU submit! */
+        bool cb_ok = pr_batch_commit(b, true, NULL);
+        b = NULL;
+        if (has_prev_acq) {
+            pr_cache_release_layer(m->cache, &prev_acq);
+            has_prev_acq = false;
+            tel.overlap_block_ms += (now_ms() - t_stage0);
+        } else {
+            tel.router_ms += (now_ms() - t_stage0);
         }
-        tel.router_ms += (now_ms() - t_r0);
+        if (!cb_ok) return false;
 
         /* Convert layer-local expert IDs [0..511] to global IDs [0..14335] and kick off ASYNC NVMe reads! */
         const uint32_t *local_ids = (const uint32_t *)pr_metal_buf_contents(m->router_ids);
@@ -805,7 +818,7 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
             global_ids[k] = g;
         }
 
-        double t_ov0 = now_ms();
+        t_stage0 = now_ms();
         PrLayerAcquire acq;
         bool acq_ok = is_prefill
             ? pr_cache_acquire_prefill_layer(m->cache, global_ids, PR_ACTIVE_EXPERTS_PER_TOK, true, &acq)
@@ -815,8 +828,13 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
             return false;
         }
 
-        /* CB2: Run FULL Mixer (GDP or SparseMQA) + Shared Expert CONCURRENTLY with NVMe fetch! */
-        PrCmdBatch *b = pr_batch_begin(m->kctx);
+        /* Open fresh batch `b` for CB2(L): Mixer + Shared Expert CONCURRENT with NVMe fetch!
+         * Left OPEN at end of block so standalone blocks & CB1(L+1) (or lm_head) fuse into `b`! */
+        b = pr_batch_begin(m->kctx);
+        if (!b) {
+            pr_cache_release_layer(m->cache, &acq);
+            return false;
+        }
         if (kind == PR_BLOCK_GDP_MOE) {
             encode_gdp_mixer(m, b, bw);
         } else {
@@ -865,25 +883,28 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
 
         pr_enc_wide_write_bf16(b, m->streams_buf, m->sub_out_buf, m->trunk_buf,
                                mo->ffn_ret_logit, mo->ffn_write_logit, &wargs);
+        pr_batch_barrier(b);
 
-        bool ok = pr_batch_commit(b, true, NULL);
-        pr_cache_release_layer(m->cache, &acq);
-        tel.overlap_block_ms += (now_ms() - t_ov0);
-        if (!ok) return false;
+        prev_acq = acq;
+        has_prev_acq = true;
     }
 
-    /* 3. Final WideResidual readout + RMSNorm + lm_head (skipped on intermediate prefill tokens!) */
+    /* 3. Final WideResidual readout + RMSNorm + lm_head fused directly onto the final block's batch! */
     if (compute_logits) {
-        double t_lm0 = now_ms();
-        PrCmdBatch *b = pr_batch_begin(m->kctx);
         pr_enc_wide_read_norm_bf16(b, m->streams_buf, m->trunk_buf, m->off_final_read_logit,
                                    m->off_final_norm, &wargs, m->x_norm_buf);
         pr_batch_barrier(b);
         PrBf16MatvecArgs mlm = { .M = m->hdr.vocab_size, .K = D, .mode = PR_MATVEC_PLAIN };
         enc_trunk_matvec(b, m->trunk_buf, m->mat_lm_head, m->x_norm_buf, &mlm, m->logits_buf);
-        if (!pr_batch_commit(b, true, NULL)) return false;
-        tel.lm_head_ms = now_ms() - t_lm0;
     }
+
+    bool final_ok = pr_batch_commit(b, true, NULL);
+    if (has_prev_acq) {
+        pr_cache_release_layer(m->cache, &prev_acq);
+        has_prev_acq = false;
+    }
+    tel.lm_head_ms = now_ms() - t_stage0;
+    if (!final_ok) return false;
 
     m->pos++;
     if (!is_prefill) {

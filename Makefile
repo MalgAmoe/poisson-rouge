@@ -38,7 +38,7 @@ HEADERS   := include/shared_types.h include/model_format.h include/metal_backend
              include/metal_backend_internal.h include/metal_kernels.h include/vm_slab.h \
              include/cache.h include/tokenizer.h include/model.h
 
-.PHONY: all clean asan tsan test-kernels test-tokenizer test-python smoke-44 fetch-weights repack repack-mxfp8
+.PHONY: all clean asan tsan test-kernels test-tokenizer test-python smoke-44 smoke-44-mxfp8 fetch-weights repack repack-mxfp8
 
 all: $(M1_BIN) $(M1_SHADER) $(M2_BIN) $(M2_SHADER) $(M3_BIN) $(TOK_BIN)
 
@@ -88,6 +88,12 @@ smoke-44: $(M3_BIN) $(M2_SHADER)
 	./$(M3_BIN) --model-dir build/synth_model --tokens 4 --chunks 1 --max-seq 256 --prompt-ids 1,2,3
 	./$(M3_BIN) --model-dir build/synth_model --chunks 1 --max-seq 256 --verify-features
 	rm -rf build/synth_model
+
+smoke-44-mxfp8: $(M3_BIN) $(M2_SHADER)
+	uv run --no-project --with numpy python3 tools/make_synth_model.py build/synth_mxfp8 8192 96 --mxfp8
+	./$(M3_BIN) --model-dir build/synth_mxfp8 --tokens 4 --chunks 1 --max-seq 256 --prompt-ids 1,2,3
+	./$(M3_BIN) --model-dir build/synth_mxfp8 --chunks 1 --max-seq 256 --verify-features
+	rm -rf build/synth_mxfp8
 
 fetch-weights:
 	bash tools/fetch_weights.sh

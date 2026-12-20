@@ -41,9 +41,11 @@ def make_bf16_pattern(n: int, scale: float, seed: int) -> bytes:
 
 
 def main() -> int:
-    out_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("build/synth_model")
-    vocab_size = int(sys.argv[2]) if len(sys.argv) > 2 else 8192
-    num_disk_experts = int(sys.argv[3]) if len(sys.argv) > 3 else 64
+    pos_args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    use_mxfp8 = "--mxfp8" in sys.argv[1:]
+    out_dir = Path(pos_args[0]) if len(pos_args) > 0 else Path("build/synth_model")
+    vocab_size = int(pos_args[1]) if len(pos_args) > 1 else 8192
+    num_disk_experts = int(pos_args[2]) if len(pos_args) > 2 else 64
 
     params = json.loads((Path(__file__).resolve().parent.parent / "docs" / "params.json").read_text())
     pat = params["hybrid_layer_pattern"]
@@ -69,6 +71,15 @@ def main() -> int:
     entries: list[tuple[str, int, list[int], int, int]] = []
 
     def add_tensor(name: str, dtype: str, shape: list[int], tag: str, data_fn) -> None:
+        if use_mxfp8 and rp.is_mxfp8_candidate(name, dtype, shape):
+            fp8_tag = f"{tag}_mxfp8"
+            if fp8_tag not in pool:
+                raw_bf16 = data_fn()
+                off, sz = alloc_blob(fp8_tag, rp.quantize_bf16_to_mxfp8(raw_bf16, shape[0], shape[1]))
+            else:
+                off, sz = pool[fp8_tag]
+            entries.append((name, rp.DTYPE_MAP["F8_E4M3"], shape, off, sz))
+            return
         if tag not in pool:
             off, sz = alloc_blob(tag, data_fn())
         else:
@@ -157,7 +168,7 @@ def main() -> int:
         rp.TRUNK_HEADER_FMT,
         rp.PR_TRUNK_MAGIC, rp.PR_FORMAT_VERSION, len(entries),
         D, vocab_size, len(pat), n_blocks, len(moe_map),
-        512, 10, 768, 4096, rp.PR_EXPERT_BYTES, 0,
+        512, 10, 768, 4096, rp.PR_EXPERT_BYTES, 1 if use_mxfp8 else 0,
         payload_offset, total_payload, pat.encode("utf-8"),
     )
     eb = bytearray()

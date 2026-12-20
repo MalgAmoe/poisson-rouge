@@ -980,20 +980,12 @@ kernel void kv_cache_append(
  *     32 lanes cover 8 blocks (256 weights = 256B coalesced) per iteration!
  * ============================================================================ */
 static inline float fp8_e4m3_to_float(uchar b) {
-    uint sign = (b >> 7u) & 1u;
-    uint exp4 = (b >> 3u) & 0x0Fu;
-    uint man3 = b & 0x07u;
-    float v;
-    if (exp4 == 0u) {
-        v = float(man3) * (1.0f / 512.0f); /* 2^-6 * (m / 8) = m / 512 */
-    } else if (exp4 == 15u && man3 == 7u) {
-        v = 0.0f; /* NaN guard */
-    } else {
-        uint f32_exp = (exp4 + 120u) << 23u; /* bias 7 -> 127 (+120) */
-        uint f32_man = man3 << 20u;
-        v = as_type<float>(f32_exp | f32_man);
-    }
-    return sign ? -v : v;
+    uint s = (uint(b) & 0x80u) << 24u;
+    uint e = (uint(b) >> 3u) & 0x0Fu;
+    uint m = uint(b) & 0x07u;
+    float norm_v = as_type<float>(s | ((e + 120u) << 23u) | (m << 20u));
+    float sub_v  = as_type<float>(s | as_type<uint>(float(m) * (1.0f / 512.0f)));
+    return select(select(norm_v, sub_v, e == 0u), 0.0f, (b & 0x7Fu) == 0x7Fu);
 }
 
 kernel void fp8_e4m3_matvec(

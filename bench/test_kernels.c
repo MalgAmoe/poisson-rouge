@@ -809,6 +809,37 @@ static void test_fp8_matvec(PrKernelCtx *kctx, bool *all_ok) {
     pr_kbuf_free(y); pr_kbuf_free(x); pr_kbuf_free(W);
 }
 
+static void bench_real_lm_head(PrKernelCtx *kctx) {
+    const uint32_t M = 262144, K = 3072;
+    PrMetalBuf *x = pr_kbuf_alloc(kctx, K * sizeof(float), true);
+    PrMetalBuf *y = pr_kbuf_alloc(kctx, M * sizeof(float), true);
+    PrBf16MatvecArgs args = { .M = M, .K = K, .mode = PR_MATVEC_PLAIN };
+
+    /* 1. BF16 lm_head (1.610 GB) */
+    uint64_t bf16_bytes = (uint64_t)M * K * 2u;
+    PrMetalBuf *W16 = pr_kbuf_alloc(kctx, bf16_bytes, true);
+    double ms = 0.0, sum = 0.0;
+    for (int it = 0; it < 2; it++) pr_krun_bf16_matvec(kctx, W16, 0, x, &args, y, &ms);
+    for (int it = 0; it < 5; it++) { pr_krun_bf16_matvec(kctx, W16, 0, x, &args, y, &ms); sum += ms; }
+    double avg16 = sum / 5.0;
+    printf("  [BENCH] Real lm_head BF16  [262144x3072] (1.61 GB) | gpu=%6.3f ms (%5.1f GB/s)\n",
+           avg16, ((double)bf16_bytes / 1e9) / (avg16 / 1000.0));
+    pr_kbuf_free(W16);
+
+    /* 2. MXFP8 lm_head (0.830 GB) */
+    uint64_t fp8_bytes = (uint64_t)M * K + (uint64_t)M * (K / 32u);
+    PrMetalBuf *W8 = pr_kbuf_alloc(kctx, fp8_bytes, true);
+    sum = 0.0;
+    for (int it = 0; it < 2; it++) pr_krun_fp8_matvec(kctx, W8, 0, x, &args, y, &ms);
+    for (int it = 0; it < 5; it++) { pr_krun_fp8_matvec(kctx, W8, 0, x, &args, y, &ms); sum += ms; }
+    double avg8 = sum / 5.0;
+    printf("  [BENCH] Real lm_head MXFP8 [262144x3072] (0.83 GB) | gpu=%6.3f ms (%5.1f GB/s)\n",
+           avg8, ((double)fp8_bytes / 1e9) / (avg8 / 1000.0));
+    pr_kbuf_free(W8);
+
+    pr_kbuf_free(y); pr_kbuf_free(x);
+}
+
 int main(void) {
     const char *metallib = getenv("PR_KERNELS_METALLIB");
     if (!metallib) metallib = "build/nemochonk_kernels.metallib";
@@ -828,6 +859,7 @@ int main(void) {
     test_gdp_prep(kctx, &all_ok);
     test_norms(kctx, &all_ok);
     test_dsa_topk(kctx, &all_ok);
+    bench_real_lm_head(kctx);
 
     pr_kernels_destroy(kctx);
     printf("\nResult: %s\n", all_ok ? "ALL 15 KERNELS PASSED FP64 PARITY" : "SOME KERNELS FAILED");
