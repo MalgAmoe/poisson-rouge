@@ -63,6 +63,24 @@ bool pr_vm_slab_mark_reuse(PrVmSlab *slab) {
     return madvise(slab->ptr, (size_t)slab->length, MADV_FREE_REUSE) == 0;
 }
 
+bool pr_vm_available_bytes(uint64_t *out_bytes) {
+    if (!out_bytes) return false;
+    mach_port_t host = mach_host_self();
+    vm_size_t page_size = 0;
+    if (host_page_size(host, &page_size) != KERN_SUCCESS || page_size == 0) {
+        return false;
+    }
+    vm_statistics64_data_t vmstat;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vmstat, &count) != KERN_SUCCESS) {
+        return false;
+    }
+    uint64_t pages = (uint64_t)vmstat.free_count + (uint64_t)vmstat.inactive_count;
+    if (pages > UINT64_MAX / (uint64_t)page_size) return false;
+    *out_bytes = pages * (uint64_t)page_size;
+    return true;
+}
+
 /* ---------- Threaded F_NOCACHE pread Pool ---------- */
 
 struct PrPreadPool {

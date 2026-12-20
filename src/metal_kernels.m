@@ -54,6 +54,11 @@ struct PrKernelCtx {
     id<MTLComputePipelineState> pso_moe_w1_batch;
     id<MTLComputePipelineState> pso_moe_w2_batch;
     id<MTLComputePipelineState> pso_zero_f32;
+    /* Speculative verify micro-batch pipelines (1 <= B <= 8) */
+    id<MTLComputePipelineState> pso_bf16_micro;
+    id<MTLComputePipelineState> pso_fp8_micro;
+    id<MTLComputePipelineState> pso_gdp_conv_verify;
+    id<MTLComputePipelineState> pso_gdp_verify;
     PrMetalCtx                 *owned_mctx; /* non-NULL only when created via pr_kernels_init() */
 };
 
@@ -136,6 +141,10 @@ static PrKernelCtx *init_internal(id<MTLDevice> dev, id<MTLCommandQueue> q,
         k->pso_moe_w1_batch    = make_pso(dev, lib, @"mxfp4_expert_w1_batch");
         k->pso_moe_w2_batch    = make_pso(dev, lib, @"mxfp4_expert_w2_batch_accum");
         k->pso_zero_f32        = make_pso(dev, lib, @"zero_f32_buf");
+        k->pso_bf16_micro      = make_pso(dev, lib, @"bf16_microbatch");
+        k->pso_fp8_micro       = make_pso(dev, lib, @"fp8_e4m3_microbatch");
+        k->pso_gdp_conv_verify = make_pso(dev, lib, @"gdp_conv_norm_verify");
+        k->pso_gdp_verify      = make_pso(dev, lib, @"gdp_recurrent_verify_r3_bf16");
 
         if (!k->pso_moe_w1 || !k->pso_moe_w2 || !k->pso_router || !k->pso_gdp ||
             !k->pso_gdp_bf16 || !k->pso_dsa_idx || !k->pso_sparse_mqa || !k->pso_wide_read ||
@@ -148,7 +157,8 @@ static PrKernelCtx *init_internal(id<MTLDevice> dev, id<MTLCommandQueue> q,
             !k->pso_gdp_conv_batch || !k->pso_gdp_gate_batch || !k->pso_gdp_batch ||
             !k->pso_kv_append_batch || !k->pso_dsa_idx_batch || !k->pso_dsa_topk_batch ||
             !k->pso_sparse_mqa_batch || !k->pso_moe_w1_batch || !k->pso_moe_w2_batch ||
-            !k->pso_zero_f32) {
+            !k->pso_zero_f32 || !k->pso_bf16_micro || !k->pso_fp8_micro ||
+            !k->pso_gdp_conv_verify || !k->pso_gdp_verify) {
             pr_kernels_destroy(k);
             return NULL;
         }
@@ -732,6 +742,16 @@ void pr_enc_wide_write_bf16_batch(PrCmdBatch *b, PrMetalBuf *streams, uint64_t s
 void pr_enc_bf16_matmul_batch(PrCmdBatch *b, PrMetalBuf *trunk, uint64_t W_off,
                               PrMetalBuf *x, uint64_t x_off, const PrMatmulBatchArgs *args,
                               PrMetalBuf *out, uint64_t out_off) {
+    if (args->B <= 8u) {
+        [b->enc setComputePipelineState:b->k->pso_bf16_micro];
+        [b->enc setBuffer:pr_metal_buf_objc(trunk) offset:(NSUInteger)W_off   atIndex:0];
+        [b->enc setBuffer:pr_metal_buf_objc(x)     offset:(NSUInteger)x_off   atIndex:1];
+        [b->enc setBytes:args length:sizeof(*args) atIndex:2];
+        [b->enc setBuffer:pr_metal_buf_objc(out)   offset:(NSUInteger)out_off atIndex:3];
+        [b->enc dispatchThreadgroups:MTLSizeMake((args->M + 3u) / 4u, 1, 1)
+               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
     [b->enc setComputePipelineState:b->k->pso_bf16_mm_batch];
     [b->enc setBuffer:pr_metal_buf_objc(trunk) offset:(NSUInteger)W_off   atIndex:0];
     [b->enc setBuffer:pr_metal_buf_objc(x)     offset:(NSUInteger)x_off   atIndex:1];
@@ -744,6 +764,16 @@ void pr_enc_bf16_matmul_batch(PrCmdBatch *b, PrMetalBuf *trunk, uint64_t W_off,
 void pr_enc_fp8_matmul_batch(PrCmdBatch *b, PrMetalBuf *trunk, uint64_t W_off,
                              PrMetalBuf *x, uint64_t x_off, const PrMatmulBatchArgs *args,
                              PrMetalBuf *out, uint64_t out_off) {
+    if (args->B <= 8u) {
+        [b->enc setComputePipelineState:b->k->pso_fp8_micro];
+        [b->enc setBuffer:pr_metal_buf_objc(trunk) offset:(NSUInteger)W_off   atIndex:0];
+        [b->enc setBuffer:pr_metal_buf_objc(x)     offset:(NSUInteger)x_off   atIndex:1];
+        [b->enc setBytes:args length:sizeof(*args) atIndex:2];
+        [b->enc setBuffer:pr_metal_buf_objc(out)   offset:(NSUInteger)out_off atIndex:3];
+        [b->enc dispatchThreadgroups:MTLSizeMake((args->M + 3u) / 4u, 1, 1)
+               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
     [b->enc setComputePipelineState:b->k->pso_fp8_mm_batch];
     [b->enc setBuffer:pr_metal_buf_objc(trunk) offset:(NSUInteger)W_off   atIndex:0];
     [b->enc setBuffer:pr_metal_buf_objc(x)     offset:(NSUInteger)x_off   atIndex:1];
@@ -804,6 +834,22 @@ void pr_enc_gdp_conv_norm_batch(PrCmdBatch *b, PrMetalBuf *conv_state, uint64_t 
            threadsPerThreadgroup:MTLSizeMake(args->head_dim, 1, 1)];
 }
 
+void pr_enc_gdp_conv_norm_verify(PrCmdBatch *b, PrMetalBuf *conv_state, uint64_t state_off,
+                                 PrMetalBuf *trunk, uint64_t w_off, PrMetalBuf *x_in,
+                                 const PrGdpConvBatchArgs *args, PrMetalBuf *out,
+                                 PrMetalBuf *state_hist, uint64_t hist_off) {
+    [b->enc setComputePipelineState:b->k->pso_gdp_conv_verify];
+    [b->enc setBuffer:pr_metal_buf_objc(conv_state) offset:(NSUInteger)state_off atIndex:0];
+    [b->enc setBuffer:pr_metal_buf_objc(trunk)      offset:(NSUInteger)w_off     atIndex:1];
+    [b->enc setBuffer:pr_metal_buf_objc(x_in)       offset:0 atIndex:2];
+    [b->enc setBytes:args length:sizeof(*args) atIndex:3];
+    [b->enc setBuffer:pr_metal_buf_objc(out)        offset:0 atIndex:4];
+    [b->enc setBuffer:pr_metal_buf_objc(state_hist) offset:(NSUInteger)hist_off  atIndex:5];
+    uint32_t n_heads = args->channels / args->head_dim;
+    [b->enc dispatchThreadgroups:MTLSizeMake(n_heads, 1, 1)
+           threadsPerThreadgroup:MTLSizeMake(args->head_dim, 1, 1)];
+}
+
 void pr_enc_gdp_gate_decay_batch(PrCmdBatch *b, PrMetalBuf *beta_raw, PrMetalBuf *decay_raw,
                                  PrMetalBuf *trunk, uint64_t alog_off, uint64_t dt_off,
                                  uint32_t B, const PrGdpGateDecayArgs *args,
@@ -837,6 +883,28 @@ void pr_enc_gdp_batch_bf16(PrCmdBatch *b, PrMetalBuf *state, uint64_t state_off,
     [b->enc setBuffer:pr_metal_buf_objc(trunk) offset:(NSUInteger)onorm_off atIndex:7];
     [b->enc setBytes:args length:sizeof(*args) atIndex:8];
     [b->enc setBuffer:pr_metal_buf_objc(out)   offset:0 atIndex:9];
+    [b->enc dispatchThreadgroups:MTLSizeMake(args->n_heads, 1, 1)
+           threadsPerThreadgroup:MTLSizeMake(args->qk_dim, 1, 1)];
+}
+
+void pr_enc_gdp_verify_bf16(PrCmdBatch *b, PrMetalBuf *state, uint64_t state_off,
+                            PrMetalBuf *q, PrMetalBuf *k, PrMetalBuf *v,
+                            PrMetalBuf *beta, PrMetalBuf *decay, PrMetalBuf *gate,
+                            PrMetalBuf *trunk, uint64_t onorm_off,
+                            const PrGdpBatchArgs *args, PrMetalBuf *out,
+                            PrMetalBuf *state_hist, uint64_t hist_off) {
+    [b->enc setComputePipelineState:b->k->pso_gdp_verify];
+    [b->enc setBuffer:pr_metal_buf_objc(state)      offset:(NSUInteger)state_off atIndex:0];
+    [b->enc setBuffer:pr_metal_buf_objc(q)          offset:0 atIndex:1];
+    [b->enc setBuffer:pr_metal_buf_objc(k)          offset:0 atIndex:2];
+    [b->enc setBuffer:pr_metal_buf_objc(v)          offset:0 atIndex:3];
+    [b->enc setBuffer:pr_metal_buf_objc(beta)       offset:0 atIndex:4];
+    [b->enc setBuffer:pr_metal_buf_objc(decay)      offset:0 atIndex:5];
+    [b->enc setBuffer:pr_metal_buf_objc(gate)       offset:0 atIndex:6];
+    [b->enc setBuffer:pr_metal_buf_objc(trunk)      offset:(NSUInteger)onorm_off atIndex:7];
+    [b->enc setBytes:args length:sizeof(*args) atIndex:8];
+    [b->enc setBuffer:pr_metal_buf_objc(out)        offset:0 atIndex:9];
+    [b->enc setBuffer:pr_metal_buf_objc(state_hist) offset:(NSUInteger)hist_off  atIndex:10];
     [b->enc dispatchThreadgroups:MTLSizeMake(args->n_heads, 1, 1)
            threadsPerThreadgroup:MTLSizeMake(args->qk_dim, 1, 1)];
 }

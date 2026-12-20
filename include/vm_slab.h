@@ -22,6 +22,10 @@ void pr_vm_slab_free(PrVmSlab *slab);
 bool pr_vm_slab_mark_reusable(PrVmSlab *slab);
 bool pr_vm_slab_mark_reuse(PrVmSlab *slab);
 
+/* Query Mach VM available bytes: (free_count + inactive_count) * page_size.
+ * Note: Mach free_count already includes speculative pages on macOS. */
+bool pr_vm_available_bytes(uint64_t *out_bytes);
+
 /* Multi-threaded F_NOCACHE pread pool for E1 and Path A */
 typedef struct PrPreadPool PrPreadPool;
 

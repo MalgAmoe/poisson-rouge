@@ -266,6 +266,10 @@ void pr_enc_router_topk_batch(PrCmdBatch *b, PrMetalBuf *logits, uint64_t logits
 void pr_enc_gdp_conv_norm_batch(PrCmdBatch *b, PrMetalBuf *conv_state, uint64_t state_off,
                                 PrMetalBuf *trunk, uint64_t w_off, PrMetalBuf *x_in,
                                 const PrGdpConvBatchArgs *args, PrMetalBuf *out);
+void pr_enc_gdp_conv_norm_verify(PrCmdBatch *b, PrMetalBuf *conv_state, uint64_t state_off,
+                                 PrMetalBuf *trunk, uint64_t w_off, PrMetalBuf *x_in,
+                                 const PrGdpConvBatchArgs *args, PrMetalBuf *out,
+                                 PrMetalBuf *state_hist, uint64_t hist_off);
 void pr_enc_gdp_gate_decay_batch(PrCmdBatch *b, PrMetalBuf *beta_raw, PrMetalBuf *decay_raw,
                                  PrMetalBuf *trunk, uint64_t alog_off, uint64_t dt_off,
                                  uint32_t B, const PrGdpGateDecayArgs *args,
@@ -275,6 +279,12 @@ void pr_enc_gdp_batch_bf16(PrCmdBatch *b, PrMetalBuf *state, uint64_t state_off,
                            PrMetalBuf *beta, PrMetalBuf *decay, PrMetalBuf *gate,
                            PrMetalBuf *trunk, uint64_t onorm_off,
                            const PrGdpBatchArgs *args, PrMetalBuf *out);
+void pr_enc_gdp_verify_bf16(PrCmdBatch *b, PrMetalBuf *state, uint64_t state_off,
+                            PrMetalBuf *q, PrMetalBuf *k, PrMetalBuf *v,
+                            PrMetalBuf *beta, PrMetalBuf *decay, PrMetalBuf *gate,
+                            PrMetalBuf *trunk, uint64_t onorm_off,
+                            const PrGdpBatchArgs *args, PrMetalBuf *out,
+                            PrMetalBuf *state_hist, uint64_t hist_off);
 void pr_enc_kv_append_batch(PrCmdBatch *b, PrMetalBuf *k_idx, PrMetalBuf *k, PrMetalBuf *v,
                             const PrKvBatchArgs *args, PrMetalBuf *k_idx_cache,
                             PrMetalBuf *k_cache, PrMetalBuf *v_cache);

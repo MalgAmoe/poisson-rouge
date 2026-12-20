@@ -52,6 +52,7 @@ class EngineClient:
         chunks: int,
         max_chunks: int,
         max_seq: int,
+        spec_draft: int = 4,
         profile: Path | None = None,
         prefix_cache_dir: Path | None = None,
     ) -> None:
@@ -68,6 +69,8 @@ class EngineClient:
             str(max(chunks, max_chunks)),
             "--max-seq",
             str(max_seq),
+            "--spec-draft",
+            str(spec_draft),
             "--serve-stdio",
         ]
         if profile is not None:
@@ -636,6 +639,7 @@ def main() -> int:
     ap.add_argument("--chunks", type=int, default=44, help="Initial Tier 2 cache chunks (255 MiB each; 44 ~= 11 GiB)")
     ap.add_argument("--max-chunks", type=int, default=56, help="Elastic Tier 2 cache cap (grows when OS pressure=Normal)")
     ap.add_argument("--max-seq", type=int, default=65536)
+    ap.add_argument("--spec-draft", type=int, default=4, help="Prompt-lookup speculative draft tokens (0=off, default: 4)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--model-name", default="nemochonk-nano")
@@ -662,6 +666,7 @@ def main() -> int:
         args.chunks,
         args.max_chunks,
         args.max_seq,
+        args.spec_draft,
         args.profile,
         args.prefix_cache_dir,
     )

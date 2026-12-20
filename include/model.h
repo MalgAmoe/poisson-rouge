@@ -75,6 +75,18 @@ uint32_t pr_model_restore_prefix_if_match(PrModel *m, const uint32_t *token_ids,
 bool     pr_model_prefill_smart(PrModel *m, const uint32_t *token_ids, uint32_t n_tokens,
                                 bool allow_save, uint32_t *out_skipped);
 
+/* Prompt-lookup speculative decoding (inspired by Lunelette):
+ *   - `pr_model_verify_batch` runs B <= PR_VERIFY_MAX_BATCH tokens in one micro-batch
+ *     (reading trunk + lm_head ONCE via register-tiled GEMV) and snapshots per-step GDP states.
+ *   - `pr_model_verify_logits_ptr(m, i)` returns FP32 logits after token i (0 <= i < B).
+ *   - `pr_model_rollback_verify(m, B, keep_n)` rewinds GDP + SparseMQA KV to exact state after keep_n tokens! */
+#define PR_VERIFY_MAX_BATCH 5u
+
+bool         pr_model_verify_batch(PrModel *m, const uint32_t *token_ids, uint32_t B,
+                                   PrStepTelemetry *out_tel);
+const float *pr_model_verify_logits_ptr(const PrModel *m, uint32_t idx);
+void         pr_model_rollback_verify(PrModel *m, uint32_t batch_len, uint32_t keep_n);
+
 /* Recommended NemoChonk sampler: temperature=1.0, top_p=1.0, min_p=0.005 (temp<=0 => greedy) */
 uint32_t pr_sample_min_p(
     const float *logits,
@@ -83,6 +95,21 @@ uint32_t pr_sample_min_p(
     float        top_p,
     float        min_p,
     uint64_t    *rng_state
+);
+
+/* Exact speculative verification step for deterministic draft token `draft_tok`:
+ *   - temp <= 0: greedy match (returns true iff argmax == draft_tok).
+ *   - temp > 0:  exact rejection sampling (accepts with p(draft_tok); on reject samples from exact
+ *                residual distribution p(v) / (1 - p(draft_tok)) for v != draft_tok). */
+bool pr_sample_verify_step(
+    const float *logits,
+    uint32_t     vocab_size,
+    uint32_t     draft_tok,
+    float        temperature,
+    float        top_p,
+    float        min_p,
+    uint64_t    *rng_state,
+    uint32_t    *out_tok
 );
 
 uint32_t pr_model_vocab_size(const PrModel *m);

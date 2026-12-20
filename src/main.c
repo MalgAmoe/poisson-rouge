@@ -39,7 +39,8 @@ static void usage(const char *prog) {
             "  --system TEXT       Optional system prompt (requires --tekken)\n"
             "  --profile PATH      Load/preload hot expert profile on start & save updated counts on exit\n"
             "  --prefix-cache-dir D Persistent on-disk prefix state cache directory (.prstate)\n"
-            "  --verify-features   Run prefill-isolation + prefix-cache + warm-start self-test on model\n"
+            "  --spec-draft N      Prompt-lookup speculative draft length 0..4 (default: 4, 0=off)\n"
+            "  --verify-features   Run prefill-isolation + prefix-cache + spec-decode + warm-start self-test\n"
             "  --serve-stdio       Run persistent line-oriented token server on stdin/stdout\n"
             "  --metallib PATH     Path to nemochonk_kernels.metallib\n",
             prog);
@@ -53,7 +54,32 @@ static void usage(const char *prog) {
  *     -> emits: TOPK <id>:<logit> ... (for parity comparison against llama.cpp)
  *   QUIT
  */
-static int run_stdio_server(PrModel *m, uint64_t seed) {
+/* 3-4-gram prompt-lookup drafter (inspired by Lunelette): scans history backwards for the
+ * most recent occurrence of the last 4-gram (or 3-gram) and drafts up to max_draft tokens. */
+static uint32_t find_ngram_draft(const uint32_t *hist, uint32_t len, uint32_t eos_id,
+                                 uint32_t vocab, uint32_t *draft, uint32_t max_draft) {
+    if (!max_draft || len < 4u) return 0;
+    for (uint32_t n = 4u; n >= 3u; n--) {
+        if (len <= n) continue;
+        const uint32_t *needle = hist + (len - n);
+        for (uint32_t pos = len - n; pos-- > 0;) {
+            if (memcmp(hist + pos, needle, (size_t)n * sizeof(uint32_t)) == 0) {
+                uint32_t avail = len - (pos + n);
+                uint32_t count = (avail < max_draft) ? avail : max_draft;
+                uint32_t out = 0;
+                for (uint32_t i = 0; i < count; i++) {
+                    uint32_t tok = hist[pos + n + i];
+                    if (tok >= vocab || tok == eos_id) break;
+                    draft[out++] = tok;
+                }
+                if (out > 0) return out;
+            }
+        }
+    }
+    return 0;
+}
+
+static int run_stdio_server(PrModel *m, uint64_t seed, uint32_t spec_draft, uint32_t max_seq) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_sigusr1;
@@ -106,11 +132,11 @@ static int run_stdio_server(PrModel *m, uint64_t seed) {
                 fprintf(stderr, "[prefix_cache] reused %u/%u prompt tokens (prefilled %u new)\n",
                         skipped, n_prompt, n_prompt - skipped);
             }
-            free(pids);
-            if (!ok) { printf("ERR forward_failed\n"); fflush(stdout); continue; }
+            if (!ok) { free(pids); printf("ERR forward_failed\n"); fflush(stdout); continue; }
 
             const float *logits = pr_model_logits_ptr(m);
             if (is_top) {
+                free(pids);
                 uint32_t topk = (uint32_t)strtoul(rest, NULL, 10);
                 if (topk == 0 || topk > 64) topk = 10;
                 uint32_t best_ids[64];
@@ -141,28 +167,113 @@ static int run_stdio_server(PrModel *m, uint64_t seed) {
             sscanf(rest, "%u %f %f %u", &max_toks, &temp, &min_p, &eos_id);
             g_cancel_gen = 0;
 
+            /* Keep token history (prompt + generated) for prompt-lookup speculative drafting */
+            uint32_t hist_cap = n_prompt + max_toks + 16u;
+            uint32_t *hist = realloc(pids, (size_t)hist_cap * sizeof(uint32_t));
+            uint32_t hist_len = n_prompt;
+
             double sum_ms = 0.0;
             uint64_t hits = 0, misses = 0;
             uint32_t generated = 0;
-            for (uint32_t g = 0; g < max_toks; g++) {
-                if (g_cancel_gen) {
-                    fprintf(stderr, "[stdio] generation cancelled via SIGUSR1 after %u tokens\n", generated);
-                    break;
-                }
-                uint32_t next_tok = pr_sample_min_p(logits, vocab, temp, 1.0f, min_p, &seed);
-                printf("TOK %u\n", next_tok);
+            uint32_t spec_proposed = 0, spec_accepted = 0;
+
+            /* Emit first token directly from prefill logits */
+            if (max_toks > 0 && !g_cancel_gen) {
+                uint32_t first_tok = pr_sample_min_p(logits, vocab, temp, 1.0f, min_p, &seed);
+                printf("TOK %u\n", first_tok);
                 fflush(stdout);
+                hist[hist_len++] = first_tok;
                 generated++;
-                if (next_tok == eos_id || g_cancel_gen) break;
-                if (g + 1 < max_toks) {
-                    PrStepTelemetry tel;
-                    if (!pr_model_forward_token(m, next_tok, NULL, &tel)) break;
+                if (first_tok == eos_id) max_toks = generated;
+            }
+
+            while (generated < max_toks && !g_cancel_gen) {
+                uint32_t cur_tok = hist[hist_len - 1u];
+                uint32_t rem = max_toks - generated;
+                uint32_t max_d = (spec_draft > 0 && rem > 1u)
+                                     ? ((rem - 1u < spec_draft) ? (rem - 1u) : spec_draft)
+                                     : 0u;
+                if (max_d > PR_VERIFY_MAX_BATCH - 1u) max_d = PR_VERIFY_MAX_BATCH - 1u;
+                uint32_t cur_pos = pr_model_pos(m);
+                if (cur_pos + 1u + max_d > max_seq) {
+                    max_d = (cur_pos + 1u < max_seq) ? (max_seq - cur_pos - 1u) : 0u;
+                }
+
+                uint32_t draft[PR_VERIFY_MAX_BATCH];
+                uint32_t dlen = (max_d > 0)
+                                    ? find_ngram_draft(hist, hist_len, eos_id, vocab, draft, max_d)
+                                    : 0u;
+
+                if (dlen > 0) {
+                    uint32_t batch[PR_VERIFY_MAX_BATCH];
+                    batch[0] = cur_tok;
+                    for (uint32_t i = 0; i < dlen; i++) batch[1u + i] = draft[i];
+                    uint32_t B = 1u + dlen;
+
+                    PrStepTelemetry tel = {0};
+                    if (!pr_model_verify_batch(m, batch, B, &tel)) break;
+                    sum_ms += tel.total_ms;
+                    hits += tel.expert_hits;
+                    misses += tel.expert_misses;
+                    spec_proposed += dlen;
+
+                    bool all_acc = true;
+                    bool hit_eos = false;
+                    for (uint32_t i = 0; i < dlen; i++) {
+                        uint32_t chosen = 0;
+                        bool acc = pr_sample_verify_step(
+                            pr_model_verify_logits_ptr(m, i), vocab, draft[i],
+                            temp, 1.0f, min_p, &seed, &chosen);
+                        printf("TOK %u\n", chosen);
+                        fflush(stdout);
+                        hist[hist_len++] = chosen;
+                        generated++;
+                        if (acc) spec_accepted++;
+                        if (chosen == eos_id) {
+                            pr_model_rollback_verify(m, B, i + 1u);
+                            hit_eos = true;
+                            all_acc = false;
+                            break;
+                        }
+                        if (!acc) {
+                            pr_model_rollback_verify(m, B, i + 1u);
+                            all_acc = false;
+                            break;
+                        }
+                    }
+                    if (hit_eos || g_cancel_gen) break;
+                    if (all_acc && generated < max_toks) {
+                        uint32_t bonus = pr_sample_min_p(
+                            pr_model_verify_logits_ptr(m, dlen), vocab, temp, 1.0f, min_p, &seed);
+                        printf("TOK %u\n", bonus);
+                        fflush(stdout);
+                        hist[hist_len++] = bonus;
+                        generated++;
+                        if (bonus == eos_id) break;
+                    }
+                } else {
+                    PrStepTelemetry tel = {0};
+                    if (!pr_model_forward_token(m, cur_tok, NULL, &tel)) break;
                     sum_ms += tel.total_ms;
                     hits += tel.expert_hits;
                     misses += tel.expert_misses;
                     logits = pr_model_logits_ptr(m);
+                    uint32_t next_tok = pr_sample_min_p(logits, vocab, temp, 1.0f, min_p, &seed);
+                    printf("TOK %u\n", next_tok);
+                    fflush(stdout);
+                    hist[hist_len++] = next_tok;
+                    generated++;
+                    if (next_tok == eos_id) break;
                 }
             }
+            if (g_cancel_gen) {
+                fprintf(stderr, "[stdio] generation cancelled via SIGUSR1 after %u tokens\n", generated);
+            }
+            if (spec_proposed > 0) {
+                fprintf(stderr, "[spec_decode] accepted %u/%u draft tokens (%.1f%%)\n",
+                        spec_accepted, spec_proposed, 100.0 * (double)spec_accepted / (double)spec_proposed);
+            }
+            free(hist);
             double avg = (generated > 1) ? (sum_ms / (double)(generated - 1)) : 0.0;
             printf("DONE %u %.2f %llu %llu\n", generated, avg,
                    (unsigned long long)hits, (unsigned long long)misses);
@@ -210,6 +321,32 @@ static int run_feature_verification(const PrModelConfig *base_cfg, PrModel *m) {
     if (max_diff > 1e-4 || prefill_evictions != 0) {
         free(ref_logits);
         fprintf(stderr, "  [FAIL] Prefill parity/isolation check failed!\n");
+        return 1;
+    }
+
+    /* 3b. Speculative verify + exact GDP/KV rollback parity test */
+    pr_model_reset_state(m);
+    if (!pr_model_forward_token(m, seq[0], NULL, NULL)) { free(ref_logits); return 1; }
+    /* Feed [seq[1], seq[2], WRONG_TOK, WRONG_TOK2], rollback to keep_n=2 (seq[1], seq[2]),
+     * then feed seq[3] and verify logits match ref_logits (exact 4-token sequence)! */
+    uint32_t vbatch[4] = { seq[1], seq[2], (seq[3] + 5u) % vocab, (seq[3] + 9u) % vocab };
+    bool vb_ok = pr_model_verify_batch(m, vbatch, 4, NULL);
+    if (vb_ok) {
+        pr_model_rollback_verify(m, 4, 2); /* Keep only seq[1], seq[2]; discard wrong tokens! */
+        vb_ok = pr_model_forward_token(m, seq[3], NULL, NULL);
+    }
+    double spec_diff = 0.0;
+    if (vb_ok) {
+        const float *sp_logits = pr_model_logits_ptr(m);
+        for (uint32_t v = 0; v < vocab; v++) {
+            double d = fabs((double)sp_logits[v] - (double)ref_logits[v]);
+            if (d > spec_diff) spec_diff = d;
+        }
+    }
+    printf("  [Spec Rollback]    pos=%u (expect 4) | max_logit_diff=%.3e\n", pr_model_pos(m), spec_diff);
+    if (!vb_ok || pr_model_pos(m) != 4 || spec_diff > 1e-4) {
+        free(ref_logits);
+        fprintf(stderr, "  [FAIL] Speculative verify/rollback parity check failed!\n");
         return 1;
     }
 
@@ -308,6 +445,7 @@ int main(int argc, char **argv) {
     uint32_t    chunks    = 4;
     uint32_t    max_chunks = 0;
     uint32_t    max_seq   = 4096;
+    uint32_t    spec_draft = 4;
     float       temp      = 1.0f;
     float       min_p     = 0.005f;
     uint64_t    seed      = 42;
@@ -321,6 +459,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--chunks") == 0 && i + 1 < argc) chunks = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--max-chunks") == 0 && i + 1 < argc) max_chunks = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--max-seq") == 0 && i + 1 < argc) max_seq = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--spec-draft") == 0 && i + 1 < argc) spec_draft = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) temp = strtof(argv[++i], NULL);
         else if (strcmp(argv[i], "--min-p") == 0 && i + 1 < argc) min_p = strtof(argv[++i], NULL);
         else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) seed = strtoull(argv[++i], NULL, 10);
@@ -373,7 +512,7 @@ int main(int argc, char **argv) {
     }
 
     if (serve_stdio) {
-        int rc = run_stdio_server(m, seed);
+        int rc = run_stdio_server(m, seed, spec_draft, max_seq);
         if (profile_p) pr_model_save_profile(m, profile_p);
         pr_model_destroy(m);
         return rc;
