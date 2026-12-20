@@ -282,6 +282,7 @@ def repack_checkpoint(
     *,
     keep_qscale: bool = False,
     trunk_dtype: str = "bf16",
+    trunk_only: bool = False,
     expert_stride: int = PR_EXPERT_BYTES,
 ) -> dict[str, int]:
     params_path = src_dir / "params.json"
@@ -415,9 +416,9 @@ def repack_checkpoint(
         finally:
             os.close(tfd)
 
-        # Pass 3: Write tok_embeddings.bin (if present)
+        # Pass 3: Write tok_embeddings.bin (if present and not trunk_only)
         embed_bytes = 0
-        if embed_plan is not None:
+        if not trunk_only and embed_plan is not None:
             dtype, shape, shard, abs_off, nbytes = embed_plan
             row_bytes = shape[1] * (2 if dtype in ("BF16", "F16") else 4)
             ehdr = struct.pack(
@@ -441,7 +442,7 @@ def repack_checkpoint(
 
         # Pass 4: Write experts.bin (contiguous zero-padding slots)
         experts_written = 0
-        if expert_plan:
+        if not trunk_only and expert_plan:
             max_slot = max(moe_idx * num_experts + eid for moe_idx, eid, *_ in expert_plan)
             efd = os.open(experts_path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o644)
             try:
@@ -584,6 +585,8 @@ def main() -> int:
     ap.add_argument("--out", type=Path, help="Output directory for trunk.bin, tok_embeddings.bin, experts.bin")
     ap.add_argument("--trunk-dtype", choices=("bf16", "mxfp8"), default="bf16",
                     help="Trunk 2D matrix precision: bf16 (~7.95 GiB lossless) or mxfp8 (~4.8 GiB)")
+    ap.add_argument("--trunk-only", action="store_true",
+                    help="Write only trunk.bin (skip tok_embeddings.bin and experts.bin)")
     ap.add_argument("--keep-qscale", action="store_true", help="Keep F32 qscale_weight sidecars in trunk.bin")
     ap.add_argument("--self-test", action="store_true", help="Run synthetic round-trip self-test")
     args = ap.parse_args()
@@ -594,7 +597,8 @@ def main() -> int:
         ap.error("--src and --out are required unless --self-test is set")
 
     stats = repack_checkpoint(
-        args.src, args.out, keep_qscale=args.keep_qscale, trunk_dtype=args.trunk_dtype
+        args.src, args.out, keep_qscale=args.keep_qscale, trunk_dtype=args.trunk_dtype,
+        trunk_only=args.trunk_only,
     )
     print(json.dumps(stats, indent=2))
     return 0

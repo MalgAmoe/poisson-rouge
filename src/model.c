@@ -37,7 +37,9 @@ static bool pread_exact(int fd, void *dst, size_t nbytes, off_t off) {
     uint8_t *p = (uint8_t *)dst;
     size_t rem = nbytes;
     while (rem > 0) {
-        ssize_t n = pread(fd, p, rem, off);
+        /* macOS pread() returns EINVAL if count > INT32_MAX (2 GiB); chunk at 64 MiB */
+        size_t chunk = (rem > (64u << 20)) ? (64u << 20) : rem;
+        ssize_t n = pread(fd, p, chunk, off);
         if (n < 0) {
             if (errno == EINTR) continue;
             return false;

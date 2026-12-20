@@ -338,6 +338,7 @@ int main(int argc, char **argv) {
     uint32_t vocab = pr_model_vocab_size(m);
     double sum_decode_ms = 0.0;
     uint32_t decode_cnt = 0;
+    uint64_t dec_hits = 0, dec_misses = 0;
     bool finite_ok = true;
 
     PrStepTelemetry ptel = {0};
@@ -403,14 +404,25 @@ int main(int argc, char **argv) {
         }
 
         sum_decode_ms += tel.total_ms;
+        dec_hits += tel.expert_hits;
+        dec_misses += tel.expert_misses;
         decode_cnt++;
         tok = next_tok;
     }
 
     if (decode_cnt > 0) {
         double avg = sum_decode_ms / decode_cnt;
-        printf("\nSummary: %u decode tokens | avg=%.1f ms/tok (%.2f tok/s) | finite=%s\n",
-               decode_cnt, avg, 1000.0 / avg, finite_ok ? "OK" : "FAIL (NaN/Inf!)");
+        double hit_pct = (dec_hits + dec_misses) > 0
+            ? 100.0 * (double)dec_hits / (double)(dec_hits + dec_misses)
+            : 0.0;
+        PrProcMemStats mem_end = {0};
+        pr_proc_mem_stats(&mem_end);
+        printf("\nSummary: %u decode tokens | avg=%.1f ms/tok (%.2f tok/s) | cache=%.1f%% (%llu/%llu) | phys=%.0f MiB | pressure=%d | finite=%s\n",
+               decode_cnt, avg, 1000.0 / avg, hit_pct,
+               (unsigned long long)dec_hits, (unsigned long long)(dec_hits + dec_misses),
+               (double)mem_end.phys_footprint / (1024.0 * 1024.0),
+               (int)pr_os_pressure_level(),
+               finite_ok ? "OK" : "FAIL (NaN/Inf!)");
     }
 
     if (profile_p) {
