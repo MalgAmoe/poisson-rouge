@@ -147,14 +147,27 @@ class EngineClient:
                 self.proc.terminate()
 
 
+def _normalize_tool_call_id(raw_id: str | None, mapping: dict[str, str]) -> str:
+    """Mistral Tekken v15 strictly requires 9-char alphanumeric tool_call_ids."""
+    if raw_id and len(raw_id) == 9 and raw_id.isalnum():
+        return raw_id
+    key = raw_id or "call_0"
+    if key not in mapping:
+        import hashlib
+
+        mapping[key] = hashlib.sha256(key.encode("utf-8")).hexdigest()[:9]
+    return mapping[key]
+
+
 def encode_openai_messages(tokenizer, body: dict) -> list[int]:
     msgs = []
+    id_map: dict[str, str] = {}
     for m in body.get("messages", []):
         role = m.get("role", "user")
         content = m.get("content", "")
         if isinstance(content, list):
             content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
-        if role == "system":
+        if role in ("system", "developer"):
             msgs.append(SystemMessage(content=content or ""))
         elif role == "assistant":
             tc_list = None
@@ -164,7 +177,7 @@ def encode_openai_messages(tokenizer, body: dict) -> list[int]:
                     fn = tc.get("function", {})
                     tc_list.append(
                         ToolCall(
-                            id=tc.get("id", "call_0"),
+                            id=_normalize_tool_call_id(tc.get("id"), id_map),
                             function=FunctionCall(
                                 name=fn.get("name", ""),
                                 arguments=fn.get("arguments", "{}"),
@@ -176,7 +189,7 @@ def encode_openai_messages(tokenizer, body: dict) -> list[int]:
             msgs.append(
                 ToolMessage(
                     content=content or "",
-                    tool_call_id=m.get("tool_call_id", "call_0"),
+                    tool_call_id=_normalize_tool_call_id(m.get("tool_call_id"), id_map),
                     name=m.get("name", "tool"),
                 )
             )
@@ -424,7 +437,7 @@ def make_handler(engine: EngineClient, tokenizer, model_name: str, eos_id: int):
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             prompt_ids = encode_openai_messages(tokenizer, body)
-            max_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or 512)
+            max_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or 4096)
             temperature = float(body.get("temperature", 1.0))
             min_p = float(body.get("min_p", 0.005))
             stream = bool(body.get("stream", False))
@@ -480,6 +493,8 @@ def make_handler(engine: EngineClient, tokenizer, model_name: str, eos_id: int):
                             send_delta(d)
 
                     tail_deltas, tool_calls, finish_reason = parser.finish()
+                    if finish_reason == "stop" and len(gen_ids) >= max_tokens:
+                        finish_reason = "length"
                     for d in tail_deltas:
                         send_delta(d)
                     for tc in tool_calls:
