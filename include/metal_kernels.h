@@ -107,6 +107,71 @@ bool pr_krun_wide_write(
     double              *out_gpu_ms
 );
 
+/* 9. Trunk BF16 Matvec */
+bool pr_krun_bf16_matvec(
+    PrKernelCtx            *kctx,
+    PrMetalBuf             *W_bf16,
+    uint64_t                W_offset,
+    PrMetalBuf             *x,
+    const PrBf16MatvecArgs *args,
+    PrMetalBuf             *out,
+    double                 *out_gpu_ms
+);
+
+/* 10. GDP Causal Conv1D (k=4) + SiLU + Optional Per-Head L2-Norm */
+bool pr_krun_gdp_conv_norm(
+    PrKernelCtx             *kctx,
+    PrMetalBuf              *conv_state,
+    PrMetalBuf              *conv_w,
+    PrMetalBuf              *x_in,
+    const PrGdpConvNormArgs *args,
+    PrMetalBuf              *out,
+    double                  *out_gpu_ms
+);
+
+/* 11. GDP Beta & Decay Prep */
+bool pr_krun_gdp_gate_decay(
+    PrKernelCtx              *kctx,
+    PrMetalBuf               *beta_raw,
+    PrMetalBuf               *decay_raw,
+    PrMetalBuf               *A_log,
+    PrMetalBuf               *dt_bias,
+    const PrGdpGateDecayArgs *args,
+    PrMetalBuf               *beta_out,
+    PrMetalBuf               *decay_out,
+    double                   *out_gpu_ms
+);
+
+/* 12. Standalone RMSNorm (BF16 weight) */
+bool pr_krun_rmsnorm_1d(
+    PrKernelCtx      *kctx,
+    PrMetalBuf       *x,
+    PrMetalBuf       *weight_bf16,
+    const PrNormArgs *args,
+    PrMetalBuf       *out,
+    double           *out_gpu_ms
+);
+
+/* 13. LayerNorm with Bias (BF16 weight & bias) */
+bool pr_krun_layernorm_bias(
+    PrKernelCtx      *kctx,
+    PrMetalBuf       *x,
+    PrMetalBuf       *weight_bf16,
+    PrMetalBuf       *bias_bf16,
+    const PrNormArgs *args,
+    PrMetalBuf       *out,
+    double           *out_gpu_ms
+);
+
+/* 14. Exact GPU Top-K Selection (DSA Lightning Indexer top-2048) */
+bool pr_krun_dsa_topk(
+    PrKernelCtx      *kctx,
+    PrMetalBuf       *scores,
+    const PrTopkArgs *args,
+    PrMetalBuf       *sel_idx,
+    double           *out_gpu_ms
+);
+
 #ifdef __cplusplus
 }
 #endif

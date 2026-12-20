@@ -453,3 +453,253 @@ kernel void wide_residual_write(
         streams[idx] = ret * streams[idx] + ww * x;
     }
 }
+
+/* ============================================================================
+ * 9. Trunk BF16 Matvec (Vectorized bfloat4 loads -> 128 weights/iter per SIMD-group)
+ *    Grid: (ceil(M / 4), 1, 1), TG: (128, 1, 1) -> 4 SIMD-groups (4 rows) per TG
+ *    Used for wq/wk/wv/wo, shared_experts, dense MLPs, latent down/up, router gate, lm_head.
+ * ============================================================================ */
+kernel void bf16_matvec(
+    const device bfloat4          *W    [[buffer(0)]], /* [M, K/4] bfloat4 */
+    const device float4           *x    [[buffer(1)]], /* [K/4] float4     */
+    constant     PrBf16MatvecArgs &args [[buffer(2)]],
+    device       float            *out  [[buffer(3)]], /* [M] float        */
+    uint                           tg_id   [[threadgroup_position_in_grid]],
+    uint                           simd_id [[simdgroup_index_in_threadgroup]],
+    uint                           lane    [[thread_index_in_simdgroup]]
+) {
+    const uint row = tg_id * 4u + simd_id;
+    if (row >= args.M) return;
+
+    const uint k4 = args.K >> 2u;
+    const device bfloat4 *w_row = W + (uint64_t)row * k4;
+
+    float acc = 0.0f;
+    for (uint i = lane; i < k4; i += 32u) {
+        acc += dot(float4(w_row[i]), x[i]);
+    }
+    float sum = simd_sum(acc);
+    if (lane == 0u) {
+        if (args.mode == PR_MATVEC_ACCUM) {
+            out[row] += sum;
+        } else if (args.mode == PR_MATVEC_CLAMPED_RELU2) {
+            out[row] = clamped_squared_relu(sum, args.clamp_scale);
+        } else {
+            out[row] = sum;
+        }
+    }
+}
+
+/* ============================================================================
+ * 10. GDP Causal Depthwise Conv1D (k=4) + SiLU + Optional Per-Head L2-Norm
+ *     Grid: (channels / head_dim, 1, 1), TG: (head_dim, 1, 1) -> 1 TG per head!
+ *     conv_state: [3, channels] fp32 rolling history (t-3, t-2, t-1), updated in-place
+ *     conv_w:     [channels, 4] bfloat (kernel taps w[0..3] for t-3, t-2, t-1, t)
+ *     x_in:       [channels] fp32 raw projection at time t
+ *     out:        [channels] fp32 post-conv + SiLU (+ L2-norm if apply_l2norm == 1)
+ * ============================================================================ */
+kernel void gdp_conv1d_silu_l2norm(
+    device       float             *conv_state [[buffer(0)]],
+    const device bfloat            *conv_w     [[buffer(1)]],
+    const device float             *x_in       [[buffer(2)]],
+    constant     PrGdpConvNormArgs &args       [[buffer(3)]],
+    device       float             *out        [[buffer(4)]],
+    uint                            head       [[threadgroup_position_in_grid]],
+    uint                            tid        [[thread_position_in_threadgroup]]
+) {
+    const uint ch = head * args.head_dim + tid;
+    if (ch >= args.channels || tid >= args.head_dim) return;
+
+    const uint C = args.channels;
+    float s0 = conv_state[0u * C + ch]; /* t-3 */
+    float s1 = conv_state[1u * C + ch]; /* t-2 */
+    float s2 = conv_state[2u * C + ch]; /* t-1 */
+    float xt = x_in[ch];                /* t   */
+
+    /* Shift rolling history buffer */
+    conv_state[0u * C + ch] = s1;
+    conv_state[1u * C + ch] = s2;
+    conv_state[2u * C + ch] = xt;
+
+    const device bfloat *w = conv_w + (uint64_t)ch * 4u;
+    float c_val = float(w[0]) * s0 + float(w[1]) * s1 + float(w[2]) * s2 + float(w[3]) * xt;
+    float act   = c_val / (1.0f + exp(-c_val)); /* SiLU */
+
+    if (args.apply_l2norm == 0u) {
+        out[ch] = act;
+        return;
+    }
+
+    threadgroup float red[4]; /* head_dim <= 128 => <= 4 SIMD-groups */
+    float sq = act * act;
+    float ssum = simd_sum(sq);
+    if ((tid & 31u) == 0u) red[tid >> 5u] = ssum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint n_sg = (args.head_dim + 31u) >> 5u;
+    float total_sq = 0.0f;
+    for (uint i = 0u; i < n_sg; i++) total_sq += red[i];
+    out[ch] = act * rsqrt(total_sq + args.eps);
+}
+
+/* ============================================================================
+ * 11. GDP Beta (sigmoid) & Decay (exp(-exp(A_log) * softplus(raw + dt_bias)))
+ *     Grid: (1, 1, 1), TG: (128, 1, 1)
+ * ============================================================================ */
+kernel void gdp_gate_decay(
+    const device float              *beta_raw  [[buffer(0)]], /* [P * H = 72] */
+    const device float              *decay_raw [[buffer(1)]], /* [H = 24]     */
+    const device bfloat             *A_log     [[buffer(2)]], /* [H = 24]     */
+    const device bfloat             *dt_bias   [[buffer(3)]], /* [H = 24]     */
+    constant     PrGdpGateDecayArgs &args      [[buffer(4)]],
+    device       float              *beta_out  [[buffer(5)]],
+    device       float              *decay_out [[buffer(6)]],
+    uint                             tid       [[thread_position_in_threadgroup]]
+) {
+    uint total_beta = args.n_heads * args.num_p;
+    if (tid < total_beta) {
+        beta_out[tid] = 1.0f / (1.0f + exp(-beta_raw[tid]));
+    }
+    if (tid < args.n_heads) {
+        float x = decay_raw[tid] + float(dt_bias[tid]);
+        /* Numerically stable softplus(x) = log(1 + exp(x)) */
+        float sp = (x > 20.0f) ? x : log(1.0f + exp(x));
+        float A  = exp(float(A_log[tid]));
+        decay_out[tid] = exp(-A * sp);
+    }
+}
+
+/* ============================================================================
+ * 12. Standalone RMSNorm (routed_expert_norm [768], final norm [3072])
+ *     Grid: (1, 1, 1), TG: (256, 1, 1)
+ * ============================================================================ */
+kernel void rmsnorm_1d(
+    const device float      *x      [[buffer(0)]],
+    const device bfloat     *weight [[buffer(1)]],
+    constant     PrNormArgs &args   [[buffer(2)]],
+    device       float      *out    [[buffer(3)]],
+    uint                     tid    [[thread_position_in_threadgroup]]
+) {
+    float sq = 0.0f;
+    for (uint i = tid; i < args.dim; i += 256u) {
+        float v = x[i];
+        sq += v * v;
+    }
+    threadgroup float red[8];
+    float ssum = simd_sum(sq);
+    if ((tid & 31u) == 0u) red[tid >> 5u] = ssum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total_sq = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
+    float inv_rms = rsqrt(total_sq / float(args.dim) + args.eps);
+    for (uint i = tid; i < args.dim; i += 256u) {
+        out[i] = x[i] * inv_rms * float(weight[i]);
+    }
+}
+
+/* ============================================================================
+ * 13. LayerNorm with Bias (DSA indexer q_input_norm [3072] & k_norm [128])
+ *     Grid: (1, 1, 1), TG: (256, 1, 1)
+ * ============================================================================ */
+kernel void layernorm_bias(
+    const device float      *x      [[buffer(0)]],
+    const device bfloat     *weight [[buffer(1)]],
+    const device bfloat     *bias   [[buffer(2)]],
+    constant     PrNormArgs &args   [[buffer(3)]],
+    device       float      *out    [[buffer(4)]],
+    uint                     tid    [[thread_position_in_threadgroup]]
+) {
+    float sum = 0.0f;
+    for (uint i = tid; i < args.dim; i += 256u) sum += x[i];
+    threadgroup float red[8];
+    float ssum = simd_sum(sum);
+    if ((tid & 31u) == 0u) red[tid >> 5u] = ssum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mean = (red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7]) / float(args.dim);
+
+    float var = 0.0f;
+    for (uint i = tid; i < args.dim; i += 256u) {
+        float d = x[i] - mean;
+        var += d * d;
+    }
+    float vsum = simd_sum(var);
+    if ((tid & 31u) == 0u) red[tid >> 5u] = vsum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_std = rsqrt((red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7]) / float(args.dim) + args.eps);
+
+    for (uint i = tid; i < args.dim; i += 256u) {
+        out[i] = (x[i] - mean) * inv_std * float(weight[i]) + float(bias[i]);
+    }
+}
+
+/* ============================================================================
+ * 14. Exact GPU Top-K Selection (DSA Lightning Indexer top-2048)
+ *     32-step monotonic binary search on IEEE-754 order-preserving uint32 keys,
+ *     followed by 2-pass exact compaction (> thresh, then == thresh up to top_k).
+ *     Zero host round-trip, O(1) shared memory, handles any seq_len up to 1M!
+ *     Grid: (1, 1, 1), TG: (256, 1, 1)
+ * ============================================================================ */
+static inline uint float_to_sortable_u32(float f) {
+    uint u = as_type<uint>(f);
+    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+
+kernel void dsa_topk_select(
+    const device float      *scores  [[buffer(0)]],
+    constant     PrTopkArgs &args    [[buffer(1)]],
+    device       uint32_t   *sel_idx [[buffer(2)]],
+    uint                     tid     [[thread_position_in_threadgroup]]
+) {
+    const uint N = args.seq_len;
+    const uint K = min(args.top_k, N);
+    if (N <= args.top_k) {
+        for (uint i = tid; i < N; i += 256u) sel_idx[i] = i;
+        return;
+    }
+
+    threadgroup uint red[8];
+    threadgroup atomic_uint out_pos;
+
+    uint lo = 0u;
+    uint hi = 0xFFFFFFFFu;
+    for (uint bit = 0u; bit < 32u; bit++) {
+        uint mid = lo + ((hi - lo) >> 1u) + 1u;
+        if (bit == 31u && lo == hi) mid = lo;
+        uint cnt = 0u;
+        for (uint i = tid; i < N; i += 256u) {
+            if (float_to_sortable_u32(scores[i]) >= mid) cnt++;
+        }
+        uint sc = simd_sum(cnt);
+        if ((tid & 31u) == 0u) red[tid >> 5u] = sc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint total = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
+        if (total >= K) {
+            lo = mid;
+        } else {
+            hi = mid - 1u;
+        }
+        if (lo == hi) break;
+    }
+
+    if (tid == 0u) {
+        atomic_store_explicit(&out_pos, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint thresh = lo;
+    /* Pass 1: emit all strictly greater than threshold */
+    for (uint i = tid; i < N; i += 256u) {
+        if (float_to_sortable_u32(scores[i]) > thresh) {
+            uint pos = atomic_fetch_add_explicit(&out_pos, 1u, memory_order_relaxed);
+            if (pos < K) sel_idx[pos] = i;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    /* Pass 2: fill remaining slots with ties equal to threshold */
+    for (uint i = tid; i < N; i += 256u) {
+        if (float_to_sortable_u32(scores[i]) == thresh) {
+            uint pos = atomic_fetch_add_explicit(&out_pos, 1u, memory_order_relaxed);
+            if (pos < K) sel_idx[pos] = i;
+        }
+    }
+}

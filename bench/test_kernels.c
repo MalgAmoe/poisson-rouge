@@ -509,6 +509,234 @@ static void test_wide_residual(PrKernelCtx *kctx, bool *all_ok) {
     pr_kbuf_free(out_r); pr_kbuf_free(norm_w); pr_kbuf_free(r_logit); pr_kbuf_free(streams);
 }
 
+/* BF16 helpers for FP64 CPU reference */
+static uint16_t f32_to_bf16(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    u += 0x7FFFu + ((u >> 16) & 1u); /* round-to-nearest-even */
+    return (uint16_t)(u >> 16);
+}
+
+static float bf16_to_f32(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+/* ---------- 9. Trunk BF16 Matvec (e.g. shared_experts.w1 [4096, 3072] + clamped ReLU^2) ---------- */
+
+static void test_bf16_matvec(PrKernelCtx *kctx, bool *all_ok) {
+    uint64_t rng = 0x1020304050607080ULL;
+    const uint32_t M = 4096, K = 3072; /* exact shared_experts.w1 / SparseMQA wq shape (25.2 MB) */
+
+    PrMetalBuf *W = pr_kbuf_alloc(kctx, (uint64_t)M * K * sizeof(uint16_t), false);
+    PrMetalBuf *x = pr_kbuf_alloc(kctx, K * sizeof(float), false);
+    PrMetalBuf *y = pr_kbuf_alloc(kctx, M * sizeof(float), false);
+
+    uint16_t *wp = (uint16_t *)pr_kbuf_ptr(W);
+    float    *xp = (float *)pr_kbuf_ptr(x);
+    for (uint32_t i = 0; i < K; i++) xp[i] = rand_f(&rng, -0.3f, 0.3f);
+    for (uint64_t i = 0; i < (uint64_t)M * K; i++) wp[i] = f32_to_bf16(rand_f(&rng, -0.05f, 0.05f));
+
+    double *ref_plain = calloc(M, sizeof(double));
+    double *ref_relu2 = calloc(M, sizeof(double));
+    for (uint32_t r = 0; r < M; r++) {
+        double acc = 0.0;
+        const uint16_t *wr = wp + (size_t)r * K;
+        for (uint32_t c = 0; c < K; c++) acc += (double)bf16_to_f32(wr[c]) * (double)xp[c];
+        ref_plain[r] = acc;
+        ref_relu2[r] = clamped_sq_relu_f64(acc, 16.0);
+    }
+
+    PrBf16MatvecArgs args = { .M = M, .K = K, .mode = PR_MATVEC_PLAIN, .clamp_scale = 16.0f };
+    double gpu_ms = 0.0;
+    for (int it = 0; it < 5; it++) pr_krun_bf16_matvec(kctx, W, 0, x, &args, y, &gpu_ms);
+    double sum_ms = 0.0;
+    for (int it = 0; it < 20; it++) {
+        pr_krun_bf16_matvec(kctx, W, 0, x, &args, y, &gpu_ms);
+        sum_ms += gpu_ms;
+    }
+    double avg_ms = sum_ms / 20.0;
+    double bw_gbs = ((double)M * K * 2.0 / 1e9) / (avg_ms / 1000.0);
+    compare_vec("BF16 Matvec [4096x3072] (25.2 MB)", (const float *)pr_kbuf_ptr(y),
+                ref_plain, M, 1e-4, avg_ms, bw_gbs, all_ok);
+
+    args.mode = PR_MATVEC_CLAMPED_RELU2;
+    pr_krun_bf16_matvec(kctx, W, 0, x, &args, y, &gpu_ms);
+    compare_vec("BF16 Matvec + Clamped ReLU^2", (const float *)pr_kbuf_ptr(y),
+                ref_relu2, M, 1e-4, gpu_ms, 0.0, all_ok);
+
+    free(ref_relu2); free(ref_plain);
+    pr_kbuf_free(y); pr_kbuf_free(x); pr_kbuf_free(W);
+}
+
+/* ---------- 10+11. GDP Conv1D+SiLU+L2Norm & Gate/Decay Prep ---------- */
+
+static void test_gdp_prep(PrKernelCtx *kctx, bool *all_ok) {
+    uint64_t rng = 0x3141592653589793ULL;
+    const uint32_t C = 9216; /* wk_conv1d exact size: 3 * 24 * 128 */
+    const uint32_t HD = 128;
+
+    PrMetalBuf *cstate = pr_kbuf_alloc(kctx, 3u * C * sizeof(float), false);
+    PrMetalBuf *cw     = pr_kbuf_alloc(kctx, (uint64_t)C * 4u * sizeof(uint16_t), false);
+    PrMetalBuf *xin    = pr_kbuf_alloc(kctx, C * sizeof(float), false);
+    PrMetalBuf *out    = pr_kbuf_alloc(kctx, C * sizeof(float), false);
+
+    float    *sp  = (float *)pr_kbuf_ptr(cstate);
+    uint16_t *cwp = (uint16_t *)pr_kbuf_ptr(cw);
+    float    *xip = (float *)pr_kbuf_ptr(xin);
+    for (uint32_t i = 0; i < 3u * C; i++) sp[i] = rand_f(&rng, -0.5f, 0.5f);
+    for (uint32_t i = 0; i < 4u * C; i++) cwp[i] = f32_to_bf16(rand_f(&rng, -0.5f, 0.5f));
+    for (uint32_t i = 0; i < C; i++)      xip[i] = rand_f(&rng, -0.5f, 0.5f);
+
+    double *ref_out = calloc(C, sizeof(double));
+    for (uint32_t h = 0; h < C / HD; h++) {
+        double sq = 0.0;
+        for (uint32_t t = 0; t < HD; t++) {
+            uint32_t ch = h * HD + t;
+            double v = (double)bf16_to_f32(cwp[ch * 4 + 0]) * sp[0 * C + ch]
+                     + (double)bf16_to_f32(cwp[ch * 4 + 1]) * sp[1 * C + ch]
+                     + (double)bf16_to_f32(cwp[ch * 4 + 2]) * sp[2 * C + ch]
+                     + (double)bf16_to_f32(cwp[ch * 4 + 3]) * xip[ch];
+            double act = v / (1.0 + exp(-v));
+            ref_out[ch] = act;
+            sq += act * act;
+        }
+        double inv = 1.0 / sqrt(sq + 1e-6);
+        for (uint32_t t = 0; t < HD; t++) ref_out[h * HD + t] *= inv;
+    }
+
+    PrGdpConvNormArgs cargs = { .channels = C, .head_dim = HD, .apply_l2norm = 1, .eps = 1e-6f };
+    double gpu_ms = 0.0;
+    pr_krun_gdp_conv_norm(kctx, cstate, cw, xin, &cargs, out, &gpu_ms);
+    compare_vec("GDP Conv1D(k=4)+SiLU+L2Norm [9216]", (const float *)pr_kbuf_ptr(out),
+                ref_out, C, 1e-5, gpu_ms, 0.0, all_ok);
+
+    /* Gate & decay */
+    PrMetalBuf *braw = pr_kbuf_alloc(kctx, 72 * sizeof(float), false);
+    PrMetalBuf *draw = pr_kbuf_alloc(kctx, 24 * sizeof(float), false);
+    PrMetalBuf *alog = pr_kbuf_alloc(kctx, 24 * sizeof(uint16_t), false);
+    PrMetalBuf *dtbs = pr_kbuf_alloc(kctx, 24 * sizeof(uint16_t), false);
+    PrMetalBuf *bout = pr_kbuf_alloc(kctx, 72 * sizeof(float), false);
+    PrMetalBuf *dout = pr_kbuf_alloc(kctx, 24 * sizeof(float), false);
+
+    float *bp = (float *)pr_kbuf_ptr(braw), *dp = (float *)pr_kbuf_ptr(draw);
+    uint16_t *ap = (uint16_t *)pr_kbuf_ptr(alog), *tp = (uint16_t *)pr_kbuf_ptr(dtbs);
+    double ref_b[72], ref_d[24];
+    for (uint32_t i = 0; i < 72; i++) {
+        bp[i] = rand_f(&rng, -2.0f, 2.0f);
+        ref_b[i] = 1.0 / (1.0 + exp(-(double)bp[i]));
+    }
+    for (uint32_t i = 0; i < 24; i++) {
+        dp[i] = rand_f(&rng, -2.0f, 2.0f);
+        ap[i] = f32_to_bf16(rand_f(&rng, -2.0f, 1.0f));
+        tp[i] = f32_to_bf16(rand_f(&rng, -1.0f, 1.0f));
+        double x = (double)dp[i] + (double)bf16_to_f32(tp[i]);
+        double sp_v = (x > 20.0) ? x : log(1.0 + exp(x));
+        ref_d[i] = exp(-exp((double)bf16_to_f32(ap[i])) * sp_v);
+    }
+    PrGdpGateDecayArgs gargs = { .n_heads = 24, .num_p = 3 };
+    pr_krun_gdp_gate_decay(kctx, braw, draw, alog, dtbs, &gargs, bout, dout, &gpu_ms);
+    compare_vec("GDP Gate & Softplus Decay (24h)", (const float *)pr_kbuf_ptr(dout),
+                ref_d, 24, 1e-5, gpu_ms, 0.0, all_ok);
+
+    free(ref_out);
+    pr_kbuf_free(dout); pr_kbuf_free(bout); pr_kbuf_free(dtbs);
+    pr_kbuf_free(alog); pr_kbuf_free(draw); pr_kbuf_free(braw);
+    pr_kbuf_free(out); pr_kbuf_free(xin); pr_kbuf_free(cw); pr_kbuf_free(cstate);
+}
+
+/* ---------- 12+13. Standalone RMSNorm & LayerNorm+Bias ---------- */
+
+static void test_norms(PrKernelCtx *kctx, bool *all_ok) {
+    uint64_t rng = 0x2718281828459045ULL;
+    const uint32_t D = PR_MODEL_DIM;
+
+    PrMetalBuf *x = pr_kbuf_alloc(kctx, D * sizeof(float), false);
+    PrMetalBuf *w = pr_kbuf_alloc(kctx, D * sizeof(uint16_t), false);
+    PrMetalBuf *b = pr_kbuf_alloc(kctx, D * sizeof(uint16_t), false);
+    PrMetalBuf *o = pr_kbuf_alloc(kctx, D * sizeof(float), false);
+
+    float *xp = (float *)pr_kbuf_ptr(x);
+    uint16_t *wp = (uint16_t *)pr_kbuf_ptr(w), *bp = (uint16_t *)pr_kbuf_ptr(b);
+    for (uint32_t i = 0; i < D; i++) {
+        xp[i] = rand_f(&rng, -2.0f, 2.0f);
+        wp[i] = f32_to_bf16(rand_f(&rng, 0.5f, 1.5f));
+        bp[i] = f32_to_bf16(rand_f(&rng, -0.3f, 0.3f));
+    }
+
+    double ref_rms[PR_MODEL_DIM], ref_ln[PR_MODEL_DIM];
+    double sq = 0.0, mean = 0.0;
+    for (uint32_t i = 0; i < D; i++) { sq += (double)xp[i] * xp[i]; mean += xp[i]; }
+    mean /= D;
+    double inv_rms = 1.0 / sqrt(sq / D + 1e-5);
+    double var = 0.0;
+    for (uint32_t i = 0; i < D; i++) { double d = xp[i] - mean; var += d * d; }
+    double inv_std = 1.0 / sqrt(var / D + 1e-6);
+    for (uint32_t i = 0; i < D; i++) {
+        ref_rms[i] = xp[i] * inv_rms * bf16_to_f32(wp[i]);
+        ref_ln[i]  = (xp[i] - mean) * inv_std * bf16_to_f32(wp[i]) + bf16_to_f32(bp[i]);
+    }
+
+    double gpu_ms = 0.0;
+    PrNormArgs rargs = { .dim = D, .eps = 1e-5f };
+    pr_krun_rmsnorm_1d(kctx, x, w, &rargs, o, &gpu_ms);
+    compare_vec("RMSNorm 1D (BF16 weight, dim=3072)", (const float *)pr_kbuf_ptr(o),
+                ref_rms, D, 1e-5, gpu_ms, 0.0, all_ok);
+
+    PrNormArgs largs = { .dim = D, .eps = 1e-6f };
+    pr_krun_layernorm_bias(kctx, x, w, b, &largs, o, &gpu_ms);
+    compare_vec("LayerNorm+Bias (DSA indexer, 3072)", (const float *)pr_kbuf_ptr(o),
+                ref_ln, D, 1e-5, gpu_ms, 0.0, all_ok);
+
+    pr_kbuf_free(o); pr_kbuf_free(b); pr_kbuf_free(w); pr_kbuf_free(x);
+}
+
+/* ---------- 14. Exact GPU Top-2048 Selection (DSA Lightning Indexer) ---------- */
+
+static int cmp_f32_desc(const void *a, const void *b) {
+    float fa = *(const float *)a, fb = *(const float *)b;
+    return (fa > fb) ? -1 : (fa < fb ? 1 : 0);
+}
+
+static void test_dsa_topk(PrKernelCtx *kctx, bool *all_ok) {
+    uint64_t rng = 0x5555666677778888ULL;
+    const uint32_t N = 65536; /* 64K context test */
+    const uint32_t K = PR_DSA_TOPK; /* 2048 */
+
+    PrMetalBuf *scores = pr_kbuf_alloc(kctx, N * sizeof(float), false);
+    PrMetalBuf *sel    = pr_kbuf_alloc(kctx, K * sizeof(uint32_t), false);
+    float *sp = (float *)pr_kbuf_ptr(scores);
+    float *sorted = malloc(N * sizeof(float));
+    for (uint32_t i = 0; i < N; i++) {
+        sp[i] = rand_f(&rng, -10.0f, 10.0f);
+        sorted[i] = sp[i];
+    }
+    qsort(sorted, N, sizeof(float), cmp_f32_desc);
+    float kth_val = sorted[K - 1];
+
+    PrTopkArgs args = { .seq_len = N, .top_k = K };
+    double gpu_ms = 0.0;
+    pr_krun_dsa_topk(kctx, scores, &args, sel, &gpu_ms);
+
+    const uint32_t *got = (const uint32_t *)pr_kbuf_ptr(sel);
+    uint8_t *seen = calloc(N, 1);
+    uint32_t bad = 0;
+    for (uint32_t i = 0; i < K; i++) {
+        uint32_t idx = got[i];
+        if (idx >= N || seen[idx] || sp[idx] < kth_val) bad++;
+        if (idx < N) seen[idx] = 1;
+    }
+    bool pass = (bad == 0);
+    if (!pass) *all_ok = false;
+    printf("  [%-4s] %-36s | bad_indices=%u / %u (64K->2048) | gpu=%6.3f ms\n",
+           pass ? "PASS" : "FAIL", "DSA GPU Top-2048 Select (64K ctx)", bad, K, gpu_ms);
+
+    free(seen); free(sorted);
+    pr_kbuf_free(sel); pr_kbuf_free(scores);
+}
+
 int main(void) {
     const char *metallib = getenv("PR_KERNELS_METALLIB");
     if (!metallib) metallib = "build/nemochonk_kernels.metallib";
@@ -516,15 +744,19 @@ int main(void) {
     PrKernelCtx *kctx = pr_kernels_init(metallib);
     if (!kctx) return 1;
 
-    printf("=== Poisson Rouge M2 Core Kernel Parity & M5 Microbenchmarks ===\n");
+    printf("=== Poisson Rouge M2 Core Kernel Parity & M5 Microbenchmarks (14 Kernels) ===\n");
     bool all_ok = true;
     test_latent_moe(kctx, &all_ok);
     test_router(kctx, &all_ok);
     test_gdp_step(kctx, &all_ok);
     test_sparse_mqa(kctx, &all_ok);
     test_wide_residual(kctx, &all_ok);
+    test_bf16_matvec(kctx, &all_ok);
+    test_gdp_prep(kctx, &all_ok);
+    test_norms(kctx, &all_ok);
+    test_dsa_topk(kctx, &all_ok);
 
     pr_kernels_destroy(kctx);
-    printf("\nResult: %s\n", all_ok ? "ALL KERNELS PASSED FP64 PARITY" : "SOME KERNELS FAILED");
+    printf("\nResult: %s\n", all_ok ? "ALL 14 KERNELS PASSED FP64 PARITY" : "SOME KERNELS FAILED");
     return all_ok ? 0 : 1;
 }

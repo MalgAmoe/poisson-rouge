@@ -172,4 +172,44 @@ typedef struct {
     float    norm_eps;     /* 1e-5 */
 } PrWideResArgs;
 
+/* Trunk BF16 matvec (out[M] = W_bf16[M, K] @ x[K]) */
+typedef enum {
+    PR_MATVEC_PLAIN         = 0,
+    PR_MATVEC_ACCUM         = 1, /* out[r] += dot */
+    PR_MATVEC_CLAMPED_RELU2 = 2, /* out[r] = (clamp_scale * tanh(relu(dot)/clamp_scale))^2 */
+} PrMatvecMode;
+
+typedef struct {
+    uint32_t M;           /* output rows */
+    uint32_t K;           /* input cols (multiple of 4) */
+    uint32_t mode;        /* PrMatvecMode */
+    float    clamp_scale; /* 16.0 for PR_MATVEC_CLAMPED_RELU2 */
+} PrBf16MatvecArgs;
+
+/* GDP causal conv1d (k=4) + SiLU + optional per-head L2-norm */
+typedef struct {
+    uint32_t channels;    /* 3072 (q), 9216 (k), or 4608 (v) */
+    uint32_t head_dim;    /* 128 for q/k (with l2_norm=1), 64 for v (l2_norm=0) */
+    uint32_t apply_l2norm;/* 1 for q/k, 0 for v */
+    float    eps;         /* 1e-6 */
+} PrGdpConvNormArgs;
+
+/* GDP beta & softplus decay prep */
+typedef struct {
+    uint32_t n_heads;     /* 24 */
+    uint32_t num_p;       /* 3  */
+} PrGdpGateDecayArgs;
+
+/* Standalone RMSNorm / LayerNorm with bias */
+typedef struct {
+    uint32_t dim;
+    float    eps;
+} PrNormArgs;
+
+/* Exact GPU top-K selection over DSA Lightning Indexer scores */
+typedef struct {
+    uint32_t seq_len;
+    uint32_t top_k;       /* 2048 */
+} PrTopkArgs;
+
 #endif /* POISSON_ROUGE_SHARED_TYPES_H */
