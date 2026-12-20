@@ -82,10 +82,19 @@ static int run_stdio_server(PrModel *m, uint64_t seed) {
             }
             if (n_prompt == 0) { free(pids); printf("ERR empty_prompt\n"); fflush(stdout); continue; }
 
-            pr_model_reset_state(m);
-            bool ok = (n_prompt > 1)
-                ? pr_model_prefill(m, pids, n_prompt, NULL, NULL)
-                : pr_model_forward_token(m, pids[0], NULL, NULL);
+            uint32_t skipped = pr_model_restore_prefix_if_match(m, pids, n_prompt);
+            uint32_t rem = n_prompt - skipped;
+            const uint32_t *sub = pids + skipped;
+            bool ok = (rem > 1)
+                ? pr_model_prefill(m, sub, rem, NULL, NULL)
+                : pr_model_forward_token(m, sub[0], NULL, NULL);
+            if (ok && !is_top) {
+                pr_model_save_prefix_snapshot(m, pids, n_prompt);
+            }
+            if (skipped > 0) {
+                fprintf(stderr, "[prefix_cache] reused %u/%u prompt tokens (prefilled %u new)\n",
+                        skipped, n_prompt, rem);
+            }
             free(pids);
             if (!ok) { printf("ERR forward_failed\n"); fflush(stdout); continue; }
 

@@ -401,6 +401,13 @@ def make_handler(engine: EngineClient, tokenizer, model_name: str, eos_id: int):
             stream = bool(body.get("stream", False))
             req_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
             created = int(time.time())
+            t_req0 = time.monotonic()
+            print(
+                f"[vibe_bridge] REQ prompt_tokens={len(prompt_ids)} max_tokens={max_tokens} "
+                f"stream={stream} tools={len(body.get('tools') or [])}",
+                file=sys.stderr,
+                flush=True,
+            )
 
             if stream:
                 self.send_response(200)
@@ -429,6 +436,12 @@ def make_handler(engine: EngineClient, tokenizer, model_name: str, eos_id: int):
                     )
 
                 for tid in engine.generate_stream(prompt_ids, max_tokens, temperature, min_p, eos_id):
+                    if not gen_ids:
+                        print(
+                            f"[vibe_bridge] TTFT={time.monotonic() - t_req0:.2f}s (prompt={len(prompt_ids)} tok)",
+                            file=sys.stderr,
+                            flush=True,
+                        )
                     if tid == eos_id:
                         break
                     gen_ids.append(tid)
@@ -451,6 +464,20 @@ def make_handler(engine: EngineClient, tokenizer, model_name: str, eos_id: int):
                         "created": created,
                         "model": model_name,
                         "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                    }
+                )
+                self._emit_sse(
+                    {
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_name,
+                        "choices": [],
+                        "usage": {
+                            "prompt_tokens": len(prompt_ids),
+                            "completion_tokens": len(gen_ids),
+                            "total_tokens": len(prompt_ids) + len(gen_ids),
+                        },
                     }
                 )
                 self.wfile.write(b"data: [DONE]\n\n")
@@ -556,7 +583,7 @@ def main() -> int:
     ap.add_argument("--metallib", type=Path, default=Path("build/nemochonk_kernels.metallib"))
     ap.add_argument("--profile", type=Path, default=None, help="Optional warm-start expert profile file")
     ap.add_argument("--chunks", type=int, default=44, help="Tier 2 cache chunks (255 MiB each; 44 ~= 11 GiB)")
-    ap.add_argument("--max-seq", type=int, default=8192)
+    ap.add_argument("--max-seq", type=int, default=16384)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--model-name", default="nemochonk-nano")

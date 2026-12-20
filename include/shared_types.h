@@ -220,4 +220,69 @@ typedef struct {
     uint32_t _pad;
 } PrKvAppendArgs;
 
+/* ---------- Batched Prefill Kernel Arguments (B tokens per dispatch) ---------- */
+
+typedef struct {
+    uint32_t M;           /* output rows */
+    uint32_t K;           /* input cols (multiple of 32 for MXFP8, multiple of 4 for BF16) */
+    uint32_t B;           /* batch size (tokens) */
+    uint32_t mode;        /* PrMatvecMode */
+    float    clamp_scale; /* 16.0 for PR_MATVEC_CLAMPED_RELU2 */
+    uint32_t _pad;
+} PrMatmulBatchArgs;
+
+typedef struct {
+    uint32_t n_heads;     /* 24 */
+    uint32_t qk_dim;      /* 128 */
+    uint32_t v_dim;       /* 64 */
+    uint32_t num_p;       /* 3 */
+    uint32_t B;           /* batch size */
+    float    norm_eps;    /* 1e-5 */
+} PrGdpBatchArgs;
+
+typedef struct {
+    uint32_t channels;    /* 3072, 9216, or 4608 */
+    uint32_t head_dim;    /* 128 or 64 */
+    uint32_t apply_l2norm;/* 0=none, 1=l2norm, 2=l2norm*Dk^-0.5 */
+    uint32_t B;           /* batch size */
+    float    eps;         /* 1e-6 */
+    uint32_t _pad;
+} PrGdpConvBatchArgs;
+
+typedef struct {
+    uint32_t start_pos;
+    uint32_t B;
+    uint32_t idx_dim;     /* 128 */
+    uint32_t kv_dim;      /* 256 */
+} PrKvBatchArgs;
+
+typedef struct {
+    uint32_t start_pos;
+    uint32_t B;
+    uint32_t max_seq;     /* stride between token rows in scores[B, max_seq] */
+    uint32_t idx_heads;   /* 4 */
+    uint32_t idx_dim;     /* 128 */
+    uint32_t top_k;       /* 2048 */
+} PrDsaBatchArgs;
+
+typedef struct {
+    uint32_t start_pos;
+    uint32_t B;
+    uint32_t q_heads;     /* 16 */
+    uint32_t head_dim;    /* 256 */
+    uint32_t top_k;       /* 2048 */
+    float    inv_sqrt_d;  /* 1/16.0 */
+} PrSparseMqaBatchArgs;
+
+/* Single-expert grouped-token MXFP4 GEMM (reads W1/W2 once per 8 tokens routed to this expert) */
+typedef struct {
+    uint64_t expert_gpu_addr;
+    uint32_t tok_offset;  /* offset in task_tok_ids[] / task_weights[] */
+    uint32_t tok_count;   /* number of tokens in this batch routed to this expert */
+    uint32_t latent_dim;  /* 768 */
+    uint32_t hidden_dim;  /* 4096 */
+    float    clamp_scale; /* 16.0 */
+    uint32_t _pad;
+} PrGroupedMoeArgs;
+
 #endif /* POISSON_ROUGE_SHARED_TYPES_H */

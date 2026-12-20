@@ -235,6 +235,58 @@ void pr_enc_latent_moe(PrCmdBatch *b, PrMetalBuf *x_latent, PrMetalBuf *hidden_s
                        PrMetalBuf *latent_out, const PrLatentMoeArgs *args,
                        PrMetalBuf *const *resident_slabs, size_t slab_count);
 
+/* ---------- Batched Prefill Encoders (B tokens per dispatch) ---------- */
+void pr_enc_use_resource_read(PrCmdBatch *b, PrMetalBuf *buf);
+void pr_enc_zero_f32(PrCmdBatch *b, PrMetalBuf *buf, uint64_t buf_off, uint32_t count);
+
+void pr_enc_embed_streams_batch(PrCmdBatch *b, PrMetalBuf *embed_rows, uint32_t B,
+                                const PrWideResArgs *args, PrMetalBuf *streams, uint64_t streams_off);
+void pr_enc_wide_read_norm_bf16_batch(PrCmdBatch *b, PrMetalBuf *streams, uint64_t streams_off,
+                                      PrMetalBuf *trunk, uint64_t rlogit_off, uint64_t norm_off,
+                                      uint32_t B, const PrWideResArgs *args, PrMetalBuf *out, uint64_t out_off);
+void pr_enc_wide_write_bf16_batch(PrCmdBatch *b, PrMetalBuf *streams, uint64_t streams_off,
+                                  PrMetalBuf *sub_out, uint64_t sub_off, PrMetalBuf *trunk,
+                                  uint64_t ret_off, uint64_t write_off, uint32_t B, const PrWideResArgs *args);
+void pr_enc_bf16_matmul_batch(PrCmdBatch *b, PrMetalBuf *trunk, uint64_t W_off,
+                              PrMetalBuf *x, uint64_t x_off, const PrMatmulBatchArgs *args,
+                              PrMetalBuf *out, uint64_t out_off);
+void pr_enc_fp8_matmul_batch(PrCmdBatch *b, PrMetalBuf *trunk, uint64_t W_off,
+                             PrMetalBuf *x, uint64_t x_off, const PrMatmulBatchArgs *args,
+                             PrMetalBuf *out, uint64_t out_off);
+void pr_enc_rmsnorm_bf16_batch(PrCmdBatch *b, PrMetalBuf *x, uint64_t x_off, PrMetalBuf *trunk,
+                               uint64_t w_off, uint32_t B, const PrNormArgs *args,
+                               PrMetalBuf *out, uint64_t out_off);
+void pr_enc_layernorm_bf16_batch(PrCmdBatch *b, PrMetalBuf *x, uint64_t x_off, PrMetalBuf *trunk,
+                                 uint64_t w_off, uint64_t b_off, uint32_t B, const PrNormArgs *args,
+                                 PrMetalBuf *out, uint64_t out_off);
+void pr_enc_router_topk_batch(PrCmdBatch *b, PrMetalBuf *logits, uint64_t logits_off,
+                              PrMetalBuf *trunk, uint64_t bias_off, uint32_t B,
+                              const PrRouterArgs *args, PrMetalBuf *out_ids, uint64_t ids_off,
+                              PrMetalBuf *out_weights, uint64_t w_off);
+void pr_enc_gdp_conv_norm_batch(PrCmdBatch *b, PrMetalBuf *conv_state, uint64_t state_off,
+                                PrMetalBuf *trunk, uint64_t w_off, PrMetalBuf *x_in,
+                                const PrGdpConvBatchArgs *args, PrMetalBuf *out);
+void pr_enc_gdp_gate_decay_batch(PrCmdBatch *b, PrMetalBuf *beta_raw, PrMetalBuf *decay_raw,
+                                 PrMetalBuf *trunk, uint64_t alog_off, uint64_t dt_off,
+                                 uint32_t B, const PrGdpGateDecayArgs *args,
+                                 PrMetalBuf *beta_out, PrMetalBuf *decay_out);
+void pr_enc_gdp_batch_bf16(PrCmdBatch *b, PrMetalBuf *state, uint64_t state_off,
+                           PrMetalBuf *q, PrMetalBuf *k, PrMetalBuf *v,
+                           PrMetalBuf *beta, PrMetalBuf *decay, PrMetalBuf *gate,
+                           PrMetalBuf *trunk, uint64_t onorm_off,
+                           const PrGdpBatchArgs *args, PrMetalBuf *out);
+void pr_enc_kv_append_batch(PrCmdBatch *b, PrMetalBuf *k_idx, PrMetalBuf *k, PrMetalBuf *v,
+                            const PrKvBatchArgs *args, PrMetalBuf *k_idx_cache,
+                            PrMetalBuf *k_cache, PrMetalBuf *v_cache);
+void pr_enc_dsa_indexer_batch(PrCmdBatch *b, PrMetalBuf *q_idx, PrMetalBuf *w_idx,
+                              PrMetalBuf *k_idx_cache, const PrDsaBatchArgs *args, PrMetalBuf *scores);
+void pr_enc_dsa_topk_batch(PrCmdBatch *b, PrMetalBuf *scores, const PrDsaBatchArgs *args, PrMetalBuf *sel_idx);
+void pr_enc_sparse_mqa_batch(PrCmdBatch *b, PrMetalBuf *q, PrMetalBuf *k_cache, PrMetalBuf *v_cache,
+                             PrMetalBuf *sel_idx, const PrSparseMqaBatchArgs *args, PrMetalBuf *out);
+void pr_enc_grouped_moe_expert(PrCmdBatch *b, PrMetalBuf *latent_in, PrMetalBuf *task_tok_ids,
+                               PrMetalBuf *task_weights, PrMetalBuf *moe_hid,
+                               PrMetalBuf *latent_out, const PrGroupedMoeArgs *args);
+
 #ifdef __cplusplus
 }
 #endif

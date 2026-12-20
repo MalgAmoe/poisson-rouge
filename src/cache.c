@@ -830,6 +830,91 @@ bool pr_cache_acquire_prefill_layer(
     return true;
 }
 
+bool pr_cache_pin_if_resident(PrExpertCache *c, uint32_t expert_id,
+                              uint64_t *out_gpu_addr, PrMetalBuf **out_chunk_buf,
+                              int32_t *out_packed) {
+    if (!c || expert_id >= PR_TOTAL_EXPERTS || c->cfg.backend != PR_BACKEND_PATH_A) return false;
+    os_unfair_lock_lock(&c->lock);
+    if (c->lifetime_hits[expert_id] < UINT32_MAX) c->lifetime_hits[expert_id]++;
+    c->stats.total_lookups++;
+    int32_t packed = c->expert_to_slot[expert_id];
+    if (packed >= 0) {
+        uint32_t cid = unpack_chunk(packed);
+        uint32_t sid = unpack_slot(packed);
+        SlabChunk *ch = &c->chunks[cid];
+        if (ch->allocated && !ch->draining && !ch->is_volatile &&
+            ch->slots[sid].expert_id == (int32_t)expert_id &&
+            ch->slots[sid].state == SLOT_RESIDENT) {
+            ch->slots[sid].pin_count++;
+            ch->pinned_refs++;
+            if (out_gpu_addr)  *out_gpu_addr  = ch->gpu_base + (uint64_t)sid * PR_EXPERT_BYTES;
+            if (out_chunk_buf) *out_chunk_buf = ch->metal_buf;
+            if (out_packed)    *out_packed    = packed;
+            c->stats.hits++;
+            os_unfair_lock_unlock(&c->lock);
+            return true;
+        }
+    }
+    c->stats.misses++;
+    os_unfair_lock_unlock(&c->lock);
+    return false;
+}
+
+void pr_cache_unpin_packed(PrExpertCache *c, int32_t packed) {
+    if (!c || packed < 0) return;
+    bool need_fin = false;
+    uint32_t cid = unpack_chunk(packed);
+    uint32_t sid = unpack_slot(packed);
+    os_unfair_lock_lock(&c->lock);
+    SlabChunk *ch = &c->chunks[cid];
+    if (ch->slots[sid].pin_count > 0) ch->slots[sid].pin_count--;
+    if (ch->pinned_refs > 0) ch->pinned_refs--;
+    if (ch->draining && ch->pinned_refs == 0) need_fin = true;
+    os_unfair_lock_unlock(&c->lock);
+    if (need_fin) finalize_chunk_release(c, cid);
+}
+
+bool pr_cache_load_prefill_ring_batch(PrExpertCache *c, const uint32_t *expert_ids,
+                                      uint32_t count, uint32_t ring_half, bool async_io,
+                                      uint64_t *out_gpu_addrs, PrMetalBuf **out_ring_buf,
+                                      uint64_t *out_sig_val) {
+    if (!c || !expert_ids || count == 0 || count > PR_ACTIVE_EXPERTS_PER_TOK || !c->prefill_buf) {
+        return false;
+    }
+    uint32_t ring_base = (ring_half & 1u) * PR_ACTIVE_EXPERTS_PER_TOK;
+    uint64_t ring_gpu  = pr_metal_buf_gpu_addr(c->prefill_buf);
+    if (out_ring_buf) *out_ring_buf = c->prefill_buf;
+    if (out_sig_val)  *out_sig_val  = 0;
+
+    PrIOReadReq reqs[PR_ACTIVE_EXPERTS_PER_TOK];
+    PrPreadReq  preqs[PR_ACTIVE_EXPERTS_PER_TOK];
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t rslot = ring_base + i;
+        if (out_gpu_addrs) out_gpu_addrs[i] = ring_gpu + (uint64_t)rslot * PR_EXPERT_BYTES;
+        reqs[i].dst_buf     = c->prefill_buf;
+        reqs[i].dst_offset  = (uint64_t)rslot * PR_EXPERT_BYTES;
+        reqs[i].file_offset = (uint64_t)expert_ids[i] * PR_EXPERT_BYTES;
+        reqs[i].size        = PR_EXPERT_BYTES;
+        if (c->prefill_slab.ptr) {
+            preqs[i].dst         = (uint8_t *)c->prefill_slab.ptr + (uint64_t)rslot * PR_EXPERT_BYTES;
+            preqs[i].file_offset = (uint64_t)expert_ids[i] * PR_EXPERT_BYTES;
+            preqs[i].size        = PR_EXPERT_BYTES;
+        }
+    }
+
+    if (c->metal_io) {
+        uint64_t sig = pr_metal_event_next_value(c->io_event);
+        if (out_sig_val) *out_sig_val = sig;
+        if (!pr_metal_io_load_batch(c->metal_io, reqs, count, NULL, 0, c->io_event, sig, !async_io)) {
+            return false;
+        }
+    } else if (c->pread_pool) {
+        if (!pr_pread_pool_exec(c->pread_pool, preqs, count)) return false;
+    }
+    c->stats.io_bytes_read += (uint64_t)count * PR_EXPERT_BYTES;
+    return true;
+}
+
 #define PR_PROFILE_MAGIC 0x46525050u /* "PPRF" */
 
 typedef struct {

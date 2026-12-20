@@ -110,6 +110,29 @@ bool pr_cache_acquire_prefill_layer(
     PrLayerAcquire *out
 );
 
+/* Grouped-expert batched prefill helpers:
+ *   - `pr_cache_pin_if_resident` pins an already-hot Tier 2 expert with 0 SSD I/O.
+ *   - `pr_cache_load_prefill_ring_batch` streams up to 10 missing experts into ring_half (0 or 1)
+ *     of the dedicated 20-slot Tier 3 ring via async MTLIO (0 Tier 2 evictions!). */
+bool pr_cache_pin_if_resident(
+    PrExpertCache *cache,
+    uint32_t       expert_id,
+    uint64_t      *out_gpu_addr,
+    PrMetalBuf   **out_chunk_buf,
+    int32_t       *out_packed
+);
+void pr_cache_unpin_packed(PrExpertCache *cache, int32_t packed);
+bool pr_cache_load_prefill_ring_batch(
+    PrExpertCache  *cache,
+    const uint32_t *expert_ids,
+    uint32_t        count,
+    uint32_t        ring_half,
+    bool            async_io,
+    uint64_t       *out_gpu_addrs,
+    PrMetalBuf    **out_ring_buf,
+    uint64_t       *out_sig_val
+);
+
 /* Warm-start frequency profile persistence (saves/loads 14,336 cumulative expert hit counts
  * and preloads the hottest experts into live Tier 2 cache slots via MTLIO at startup!) */
 bool     pr_cache_save_profile(const PrExpertCache *cache, const char *path);

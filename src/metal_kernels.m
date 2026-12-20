@@ -35,6 +35,25 @@ struct PrKernelCtx {
     id<MTLComputePipelineState> pso_embed_streams;
     id<MTLComputePipelineState> pso_kv_append;
     id<MTLComputePipelineState> pso_fp8_mv;
+    /* Batched prefill pipelines */
+    id<MTLComputePipelineState> pso_embed_batch;
+    id<MTLComputePipelineState> pso_wide_read_batch;
+    id<MTLComputePipelineState> pso_wide_write_batch;
+    id<MTLComputePipelineState> pso_bf16_mm_batch;
+    id<MTLComputePipelineState> pso_fp8_mm_batch;
+    id<MTLComputePipelineState> pso_rmsnorm_batch;
+    id<MTLComputePipelineState> pso_layernorm_batch;
+    id<MTLComputePipelineState> pso_router_batch;
+    id<MTLComputePipelineState> pso_gdp_conv_batch;
+    id<MTLComputePipelineState> pso_gdp_gate_batch;
+    id<MTLComputePipelineState> pso_gdp_batch;
+    id<MTLComputePipelineState> pso_kv_append_batch;
+    id<MTLComputePipelineState> pso_dsa_idx_batch;
+    id<MTLComputePipelineState> pso_dsa_topk_batch;
+    id<MTLComputePipelineState> pso_sparse_mqa_batch;
+    id<MTLComputePipelineState> pso_moe_w1_batch;
+    id<MTLComputePipelineState> pso_moe_w2_batch;
+    id<MTLComputePipelineState> pso_zero_f32;
     PrMetalCtx                 *owned_mctx; /* non-NULL only when created via pr_kernels_init() */
 };
 
@@ -99,13 +118,37 @@ static PrKernelCtx *init_internal(id<MTLDevice> dev, id<MTLCommandQueue> q,
         k->pso_embed_streams   = make_pso(dev, lib, @"embed_bf16_to_streams");
         k->pso_kv_append       = make_pso(dev, lib, @"kv_cache_append");
         k->pso_fp8_mv          = make_pso(dev, lib, @"fp8_e4m3_matvec");
+        k->pso_embed_batch     = make_pso(dev, lib, @"embed_bf16_to_streams_batch");
+        k->pso_wide_read_batch = make_pso(dev, lib, @"wide_residual_read_norm_bf16_batch");
+        k->pso_wide_write_batch= make_pso(dev, lib, @"wide_residual_write_bf16_batch");
+        k->pso_bf16_mm_batch   = make_pso(dev, lib, @"bf16_matmul_batch");
+        k->pso_fp8_mm_batch    = make_pso(dev, lib, @"fp8_e4m3_matmul_batch");
+        k->pso_rmsnorm_batch   = make_pso(dev, lib, @"rmsnorm_1d_bf16_batch");
+        k->pso_layernorm_batch = make_pso(dev, lib, @"layernorm_bias_bf16_batch");
+        k->pso_router_batch    = make_pso(dev, lib, @"moe_router_topk_sigmoid_batch");
+        k->pso_gdp_conv_batch  = make_pso(dev, lib, @"gdp_conv_norm_batch");
+        k->pso_gdp_gate_batch  = make_pso(dev, lib, @"gdp_gate_decay_batch");
+        k->pso_gdp_batch       = make_pso(dev, lib, @"gdp_recurrent_batch_r3_bf16");
+        k->pso_kv_append_batch = make_pso(dev, lib, @"kv_cache_append_batch");
+        k->pso_dsa_idx_batch   = make_pso(dev, lib, @"dsa_indexer_score_batch");
+        k->pso_dsa_topk_batch  = make_pso(dev, lib, @"dsa_topk_select_batch");
+        k->pso_sparse_mqa_batch= make_pso(dev, lib, @"sparse_mqa_batch");
+        k->pso_moe_w1_batch    = make_pso(dev, lib, @"mxfp4_expert_w1_batch");
+        k->pso_moe_w2_batch    = make_pso(dev, lib, @"mxfp4_expert_w2_batch_accum");
+        k->pso_zero_f32        = make_pso(dev, lib, @"zero_f32_buf");
 
         if (!k->pso_moe_w1 || !k->pso_moe_w2 || !k->pso_router || !k->pso_gdp ||
             !k->pso_gdp_bf16 || !k->pso_dsa_idx || !k->pso_sparse_mqa || !k->pso_wide_read ||
             !k->pso_wide_write || !k->pso_wide_read_bf16 || !k->pso_wide_write_bf16 ||
             !k->pso_bf16_mv || !k->pso_gdp_conv || !k->pso_gdp_gate || !k->pso_rmsnorm ||
             !k->pso_layernorm || !k->pso_dsa_topk || !k->pso_embed_streams || !k->pso_kv_append ||
-            !k->pso_fp8_mv) {
+            !k->pso_fp8_mv || !k->pso_embed_batch || !k->pso_wide_read_batch ||
+            !k->pso_wide_write_batch || !k->pso_bf16_mm_batch || !k->pso_fp8_mm_batch ||
+            !k->pso_rmsnorm_batch || !k->pso_layernorm_batch || !k->pso_router_batch ||
+            !k->pso_gdp_conv_batch || !k->pso_gdp_gate_batch || !k->pso_gdp_batch ||
+            !k->pso_kv_append_batch || !k->pso_dsa_idx_batch || !k->pso_dsa_topk_batch ||
+            !k->pso_sparse_mqa_batch || !k->pso_moe_w1_batch || !k->pso_moe_w2_batch ||
+            !k->pso_zero_f32) {
             pr_kernels_destroy(k);
             return NULL;
         }
@@ -142,6 +185,15 @@ void pr_kernels_destroy(PrKernelCtx *k) {
         k->pso_rmsnorm = nil;         k->pso_layernorm = nil;
         k->pso_dsa_topk = nil;        k->pso_embed_streams = nil;
         k->pso_kv_append = nil;       k->pso_fp8_mv = nil;
+        k->pso_embed_batch = nil;     k->pso_wide_read_batch = nil;
+        k->pso_wide_write_batch = nil;k->pso_bf16_mm_batch = nil;
+        k->pso_fp8_mm_batch = nil;    k->pso_rmsnorm_batch = nil;
+        k->pso_layernorm_batch = nil; k->pso_router_batch = nil;
+        k->pso_gdp_conv_batch = nil;  k->pso_gdp_gate_batch = nil;
+        k->pso_gdp_batch = nil;       k->pso_kv_append_batch = nil;
+        k->pso_dsa_idx_batch = nil;   k->pso_dsa_topk_batch = nil;
+        k->pso_sparse_mqa_batch = nil;k->pso_moe_w1_batch = nil;
+        k->pso_moe_w2_batch = nil;    k->pso_zero_f32 = nil;
         k->lib = nil;
         k->queue = nil;
         k->device = nil;
@@ -623,4 +675,242 @@ void pr_enc_latent_moe(PrCmdBatch *b, PrMetalBuf *x_latent, PrMetalBuf *hidden_s
     [b->enc setBuffer:pr_metal_buf_objc(latent_out)     offset:0 atIndex:2];
     [b->enc dispatchThreadgroups:MTLSizeMake((args->latent_dim + 7) / 8, 1, 1)
            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+/* ---------- Batched Prefill Encoders ---------- */
+
+void pr_enc_use_resource_read(PrCmdBatch *b, PrMetalBuf *buf) {
+    id<MTLBuffer> mb = pr_metal_buf_objc(buf);
+    if (mb) [b->enc useResource:mb usage:MTLResourceUsageRead];
+}
+
+void pr_enc_zero_f32(PrCmdBatch *b, PrMetalBuf *buf, uint64_t buf_off, uint32_t count) {
+    [b->enc setComputePipelineState:b->k->pso_zero_f32];
+    [b->enc setBuffer:pr_metal_buf_objc(buf) offset:(NSUInteger)buf_off atIndex:0];
+    [b->enc setBytes:&count length:sizeof(count) atIndex:1];
+    [b->enc dispatchThreadgroups:MTLSizeMake((count + 255) / 256, 1, 1)
+           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+void pr_enc_embed_streams_batch(PrCmdBatch *b, PrMetalBuf *embed_rows, uint32_t B,
+                                const PrWideResArgs *args, PrMetalBuf *streams, uint64_t streams_off) {
+    [b->enc setComputePipelineState:b->k->pso_embed_batch];
+    [b->enc setBuffer:pr_metal_buf_objc(embed_rows) offset:0 atIndex:0];
+    [b->enc setBytes:args length:sizeof(*args) atIndex:1];
+    [b->enc setBuffer:pr_metal_buf_objc(streams) offset:(NSUInteger)streams_off atIndex:2];
+    [b->enc dispatchThreadgroups:MTLSizeMake((args->dim + 255) / 256, B, 1)
+           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+void pr_enc_wide_read_norm_bf16_batch(PrCmdBatch *b, PrMetalBuf *streams, uint64_t streams_off,
+                                      PrMetalBuf *trunk, uint64_t rlogit_off, uint64_t norm_off,
+                                      uint32_t B, const PrWideResArgs *args, PrMetalBuf *out, uint64_t out_off) {
+    id<MTLBuffer> tb = pr_metal_buf_objc(trunk);
+    [b->enc setComputePipelineState:b->k->pso_wide_read_batch];
+    [b->enc setBuffer:pr_metal_buf_objc(streams) offset:(NSUInteger)streams_off atIndex:0];
+    [b->enc setBuffer:tb offset:(NSUInteger)rlogit_off atIndex:1];
+    [b->enc setBuffer:tb offset:(NSUInteger)norm_off   atIndex:2];
+    [b->enc setBytes:args length:sizeof(*args) atIndex:3];
+    [b->enc setBuffer:pr_metal_buf_objc(out) offset:(NSUInteger)out_off atIndex:4];
+    [b->enc dispatchThreadgroups:MTLSizeMake(1, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+void pr_enc_wide_write_bf16_batch(PrCmdBatch *b, PrMetalBuf *streams, uint64_t streams_off,
+                                  PrMetalBuf *sub_out, uint64_t sub_off, PrMetalBuf *trunk,
+                                  uint64_t ret_off, uint64_t write_off, uint32_t B, const PrWideResArgs *args) {
+    id<MTLBuffer> tb = pr_metal_buf_objc(trunk);
+    [b->enc setComputePipelineState:b->k->pso_wide_write_batch];
+    [b->enc setBuffer:pr_metal_buf_objc(streams) offset:(NSUInteger)streams_off atIndex:0];
+    [b->enc setBuffer:pr_metal_buf_objc(sub_out) offset:(NSUInteger)sub_off atIndex:1];
+    [b->enc setBuffer:tb offset:(NSUInteger)ret_off   atIndex:2];
+    [b->enc setBuffer:tb offset:(NSUInteger)write_off atIndex:3];
+    [b->enc setBytes:args length:sizeof(*args) atIndex:4];
+    [b->enc dispatchThreadgroups:MTLSizeMake((args->dim + 255) / 256, B, 1)
+           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+void pr_enc_bf16_matmul_batch(PrCmdBatch *b, PrMetalBuf *trunk, uint64_t W_off,
+                              PrMetalBuf *x, uint64_t x_off, const PrMatmulBatchArgs *args,
+                              PrMetalBuf *out, uint64_t out_off) {
+    [b->enc setComputePipelineState:b->k->pso_bf16_mm_batch];
+    [b->enc setBuffer:pr_metal_buf_objc(trunk) offset:(NSUInteger)W_off   atIndex:0];
+    [b->enc setBuffer:pr_metal_buf_objc(x)     offset:(NSUInteger)x_off   atIndex:1];
+    [b->enc setBytes:args length:sizeof(*args) atIndex:2];
+    [b->enc setBuffer:pr_metal_buf_objc(out)   offset:(NSUInteger)out_off atIndex:3];
+    [b->enc dispatchThreadgroups:MTLSizeMake((args->M + 3) / 4, (args->B + 7) / 8, 1)
+           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+void pr_enc_fp8_matmul_batch(PrCmdBatch *b, PrMetalBuf *trunk, uint64_t W_off,
+                             PrMetalBuf *x, uint64_t x_off, const PrMatmulBatchArgs *args,
+                             PrMetalBuf *out, uint64_t out_off) {
+    [b->enc setComputePipelineState:b->k->pso_fp8_mm_batch];
+    [b->enc setBuffer:pr_metal_buf_objc(trunk) offset:(NSUInteger)W_off   atIndex:0];
+    [b->enc setBuffer:pr_metal_buf_objc(x)     offset:(NSUInteger)x_off   atIndex:1];
+    [b->enc setBytes:args length:sizeof(*args) atIndex:2];
+    [b->enc setBuffer:pr_metal_buf_objc(out)   offset:(NSUInteger)out_off atIndex:3];
+    [b->enc dispatchThreadgroups:MTLSizeMake((args->M + 3) / 4, (args->B + 7) / 8, 1)
+           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+void pr_enc_rmsnorm_bf16_batch(PrCmdBatch *b, PrMetalBuf *x, uint64_t x_off, PrMetalBuf *trunk,
+                               uint64_t w_off, uint32_t B, const PrNormArgs *args,
+                               PrMetalBuf *out, uint64_t out_off) {
+    [b->enc setComputePipelineState:b->k->pso_rmsnorm_batch];
+    [b->enc setBuffer:pr_metal_buf_objc(x)     offset:(NSUInteger)x_off   atIndex:0];
+    [b->enc setBuffer:pr_metal_buf_objc(trunk) offset:(NSUInteger)w_off   atIndex:1];
+    [b->enc setBytes:args length:sizeof(*args) atIndex:2];
+    [b->enc setBuffer:pr_metal_buf_objc(out)   offset:(NSUInteger)out_off atIndex:3];
+    [b->enc dispatchThreadgroups:MTLSizeMake(1, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+void pr_enc_layernorm_bf16_batch(PrCmdBatch *b, PrMetalBuf *x, uint64_t x_off, PrMetalBuf *trunk,
+                                 uint64_t w_off, uint64_t b_off, uint32_t B, const PrNormArgs *args,
+                                 PrMetalBuf *out, uint64_t out_off) {
+    id<MTLBuffer> tb = pr_metal_buf_objc(trunk);
+    [b->enc setComputePipelineState:b->k->pso_layernorm_batch];
+    [b->enc setBuffer:pr_metal_buf_objc(x) offset:(NSUInteger)x_off atIndex:0];
+    [b->enc setBuffer:tb offset:(NSUInteger)w_off atIndex:1];
+    [b->enc setBuffer:tb offset:(NSUInteger)b_off atIndex:2];
+    [b->enc setBytes:args length:sizeof(*args) atIndex:3];
+    [b->enc setBuffer:pr_metal_buf_objc(out) offset:(NSUInteger)out_off atIndex:4];
+    [b->enc dispatchThreadgroups:MTLSizeMake(1, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+void pr_enc_router_topk_batch(PrCmdBatch *b, PrMetalBuf *logits, uint64_t logits_off,
+                              PrMetalBuf *trunk, uint64_t bias_off, uint32_t B,
+                              const PrRouterArgs *args, PrMetalBuf *out_ids, uint64_t ids_off,
+                              PrMetalBuf *out_weights, uint64_t w_off) {
+    [b->enc setComputePipelineState:b->k->pso_router_batch];
+    [b->enc setBuffer:pr_metal_buf_objc(logits)      offset:(NSUInteger)logits_off atIndex:0];
+    [b->enc setBuffer:pr_metal_buf_objc(trunk)       offset:(NSUInteger)bias_off   atIndex:1];
+    [b->enc setBytes:args length:sizeof(*args) atIndex:2];
+    [b->enc setBuffer:pr_metal_buf_objc(out_ids)     offset:(NSUInteger)ids_off    atIndex:3];
+    [b->enc setBuffer:pr_metal_buf_objc(out_weights) offset:(NSUInteger)w_off      atIndex:4];
+    [b->enc dispatchThreadgroups:MTLSizeMake(1, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+void pr_enc_gdp_conv_norm_batch(PrCmdBatch *b, PrMetalBuf *conv_state, uint64_t state_off,
+                                PrMetalBuf *trunk, uint64_t w_off, PrMetalBuf *x_in,
+                                const PrGdpConvBatchArgs *args, PrMetalBuf *out) {
+    [b->enc setComputePipelineState:b->k->pso_gdp_conv_batch];
+    [b->enc setBuffer:pr_metal_buf_objc(conv_state) offset:(NSUInteger)state_off atIndex:0];
+    [b->enc setBuffer:pr_metal_buf_objc(trunk)      offset:(NSUInteger)w_off     atIndex:1];
+    [b->enc setBuffer:pr_metal_buf_objc(x_in)       offset:0 atIndex:2];
+    [b->enc setBytes:args length:sizeof(*args) atIndex:3];
+    [b->enc setBuffer:pr_metal_buf_objc(out)        offset:0 atIndex:4];
+    uint32_t n_heads = args->channels / args->head_dim;
+    [b->enc dispatchThreadgroups:MTLSizeMake(n_heads, 1, 1)
+           threadsPerThreadgroup:MTLSizeMake(args->head_dim, 1, 1)];
+}
+
+void pr_enc_gdp_gate_decay_batch(PrCmdBatch *b, PrMetalBuf *beta_raw, PrMetalBuf *decay_raw,
+                                 PrMetalBuf *trunk, uint64_t alog_off, uint64_t dt_off,
+                                 uint32_t B, const PrGdpGateDecayArgs *args,
+                                 PrMetalBuf *beta_out, PrMetalBuf *decay_out) {
+    id<MTLBuffer> tb = pr_metal_buf_objc(trunk);
+    [b->enc setComputePipelineState:b->k->pso_gdp_gate_batch];
+    [b->enc setBuffer:pr_metal_buf_objc(beta_raw)  offset:0 atIndex:0];
+    [b->enc setBuffer:pr_metal_buf_objc(decay_raw) offset:0 atIndex:1];
+    [b->enc setBuffer:tb offset:(NSUInteger)alog_off atIndex:2];
+    [b->enc setBuffer:tb offset:(NSUInteger)dt_off   atIndex:3];
+    [b->enc setBytes:args length:sizeof(*args) atIndex:4];
+    [b->enc setBuffer:pr_metal_buf_objc(beta_out)  offset:0 atIndex:5];
+    [b->enc setBuffer:pr_metal_buf_objc(decay_out) offset:0 atIndex:6];
+    [b->enc dispatchThreadgroups:MTLSizeMake(args->n_heads, B, 1)
+           threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+}
+
+void pr_enc_gdp_batch_bf16(PrCmdBatch *b, PrMetalBuf *state, uint64_t state_off,
+                           PrMetalBuf *q, PrMetalBuf *k, PrMetalBuf *v,
+                           PrMetalBuf *beta, PrMetalBuf *decay, PrMetalBuf *gate,
+                           PrMetalBuf *trunk, uint64_t onorm_off,
+                           const PrGdpBatchArgs *args, PrMetalBuf *out) {
+    [b->enc setComputePipelineState:b->k->pso_gdp_batch];
+    [b->enc setBuffer:pr_metal_buf_objc(state) offset:(NSUInteger)state_off atIndex:0];
+    [b->enc setBuffer:pr_metal_buf_objc(q)     offset:0 atIndex:1];
+    [b->enc setBuffer:pr_metal_buf_objc(k)     offset:0 atIndex:2];
+    [b->enc setBuffer:pr_metal_buf_objc(v)     offset:0 atIndex:3];
+    [b->enc setBuffer:pr_metal_buf_objc(beta)  offset:0 atIndex:4];
+    [b->enc setBuffer:pr_metal_buf_objc(decay) offset:0 atIndex:5];
+    [b->enc setBuffer:pr_metal_buf_objc(gate)  offset:0 atIndex:6];
+    [b->enc setBuffer:pr_metal_buf_objc(trunk) offset:(NSUInteger)onorm_off atIndex:7];
+    [b->enc setBytes:args length:sizeof(*args) atIndex:8];
+    [b->enc setBuffer:pr_metal_buf_objc(out)   offset:0 atIndex:9];
+    [b->enc dispatchThreadgroups:MTLSizeMake(args->n_heads, 1, 1)
+           threadsPerThreadgroup:MTLSizeMake(args->qk_dim, 1, 1)];
+}
+
+void pr_enc_kv_append_batch(PrCmdBatch *b, PrMetalBuf *k_idx, PrMetalBuf *k, PrMetalBuf *v,
+                            const PrKvBatchArgs *args, PrMetalBuf *k_idx_cache,
+                            PrMetalBuf *k_cache, PrMetalBuf *v_cache) {
+    [b->enc setComputePipelineState:b->k->pso_kv_append_batch];
+    [b->enc setBuffer:pr_metal_buf_objc(k_idx)       offset:0 atIndex:0];
+    [b->enc setBuffer:pr_metal_buf_objc(k)           offset:0 atIndex:1];
+    [b->enc setBuffer:pr_metal_buf_objc(v)           offset:0 atIndex:2];
+    [b->enc setBytes:args length:sizeof(*args) atIndex:3];
+    [b->enc setBuffer:pr_metal_buf_objc(k_idx_cache) offset:0 atIndex:4];
+    [b->enc setBuffer:pr_metal_buf_objc(k_cache)     offset:0 atIndex:5];
+    [b->enc setBuffer:pr_metal_buf_objc(v_cache)     offset:0 atIndex:6];
+    [b->enc dispatchThreadgroups:MTLSizeMake(1, args->B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+void pr_enc_dsa_indexer_batch(PrCmdBatch *b, PrMetalBuf *q_idx, PrMetalBuf *w_idx,
+                              PrMetalBuf *k_idx_cache, const PrDsaBatchArgs *args, PrMetalBuf *scores) {
+    [b->enc setComputePipelineState:b->k->pso_dsa_idx_batch];
+    [b->enc setBuffer:pr_metal_buf_objc(q_idx)       offset:0 atIndex:0];
+    [b->enc setBuffer:pr_metal_buf_objc(w_idx)       offset:0 atIndex:1];
+    [b->enc setBuffer:pr_metal_buf_objc(k_idx_cache) offset:0 atIndex:2];
+    [b->enc setBytes:args length:sizeof(*args) atIndex:3];
+    [b->enc setBuffer:pr_metal_buf_objc(scores)      offset:0 atIndex:4];
+    uint32_t max_len = args->start_pos + args->B;
+    [b->enc dispatchThreadgroups:MTLSizeMake((max_len + 3) / 4, args->B, 1)
+           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+void pr_enc_dsa_topk_batch(PrCmdBatch *b, PrMetalBuf *scores, const PrDsaBatchArgs *args, PrMetalBuf *sel_idx) {
+    [b->enc setComputePipelineState:b->k->pso_dsa_topk_batch];
+    [b->enc setBuffer:pr_metal_buf_objc(scores)  offset:0 atIndex:0];
+    [b->enc setBytes:args length:sizeof(*args) atIndex:1];
+    [b->enc setBuffer:pr_metal_buf_objc(sel_idx) offset:0 atIndex:2];
+    [b->enc dispatchThreadgroups:MTLSizeMake(args->B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+void pr_enc_sparse_mqa_batch(PrCmdBatch *b, PrMetalBuf *q, PrMetalBuf *k_cache, PrMetalBuf *v_cache,
+                             PrMetalBuf *sel_idx, const PrSparseMqaBatchArgs *args, PrMetalBuf *out) {
+    [b->enc setComputePipelineState:b->k->pso_sparse_mqa_batch];
+    [b->enc setBuffer:pr_metal_buf_objc(q)       offset:0 atIndex:0];
+    [b->enc setBuffer:pr_metal_buf_objc(k_cache) offset:0 atIndex:1];
+    [b->enc setBuffer:pr_metal_buf_objc(v_cache) offset:0 atIndex:2];
+    [b->enc setBuffer:pr_metal_buf_objc(sel_idx) offset:0 atIndex:3];
+    [b->enc setBytes:args length:sizeof(*args) atIndex:4];
+    [b->enc setBuffer:pr_metal_buf_objc(out)     offset:0 atIndex:5];
+    [b->enc dispatchThreadgroups:MTLSizeMake(args->q_heads, args->B, 1)
+           threadsPerThreadgroup:MTLSizeMake(args->head_dim, 1, 1)];
+}
+
+void pr_enc_grouped_moe_expert(PrCmdBatch *b, PrMetalBuf *latent_in, PrMetalBuf *task_tok_ids,
+                               PrMetalBuf *task_weights, PrMetalBuf *moe_hid,
+                               PrMetalBuf *latent_out, const PrGroupedMoeArgs *args) {
+    uint32_t ty = (args->tok_count + 7u) / 8u;
+    [b->enc setComputePipelineState:b->k->pso_moe_w1_batch];
+    [b->enc setBuffer:pr_metal_buf_objc(latent_in)    offset:0 atIndex:0];
+    [b->enc setBuffer:pr_metal_buf_objc(task_tok_ids) offset:0 atIndex:1];
+    [b->enc setBytes:args length:sizeof(*args) atIndex:2];
+    [b->enc setBuffer:pr_metal_buf_objc(moe_hid)      offset:0 atIndex:3];
+    [b->enc dispatchThreadgroups:MTLSizeMake((args->hidden_dim + 3u) / 4u, ty, 1)
+           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    [b->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+    [b->enc setComputePipelineState:b->k->pso_moe_w2_batch];
+    [b->enc setBuffer:pr_metal_buf_objc(moe_hid)      offset:0 atIndex:0];
+    [b->enc setBuffer:pr_metal_buf_objc(task_tok_ids) offset:0 atIndex:1];
+    [b->enc setBuffer:pr_metal_buf_objc(task_weights) offset:0 atIndex:2];
+    [b->enc setBytes:args length:sizeof(*args) atIndex:3];
+    [b->enc setBuffer:pr_metal_buf_objc(latent_out)   offset:0 atIndex:4];
+    [b->enc dispatchThreadgroups:MTLSizeMake((args->latent_dim + 3u) / 4u, ty, 1)
+           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    [b->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
