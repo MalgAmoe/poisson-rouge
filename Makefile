@@ -34,7 +34,7 @@ HEADERS   := include/shared_types.h include/model_format.h include/metal_backend
              include/metal_backend_internal.h include/metal_kernels.h include/vm_slab.h \
              include/cache.h include/model.h
 
-.PHONY: all clean asan tsan test-kernels smoke-44
+.PHONY: all clean asan tsan test-kernels smoke-44 fetch-weights repack
 
 all: $(M1_BIN) $(M1_SHADER) $(M2_BIN) $(M2_SHADER) $(M3_BIN)
 
@@ -71,6 +71,12 @@ test-kernels: $(M2_BIN) $(M2_SHADER)
 smoke-44: $(M3_BIN) $(M2_SHADER)
 	python3 tools/make_synth_model.py build/synth_model 8192 64
 	./$(M3_BIN) --model-dir build/synth_model --tokens 6 --chunks 2 --max-seq 256
+
+fetch-weights:
+	bash tools/fetch_weights.sh
+
+repack:
+	python3 tools/repack.py --src weights/hf --out weights/repacked
 
 asan:
 	$(MAKE) clean
