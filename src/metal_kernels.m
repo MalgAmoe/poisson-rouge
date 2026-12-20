@@ -34,6 +34,7 @@ struct PrKernelCtx {
     id<MTLComputePipelineState> pso_dsa_topk;
     id<MTLComputePipelineState> pso_embed_streams;
     id<MTLComputePipelineState> pso_kv_append;
+    id<MTLComputePipelineState> pso_fp8_mv;
     PrMetalCtx                 *owned_mctx; /* non-NULL only when created via pr_kernels_init() */
 };
 
@@ -97,12 +98,14 @@ static PrKernelCtx *init_internal(id<MTLDevice> dev, id<MTLCommandQueue> q,
         k->pso_dsa_topk        = make_pso(dev, lib, @"dsa_topk_select");
         k->pso_embed_streams   = make_pso(dev, lib, @"embed_bf16_to_streams");
         k->pso_kv_append       = make_pso(dev, lib, @"kv_cache_append");
+        k->pso_fp8_mv          = make_pso(dev, lib, @"fp8_e4m3_matvec");
 
         if (!k->pso_moe_w1 || !k->pso_moe_w2 || !k->pso_router || !k->pso_gdp ||
             !k->pso_gdp_bf16 || !k->pso_dsa_idx || !k->pso_sparse_mqa || !k->pso_wide_read ||
             !k->pso_wide_write || !k->pso_wide_read_bf16 || !k->pso_wide_write_bf16 ||
             !k->pso_bf16_mv || !k->pso_gdp_conv || !k->pso_gdp_gate || !k->pso_rmsnorm ||
-            !k->pso_layernorm || !k->pso_dsa_topk || !k->pso_embed_streams || !k->pso_kv_append) {
+            !k->pso_layernorm || !k->pso_dsa_topk || !k->pso_embed_streams || !k->pso_kv_append ||
+            !k->pso_fp8_mv) {
             pr_kernels_destroy(k);
             return NULL;
         }
@@ -138,7 +141,7 @@ void pr_kernels_destroy(PrKernelCtx *k) {
         k->pso_gdp_conv = nil;        k->pso_gdp_gate = nil;
         k->pso_rmsnorm = nil;         k->pso_layernorm = nil;
         k->pso_dsa_topk = nil;        k->pso_embed_streams = nil;
-        k->pso_kv_append = nil;
+        k->pso_kv_append = nil;       k->pso_fp8_mv = nil;
         k->lib = nil;
         k->queue = nil;
         k->device = nil;
@@ -348,6 +351,14 @@ bool pr_krun_dsa_topk(PrKernelCtx *k, PrMetalBuf *scores, const PrTopkArgs *args
     return pr_batch_commit(b, true, out_gpu_ms);
 }
 
+bool pr_krun_fp8_matvec(PrKernelCtx *k, PrMetalBuf *W_mxfp8, uint64_t W_offset, PrMetalBuf *x,
+                        const PrBf16MatvecArgs *args, PrMetalBuf *out, double *out_gpu_ms) {
+    PrCmdBatch *b = pr_batch_begin(k);
+    if (!b) return false;
+    pr_enc_fp8_matvec(b, W_mxfp8, W_offset, x, args, out);
+    return pr_batch_commit(b, true, out_gpu_ms);
+}
+
 /* ---------- Batched Command Buffer API (for 44-Block Model Forward) ---------- */
 
 PrCmdBatch *pr_batch_begin(PrKernelCtx *k) {
@@ -441,6 +452,17 @@ void pr_enc_wide_write_bf16(PrCmdBatch *b, PrMetalBuf *streams, PrMetalBuf *sub_
 void pr_enc_bf16_matvec(PrCmdBatch *b, PrMetalBuf *trunk, uint64_t W_off, PrMetalBuf *x,
                         const PrBf16MatvecArgs *args, PrMetalBuf *out) {
     [b->enc setComputePipelineState:b->k->pso_bf16_mv];
+    [b->enc setBuffer:pr_metal_buf_objc(trunk) offset:(NSUInteger)W_off atIndex:0];
+    [b->enc setBuffer:pr_metal_buf_objc(x)     offset:0 atIndex:1];
+    [b->enc setBytes:args length:sizeof(*args) atIndex:2];
+    [b->enc setBuffer:pr_metal_buf_objc(out)   offset:0 atIndex:3];
+    [b->enc dispatchThreadgroups:MTLSizeMake((args->M + 3) / 4, 1, 1)
+           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+void pr_enc_fp8_matvec(PrCmdBatch *b, PrMetalBuf *trunk, uint64_t W_off, PrMetalBuf *x,
+                       const PrBf16MatvecArgs *args, PrMetalBuf *out) {
+    [b->enc setComputePipelineState:b->k->pso_fp8_mv];
     [b->enc setBuffer:pr_metal_buf_objc(trunk) offset:(NSUInteger)W_off atIndex:0];
     [b->enc setBuffer:pr_metal_buf_objc(x)     offset:0 atIndex:1];
     [b->enc setBytes:args length:sizeof(*args) atIndex:2];

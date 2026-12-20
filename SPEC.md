@@ -255,9 +255,15 @@ The 72-sublayer `hybrid_layer_pattern` maps onto **44 distinct `layers.<idx>` bl
 
 ---
 
-## 9. M3 — Complete 44-Block Forward Pass Smoke Test (Verified on M5)
+## 9. M3 — Complete 44-Block Forward Pass, Native Tokenizer, MXFP8 Trunk & Prefill Isolation (Verified on M5)
 
-Wired all 19 Metal 4.0 kernels (`shaders/nemochonk_kernels.metal`) + batched GPU command encoding (`PrCmdBatch` with `MTLSharedEvent` waits) + `PrExpertCache` (Path A Mach VM + `MTLIO`) + disk-offloaded `tok_embeddings.bin` (`6 KiB` `pread`) + `min_p` sampler (`src/model.c`, `src/main.c`).
+Wired all **20 Metal 4.0 kernels** (`shaders/nemochonk_kernels.metal`, 15 FP64-verified kernel suites) + batched GPU command encoding (`PrCmdBatch` with `MTLSharedEvent` waits) + `PrExpertCache` (Path A Mach VM + `MTLIO` + Tier 3 prefill isolation ring + warm-start `cache_profile.bin`) + disk-offloaded `tok_embeddings.bin` (`6 KiB` `pread`) + native C11 `n4-v6` Tekken tokenizer (`src/tokenizer.c`, `NSRegularExpression` ICU pre-tokenizer) + `min_p` sampler (`src/model.c`, `src/main.c`).
+
+- **Native C11 `tekken.json` tokenizer**: Loads the official 32 MB, 262,144-token `weights/hf/tekken.json` in `~61 ms`; verified **100% token-for-token exact match** against `mistral-common` across English, digits, C/MSL code, French accents, emoji, and CJK.
+- **Official MXFP8 Trunk (`fp8_e4m3_matvec` + `repack.py --trunk-dtype mxfp8`)**: FP8 E4M3FN + UE8M0 block-32 matvec passes FP64 parity (`max_abs=4.42e-07`, `0.216 ms` for `[4096, 3072]`); `src/model.c` automatically dispatches BF16 vs MXFP8 per tensor.
+- **Prefill Ring Isolation (`pr_model_prefill`)**: Streams prompt-phase expert misses through the double-buffered 20-slot Tier 3 ring buffer and skips intermediate 262K-row `lm_head` passes. Verified **`0.000e+00` max logit diff** vs 1-by-1 decode and **`0` Tier-2 evictions** on the 44-block model.
+- **Warm-Start Cache Profile (`--profile`)**: Persists `lifetime_hits[14336]` (`PPRF` v1) and preloads the hottest experts on startup; verified **100.0% 1st-token cache hit rate** (`280/280`) on cold restart.
+- **Mistral Vibe Streaming Bridge (`tools/vibe_bridge.py`)**: Incremental marker-boundary-safe SSE parser emitting `delta.reasoning_content` for `[THINK]...[/THINK]`, `delta.content`, and `delta.tool_calls` for both classic JSON and Tekken v15 `[TOOL_CALLS]name[CALL_ID]id[ARGS]{...}` payloads.
 
 Verified end-to-end via `make smoke-44` (`tools/make_synth_model.py`, exact `dim=3072`, 1,055 tensors across all 44 blocks, 280 active MXFP4 experts/token):
 - **All 14 FP64 kernel parity tests**: `PASS` (zero compiler warnings).

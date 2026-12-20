@@ -969,3 +969,76 @@ kernel void kv_cache_append(
         v_cache[off] = v_in[tid];
     }
 }
+
+/* ============================================================================
+ * 20. Official MXFP8 (OCP FP8 E4M3FN + UE8M0 block-32 scale) Trunk Matvec
+ *     Payload layout at W_base:
+ *       [0 .. M*K)            : U8 FP8 E4M3FN weights [M, K]
+ *       [M*K .. M*K + M*K/32) : U8 UE8M0 block scales [M, K/32]
+ *     Grid: (ceil(M / 4), 1, 1), TG: (128, 1, 1) -> 4 SIMD-groups (4 rows) per TG
+ *     4 lanes cover 1 block (32 weights = 8 weights/lane = 2 x uchar4);
+ *     32 lanes cover 8 blocks (256 weights = 256B coalesced) per iteration!
+ * ============================================================================ */
+static inline float fp8_e4m3_to_float(uchar b) {
+    uint sign = (b >> 7u) & 1u;
+    uint exp4 = (b >> 3u) & 0x0Fu;
+    uint man3 = b & 0x07u;
+    float v;
+    if (exp4 == 0u) {
+        v = float(man3) * (1.0f / 512.0f); /* 2^-6 * (m / 8) = m / 512 */
+    } else if (exp4 == 15u && man3 == 7u) {
+        v = 0.0f; /* NaN guard */
+    } else {
+        uint f32_exp = (exp4 + 120u) << 23u; /* bias 7 -> 127 (+120) */
+        uint f32_man = man3 << 20u;
+        v = as_type<float>(f32_exp | f32_man);
+    }
+    return sign ? -v : v;
+}
+
+kernel void fp8_e4m3_matvec(
+    const device uchar            *W_base [[buffer(0)]], /* [M*K] weights + [M*K/32] scales */
+    const device float4           *x4     [[buffer(1)]], /* [K/4] float4                    */
+    constant     PrBf16MatvecArgs &args   [[buffer(2)]],
+    device       float            *out    [[buffer(3)]], /* [M] float                       */
+    uint                           tg_id   [[threadgroup_position_in_grid]],
+    uint                           simd_id [[simdgroup_index_in_threadgroup]],
+    uint                           lane    [[thread_index_in_simdgroup]]
+) {
+    const uint row = tg_id * 4u + simd_id;
+    if (row >= args.M) return;
+
+    const uint K = args.K;
+    const uint n_blocks = K >> 5u; /* K / 32 */
+    const device uchar4 *w_row4 = reinterpret_cast<const device uchar4 *>(
+        W_base + (uint64_t)row * K);
+    const device uchar  *s_row  = W_base + (uint64_t)args.M * K + (uint64_t)row * n_blocks;
+
+    const uint blk_in_wave = lane >> 2u; /* 0..7 */
+    const uint q_in_blk    = lane & 3u;  /* 0..3 (8 weights = 2 x uchar4 per lane) */
+
+    float acc = 0.0f;
+    for (uint blk = blk_in_wave; blk < n_blocks; blk += 8u) {
+        uint   w4i = blk * 8u + q_in_blk * 2u;
+        uchar4 p0  = w_row4[w4i];
+        uchar4 p1  = w_row4[w4i + 1u];
+        float  sc  = ue8m0_to_float(s_row[blk]);
+
+        float4 wf0 = float4(fp8_e4m3_to_float(p0.x), fp8_e4m3_to_float(p0.y),
+                            fp8_e4m3_to_float(p0.z), fp8_e4m3_to_float(p0.w));
+        float4 wf1 = float4(fp8_e4m3_to_float(p1.x), fp8_e4m3_to_float(p1.y),
+                            fp8_e4m3_to_float(p1.z), fp8_e4m3_to_float(p1.w));
+        acc += sc * (dot(wf0, x4[w4i]) + dot(wf1, x4[w4i + 1u]));
+    }
+
+    float sum = simd_sum(acc);
+    if (lane == 0u) {
+        if (args.mode == PR_MATVEC_ACCUM) {
+            out[row] += sum;
+        } else if (args.mode == PR_MATVEC_CLAMPED_RELU2) {
+            out[row] = clamped_squared_relu(sum, args.clamp_scale);
+        } else {
+            out[row] = sum;
+        }
+    }
+}

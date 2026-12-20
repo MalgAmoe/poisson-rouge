@@ -25,18 +25,22 @@ M2_BIN    := $(BUILD)/test_kernels
 M2_SHADER := $(BUILD)/nemochonk_kernels.metallib
 
 # M3: Full 44-Block Inference Engine
-M3_C_SRCS := src/vm_slab.c src/cache.c src/model.c src/main.c
+M3_C_SRCS := src/vm_slab.c src/cache.c src/tokenizer.c src/model.c src/main.c
 M3_M_SRCS := src/metal_backend.m src/metal_kernels.m
 M3_OBJS   := $(patsubst %.c,$(BUILD)/%.o,$(M3_C_SRCS)) $(patsubst %.m,$(BUILD)/%.o,$(M3_M_SRCS))
 M3_BIN    := $(BUILD)/poisson_rouge
 
+# Tokenizer test binary
+TOK_OBJS  := $(BUILD)/src/tokenizer.o $(BUILD)/src/metal_backend.o $(BUILD)/bench/test_tokenizer.o
+TOK_BIN   := $(BUILD)/test_tokenizer
+
 HEADERS   := include/shared_types.h include/model_format.h include/metal_backend.h \
              include/metal_backend_internal.h include/metal_kernels.h include/vm_slab.h \
-             include/cache.h include/model.h
+             include/cache.h include/tokenizer.h include/model.h
 
-.PHONY: all clean asan tsan test-kernels smoke-44 fetch-weights repack
+.PHONY: all clean asan tsan test-kernels test-tokenizer test-python smoke-44 fetch-weights repack repack-mxfp8
 
-all: $(M1_BIN) $(M1_SHADER) $(M2_BIN) $(M2_SHADER) $(M3_BIN)
+all: $(M1_BIN) $(M1_SHADER) $(M2_BIN) $(M2_SHADER) $(M3_BIN) $(TOK_BIN)
 
 $(BUILD)/%.o: %.c $(HEADERS)
 	@mkdir -p $(dir $@)
@@ -58,6 +62,10 @@ $(M3_BIN): $(M3_OBJS)
 	@mkdir -p $(dir $@)
 	$(CC) $(M3_OBJS) $(LDFLAGS) -o $@
 
+$(TOK_BIN): $(TOK_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(TOK_OBJS) $(LDFLAGS) -o $@
+
 $(BUILD)/%.air: shaders/%.metal include/shared_types.h
 	@mkdir -p $(dir $@)
 	$(METAL) -std=metal4.0 -O2 -Iinclude -c $< -o $@
@@ -68,15 +76,27 @@ $(BUILD)/%.metallib: $(BUILD)/%.air
 test-kernels: $(M2_BIN) $(M2_SHADER)
 	./$(M2_BIN)
 
+test-tokenizer: $(TOK_BIN)
+	./$(TOK_BIN) weights/hf/tekken.json
+
+test-python:
+	python3 tools/repack.py --self-test
+	python3 tools/vibe_bridge.py --self-test
+
 smoke-44: $(M3_BIN) $(M2_SHADER)
-	python3 tools/make_synth_model.py build/synth_model 8192 64
-	./$(M3_BIN) --model-dir build/synth_model --tokens 6 --chunks 2 --max-seq 256
+	python3 tools/make_synth_model.py build/synth_model 8192 96
+	./$(M3_BIN) --model-dir build/synth_model --tokens 4 --chunks 1 --max-seq 256 --prompt-ids 1,2,3
+	./$(M3_BIN) --model-dir build/synth_model --chunks 1 --max-seq 256 --verify-features
+	rm -rf build/synth_model
 
 fetch-weights:
 	bash tools/fetch_weights.sh
 
 repack:
 	python3 tools/repack.py --src weights/hf --out weights/repacked
+
+repack-mxfp8:
+	uv run --no-project --with numpy python3 tools/repack.py --src weights/hf --out weights/repacked-mxfp8 --trunk-dtype mxfp8
 
 asan:
 	$(MAKE) clean

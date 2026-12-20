@@ -100,6 +100,21 @@ bool pr_cache_stream_prefill_batch(
     uint32_t        count
 );
 
+/* Acquire up to PR_ACTIVE_EXPERTS_PER_TOK experts into the Tier 3 prefill ring buffer
+ * without evicting any warm Tier 2 decode slots (used by pr_model_prefill!). */
+bool pr_cache_acquire_prefill_layer(
+    PrExpertCache  *cache,
+    const uint32_t *expert_ids,
+    uint32_t        count,
+    bool            async_io,
+    PrLayerAcquire *out
+);
+
+/* Warm-start frequency profile persistence (saves/loads 14,336 cumulative expert hit counts
+ * and preloads the hottest experts into live Tier 2 cache slots via MTLIO at startup!) */
+bool     pr_cache_save_profile(const PrExpertCache *cache, const char *path);
+uint32_t pr_cache_load_and_preload(PrExpertCache *cache, const char *path, uint32_t max_preload);
+
 /* Pressure & dynamic sizing controls (also invoked by OS pressure callback) */
 void     pr_cache_handle_pressure(PrExpertCache *cache, PrPressureLevel level);
 bool     pr_cache_try_grow_chunk(PrExpertCache *cache);

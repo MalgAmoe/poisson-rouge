@@ -50,31 +50,52 @@ static bool pread_exact(int fd, void *dst, size_t nbytes, off_t off) {
     return true;
 }
 
+/* Pre-resolved byte offset + dtype (BF16 or MXFP8 E4M3) for 2D trunk weight matrices */
+typedef struct {
+    uint64_t off;
+    uint32_t dtype;
+} PrMatRef;
+
+static inline void enc_trunk_matvec(PrCmdBatch *b, PrMetalBuf *trunk, PrMatRef ref,
+                                    PrMetalBuf *x, const PrBf16MatvecArgs *args, PrMetalBuf *out) {
+    if (ref.dtype == PR_DTYPE_FP8_E4M3) {
+        pr_enc_fp8_matvec(b, trunk, ref.off, x, args, out);
+    } else {
+        pr_enc_bf16_matvec(b, trunk, ref.off, x, args, out);
+    }
+}
+
 /* Pre-resolved byte offsets into trunk_buf for each block type */
 typedef struct {
     uint64_t read_logit, norm, ret_logit, write_logit;
-    uint64_t wq, wk, wv, wo, wo_gate, w_beta, w_decay;
+    PrMatRef wq, wk, wv, wo, wo_gate, w_beta, w_decay;
     uint64_t q_conv, k_conv, v_conv;
     uint64_t A_log, dt_bias, o_norm;
 } GdpOffsets;
 
 typedef struct {
     uint64_t read_logit, norm, ret_logit, write_logit;
-    uint64_t wq, wk, wv, wo;
-    uint64_t idx_q_norm_w, idx_q_norm_b, idx_wq_b, idx_wk, idx_k_norm_w, idx_k_norm_b, idx_w_proj;
+    PrMatRef wq, wk, wv, wo;
+    uint64_t idx_q_norm_w, idx_q_norm_b;
+    PrMatRef idx_wq_b, idx_wk;
+    uint64_t idx_k_norm_w, idx_k_norm_b;
+    PrMatRef idx_w_proj;
 } SparseMqaOffsets;
 
 typedef struct {
     uint64_t read_logit, norm, ret_logit, write_logit;
-    uint64_t w1, w2;
+    PrMatRef w1, w2;
 } DenseOffsets;
 
 typedef struct {
     uint64_t sc_read_logit, sc_pre_norm;
-    uint64_t gate, router_biases;
-    uint64_t down_proj, routed_norm, up_proj;
+    PrMatRef gate;
+    uint64_t router_biases;
+    PrMatRef down_proj;
+    uint64_t routed_norm;
+    PrMatRef up_proj;
     uint64_t ffn_read_logit, ffn_norm, ffn_ret_logit, ffn_write_logit;
-    uint64_t shared_w1, shared_w2;
+    PrMatRef shared_w1, shared_w2;
 } MoeOffsets;
 
 typedef struct {
@@ -98,9 +119,10 @@ struct PrModel {
     PrMetalBuf    *trunk_buf;
     uint64_t       off_final_read_logit;
     uint64_t       off_final_norm;
-    uint64_t       off_lm_head;
+    PrMatRef       mat_lm_head;
     BlockWeights   blocks[PR_NUM_BLOCKS];
     uint32_t       n_blocks;
+    uint32_t       preloaded_experts;
 
     /* Tier 3: Ephemeral GPU activation buffers (reused across all 44 blocks) */
     PrMetalBuf    *embed_row_buf;   /* [dim] BF16 (6 KiB) */
@@ -179,6 +201,24 @@ static bool req_layer_off(const PrTensorEntry *entries, uint32_t n, uint32_t lay
     return req_off(entries, n, key, out_off);
 }
 
+static bool req_mat(const PrTensorEntry *entries, uint32_t n, const char *name, PrMatRef *out_ref) {
+    const PrTensorEntry *e = find_tensor(entries, n, name);
+    if (!e) {
+        fprintf(stderr, "[model] missing required matrix '%s' in trunk.bin\n", name);
+        return false;
+    }
+    out_ref->off = e->offset;
+    out_ref->dtype = e->dtype;
+    return true;
+}
+
+static bool req_layer_mat(const PrTensorEntry *entries, uint32_t n, uint32_t layer,
+                          const char *suffix, PrMatRef *out_ref) {
+    char key[PR_TRUNK_NAME_MAX];
+    snprintf(key, sizeof(key), "layers.%u.%s", layer, suffix);
+    return req_mat(entries, n, key, out_ref);
+}
+
 static void pressure_cb(PrPressureLevel level, void *user_ctx) {
     PrModel *m = (PrModel *)user_ctx;
     if (m && m->cache) {
@@ -232,7 +272,7 @@ static bool parse_blocks_from_pattern(const char *pat, BlockWeights *blocks, uin
 static bool resolve_all_offsets(PrModel *m, const PrTensorEntry *entries, uint32_t n) {
     if (!req_off(entries, n, "wide_residual_readout.read_logit", &m->off_final_read_logit)) return false;
     if (!req_off(entries, n, "norm.weight", &m->off_final_norm)) return false;
-    if (!req_off(entries, n, "output.weight", &m->off_lm_head)) return false;
+    if (!req_mat(entries, n, "output.weight", &m->mat_lm_head)) return false;
 
     for (uint32_t b = 0; b < m->n_blocks; b++) {
         BlockWeights *bw = &m->blocks[b];
@@ -245,13 +285,13 @@ static bool resolve_all_offsets(PrModel *m, const PrTensorEntry *entries, uint32
             if (!req_layer_off(entries, n, L, "attention_norm.weight", &g->norm)) return false;
             if (!req_layer_off(entries, n, L, "attention_connection.writer.discount.retention_logit", &g->ret_logit)) return false;
             if (!req_layer_off(entries, n, L, "attention_connection.writer.write_logit", &g->write_logit)) return false;
-            if (!req_layer_off(entries, n, L, "attention.wq.weight", &g->wq)) return false;
-            if (!req_layer_off(entries, n, L, "attention.wk.weight", &g->wk)) return false;
-            if (!req_layer_off(entries, n, L, "attention.wv.weight", &g->wv)) return false;
-            if (!req_layer_off(entries, n, L, "attention.wo.weight", &g->wo)) return false;
-            if (!req_layer_off(entries, n, L, "attention.wo_gate.weight", &g->wo_gate)) return false;
-            if (!req_layer_off(entries, n, L, "attention.w_beta.weight", &g->w_beta)) return false;
-            if (!req_layer_off(entries, n, L, "attention.w_decay.weight", &g->w_decay)) return false;
+            if (!req_layer_mat(entries, n, L, "attention.wq.weight", &g->wq)) return false;
+            if (!req_layer_mat(entries, n, L, "attention.wk.weight", &g->wk)) return false;
+            if (!req_layer_mat(entries, n, L, "attention.wv.weight", &g->wv)) return false;
+            if (!req_layer_mat(entries, n, L, "attention.wo.weight", &g->wo)) return false;
+            if (!req_layer_mat(entries, n, L, "attention.wo_gate.weight", &g->wo_gate)) return false;
+            if (!req_layer_mat(entries, n, L, "attention.w_beta.weight", &g->w_beta)) return false;
+            if (!req_layer_mat(entries, n, L, "attention.w_decay.weight", &g->w_decay)) return false;
             if (!req_layer_off(entries, n, L, "attention.q_conv1d.weight", &g->q_conv)) return false;
             if (!req_layer_off(entries, n, L, "attention.k_conv1d.weight", &g->k_conv)) return false;
             if (!req_layer_off(entries, n, L, "attention.v_conv1d.weight", &g->v_conv)) return false;
@@ -265,17 +305,17 @@ static bool resolve_all_offsets(PrModel *m, const PrTensorEntry *entries, uint32
             if (!req_layer_off(entries, n, L, "attention_norm.weight", &s->norm)) return false;
             if (!req_layer_off(entries, n, L, "attention_connection.writer.discount.retention_logit", &s->ret_logit)) return false;
             if (!req_layer_off(entries, n, L, "attention_connection.writer.write_logit", &s->write_logit)) return false;
-            if (!req_layer_off(entries, n, L, "attention.wq.weight", &s->wq)) return false;
-            if (!req_layer_off(entries, n, L, "attention.wk.weight", &s->wk)) return false;
-            if (!req_layer_off(entries, n, L, "attention.wv.weight", &s->wv)) return false;
-            if (!req_layer_off(entries, n, L, "attention.wo.weight", &s->wo)) return false;
+            if (!req_layer_mat(entries, n, L, "attention.wq.weight", &s->wq)) return false;
+            if (!req_layer_mat(entries, n, L, "attention.wk.weight", &s->wk)) return false;
+            if (!req_layer_mat(entries, n, L, "attention.wv.weight", &s->wv)) return false;
+            if (!req_layer_mat(entries, n, L, "attention.wo.weight", &s->wo)) return false;
             if (!req_layer_off(entries, n, L, "attention.indexer.q_input_norm.weight", &s->idx_q_norm_w)) return false;
             if (!req_layer_off(entries, n, L, "attention.indexer.q_input_norm.bias", &s->idx_q_norm_b)) return false;
-            if (!req_layer_off(entries, n, L, "attention.indexer.wq_b.weight", &s->idx_wq_b)) return false;
-            if (!req_layer_off(entries, n, L, "attention.indexer.wk.weight", &s->idx_wk)) return false;
+            if (!req_layer_mat(entries, n, L, "attention.indexer.wq_b.weight", &s->idx_wq_b)) return false;
+            if (!req_layer_mat(entries, n, L, "attention.indexer.wk.weight", &s->idx_wk)) return false;
             if (!req_layer_off(entries, n, L, "attention.indexer.k_norm.weight", &s->idx_k_norm_w)) return false;
             if (!req_layer_off(entries, n, L, "attention.indexer.k_norm.bias", &s->idx_k_norm_b)) return false;
-            if (!req_layer_off(entries, n, L, "attention.indexer.weights_proj.weight", &s->idx_w_proj)) return false;
+            if (!req_layer_mat(entries, n, L, "attention.indexer.weights_proj.weight", &s->idx_w_proj)) return false;
         }
         if (k == PR_BLOCK_DENSE_ONLY) {
             DenseOffsets *d = &bw->dense;
@@ -283,24 +323,24 @@ static bool resolve_all_offsets(PrModel *m, const PrTensorEntry *entries, uint32
             if (!req_layer_off(entries, n, L, "ffn_norm.weight", &d->norm)) return false;
             if (!req_layer_off(entries, n, L, "ffn_connection.writer.discount.retention_logit", &d->ret_logit)) return false;
             if (!req_layer_off(entries, n, L, "ffn_connection.writer.write_logit", &d->write_logit)) return false;
-            if (!req_layer_off(entries, n, L, "ffn.ffn.w1.weight", &d->w1)) return false;
-            if (!req_layer_off(entries, n, L, "ffn.ffn.w2.weight", &d->w2)) return false;
+            if (!req_layer_mat(entries, n, L, "ffn.ffn.w1.weight", &d->w1)) return false;
+            if (!req_layer_mat(entries, n, L, "ffn.ffn.w2.weight", &d->w2)) return false;
         }
         if (k == PR_BLOCK_GDP_MOE || k == PR_BLOCK_SPARSE_MQA_MOE) {
             MoeOffsets *e = &bw->moe;
             if (!req_layer_off(entries, n, L, "shortcut_moe_reader.read_logit", &e->sc_read_logit)) return false;
             if (!req_layer_off(entries, n, L, "shortcut_moe_pre_norm.weight", &e->sc_pre_norm)) return false;
-            if (!req_layer_off(entries, n, L, "gate.weight", &e->gate)) return false;
+            if (!req_layer_mat(entries, n, L, "gate.weight", &e->gate)) return false;
             if (!req_layer_off(entries, n, L, "router_biases", &e->router_biases)) return false;
-            if (!req_layer_off(entries, n, L, "routed_expert_down_proj.weight", &e->down_proj)) return false;
+            if (!req_layer_mat(entries, n, L, "routed_expert_down_proj.weight", &e->down_proj)) return false;
             if (!req_layer_off(entries, n, L, "routed_expert_norm.weight", &e->routed_norm)) return false;
-            if (!req_layer_off(entries, n, L, "routed_expert_up_proj.weight", &e->up_proj)) return false;
+            if (!req_layer_mat(entries, n, L, "routed_expert_up_proj.weight", &e->up_proj)) return false;
             if (!req_layer_off(entries, n, L, "ffn_connection.reader.read_logit", &e->ffn_read_logit)) return false;
             if (!req_layer_off(entries, n, L, "ffn_norm.weight", &e->ffn_norm)) return false;
             if (!req_layer_off(entries, n, L, "ffn_connection.writer.discount.retention_logit", &e->ffn_ret_logit)) return false;
             if (!req_layer_off(entries, n, L, "ffn_connection.writer.write_logit", &e->ffn_write_logit)) return false;
-            if (!req_layer_off(entries, n, L, "shared_experts.w1.weight", &e->shared_w1)) return false;
-            if (!req_layer_off(entries, n, L, "shared_experts.w2.weight", &e->shared_w2)) return false;
+            if (!req_layer_mat(entries, n, L, "shared_experts.w1.weight", &e->shared_w1)) return false;
+            if (!req_layer_mat(entries, n, L, "shared_experts.w2.weight", &e->shared_w2)) return false;
         }
     }
     return true;
@@ -417,6 +457,9 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
     if (!m->cache) { pr_model_destroy(m); return NULL; }
     if (cfg->enable_pressure_hook) {
         pr_metal_pressure_start(m->mctx, pressure_cb, m);
+    }
+    if (cfg->profile_path && cfg->profile_path[0] != '\0') {
+        m->preloaded_experts = pr_cache_load_and_preload(m->cache, cfg->profile_path, 0);
     }
 
     /* 4. Allocate Tier 3 scratch buffers & Tier 4 GDP/SparseMQA states */
@@ -573,12 +616,12 @@ static void encode_gdp_mixer(PrModel *m, PrCmdBatch *b, const BlockWeights *bw) 
     PrBf16MatvecArgs mbt  = { .M = 72,   .K = D, .mode = PR_MATVEC_PLAIN };
     PrBf16MatvecArgs mdc  = { .M = 24,   .K = D, .mode = PR_MATVEC_PLAIN };
 
-    pr_enc_bf16_matvec(b, m->trunk_buf, g->wq,      m->x_norm_buf, &mq,  m->gdp_q_raw);
-    pr_enc_bf16_matvec(b, m->trunk_buf, g->wk,      m->x_norm_buf, &mk,  m->gdp_k_raw);
-    pr_enc_bf16_matvec(b, m->trunk_buf, g->wv,      m->x_norm_buf, &mv,  m->gdp_v_raw);
-    pr_enc_bf16_matvec(b, m->trunk_buf, g->wo_gate, m->x_norm_buf, &mgt, m->gdp_gate);
-    pr_enc_bf16_matvec(b, m->trunk_buf, g->w_beta,  m->x_norm_buf, &mbt, m->gdp_beta_raw);
-    pr_enc_bf16_matvec(b, m->trunk_buf, g->w_decay, m->x_norm_buf, &mdc, m->gdp_decay_raw);
+    enc_trunk_matvec(b, m->trunk_buf, g->wq,      m->x_norm_buf, &mq,  m->gdp_q_raw);
+    enc_trunk_matvec(b, m->trunk_buf, g->wk,      m->x_norm_buf, &mk,  m->gdp_k_raw);
+    enc_trunk_matvec(b, m->trunk_buf, g->wv,      m->x_norm_buf, &mv,  m->gdp_v_raw);
+    enc_trunk_matvec(b, m->trunk_buf, g->wo_gate, m->x_norm_buf, &mgt, m->gdp_gate);
+    enc_trunk_matvec(b, m->trunk_buf, g->w_beta,  m->x_norm_buf, &mbt, m->gdp_beta_raw);
+    enc_trunk_matvec(b, m->trunk_buf, g->w_decay, m->x_norm_buf, &mdc, m->gdp_decay_raw);
     pr_batch_barrier(b);
 
     /* Conv1D (k=4) + SiLU + L2-norm (apply_l2norm=2 on q adds Dk^-0.5 scale!) + beta/decay prep */
@@ -607,7 +650,7 @@ static void encode_gdp_mixer(PrModel *m, PrCmdBatch *b, const BlockWeights *bw) 
 
     /* Output projection + WideResidual write */
     PrBf16MatvecArgs mo = { .M = D, .K = 1536, .mode = PR_MATVEC_PLAIN };
-    pr_enc_bf16_matvec(b, m->trunk_buf, g->wo, m->gdp_o, &mo, m->sub_out_buf);
+    enc_trunk_matvec(b, m->trunk_buf, g->wo, m->gdp_o, &mo, m->sub_out_buf);
     pr_batch_barrier(b);
     pr_enc_wide_write_bf16(b, m->streams_buf, m->sub_out_buf, m->trunk_buf, g->ret_logit, g->write_logit, &wargs);
 }
@@ -630,18 +673,18 @@ static void encode_sparse_mqa_mixer(PrModel *m, PrCmdBatch *b, const BlockWeight
     PrBf16MatvecArgs miw = { .M = 4,    .K = D, .mode = PR_MATVEC_PLAIN };
     PrNormArgs ln_q      = { .dim = D, .eps = 1e-6f };
 
-    pr_enc_bf16_matvec(b, m->trunk_buf, s->wq, m->x_norm_buf, &mq,  m->mqa_q);
-    pr_enc_bf16_matvec(b, m->trunk_buf, s->wk, m->x_norm_buf, &mkv, m->mqa_k);
-    pr_enc_bf16_matvec(b, m->trunk_buf, s->wv, m->x_norm_buf, &mkv, m->mqa_v);
+    enc_trunk_matvec(b, m->trunk_buf, s->wq, m->x_norm_buf, &mq,  m->mqa_q);
+    enc_trunk_matvec(b, m->trunk_buf, s->wk, m->x_norm_buf, &mkv, m->mqa_k);
+    enc_trunk_matvec(b, m->trunk_buf, s->wv, m->x_norm_buf, &mkv, m->mqa_v);
     pr_enc_layernorm_bf16(b, m->x_norm_buf, m->trunk_buf, s->idx_q_norm_w, s->idx_q_norm_b, &ln_q, m->idx_qn);
-    pr_enc_bf16_matvec(b, m->trunk_buf, s->idx_wk,     m->x_norm_buf, &mik, m->idx_k_raw);
-    pr_enc_bf16_matvec(b, m->trunk_buf, s->idx_w_proj, m->x_norm_buf, &miw, m->idx_w);
+    enc_trunk_matvec(b, m->trunk_buf, s->idx_wk,     m->x_norm_buf, &mik, m->idx_k_raw);
+    enc_trunk_matvec(b, m->trunk_buf, s->idx_w_proj, m->x_norm_buf, &miw, m->idx_w);
     pr_batch_barrier(b);
 
     /* Indexer Q projection & K LayerNorm */
     PrBf16MatvecArgs miq = { .M = 512, .K = D, .mode = PR_MATVEC_PLAIN };
     PrNormArgs ln_k      = { .dim = 128, .eps = 1e-6f };
-    pr_enc_bf16_matvec(b, m->trunk_buf, s->idx_wq_b, m->idx_qn, &miq, m->idx_q);
+    enc_trunk_matvec(b, m->trunk_buf, s->idx_wq_b, m->idx_qn, &miq, m->idx_q);
     pr_enc_layernorm_bf16(b, m->idx_k_raw, m->trunk_buf, s->idx_k_norm_w, s->idx_k_norm_b, &ln_k, m->idx_k);
     pr_batch_barrier(b);
 
@@ -665,12 +708,13 @@ static void encode_sparse_mqa_mixer(PrModel *m, PrCmdBatch *b, const BlockWeight
 
     /* Output projection + WideResidual write */
     PrBf16MatvecArgs mo = { .M = D, .K = 4096, .mode = PR_MATVEC_PLAIN };
-    pr_enc_bf16_matvec(b, m->trunk_buf, s->wo, m->mqa_o, &mo, m->sub_out_buf);
+    enc_trunk_matvec(b, m->trunk_buf, s->wo, m->mqa_o, &mo, m->sub_out_buf);
     pr_batch_barrier(b);
     pr_enc_wide_write_bf16(b, m->streams_buf, m->sub_out_buf, m->trunk_buf, s->ret_logit, s->write_logit, &wargs);
 }
 
-bool pr_model_forward_token(PrModel *m, uint32_t token_id, float *out_logits, PrStepTelemetry *out_tel) {
+static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, bool compute_logits,
+                               float *out_logits, PrStepTelemetry *out_tel) {
     if (!m || token_id >= m->hdr.vocab_size || m->pos >= m->max_seq_len) return false;
     double t_total0 = now_ms();
     PrStepTelemetry tel = {0};
@@ -715,9 +759,9 @@ bool pr_model_forward_token(PrModel *m, uint32_t token_id, float *out_logits, Pr
             pr_batch_barrier(b);
             PrBf16MatvecArgs mw1 = { .M = PR_DENSE_FFN_DIM, .K = D, .mode = PR_MATVEC_CLAMPED_RELU2, .clamp_scale = 16.0f };
             PrBf16MatvecArgs mw2 = { .M = D, .K = PR_DENSE_FFN_DIM, .mode = PR_MATVEC_PLAIN };
-            pr_enc_bf16_matvec(b, m->trunk_buf, d->w1, m->x_norm_buf, &mw1, m->ffn_hid_buf);
+            enc_trunk_matvec(b, m->trunk_buf, d->w1, m->x_norm_buf, &mw1, m->ffn_hid_buf);
             pr_batch_barrier(b);
-            pr_enc_bf16_matvec(b, m->trunk_buf, d->w2, m->ffn_hid_buf, &mw2, m->sub_out_buf);
+            enc_trunk_matvec(b, m->trunk_buf, d->w2, m->ffn_hid_buf, &mw2, m->sub_out_buf);
             pr_batch_barrier(b);
             pr_enc_wide_write_bf16(b, m->streams_buf, m->sub_out_buf, m->trunk_buf, d->ret_logit, d->write_logit, &wargs);
             if (!pr_batch_commit(b, false, NULL)) return false;
@@ -737,8 +781,8 @@ bool pr_model_forward_token(PrModel *m, uint32_t token_id, float *out_logits, Pr
 
             PrBf16MatvecArgs mgate = { .M = PR_EXPERTS_PER_LAYER, .K = D, .mode = PR_MATVEC_PLAIN };
             PrBf16MatvecArgs mdown = { .M = PR_EXPERT_LATENT_DIM, .K = D, .mode = PR_MATVEC_PLAIN };
-            pr_enc_bf16_matvec(b, m->trunk_buf, mo->gate,      m->sc_norm_buf, &mgate, m->router_logits);
-            pr_enc_bf16_matvec(b, m->trunk_buf, mo->down_proj, m->sc_norm_buf, &mdown, m->latent_in_buf);
+            enc_trunk_matvec(b, m->trunk_buf, mo->gate,      m->sc_norm_buf, &mgate, m->router_logits);
+            enc_trunk_matvec(b, m->trunk_buf, mo->down_proj, m->sc_norm_buf, &mdown, m->latent_in_buf);
             pr_batch_barrier(b);
 
             PrRouterArgs rargs = { .num_experts = PR_EXPERTS_PER_LAYER, .top_k = PR_ACTIVE_EXPERTS_PER_TOK, .routed_scale = 3.16f };
@@ -763,7 +807,10 @@ bool pr_model_forward_token(PrModel *m, uint32_t token_id, float *out_logits, Pr
 
         double t_ov0 = now_ms();
         PrLayerAcquire acq;
-        if (!pr_cache_acquire_layer(m->cache, global_ids, PR_ACTIVE_EXPERTS_PER_TOK, true, &acq)) {
+        bool acq_ok = is_prefill
+            ? pr_cache_acquire_prefill_layer(m->cache, global_ids, PR_ACTIVE_EXPERTS_PER_TOK, true, &acq)
+            : pr_cache_acquire_layer(m->cache, global_ids, PR_ACTIVE_EXPERTS_PER_TOK, true, &acq);
+        if (!acq_ok) {
             fprintf(stderr, "[model] expert cache acquire failed at block %u\n", bi);
             return false;
         }
@@ -783,9 +830,9 @@ bool pr_model_forward_token(PrModel *m, uint32_t token_id, float *out_logits, Pr
         pr_batch_barrier(b);
         PrBf16MatvecArgs sw1 = { .M = PR_SHARED_HIDDEN_DIM, .K = D, .mode = PR_MATVEC_CLAMPED_RELU2, .clamp_scale = 16.0f };
         PrBf16MatvecArgs sw2 = { .M = D, .K = PR_SHARED_HIDDEN_DIM, .mode = PR_MATVEC_PLAIN };
-        pr_enc_bf16_matvec(b, m->trunk_buf, mo->shared_w1, m->x_norm_buf, &sw1, m->ffn_hid_buf);
+        enc_trunk_matvec(b, m->trunk_buf, mo->shared_w1, m->x_norm_buf, &sw1, m->ffn_hid_buf);
         pr_batch_barrier(b);
-        pr_enc_bf16_matvec(b, m->trunk_buf, mo->shared_w2, m->ffn_hid_buf, &sw2, m->sub_out_buf);
+        enc_trunk_matvec(b, m->trunk_buf, mo->shared_w2, m->ffn_hid_buf, &sw2, m->sub_out_buf);
 
         /* GPU-timeline sync on MTLSharedEvent ONLY if there were NVMe misses! */
         if (acq.miss_count > 0 && acq.io_signal_val > 0) {
@@ -813,7 +860,7 @@ bool pr_model_forward_token(PrModel *m, uint32_t token_id, float *out_logits, Pr
         pr_batch_barrier(b);
 
         PrBf16MatvecArgs mup = { .M = D, .K = PR_EXPERT_LATENT_DIM, .mode = PR_MATVEC_ACCUM };
-        pr_enc_bf16_matvec(b, m->trunk_buf, mo->up_proj, m->latent_norm_buf, &mup, m->sub_out_buf);
+        enc_trunk_matvec(b, m->trunk_buf, mo->up_proj, m->latent_norm_buf, &mup, m->sub_out_buf);
         pr_batch_barrier(b);
 
         pr_enc_wide_write_bf16(b, m->streams_buf, m->sub_out_buf, m->trunk_buf,
@@ -825,23 +872,25 @@ bool pr_model_forward_token(PrModel *m, uint32_t token_id, float *out_logits, Pr
         if (!ok) return false;
     }
 
-    /* 3. Final WideResidual readout + RMSNorm + lm_head (262,144 logits in FP32) */
-    double t_lm0 = now_ms();
-    {
+    /* 3. Final WideResidual readout + RMSNorm + lm_head (skipped on intermediate prefill tokens!) */
+    if (compute_logits) {
+        double t_lm0 = now_ms();
         PrCmdBatch *b = pr_batch_begin(m->kctx);
         pr_enc_wide_read_norm_bf16(b, m->streams_buf, m->trunk_buf, m->off_final_read_logit,
                                    m->off_final_norm, &wargs, m->x_norm_buf);
         pr_batch_barrier(b);
         PrBf16MatvecArgs mlm = { .M = m->hdr.vocab_size, .K = D, .mode = PR_MATVEC_PLAIN };
-        pr_enc_bf16_matvec(b, m->trunk_buf, m->off_lm_head, m->x_norm_buf, &mlm, m->logits_buf);
+        enc_trunk_matvec(b, m->trunk_buf, m->mat_lm_head, m->x_norm_buf, &mlm, m->logits_buf);
         if (!pr_batch_commit(b, true, NULL)) return false;
+        tel.lm_head_ms = now_ms() - t_lm0;
     }
-    tel.lm_head_ms = now_ms() - t_lm0;
 
     m->pos++;
-    pr_cache_on_token_done(m->cache);
+    if (!is_prefill) {
+        pr_cache_on_token_done(m->cache);
+    }
 
-    if (out_logits) {
+    if (compute_logits && out_logits) {
         memcpy(out_logits, pr_metal_buf_contents(m->logits_buf),
                (size_t)m->hdr.vocab_size * sizeof(float));
     }
@@ -855,6 +904,45 @@ bool pr_model_forward_token(PrModel *m, uint32_t token_id, float *out_logits, Pr
         *out_tel = tel;
     }
     return true;
+}
+
+bool pr_model_forward_token(PrModel *m, uint32_t token_id, float *out_logits, PrStepTelemetry *out_tel) {
+    return forward_token_impl(m, token_id, false, true, out_logits, out_tel);
+}
+
+bool pr_model_prefill(PrModel *m, const uint32_t *token_ids, uint32_t n_tokens,
+                      float *out_logits, PrStepTelemetry *out_tel) {
+    if (!m || !token_ids || n_tokens == 0) return false;
+    PrStepTelemetry acc = {0};
+    for (uint32_t i = 0; i < n_tokens; i++) {
+        bool is_last = (i + 1 == n_tokens);
+        PrStepTelemetry step = {0};
+        if (!forward_token_impl(m, token_ids[i], true, is_last, is_last ? out_logits : NULL, &step)) {
+            return false;
+        }
+        acc.total_ms         += step.total_ms;
+        acc.embed_pread_ms   += step.embed_pread_ms;
+        acc.router_ms        += step.router_ms;
+        acc.overlap_block_ms += step.overlap_block_ms;
+        acc.lm_head_ms       += step.lm_head_ms;
+        acc.expert_hits      += step.expert_hits;
+        acc.expert_misses    += step.expert_misses;
+        acc.live_cache_chunks = step.live_cache_chunks;
+    }
+    if (out_tel) *out_tel = acc;
+    return true;
+}
+
+bool pr_model_save_profile(const PrModel *m, const char *path) {
+    return (m && m->cache && path) ? pr_cache_save_profile(m->cache, path) : false;
+}
+
+uint32_t pr_model_preloaded_experts(const PrModel *m) {
+    return m ? m->preloaded_experts : 0;
+}
+
+void pr_model_get_cache_stats(const PrModel *m, PrCacheStats *out) {
+    if (m && m->cache && out) pr_cache_get_stats(m->cache, out);
 }
 
 /* ---------- Recommended NemoChonk min_p / top_p Sampler ---------- */

@@ -14,9 +14,11 @@
 ## Quick Build & Run (macOS 26+, Apple Silicon)
 
 ```bash
-make                     # Build M1 benchmark harness, M2 kernel suite, and M3 44-block engine
-make test-kernels        # Run FP64 parity & M5 microbenchmarks for all 14 core kernels
-make smoke-44            # End-to-end 44-block synthetic generation smoke test
+make                     # Build M1 harness, M2 kernel suite, M3 44-block engine, and C11 tokenizer
+make test-kernels        # Run FP64 parity & M5 microbenchmarks for all 15 kernel suites (20 shaders)
+make test-tokenizer      # Run native C11 n4-v6 tekken.json tokenizer round-trip test
+make test-python         # Run repack.py (BF16+MXFP8) & vibe_bridge.py streaming parser self-tests
+make smoke-44            # End-to-end 44-block smoke test + prefill isolation + warm-start profile test
 
 # Run M1 memory & NVMe I/O experiments (E1–E5) on a synthetic experts file
 ./build/bench_io_cache create build/synth_experts.bin 2048
@@ -24,10 +26,18 @@ make smoke-44            # End-to-end 44-block synthetic generation smoke test
 
 # Download official NemoChonk-Nano weights (~59 GiB) & repack into git-ignored weights/
 make fetch-weights
+make repack              # Lossless BF16 trunk (~7.95 GiB) + MXFP4 experts (44.625 GiB)
+make repack-mxfp8        # Optional: Official MXFP8 trunk (~4.8 GiB) for +1,000 more cached experts
+
+# Standalone zero-Python C11 inference with warm-start expert profile
+./build/poisson_rouge --model-dir weights/repacked --tekken weights/hf/tekken.json \
+    --profile weights/cache_profile.bin --chunks 44 --prompt "Explain Mach VM zero-copy buffers."
 
 # Inspect top-10 logits & greedy output (M3.5 parity check)
 uv run --with mistral-common python3 tools/verify_parity.py --model-dir weights/repacked --tekken weights/hf/tekken.json
 
-# Start OpenAI /v1/chat/completions server for Mistral Vibe (M4)
-uv run --with mistral-common python3 tools/vibe_bridge.py --model-dir weights/repacked --tekken weights/hf/tekken.json --chunks 44
+# Start OpenAI /v1/chat/completions server (with streaming [THINK] + [TOOL_CALLS]) for Mistral Vibe (M4)
+uv run --with mistral-common python3 tools/vibe_bridge.py \
+    --model-dir weights/repacked --tekken weights/hf/tekken.json \
+    --profile weights/cache_profile.bin --chunks 44
 ```

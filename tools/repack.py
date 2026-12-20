@@ -149,11 +149,139 @@ def copy_range(src_fd: int, src_off: int, dst_fd: int, dst_off: int, nbytes: int
         done += sz
 
 
+def quantize_bf16_to_mxfp8(raw_bf16: bytes, rows: int, cols: int) -> bytes:
+    """Quantize a 2D BF16 matrix [rows, cols] (cols % 32 == 0) to OCP MXFP8:
+      [0 .. rows*cols)             : U8 FP8 E4M3FN weights
+      [rows*cols .. +rows*cols/32) : U8 UE8M0 block-32 scales (2^(e - 127))
+    Uses fast vectorized NumPy when available, with an exact pure-Python fallback.
+    """
+    import math
+
+    assert cols % 32 == 0, f"MXFP8 requires cols % 32 == 0, got {cols}"
+    n_blocks_row = cols // 32
+
+    try:
+        import numpy as np  # type: ignore
+
+        u16 = np.frombuffer(raw_bf16, dtype="<u2").reshape(rows, n_blocks_row, 32)
+        f32 = (u16.astype(np.uint32) << 16).view(np.float32)
+        max_abs = np.max(np.abs(f32), axis=2)  # [rows, n_blocks_row]
+
+        # UE8M0 power-of-two scale: ceil(log2(max_abs / 448.0)) + 127
+        nz = max_abs > 0.0
+        e_u8 = np.full(max_abs.shape, 127, dtype=np.uint8)
+        if np.any(nz):
+            e_unb = np.ceil(np.log2(max_abs[nz] / 448.0)).astype(np.int32)
+            e_u8[nz] = np.clip(e_unb + 127, 1, 254).astype(np.uint8)
+
+        # inv_sc = 2^(127 - e_u8) = ((254 - e_u8) << 23) as float32
+        inv_sc = ((254 - e_u8.astype(np.uint32)) << 23).view(np.float32)
+        scaled = f32 * inv_sc[:, :, None]
+
+        # Vectorized FP8 E4M3FN encoding matching scalar f32_to_fp8
+        sign = np.where(scaled < 0.0, np.uint8(0x80), np.uint8(0))
+        av = np.abs(scaled)
+
+        out = np.zeros(av.shape, dtype=np.uint8)
+        # Subnormal region: av < 1/64
+        sub_mask = (av >= (1.0 / 1024.0)) & (av < (1.0 / 64.0))
+        if np.any(sub_mask):
+            m_sub = np.minimum(np.rint(av[sub_mask] * 512.0).astype(np.int32), 7)
+            out[sub_mask] = m_sub.astype(np.uint8)
+
+        # Normal region: 1/64 <= av < 448.0
+        norm_mask = (av >= (1.0 / 64.0)) & (av < 448.0)
+        if np.any(norm_mask):
+            mant, exp = np.frexp(av[norm_mask])
+            e_unb = exp.astype(np.int32) - 1
+            frac = mant * 2.0 - 1.0
+            m3 = np.rint(frac * 8.0).astype(np.int32)
+            carry = m3 == 8
+            m3 = np.where(carry, 0, m3)
+            e_unb = np.where(carry, e_unb + 1, e_unb)
+            e4 = e_unb + 7
+            # Clamp max normal (e4==15, m3==7 -> 0x7E)
+            hi = (e4 > 15) | ((e4 == 15) & (m3 >= 7))
+            code = np.where(hi, 0x7E, (e4 << 3) | m3)
+            out[norm_mask] = code.astype(np.uint8)
+
+        # Saturated region: av >= 448.0
+        out[av >= 448.0] = 0x7E
+        out |= sign
+        return out.tobytes() + e_u8.tobytes()
+    except ImportError:
+        pass
+
+    def f32_to_fp8(v: float) -> int:
+        sign = 0x80 if v < 0.0 else 0
+        av = -v if v < 0.0 else v
+        if av == 0.0:
+            return sign
+        if av >= 448.0:
+            return sign | 0x7E
+        if av < (1.0 / 512.0) * 0.5:
+            return sign
+        if av < (1.0 / 64.0):
+            m = int(round(av * 512.0))
+            return sign | min(m, 7)
+        mant, exp = math.frexp(av)  # av = mant * 2^exp, mant in [0.5, 1.0)
+        e_unb = exp - 1
+        frac = mant * 2.0 - 1.0
+        m3 = int(round(frac * 8.0))
+        if m3 == 8:
+            m3 = 0
+            e_unb += 1
+        e4 = e_unb + 7
+        if e4 <= 0:
+            m = int(round(av * 512.0))
+            return sign | min(m, 7)
+        if e4 >= 15:
+            if m3 >= 7:
+                return sign | 0x7E
+            return sign | (15 << 3) | m3
+        return sign | (e4 << 3) | m3
+
+    # Pure-Python fallback
+    w_out = bytearray(rows * cols)
+    s_out = bytearray(rows * n_blocks_row)
+    u16_view = memoryview(raw_bf16).cast("H")
+
+    for r in range(rows):
+        row_u16 = r * cols
+        for b in range(n_blocks_row):
+            base = row_u16 + b * 32
+            blk = [struct.unpack("<f", struct.pack("<I", u16_view[base + j] << 16))[0] for j in range(32)]
+            max_abs = max(abs(x) for x in blk)
+            if max_abs == 0.0:
+                s_out[r * n_blocks_row + b] = 127
+                continue
+            e_unb = math.ceil(math.log2(max_abs / 448.0))
+            e_u8 = max(1, min(254, e_unb + 127))
+            inv_sc = math.ldexp(1.0, 127 - e_u8)
+            s_out[r * n_blocks_row + b] = e_u8
+            for j in range(32):
+                w_out[base + j] = f32_to_fp8(blk[j] * inv_sc)
+
+    return bytes(w_out) + bytes(s_out)
+
+
+def is_mxfp8_candidate(name: str, dtype: str, shape: list[int]) -> bool:
+    """Heavy 2D trunk weight matrices safe to pack into official MXFP8 (excludes lm_head & 1D norms)."""
+    if dtype != "BF16" or len(shape) != 2 or shape[1] % 32 != 0:
+        return False
+    if name in ("output.weight", "tok_embeddings.weight"):
+        return False
+    if "conv1d" in name or "norm" in name:
+        return False
+    return name.endswith(".weight")
+
+
 def repack_checkpoint(
     src_dir: Path,
     out_dir: Path,
     *,
     keep_qscale: bool = False,
+    trunk_dtype: str = "bf16",
     expert_stride: int = PR_EXPERT_BYTES,
 ) -> dict[str, int]:
     params_path = src_dir / "params.json"
@@ -216,30 +344,34 @@ def repack_checkpoint(
     trunk_plan.sort(key=lambda x: x[0])
 
     # Pass 2: Write trunk.bin
+    use_mxfp8 = (trunk_dtype == "mxfp8")
     n_trunk = len(trunk_plan)
     dir_end = struct.calcsize(TRUNK_HEADER_FMT) + n_trunk * struct.calcsize(TENSOR_ENTRY_FMT)
     payload_offset = align_up(dir_end, PR_PAGE_16K)
 
     entries_bytes = bytearray()
     cur_rel_off = 0
-    write_jobs: list[tuple[Path, int, int, int]] = []
+    write_jobs: list[tuple[Path, int, int, int, bool, list[int]]] = []
     for name, dtype, shape, shard, abs_off, nbytes in trunk_plan:
         cur_rel_off = align_up(cur_rel_off, 64)
         padded_shape = (shape + [0, 0, 0, 0])[:4]
+        quant_this = use_mxfp8 and is_mxfp8_candidate(name, dtype, shape)
+        out_dtype_code = DTYPE_MAP["F8_E4M3"] if quant_this else DTYPE_MAP[dtype]
+        out_nbytes = (shape[0] * shape[1] + shape[0] * (shape[1] // 32)) if quant_this else nbytes
         entries_bytes += struct.pack(
             TENSOR_ENTRY_FMT,
             name.encode("utf-8"),
-            DTYPE_MAP[dtype],
+            out_dtype_code,
             len(shape),
             padded_shape[0],
             padded_shape[1],
             padded_shape[2],
             padded_shape[3],
             cur_rel_off,
-            nbytes,
+            out_nbytes,
         )
-        write_jobs.append((shard, abs_off, payload_offset + cur_rel_off, nbytes))
-        cur_rel_off += nbytes
+        write_jobs.append((shard, abs_off, payload_offset + cur_rel_off, nbytes, quant_this, shape))
+        cur_rel_off += out_nbytes
 
     total_payload = align_up(cur_rel_off, 64)
     trunk_hdr = struct.pack(
@@ -257,7 +389,7 @@ def repack_checkpoint(
         latent_dim,
         expert_hidden,
         expert_stride,
-        0,  # official BF16
+        1 if use_mxfp8 else 0,
         payload_offset,
         total_payload,
         pattern.encode("utf-8"),
@@ -273,8 +405,13 @@ def repack_checkpoint(
             os.pwrite(tfd, trunk_hdr, 0)
             os.pwrite(tfd, bytes(entries_bytes), len(trunk_hdr))
             os.ftruncate(tfd, payload_offset + total_payload)
-            for shard, src_off, dst_off, nbytes in write_jobs:
-                copy_range(open_shards[shard], src_off, tfd, dst_off, nbytes)
+            for shard, src_off, dst_off, nbytes, quant_this, shape in write_jobs:
+                if quant_this:
+                    raw_bf16 = os.pread(open_shards[shard], nbytes, src_off)
+                    qbytes = quantize_bf16_to_mxfp8(raw_bf16, shape[0], shape[1])
+                    os.pwrite(tfd, qbytes, dst_off)
+                else:
+                    copy_range(open_shards[shard], src_off, tfd, dst_off, nbytes)
         finally:
             os.close(tfd)
 
@@ -408,7 +545,36 @@ def run_self_test() -> int:
         off_s2 = off_w2 + PR_EXPERT_W2_BYTES
         assert xbytes[off_s2 : off_s2 + PR_EXPERT_W2_SCALE_BYTES] == b"\x7C" * PR_EXPERT_W2_SCALE_BYTES
 
-        print("[PASS] repack.py self-test: PrTrunkHeader (152B), PrTensorEntry (120B), PrEmbedHeader (32B), experts.bin (3,342,336B exact)")
+        # Also verify full --trunk-dtype mxfp8 repack pipeline end-to-end
+        bf16_sample = b"".join(
+            struct.pack("<H", (struct.unpack("<I", struct.pack("<f", ((i % 17) - 8) * 0.25))[0] >> 16) & 0xFFFF)
+            for i in range(4 * 64)
+        )
+        tensors["layers.1.ffn.ffn.w1.weight"] = ("BF16", [4, 64], bf16_sample)
+        hdr2: dict[str, dict[str, object]] = {}
+        blob2 = bytearray()
+        for k, (dt, sh, data) in tensors.items():
+            o0 = len(blob2)
+            blob2 += data
+            hdr2[k] = {"dtype": dt, "shape": sh, "data_offsets": [o0, len(blob2)]}
+        hdr2_bytes = json.dumps(hdr2).encode("utf-8")
+        with (src / "consolidated-00001-of-00001.safetensors").open("wb") as f:
+            f.write(struct.pack("<Q", len(hdr2_bytes)))
+            f.write(hdr2_bytes)
+            f.write(blob2)
+
+        out_fp8 = Path(tmp) / "out_fp8"
+        stats_fp8 = repack_checkpoint(src, out_fp8, trunk_dtype="mxfp8")
+        assert stats_fp8["trunk_tensors"] == 2, stats_fp8
+        t8 = (out_fp8 / "trunk.bin").read_bytes()
+        u8_hdr = struct.unpack_from(TRUNK_HEADER_FMT, t8, 0)
+        assert u8_hdr[13] == 1  # trunk_quant_mode == 1 (MXFP8)
+        # First sorted entry is layers.1.ffn.ffn.w1.weight -> FP8_E4M3 (4), 4*64 + 4*2 = 264 bytes
+        e0 = struct.unpack_from(TENSOR_ENTRY_FMT, t8, struct.calcsize(TRUNK_HEADER_FMT))
+        assert e0[0].rstrip(b"\x00") == b"layers.1.ffn.ffn.w1.weight"
+        assert e0[1] == DTYPE_MAP["F8_E4M3"] and e0[8] == 4 * 64 + 4 * 2
+
+        print("[PASS] repack.py self-test: PrTrunkHeader (152B), PrTensorEntry (120B), PrEmbedHeader (32B), experts.bin (3,342,336B exact), BF16 + MXFP8 end-to-end OK")
     return 0
 
 
@@ -416,6 +582,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Repack NemoChonk-Nano HF safetensors for Poisson Rouge")
     ap.add_argument("--src", type=Path, help="Directory with params.json and consolidated-*.safetensors")
     ap.add_argument("--out", type=Path, help="Output directory for trunk.bin, tok_embeddings.bin, experts.bin")
+    ap.add_argument("--trunk-dtype", choices=("bf16", "mxfp8"), default="bf16",
+                    help="Trunk 2D matrix precision: bf16 (~7.95 GiB lossless) or mxfp8 (~4.8 GiB)")
     ap.add_argument("--keep-qscale", action="store_true", help="Keep F32 qscale_weight sidecars in trunk.bin")
     ap.add_argument("--self-test", action="store_true", help="Run synthetic round-trip self-test")
     args = ap.parse_args()
@@ -425,7 +593,9 @@ def main() -> int:
     if not args.src or not args.out:
         ap.error("--src and --out are required unless --self-test is set")
 
-    stats = repack_checkpoint(args.src, args.out, keep_qscale=args.keep_qscale)
+    stats = repack_checkpoint(
+        args.src, args.out, keep_qscale=args.keep_qscale, trunk_dtype=args.trunk_dtype
+    )
     print(json.dumps(stats, indent=2))
     return 0
 

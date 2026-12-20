@@ -175,6 +175,17 @@ bool pr_krun_dsa_topk(
     double           *out_gpu_ms
 );
 
+/* 15. Official MXFP8 (FP8 E4M3 + UE8M0 block-32) Trunk Matvec */
+bool pr_krun_fp8_matvec(
+    PrKernelCtx            *kctx,
+    PrMetalBuf             *W_mxfp8,
+    uint64_t                W_offset,
+    PrMetalBuf             *x,
+    const PrBf16MatvecArgs *args,
+    PrMetalBuf             *out,
+    double                 *out_gpu_ms
+);
+
 /* ============================================================================
  * Batched GPU Command Buffer API (used by src/model.c for the 44-block loop)
  * Encodes multiple kernels with GPU-side memoryBarrierWithScope and optional
@@ -193,6 +204,8 @@ void pr_enc_wide_write_bf16(PrCmdBatch *b, PrMetalBuf *streams, PrMetalBuf *sub_
                             uint64_t ret_off, uint64_t write_off, const PrWideResArgs *args);
 void pr_enc_bf16_matvec(PrCmdBatch *b, PrMetalBuf *trunk, uint64_t W_off, PrMetalBuf *x,
                         const PrBf16MatvecArgs *args, PrMetalBuf *out);
+void pr_enc_fp8_matvec(PrCmdBatch *b, PrMetalBuf *trunk, uint64_t W_off, PrMetalBuf *x,
+                       const PrBf16MatvecArgs *args, PrMetalBuf *out);
 void pr_enc_rmsnorm_bf16(PrCmdBatch *b, PrMetalBuf *x, PrMetalBuf *trunk, uint64_t w_off,
                          const PrNormArgs *args, PrMetalBuf *out);
 void pr_enc_layernorm_bf16(PrCmdBatch *b, PrMetalBuf *x, PrMetalBuf *trunk, uint64_t w_off,

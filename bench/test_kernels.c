@@ -743,6 +743,72 @@ static void test_dsa_topk(PrKernelCtx *kctx, bool *all_ok) {
     pr_kbuf_free(sel); pr_kbuf_free(scores);
 }
 
+/* ---------- 15. Official MXFP8 (OCP FP8 E4M3FN + UE8M0 block-32) Matvec ---------- */
+
+static double fp8_e4m3_f64(uint8_t b) {
+    int sign = (b >> 7) & 1;
+    int exp4 = (b >> 3) & 0xF;
+    int man3 = b & 0x7;
+    double v;
+    if (exp4 == 0) v = (double)man3 / 512.0;
+    else if (exp4 == 15 && man3 == 7) v = 0.0;
+    else v = ldexp(1.0 + (double)man3 / 8.0, exp4 - 7);
+    return sign ? -v : v;
+}
+
+static void test_fp8_matvec(PrKernelCtx *kctx, bool *all_ok) {
+    uint64_t rng = 0x8877665544332211ULL;
+    const uint32_t M = 4096, K = 3072; /* 12.97 MB in MXFP8 vs 25.17 MB in BF16 */
+    const uint64_t w_bytes = (uint64_t)M * K;
+    const uint64_t s_bytes = (uint64_t)M * (K / 32u);
+
+    PrMetalBuf *W = pr_kbuf_alloc(kctx, w_bytes + s_bytes, false);
+    PrMetalBuf *x = pr_kbuf_alloc(kctx, K * sizeof(float), false);
+    PrMetalBuf *y = pr_kbuf_alloc(kctx, M * sizeof(float), false);
+
+    uint8_t *wp = (uint8_t *)pr_kbuf_ptr(W);
+    uint8_t *sp = wp + w_bytes;
+    float   *xp = (float *)pr_kbuf_ptr(x);
+
+    for (uint32_t i = 0; i < K; i++) xp[i] = rand_f(&rng, -0.3f, 0.3f);
+    for (uint64_t i = 0; i < w_bytes; i++) {
+        uint8_t b = (uint8_t)(xorshift64(&rng) & 0xFFu);
+        if ((b & 0x7Fu) == 0x7Fu) b = 0x7Eu; /* avoid NaN */
+        wp[i] = b;
+    }
+    for (uint64_t i = 0; i < s_bytes; i++) sp[i] = (uint8_t)(114 + (xorshift64(&rng) % 5)); /* 2^-13..2^-9 */
+
+    double *ref = calloc(M, sizeof(double));
+    for (uint32_t r = 0; r < M; r++) {
+        double acc = 0.0;
+        const uint8_t *wr = wp + (size_t)r * K;
+        const uint8_t *sr = sp + (size_t)r * (K / 32u);
+        for (uint32_t b = 0; b < K / 32u; b++) {
+            double sc = ue8m0_f64(sr[b]);
+            double bs = 0.0;
+            for (uint32_t j = 0; j < 32u; j++) bs += fp8_e4m3_f64(wr[b * 32u + j]) * (double)xp[b * 32u + j];
+            acc += sc * bs;
+        }
+        ref[r] = acc;
+    }
+
+    PrBf16MatvecArgs args = { .M = M, .K = K, .mode = PR_MATVEC_PLAIN, .clamp_scale = 16.0f };
+    double gpu_ms = 0.0;
+    for (int it = 0; it < 5; it++) pr_krun_fp8_matvec(kctx, W, 0, x, &args, y, &gpu_ms);
+    double sum_ms = 0.0;
+    for (int it = 0; it < 20; it++) {
+        pr_krun_fp8_matvec(kctx, W, 0, x, &args, y, &gpu_ms);
+        sum_ms += gpu_ms;
+    }
+    double avg_ms = sum_ms / 20.0;
+    double bw_gbs = ((double)(w_bytes + s_bytes) / 1e9) / (avg_ms / 1000.0);
+    compare_vec("MXFP8 E4M3 Matvec [4096x3072] (13MB)", (const float *)pr_kbuf_ptr(y),
+                ref, M, 1e-4, avg_ms, bw_gbs, all_ok);
+
+    free(ref);
+    pr_kbuf_free(y); pr_kbuf_free(x); pr_kbuf_free(W);
+}
+
 int main(void) {
     const char *metallib = getenv("PR_KERNELS_METALLIB");
     if (!metallib) metallib = "build/nemochonk_kernels.metallib";
@@ -750,7 +816,7 @@ int main(void) {
     PrKernelCtx *kctx = pr_kernels_init(metallib);
     if (!kctx) return 1;
 
-    printf("=== Poisson Rouge M2 Core Kernel Parity & M5 Microbenchmarks (14 Kernels) ===\n");
+    printf("=== Poisson Rouge M2 Core Kernel Parity & M5 Microbenchmarks (15 Kernels) ===\n");
     bool all_ok = true;
     test_latent_moe(kctx, &all_ok);
     test_router(kctx, &all_ok);
@@ -758,11 +824,12 @@ int main(void) {
     test_sparse_mqa(kctx, &all_ok);
     test_wide_residual(kctx, &all_ok);
     test_bf16_matvec(kctx, &all_ok);
+    test_fp8_matvec(kctx, &all_ok);
     test_gdp_prep(kctx, &all_ok);
     test_norms(kctx, &all_ok);
     test_dsa_topk(kctx, &all_ok);
 
     pr_kernels_destroy(kctx);
-    printf("\nResult: %s\n", all_ok ? "ALL 14 KERNELS PASSED FP64 PARITY" : "SOME KERNELS FAILED");
+    printf("\nResult: %s\n", all_ok ? "ALL 15 KERNELS PASSED FP64 PARITY" : "SOME KERNELS FAILED");
     return all_ok ? 0 : 1;
 }

@@ -11,6 +11,7 @@
 
 #include "metal_backend.h"
 #include "model.h"
+#include "tokenizer.h"
 
 static void usage(const char *prog) {
     fprintf(stderr,
@@ -22,6 +23,11 @@ static void usage(const char *prog) {
             "  --min-p P           min_p threshold (default: 0.005)\n"
             "  --seed S            RNG seed (default: 42)\n"
             "  --prompt-ids a,b,c  Comma-separated initial token IDs (default: 1)\n"
+            "  --tekken PATH       Path to tekken.json for native C11 text prompt/output\n"
+            "  --prompt TEXT       Text prompt (requires --tekken; wraps in [INST]...[/INST])\n"
+            "  --system TEXT       Optional system prompt (requires --tekken)\n"
+            "  --profile PATH      Load/preload hot expert profile on start & save updated counts on exit\n"
+            "  --verify-features   Run prefill-isolation parity + warm-start profile self-test on model\n"
             "  --serve-stdio       Run persistent line-oriented token server on stdin/stdout\n"
             "  --metallib PATH     Path to nemochonk_kernels.metallib\n",
             prog);
@@ -77,10 +83,9 @@ static int run_stdio_server(PrModel *m, uint64_t seed) {
             if (n_prompt == 0) { free(pids); printf("ERR empty_prompt\n"); fflush(stdout); continue; }
 
             pr_model_reset_state(m);
-            bool ok = true;
-            for (uint32_t i = 0; i < n_prompt; i++) {
-                if (!pr_model_forward_token(m, pids[i], NULL, NULL)) { ok = false; break; }
-            }
+            bool ok = (n_prompt > 1)
+                ? pr_model_prefill(m, pids, n_prompt, NULL, NULL)
+                : pr_model_forward_token(m, pids[0], NULL, NULL);
             free(pids);
             if (!ok) { printf("ERR forward_failed\n"); fflush(stdout); continue; }
 
@@ -147,10 +152,86 @@ static int run_stdio_server(PrModel *m, uint64_t seed) {
     return 0;
 }
 
+static int run_feature_verification(const PrModelConfig *base_cfg, PrModel *m) {
+    printf("\n=== Verifying Prefill Isolation & Warm-Start Cache Profile ===\n");
+    const uint32_t vocab = pr_model_vocab_size(m);
+    uint32_t seq[4] = {1, 7 % vocab, 42 % vocab, 99 % vocab};
+
+    /* 1. Reference: 4 tokens via standard decode path (populates Tier 2 cache) */
+    pr_model_reset_state(m);
+    for (uint32_t i = 0; i < 4; i++) {
+        if (!pr_model_forward_token(m, seq[i], NULL, NULL)) return 1;
+    }
+    float *ref_logits = malloc((size_t)vocab * sizeof(float));
+    memcpy(ref_logits, pr_model_logits_ptr(m), (size_t)vocab * sizeof(float));
+
+    /* 2. Prefill isolation: Tier 2 already has warm experts; run pr_model_prefill */
+    PrCacheStats st_before, st_after;
+    pr_model_get_cache_stats(m, &st_before);
+    pr_model_reset_state(m);
+    PrStepTelemetry ptel = {0};
+    if (!pr_model_prefill(m, seq, 4, NULL, &ptel)) { free(ref_logits); return 1; }
+    pr_model_get_cache_stats(m, &st_after);
+
+    const float *got_logits = pr_model_logits_ptr(m);
+    double max_diff = 0.0;
+    for (uint32_t v = 0; v < vocab; v++) {
+        double d = fabs((double)got_logits[v] - (double)ref_logits[v]);
+        if (d > max_diff) max_diff = d;
+    }
+    uint64_t prefill_evictions = st_after.evictions - st_before.evictions;
+    printf("  [Prefill Parity]   max_logit_diff=%.3e | prefill_4tok=%.1f ms | Tier-2 evictions=%llu\n",
+           max_diff, ptel.total_ms, (unsigned long long)prefill_evictions);
+    free(ref_logits);
+    if (max_diff > 1e-4 || prefill_evictions != 0) {
+        fprintf(stderr, "  [FAIL] Prefill parity/isolation check failed!\n");
+        return 1;
+    }
+
+    /* 3. Warm-start profile: save -> load into fresh PrModel -> verify preload & cache hits */
+    const char *tmp_prof = "/tmp/pr_verify_profile.bin";
+    if (!pr_model_save_profile(m, tmp_prof)) {
+        fprintf(stderr, "  [FAIL] pr_model_save_profile failed\n");
+        return 1;
+    }
+    PrModelConfig warm_cfg = *base_cfg;
+    warm_cfg.profile_path = tmp_prof;
+    warm_cfg.enable_pressure_hook = false;
+    PrModel *m2 = pr_model_load(&warm_cfg);
+    if (!m2) {
+        fprintf(stderr, "  [FAIL] warm-start pr_model_load failed\n");
+        return 1;
+    }
+    uint32_t preloaded = pr_model_preloaded_experts(m2);
+    PrStepTelemetry wtel = {0};
+    if (!pr_model_forward_token(m2, seq[0], NULL, &wtel)) {
+        pr_model_destroy(m2);
+        return 1;
+    }
+    printf("  [Warm Profile]     preloaded=%u experts | 1st-token hits=%llu / %llu (%.1f%%)\n",
+           preloaded, (unsigned long long)wtel.expert_hits,
+           (unsigned long long)(wtel.expert_hits + wtel.expert_misses),
+           (wtel.expert_hits + wtel.expert_misses) > 0
+               ? 100.0 * (double)wtel.expert_hits / (double)(wtel.expert_hits + wtel.expert_misses)
+               : 0.0);
+    pr_model_destroy(m2);
+    remove(tmp_prof);
+    if (preloaded == 0 || wtel.expert_hits == 0) {
+        fprintf(stderr, "  [FAIL] Warm-start preload did not produce cache hits!\n");
+        return 1;
+    }
+    printf("  [PASS] Prefill isolation + warm-start cache profile verified!\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *model_dir = NULL;
     const char *metallib  = "build/nemochonk_kernels.metallib";
     const char *prompt_s  = "1";
+    const char *tekken_p  = NULL;
+    const char *prompt_tx = NULL;
+    const char *system_tx = NULL;
+    const char *profile_p = NULL;
     uint32_t    n_tokens  = 8;
     uint32_t    chunks    = 4;
     uint32_t    max_seq   = 4096;
@@ -158,6 +239,7 @@ int main(int argc, char **argv) {
     float       min_p     = 0.005f;
     uint64_t    seed      = 42;
     bool        serve_stdio = false;
+    bool        verify_features = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model-dir") == 0 && i + 1 < argc) model_dir = argv[++i];
@@ -169,6 +251,11 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--min-p") == 0 && i + 1 < argc) min_p = strtof(argv[++i], NULL);
         else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) seed = strtoull(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--prompt-ids") == 0 && i + 1 < argc) prompt_s = argv[++i];
+        else if (strcmp(argv[i], "--tekken") == 0 && i + 1 < argc) tekken_p = argv[++i];
+        else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt_tx = argv[++i];
+        else if (strcmp(argv[i], "--system") == 0 && i + 1 < argc) system_tx = argv[++i];
+        else if (strcmp(argv[i], "--profile") == 0 && i + 1 < argc) profile_p = argv[++i];
+        else if (strcmp(argv[i], "--verify-features") == 0) verify_features = true;
         else if (strcmp(argv[i], "--serve-stdio") == 0) serve_stdio = true;
         else { usage(argv[0]); return 1; }
     }
@@ -189,6 +276,7 @@ int main(int argc, char **argv) {
         .shrink_mode           = PR_SHRINK_HARD_RELEASE,
         .enable_pressure_hook  = true,
         .allow_missing_experts = false,
+        .profile_path          = profile_p,
     };
 
     printf("Loading Poisson Rouge model from %s (cache=%u chunks = %.2f GiB)...\n",
@@ -196,8 +284,20 @@ int main(int argc, char **argv) {
     PrModel *m = pr_model_load(&cfg);
     if (!m) return 1;
 
+    if (profile_p && pr_model_preloaded_experts(m) > 0) {
+        printf("Warm-start profile '%s': preloaded %u hot experts into Tier 2 cache.\n",
+               profile_p, pr_model_preloaded_experts(m));
+    }
+
+    if (verify_features) {
+        int rc = run_feature_verification(&cfg, m);
+        pr_model_destroy(m);
+        return rc;
+    }
+
     if (serve_stdio) {
         int rc = run_stdio_server(m, seed);
+        if (profile_p) pr_model_save_profile(m, profile_p);
         pr_model_destroy(m);
         return rc;
     }
@@ -209,55 +309,101 @@ int main(int argc, char **argv) {
                (int)pr_os_pressure_level());
     }
 
-    /* Parse prompt token IDs */
-    uint32_t prompt[256];
+    /* Parse prompt token IDs (or encode text prompt via native C11 tekken.json tokenizer) */
+    PrTokenizer *tokzr = NULL;
+    uint32_t prompt[4096];
     uint32_t n_prompt = 0;
-    const char *p = prompt_s;
-    while (*p && n_prompt < 256) {
-        char *end = NULL;
-        unsigned long id = strtoul(p, &end, 10);
-        if (end == p) break;
-        prompt[n_prompt++] = (uint32_t)id;
-        p = (*end == ',') ? (end + 1) : end;
+    if (tekken_p) {
+        tokzr = pr_tok_load(tekken_p);
+        if (!tokzr) { pr_model_destroy(m); return 1; }
     }
-    if (n_prompt == 0) { prompt[0] = 1; n_prompt = 1; }
+    if (tokzr && prompt_tx) {
+        int64_t np = pr_tok_encode_chat_turn(tokzr, system_tx, prompt_tx, prompt, 4096);
+        if (np <= 0) { pr_tok_destroy(tokzr); pr_model_destroy(m); return 1; }
+        n_prompt = (uint32_t)np;
+        printf("Encoded prompt (%u tokens)\n", n_prompt);
+    } else {
+        const char *p = prompt_s;
+        while (*p && n_prompt < 4096) {
+            char *end = NULL;
+            unsigned long id = strtoul(p, &end, 10);
+            if (end == p) break;
+            prompt[n_prompt++] = (uint32_t)id;
+            p = (*end == ',') ? (end + 1) : end;
+        }
+        if (n_prompt == 0) { prompt[0] = 1; n_prompt = 1; }
+    }
 
-    uint32_t tok = prompt[0];
+    /* Prefill prompt tokens (isolated Tier 3 ring when n_prompt > 1, skips intermediate lm_head!) */
     uint32_t vocab = pr_model_vocab_size(m);
     double sum_decode_ms = 0.0;
     uint32_t decode_cnt = 0;
     bool finite_ok = true;
 
-    for (uint32_t step = 0; step < n_prompt + n_tokens; step++) {
-        bool is_prompt = (step < n_prompt);
-        if (is_prompt) tok = prompt[step];
+    PrStepTelemetry ptel = {0};
+    bool prefill_ok = (n_prompt > 1)
+        ? pr_model_prefill(m, prompt, n_prompt, NULL, &ptel)
+        : pr_model_forward_token(m, prompt[0], NULL, &ptel);
+    if (!prefill_ok) {
+        fprintf(stderr, "Prefill failed\n");
+        pr_tok_destroy(tokzr);
+        pr_model_destroy(m);
+        return 1;
+    }
+
+    const float *logits = pr_model_logits_ptr(m);
+    uint32_t nan_cnt = 0;
+    for (uint32_t v = 0; v < vocab; v++) {
+        if (!isfinite(logits[v])) nan_cnt++;
+    }
+    if (nan_cnt > 0) finite_ok = false;
+
+    uint32_t tok = pr_sample_min_p(logits, vocab, temp, 1.0f, min_p, &seed);
+    if (!tokzr) {
+        printf("  prefill (%u tok) -> next=%6u | total=%6.1fms (%.1fms/tok, lm=%.1f) | exp=%llu/%llu hit | nan=%u\n",
+               n_prompt, tok, ptel.total_ms, ptel.total_ms / (double)n_prompt, ptel.lm_head_ms,
+               (unsigned long long)ptel.expert_hits,
+               (unsigned long long)(ptel.expert_hits + ptel.expert_misses),
+               nan_cnt);
+    }
+
+    for (uint32_t step = 0; step < n_tokens; step++) {
+        if (tokzr) {
+            char piece[256];
+            pr_tok_decode(tokzr, &tok, 1, false, piece, sizeof(piece));
+            printf("%s", piece);
+            fflush(stdout);
+            if (tok == pr_tok_eos_id(tokzr)) break;
+        }
+        if (step + 1 == n_tokens && tokzr) break;
 
         PrStepTelemetry tel;
         if (!pr_model_forward_token(m, tok, NULL, &tel)) {
-            fprintf(stderr, "Forward failed at step %u\n", step);
+            fprintf(stderr, "Forward failed at decode step %u\n", step);
+            pr_tok_destroy(tokzr);
             pr_model_destroy(m);
             return 1;
         }
 
-        const float *logits = pr_model_logits_ptr(m);
-        uint32_t nan_cnt = 0;
+        logits = pr_model_logits_ptr(m);
+        nan_cnt = 0;
         for (uint32_t v = 0; v < vocab; v++) {
             if (!isfinite(logits[v])) nan_cnt++;
         }
         if (nan_cnt > 0) finite_ok = false;
 
         uint32_t next_tok = pr_sample_min_p(logits, vocab, temp, 1.0f, min_p, &seed);
-        printf("  step %2u [%s] tok=%6u -> next=%6u | total=%6.1fms (emb=%.2f rtr=%.1f ovlp=%.1f lm=%.1f) | exp=%llu/%llu hit | nan=%u\n",
-               step, is_prompt ? "PRM" : "DEC", tok, next_tok,
-               tel.total_ms, tel.embed_pread_ms, tel.router_ms, tel.overlap_block_ms, tel.lm_head_ms,
-               (unsigned long long)tel.expert_hits,
-               (unsigned long long)(tel.expert_hits + tel.expert_misses),
-               nan_cnt);
-
-        if (!is_prompt) {
-            sum_decode_ms += tel.total_ms;
-            decode_cnt++;
+        if (!tokzr) {
+            printf("  step %2u [DEC] tok=%6u -> next=%6u | total=%6.1fms (emb=%.2f rtr=%.1f ovlp=%.1f lm=%.1f) | exp=%llu/%llu hit | nan=%u\n",
+                   step, tok, next_tok,
+                   tel.total_ms, tel.embed_pread_ms, tel.router_ms, tel.overlap_block_ms, tel.lm_head_ms,
+                   (unsigned long long)tel.expert_hits,
+                   (unsigned long long)(tel.expert_hits + tel.expert_misses),
+                   nan_cnt);
         }
+
+        sum_decode_ms += tel.total_ms;
+        decode_cnt++;
         tok = next_tok;
     }
 
@@ -267,6 +413,13 @@ int main(int argc, char **argv) {
                decode_cnt, avg, 1000.0 / avg, finite_ok ? "OK" : "FAIL (NaN/Inf!)");
     }
 
+    if (profile_p) {
+        if (pr_model_save_profile(m, profile_p)) {
+            printf("Saved expert frequency profile to '%s'.\n", profile_p);
+        }
+    }
+
+    pr_tok_destroy(tokzr);
     pr_model_destroy(m);
     return finite_ok ? 0 : 1;
 }

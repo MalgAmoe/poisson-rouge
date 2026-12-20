@@ -189,6 +189,20 @@ bool pr_metal_dispatch_mixer_async(
     double       *out_gpu_ms
 );
 
+/* Exact ICU Unicode regex splitting helper (Foundation NSRegularExpression) for tekken.json */
+typedef struct {
+    size_t start;
+    size_t len;
+} PrByteRange;
+
+bool pr_regex_find_ranges(
+    const char   *pattern_utf8,
+    const char   *text_utf8,
+    size_t        text_len,
+    PrByteRange **out_ranges,
+    size_t       *out_count
+);
+
 #ifdef __cplusplus
 }
 #endif

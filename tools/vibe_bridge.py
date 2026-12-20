@@ -32,15 +32,25 @@ try:
     )
     from mistral_common.protocol.instruct.request import ChatCompletionRequest
     from mistral_common.protocol.instruct.tool_calls import Function, FunctionCall, Tool, ToolCall
+    from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
     from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
 except ImportError:
     MistralTokenizer = None  # type: ignore[assignment,misc]
+    SpecialTokenPolicy = None  # type: ignore[assignment,misc]
 
 
 class EngineClient:
     """Thread-safe wrapper around persistent `poisson_rouge --serve-stdio` process."""
 
-    def __init__(self, binary: Path, model_dir: Path, metallib: Path, chunks: int, max_seq: int) -> None:
+    def __init__(
+        self,
+        binary: Path,
+        model_dir: Path,
+        metallib: Path,
+        chunks: int,
+        max_seq: int,
+        profile: Path | None = None,
+    ) -> None:
         self._lock = threading.Lock()
         cmd = [
             str(binary),
@@ -54,6 +64,8 @@ class EngineClient:
             str(max_seq),
             "--serve-stdio",
         ]
+        if profile is not None:
+            cmd.extend(["--profile", str(profile)])
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -160,35 +172,190 @@ def encode_openai_messages(tokenizer, body: dict) -> list[int]:
     return tokenizer.encode_chat_completion(req).tokens
 
 
-def parse_mistral_tool_calls(text: str) -> tuple[str, list[dict]]:
-    """Parse Mistral `[TOOL_CALLS]` blocks into OpenAI tool_calls objects."""
-    marker = "[TOOL_CALLS]"
-    idx = text.find(marker)
-    if idx < 0:
-        return text, []
-    prefix = text[:idx].strip()
-    raw = text[idx + len(marker) :].strip()
+def decode_keep_special(tokenizer, token_ids: list[int]) -> str:
+    """Decode token IDs while preserving [THINK]/[/THINK]/[TOOL_CALLS]/[CALL_ID]/[ARGS] markers."""
+    if not token_ids:
+        return ""
+    if SpecialTokenPolicy is not None:
+        try:
+            return tokenizer.decode(token_ids, special_token_policy=SpecialTokenPolicy.KEEP)
+        except TypeError:
+            pass
+    return tokenizer.decode(token_ids)
+
+
+def parse_tool_calls_payload(raw_after_first_marker: str) -> list[dict]:
+    """Parse tool calls from either:
+      1. Classic JSON format: `[{"name": "...", "arguments": {...}, "id": "..."}]`
+      2. Tekken v15 format:   `name[CALL_ID]id[ARGS]{"k":"v"}[TOOL_CALLS]name2[ARGS]{...}`
+    """
+    raw = raw_after_first_marker.strip()
+    if not raw:
+        return []
+
     calls: list[dict] = []
-    try:
-        parsed = json.loads(raw)
-        if isinstance(parsed, dict):
-            parsed = [parsed]
-        if isinstance(parsed, list):
-            for i, item in enumerate(parsed):
-                if isinstance(item, dict) and "name" in item:
-                    args = item.get("arguments", {})
-                    args_str = args if isinstance(args, str) else json.dumps(args)
-                    calls.append(
-                        {
-                            "id": item.get("id", f"call_{uuid.uuid4().hex[:9]}"),
-                            "type": "function",
-                            "function": {"name": item["name"], "arguments": args_str},
-                            "index": i,
-                        }
-                    )
-    except json.JSONDecodeError:
-        return text, []
-    return prefix, calls
+    # Format 1: JSON array or object
+    if raw.startswith("[") or raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                parsed = [parsed]
+            if isinstance(parsed, list):
+                for i, item in enumerate(parsed):
+                    if isinstance(item, dict) and "name" in item:
+                        args = item.get("arguments", {})
+                        args_str = args if isinstance(args, str) else json.dumps(args)
+                        calls.append(
+                            {
+                                "id": item.get("id", f"call_{uuid.uuid4().hex[:9]}"),
+                                "type": "function",
+                                "function": {"name": item["name"], "arguments": args_str},
+                                "index": i,
+                            }
+                        )
+                if calls:
+                    return calls
+        except json.JSONDecodeError:
+            pass
+
+    # Format 2: Tekken v15 `[TOOL_CALLS]name([CALL_ID]id)?[ARGS]{json}` repeated
+    segments = [seg.strip() for seg in raw.split("[TOOL_CALLS]") if seg.strip()]
+    for i, seg in enumerate(segments):
+        if "[ARGS]" not in seg:
+            continue
+        head, args_part = seg.split("[ARGS]", 1)
+        call_id = f"call_{uuid.uuid4().hex[:9]}"
+        if "[CALL_ID]" in head:
+            name_part, cid_part = head.split("[CALL_ID]", 1)
+            name = name_part.strip()
+            if cid_part.strip():
+                call_id = cid_part.strip()
+        else:
+            name = head.strip()
+        args_str = args_part.strip()
+        if not name:
+            continue
+        # Validate/normalize JSON arguments if parseable
+        try:
+            args_str = json.dumps(json.loads(args_str))
+        except json.JSONDecodeError:
+            pass
+        calls.append(
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": name, "arguments": args_str},
+                "index": i,
+            }
+        )
+    return calls
+
+
+class IncrementalMistralParser:
+    """Streaming parser splitting `[THINK]...[/THINK]` (`reasoning_content`), normal `content`,
+    and `[TOOL_CALLS]...` (`tool_calls`) even when markers are split across token boundaries."""
+
+    _MARKERS = ("[THINK]", "[/THINK]", "[TOOL_CALLS]")
+
+    def __init__(self) -> None:
+        self.state = "content"  # "content" | "think" | "tool_calls"
+        self._buf = ""
+        self._tool_buf = ""
+
+    def _safe_prefix_len(self, s: str) -> int:
+        """Bytes at the end of `s` that could be the start of a split marker."""
+        max_keep = 0
+        for m in self._MARKERS:
+            limit = min(len(s), len(m) - 1)
+            for k in range(limit, 0, -1):
+                if s.endswith(m[:k]):
+                    if k > max_keep:
+                        max_keep = k
+                    break
+        return max_keep
+
+    def feed(self, piece: str) -> list[dict]:
+        if not piece:
+            return []
+        if self.state == "tool_calls":
+            self._tool_buf += piece
+            return []
+
+        self._buf += piece
+        deltas: list[dict] = []
+
+        while self._buf:
+            if self.state == "tool_calls":
+                self._tool_buf += self._buf
+                self._buf = ""
+                break
+
+            # Find earliest complete marker in buffer
+            best_idx = -1
+            best_marker = ""
+            for m in self._MARKERS:
+                idx = self._buf.find(m)
+                if idx >= 0 and (best_idx < 0 or idx < best_idx):
+                    best_idx = idx
+                    best_marker = m
+
+            if best_idx >= 0:
+                if best_idx > 0:
+                    chunk = self._buf[:best_idx]
+                    key = "reasoning_content" if self.state == "think" else "content"
+                    deltas.append({key: chunk})
+                self._buf = self._buf[best_idx + len(best_marker) :]
+                if best_marker == "[THINK]":
+                    self.state = "think"
+                elif best_marker == "[/THINK]":
+                    self.state = "content"
+                elif best_marker == "[TOOL_CALLS]":
+                    self.state = "tool_calls"
+                continue
+
+            # No complete marker yet: emit everything except any trailing partial marker prefix
+            keep = self._safe_prefix_len(self._buf)
+            emit_len = len(self._buf) - keep
+            if emit_len > 0:
+                chunk = self._buf[:emit_len]
+                self._buf = self._buf[emit_len:]
+                key = "reasoning_content" if self.state == "think" else "content"
+                deltas.append({key: chunk})
+            break
+
+        return deltas
+
+    def finish(self) -> tuple[list[dict], list[dict], str]:
+        """Flush trailing buffer and parse accumulated tool calls.
+        Returns: (trailing_deltas, tool_calls, finish_reason)."""
+        deltas: list[dict] = []
+        if self._buf:
+            if self.state == "tool_calls":
+                self._tool_buf += self._buf
+            else:
+                key = "reasoning_content" if self.state == "think" else "content"
+                deltas.append({key: self._buf})
+            self._buf = ""
+
+        tool_calls = parse_tool_calls_payload(self._tool_buf) if self.state == "tool_calls" else []
+        if self.state == "tool_calls" and not tool_calls and self._tool_buf.strip():
+            # Unparseable tool call payload: fall back to emitting raw content so nothing is lost
+            deltas.append({"content": "[TOOL_CALLS]" + self._tool_buf})
+            return deltas, [], "stop"
+
+        finish_reason = "tool_calls" if tool_calls else "stop"
+        return deltas, tool_calls, finish_reason
+
+
+def parse_mistral_output(full_text: str) -> tuple[str, str, list[dict]]:
+    """Non-streaming parse into (reasoning_content, content, tool_calls)."""
+    p = IncrementalMistralParser()
+    deltas = p.feed(full_text)
+    tail, tool_calls, _ = p.finish()
+    deltas.extend(tail)
+    reasoning = "".join(d.get("reasoning_content", "") for d in deltas).strip()
+    content = "".join(d.get("content", "") for d in deltas).strip()
+    return reasoning, content, tool_calls
 
 
 def make_handler(engine: EngineClient, tokenizer, model_name: str, eos_id: int):
@@ -203,6 +370,10 @@ def make_handler(engine: EngineClient, tokenizer, model_name: str, eos_id: int):
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
+
+        def _emit_sse(self, obj: dict) -> None:
+            self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode("utf-8"))
+            self.wfile.flush()
 
         def do_GET(self) -> None:
             if self.path.rstrip("/") == "/v1/models":
@@ -237,34 +408,52 @@ def make_handler(engine: EngineClient, tokenizer, model_name: str, eos_id: int):
                 self.send_header("Cache-Control", "no-cache")
                 self.end_headers()
 
+                parser = IncrementalMistralParser()
                 prev_text = ""
                 gen_ids: list[int] = []
-                for tid in engine.generate_stream(prompt_ids, max_tokens, temperature, min_p, eos_id):
-                    if tid == eos_id:
-                        break
-                    gen_ids.append(tid)
-                    full_text = tokenizer.decode(gen_ids)
-                    delta = full_text[len(prev_text) :]
-                    prev_text = full_text
-                    if delta:
-                        chunk = {
+                sent_role = False
+
+                def send_delta(delta_obj: dict) -> None:
+                    nonlocal sent_role
+                    if not sent_role:
+                        delta_obj = {"role": "assistant", **delta_obj}
+                        sent_role = True
+                    self._emit_sse(
+                        {
                             "id": req_id,
                             "object": "chat.completion.chunk",
                             "created": created,
                             "model": model_name,
-                            "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
+                            "choices": [{"index": 0, "delta": delta_obj, "finish_reason": None}],
                         }
-                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
-                        self.wfile.flush()
+                    )
 
-                final = {
-                    "id": req_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model_name,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                }
-                self.wfile.write(f"data: {json.dumps(final)}\n\ndata: [DONE]\n\n".encode("utf-8"))
+                for tid in engine.generate_stream(prompt_ids, max_tokens, temperature, min_p, eos_id):
+                    if tid == eos_id:
+                        break
+                    gen_ids.append(tid)
+                    full_text = decode_keep_special(tokenizer, gen_ids)
+                    piece = full_text[len(prev_text) :]
+                    prev_text = full_text
+                    for d in parser.feed(piece):
+                        send_delta(d)
+
+                tail_deltas, tool_calls, finish_reason = parser.finish()
+                for d in tail_deltas:
+                    send_delta(d)
+                for tc in tool_calls:
+                    send_delta({"tool_calls": [tc]})
+
+                self._emit_sse(
+                    {
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_name,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                    }
+                )
+                self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
             else:
                 gen_ids = [
@@ -272,9 +461,11 @@ def make_handler(engine: EngineClient, tokenizer, model_name: str, eos_id: int):
                     for tid in engine.generate_stream(prompt_ids, max_tokens, temperature, min_p, eos_id)
                     if tid != eos_id
                 ]
-                full_text = tokenizer.decode(gen_ids)
-                text, tool_calls = parse_mistral_tool_calls(full_text)
+                full_text = decode_keep_special(tokenizer, gen_ids)
+                reasoning, text, tool_calls = parse_mistral_output(full_text)
                 msg_obj: dict = {"role": "assistant", "content": text if text else None}
+                if reasoning:
+                    msg_obj["reasoning_content"] = reasoning
                 finish_reason = "stop"
                 if tool_calls:
                     msg_obj["tool_calls"] = [
@@ -306,18 +497,74 @@ def make_handler(engine: EngineClient, tokenizer, model_name: str, eos_id: int):
     return Handler
 
 
+def run_self_test() -> int:
+    """Verify streaming + non-streaming [THINK], content, JSON & v15 [TOOL_CALLS] parsing."""
+    # 1. Plain text
+    r, c, tcs = parse_mistral_output("Hello world!")
+    assert r == "" and c == "Hello world!" and tcs == []
+
+    # 2. Streaming [THINK]...[/THINK] + answer with 2-char chunk boundaries splitting markers!
+    sample = "[THINK]Let me compute 2+2=4.[/THINK]The answer is 4."
+    p = IncrementalMistralParser()
+    deltas: list[dict] = []
+    for i in range(0, len(sample), 2):
+        deltas.extend(p.feed(sample[i : i + 2]))
+    tail, tcs2, fr2 = p.finish()
+    deltas.extend(tail)
+    got_r = "".join(d.get("reasoning_content", "") for d in deltas)
+    got_c = "".join(d.get("content", "") for d in deltas)
+    assert got_r == "Let me compute 2+2=4.", got_r
+    assert got_c == "The answer is 4.", got_c
+    assert tcs2 == [] and fr2 == "stop"
+
+    # 3. Classic JSON tool calls
+    j_sample = '[THINK]Need ls.[/THINK][TOOL_CALLS][{"name":"bash","arguments":{"command":"ls -la"},"id":"c1"}]'
+    r3, c3, tcs3 = parse_mistral_output(j_sample)
+    assert r3 == "Need ls." and c3 == "" and len(tcs3) == 1
+    assert tcs3[0]["id"] == "c1" and tcs3[0]["function"]["name"] == "bash"
+    assert json.loads(tcs3[0]["function"]["arguments"]) == {"command": "ls -la"}
+
+    # 4. Tekken v15 multi-call [TOOL_CALLS]name[CALL_ID]id[ARGS]{json} streamed 3 chars at a time!
+    v15_sample = (
+        '[THINK]Check repo.[/THINK]Running tools.'
+        '[TOOL_CALLS]bash[CALL_ID]abc123456[ARGS]{"cmd": "pwd"}'
+        '[TOOL_CALLS]read_file[ARGS]{"path": "src/model.c"}'
+    )
+    p4 = IncrementalMistralParser()
+    d4: list[dict] = []
+    for i in range(0, len(v15_sample), 3):
+        d4.extend(p4.feed(v15_sample[i : i + 3]))
+    tail4, tcs4, fr4 = p4.finish()
+    d4.extend(tail4)
+    assert "".join(d.get("reasoning_content", "") for d in d4) == "Check repo."
+    assert "".join(d.get("content", "") for d in d4) == "Running tools."
+    assert fr4 == "tool_calls" and len(tcs4) == 2
+    assert tcs4[0]["id"] == "abc123456" and tcs4[0]["function"]["name"] == "bash"
+    assert json.loads(tcs4[0]["function"]["arguments"]) == {"cmd": "pwd"}
+    assert tcs4[1]["index"] == 1 and tcs4[1]["function"]["name"] == "read_file"
+    assert json.loads(tcs4[1]["function"]["arguments"]) == {"path": "src/model.c"}
+
+    print("[PASS] vibe_bridge.py self-test: streaming [THINK] + content + JSON & v15 multi-[TOOL_CALLS] OK")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="OpenAI /v1/chat/completions bridge for Poisson Rouge + Mistral Vibe")
     ap.add_argument("--model-dir", type=Path, default=Path("weights/repacked"))
     ap.add_argument("--tekken", type=Path, default=Path("weights/hf/tekken.json"))
     ap.add_argument("--binary", type=Path, default=Path("build/poisson_rouge"))
     ap.add_argument("--metallib", type=Path, default=Path("build/nemochonk_kernels.metallib"))
+    ap.add_argument("--profile", type=Path, default=None, help="Optional warm-start expert profile file")
     ap.add_argument("--chunks", type=int, default=44, help="Tier 2 cache chunks (255 MiB each; 44 ~= 11 GiB)")
     ap.add_argument("--max-seq", type=int, default=8192)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--model-name", default="nemochonk-nano")
+    ap.add_argument("--self-test", action="store_true", help="Run streaming parser unit tests")
     args = ap.parse_args()
+
+    if args.self_test:
+        return run_self_test()
 
     if MistralTokenizer is None:
         print(
@@ -329,7 +576,7 @@ def main() -> int:
 
     tokenizer = MistralTokenizer.from_file(str(args.tekken))
     eos_id = tokenizer.instruct_tokenizer.tokenizer.eos_id
-    engine = EngineClient(args.binary, args.model_dir, args.metallib, args.chunks, args.max_seq)
+    engine = EngineClient(args.binary, args.model_dir, args.metallib, args.chunks, args.max_seq, args.profile)
 
     server = ThreadingHTTPServer((args.host, args.port), make_handler(engine, tokenizer, args.model_name, eos_id))
     print(

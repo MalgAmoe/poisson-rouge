@@ -78,9 +78,11 @@ struct PrExpertCache {
     PrVmSlab       prefill_slab;
     PrMetalBuf    *prefill_buf;
     uint32_t       prefill_ring_slots;
+    uint32_t       prefill_ring_phase;
 
     SlabChunk      chunks[PR_MAX_CHUNKS];
     int32_t        expert_to_slot[PR_TOTAL_EXPERTS]; /* 57 KiB flat table */
+    uint32_t       lifetime_hits[PR_TOTAL_EXPERTS];  /* Warm-start frequency table (57 KiB) */
 
     uint32_t       live_chunks;
     uint32_t       target_chunks;
@@ -428,6 +430,7 @@ bool pr_cache_acquire_layer(
         }
         out->expert_ids[i] = eid;
         c->stats.total_lookups++;
+        if (c->lifetime_hits[eid] < UINT32_MAX) c->lifetime_hits[eid]++;
 
         int32_t packed = c->expert_to_slot[eid];
         bool hit = false;
@@ -653,6 +656,7 @@ void pr_cache_release_layer(PrExpertCache *c, const PrLayerAcquire *acq) {
 
     os_unfair_lock_lock(&c->lock);
     for (uint32_t i = 0; i < acq->count; i++) {
+        if (acq->packed_slots[i] < 0) continue; /* Tier 3 prefill ring slot */
         uint32_t cid = unpack_chunk(acq->packed_slots[i]);
         uint32_t sid = unpack_slot(acq->packed_slots[i]);
         SlabChunk *ch = &c->chunks[cid];
@@ -725,6 +729,187 @@ bool pr_cache_stream_prefill_batch(
         }
     }
     return true;
+}
+
+bool pr_cache_acquire_prefill_layer(
+    PrExpertCache  *c,
+    const uint32_t *expert_ids,
+    uint32_t        count,
+    bool            async_io,
+    PrLayerAcquire *out
+) {
+    if (!c || !expert_ids || !out || count == 0 || count > PR_ACTIVE_EXPERTS_PER_TOK || !c->prefill_buf) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->count = count;
+
+    uint64_t ring_gpu = pr_metal_buf_gpu_addr(c->prefill_buf);
+    PrIOReadReq reqs[PR_ACTIVE_EXPERTS_PER_TOK];
+    PrPreadReq  preqs[PR_ACTIVE_EXPERTS_PER_TOK];
+    uint32_t miss_n = 0;
+
+    /* Check if any requested expert is ALREADY resident in Tier 2 (free hit without evicting!);
+     * route only misses into the double-buffered Tier 3 prefill ring so Tier 2 decode experts stay untouched! */
+    os_unfair_lock_lock(&c->lock);
+    uint32_t ring_base = (c->prefill_ring_phase & 1u) * PR_ACTIVE_EXPERTS_PER_TOK;
+    c->prefill_ring_phase ^= 1u;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t eid = expert_ids[i];
+        out->expert_ids[i] = eid;
+        out->packed_slots[i] = -1; /* -1 marks Tier 3 ring slot (not pinned in Tier 2) */
+        if (eid < PR_TOTAL_EXPERTS && c->lifetime_hits[eid] < UINT32_MAX) c->lifetime_hits[eid]++;
+
+        int32_t packed = (eid < PR_TOTAL_EXPERTS) ? c->expert_to_slot[eid] : -1;
+        bool hit = false;
+        if (packed >= 0 && c->cfg.backend == PR_BACKEND_PATH_A) {
+            uint32_t cid = unpack_chunk(packed);
+            uint32_t sid = unpack_slot(packed);
+            SlabChunk *ch = &c->chunks[cid];
+            if (ch->allocated && !ch->draining && !ch->is_volatile &&
+                ch->slots[sid].expert_id == (int32_t)eid &&
+                ch->slots[sid].state == SLOT_RESIDENT) {
+                ch->slots[sid].pin_count++;
+                ch->pinned_refs++;
+                out->packed_slots[i] = packed;
+                out->gpu_addrs[i] = ch->gpu_base + (uint64_t)sid * PR_EXPERT_BYTES;
+                bool dup = false;
+                for (size_t k = 0; k < out->unique_chunk_count; k++) {
+                    if (out->chunks[k] == ch->metal_buf) { dup = true; break; }
+                }
+                if (!dup) out->chunks[out->unique_chunk_count++] = ch->metal_buf;
+                c->stats.hits++;
+                hit = true;
+            }
+        }
+        if (!hit) {
+            uint32_t rslot = ring_base + miss_n;
+            out->gpu_addrs[i] = ring_gpu + (uint64_t)rslot * PR_EXPERT_BYTES;
+            reqs[miss_n].dst_buf = c->prefill_buf;
+            reqs[miss_n].dst_offset = (uint64_t)rslot * PR_EXPERT_BYTES;
+            reqs[miss_n].file_offset = (uint64_t)eid * PR_EXPERT_BYTES;
+            reqs[miss_n].size = PR_EXPERT_BYTES;
+            if (c->prefill_slab.ptr) {
+                preqs[miss_n].dst = (uint8_t *)c->prefill_slab.ptr + (uint64_t)rslot * PR_EXPERT_BYTES;
+                preqs[miss_n].file_offset = (uint64_t)eid * PR_EXPERT_BYTES;
+                preqs[miss_n].size = PR_EXPERT_BYTES;
+            }
+            miss_n++;
+            c->stats.misses++;
+        }
+        c->stats.total_lookups++;
+    }
+    os_unfair_lock_unlock(&c->lock);
+
+    out->miss_count = miss_n;
+    if (miss_n == 0) return true;
+
+    /* Ensure prefill_buf is in resident chunks list */
+    bool dup = false;
+    for (size_t k = 0; k < out->unique_chunk_count; k++) {
+        if (out->chunks[k] == c->prefill_buf) { dup = true; break; }
+    }
+    if (!dup && out->unique_chunk_count < PR_ACTIVE_EXPERTS_PER_TOK) {
+        out->chunks[out->unique_chunk_count++] = c->prefill_buf;
+    }
+
+    if (c->metal_io) {
+        uint64_t sig = pr_metal_event_next_value(c->io_event);
+        out->io_signal_val = sig;
+        if (!pr_metal_io_load_batch(c->metal_io, reqs, miss_n, NULL, 0, c->io_event, sig, !async_io)) {
+            pr_cache_release_layer(c, out);
+            return false;
+        }
+    } else if (c->pread_pool) {
+        if (!pr_pread_pool_exec(c->pread_pool, preqs, miss_n)) {
+            pr_cache_release_layer(c, out);
+            return false;
+        }
+    }
+    c->stats.io_bytes_read += (uint64_t)miss_n * PR_EXPERT_BYTES;
+    return true;
+}
+
+#define PR_PROFILE_MAGIC 0x46525050u /* "PPRF" */
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t total_experts;
+    uint32_t _pad;
+} PrProfileHeader;
+
+typedef struct {
+    uint32_t eid;
+    uint32_t count;
+} PrFreqPair;
+
+static int cmp_freq_desc(const void *a, const void *b) {
+    uint32_t ca = ((const PrFreqPair *)a)->count;
+    uint32_t cb = ((const PrFreqPair *)b)->count;
+    return (ca > cb) ? -1 : (ca < cb ? 1 : 0);
+}
+
+bool pr_cache_save_profile(const PrExpertCache *c, const char *path) {
+    if (!c || !path) return false;
+    FILE *f = fopen(path, "wb");
+    if (!f) return false;
+    PrProfileHeader hdr = {
+        .magic = PR_PROFILE_MAGIC, .version = 1, .total_experts = PR_TOTAL_EXPERTS
+    };
+    bool ok = (fwrite(&hdr, sizeof(hdr), 1, f) == 1) &&
+              (fwrite(c->lifetime_hits, sizeof(uint32_t), PR_TOTAL_EXPERTS, f) == PR_TOTAL_EXPERTS);
+    fclose(f);
+    return ok;
+}
+
+uint32_t pr_cache_load_and_preload(PrExpertCache *c, const char *path, uint32_t max_preload) {
+    if (!c || !path) return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    PrProfileHeader hdr;
+    uint32_t counts[PR_TOTAL_EXPERTS];
+    bool ok = (fread(&hdr, sizeof(hdr), 1, f) == 1) &&
+              hdr.magic == PR_PROFILE_MAGIC && hdr.total_experts == PR_TOTAL_EXPERTS &&
+              (fread(counts, sizeof(uint32_t), PR_TOTAL_EXPERTS, f) == PR_TOTAL_EXPERTS);
+    fclose(f);
+    if (!ok) return 0;
+
+    PrFreqPair *pairs = malloc(PR_TOTAL_EXPERTS * sizeof(PrFreqPair));
+    uint32_t non_zero = 0;
+    for (uint32_t i = 0; i < PR_TOTAL_EXPERTS; i++) {
+        c->lifetime_hits[i] = counts[i];
+        if (counts[i] > 0) {
+            pairs[non_zero].eid = i;
+            pairs[non_zero].count = counts[i];
+            non_zero++;
+        }
+    }
+    qsort(pairs, non_zero, sizeof(PrFreqPair), cmp_freq_desc);
+
+    uint32_t cap_slots = c->live_chunks * PR_SLOTS_PER_CHUNK;
+    uint32_t to_load = non_zero;
+    if (to_load > cap_slots) to_load = cap_slots;
+    if (max_preload > 0 && to_load > max_preload) to_load = max_preload;
+
+    uint32_t loaded = 0;
+    for (uint32_t off = 0; off < to_load; off += PR_ACTIVE_EXPERTS_PER_TOK) {
+        uint32_t batch = (to_load - off < PR_ACTIVE_EXPERTS_PER_TOK) ? (to_load - off) : PR_ACTIVE_EXPERTS_PER_TOK;
+        uint32_t ids[PR_ACTIVE_EXPERTS_PER_TOK];
+        for (uint32_t k = 0; k < batch; k++) ids[k] = pairs[off + k].eid;
+        PrLayerAcquire acq;
+        if (pr_cache_acquire_layer(c, ids, batch, false, &acq)) {
+            pr_cache_release_layer(c, &acq);
+            loaded += batch;
+        }
+    }
+    /* Restore exact loaded lifetime counts and reset run stats so preload does not skew hit-rate */
+    os_unfair_lock_lock(&c->lock);
+    memcpy(c->lifetime_hits, counts, sizeof(counts));
+    memset(&c->stats, 0, sizeof(c->stats));
+    os_unfair_lock_unlock(&c->lock);
+    free(pairs);
+    return loaded;
 }
 
 /* Optional Path A hot-slot salvage: copy top hot slots out of draining chunk before release */

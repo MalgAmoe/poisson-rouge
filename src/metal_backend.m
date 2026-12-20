@@ -795,3 +795,83 @@ id<MTLSharedEvent> pr_metal_event_objc(const PrMetalEvent *ev) {
 id<MTLHeap> pr_metal_heap_objc(const PrMetalHeap *heap) {
     return heap ? heap->heap : nil;
 }
+
+/* ---------- ICU Regex Splitter for tekken.json Pre-Tokenization ---------- */
+
+bool pr_regex_find_ranges(
+    const char   *pattern_utf8,
+    const char   *text_utf8,
+    size_t        text_len,
+    PrByteRange **out_ranges,
+    size_t       *out_count
+) {
+    if (!pattern_utf8 || !text_utf8 || !out_ranges || !out_count) return false;
+    *out_ranges = NULL;
+    *out_count = 0;
+    if (text_len == 0) return true;
+
+    @autoreleasepool {
+        NSString *pat = [NSString stringWithUTF8String:pattern_utf8];
+        NSString *str = [[NSString alloc] initWithBytes:text_utf8
+                                                 length:text_len
+                                               encoding:NSUTF8StringEncoding];
+        if (!pat || !str) return false;
+
+        NSError *err = nil;
+        NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:pat
+                                                                            options:0
+                                                                              error:&err];
+        if (!re) {
+            fprintf(stderr, "[regex] compile failed: %s\n",
+                    err ? err.localizedDescription.UTF8String : "unknown");
+            return false;
+        }
+
+        /* Build UTF-16 code-unit -> UTF-8 byte offset lookup table for exact O(1) mapping */
+        NSUInteger u16_len = str.length;
+        size_t *u16_to_u8 = malloc((u16_len + 1) * sizeof(size_t));
+        if (!u16_to_u8) return false;
+        size_t b_off = 0;
+        NSUInteger u_off = 0;
+        while (b_off < text_len && u_off < u16_len) {
+            unsigned char c = (unsigned char)text_utf8[b_off];
+            size_t clen = 1;
+            NSUInteger ustep = 1;
+            if ((c & 0x80u) == 0u) {
+                clen = 1; ustep = 1;
+            } else if ((c & 0xE0u) == 0xC0u) {
+                clen = 2; ustep = 1;
+            } else if ((c & 0xF0u) == 0xE0u) {
+                clen = 3; ustep = 1;
+            } else {
+                clen = 4; ustep = 2; /* Surrogate pair in UTF-16 */
+            }
+            if (b_off + clen > text_len) clen = text_len - b_off;
+            u16_to_u8[u_off] = b_off;
+            if (ustep == 2 && u_off + 1 < u16_len) {
+                u16_to_u8[u_off + 1] = b_off;
+            }
+            b_off += clen;
+            u_off += ustep;
+        }
+        u16_to_u8[u16_len] = text_len;
+
+        NSArray<NSTextCheckingResult *> *matches =
+            [re matchesInString:str options:0 range:NSMakeRange(0, u16_len)];
+        size_t cnt = matches.count;
+        PrByteRange *ranges = calloc(cnt ? cnt : 1, sizeof(PrByteRange));
+        if (!ranges) { free(u16_to_u8); return false; }
+
+        for (size_t i = 0; i < cnt; i++) {
+            NSRange r = matches[i].range;
+            size_t s = u16_to_u8[r.location];
+            size_t e = u16_to_u8[r.location + r.length];
+            ranges[i].start = s;
+            ranges[i].len   = e - s;
+        }
+        free(u16_to_u8);
+        *out_ranges = ranges;
+        *out_count  = cnt;
+        return true;
+    }
+}

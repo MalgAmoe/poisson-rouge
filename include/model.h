@@ -18,6 +18,7 @@ typedef struct {
     PrShrinkMode       shrink_mode;
     bool               enable_pressure_hook;
     bool               allow_missing_experts; /* For lightweight smoke tests with fewer experts */
+    const char        *profile_path;          /* Optional warm-start expert frequency profile */
 } PrModelConfig;
 
 typedef struct {
@@ -44,6 +45,22 @@ bool pr_model_forward_token(
     float           *out_logits, /* Optional; if NULL, logits stay in model buffer */
     PrStepTelemetry *out_tel
 );
+
+/* Prefill a sequence of prompt tokens with Tier 3 ring isolation:
+ *   - Expert misses stream through the dedicated prefill ring (0 Tier 2 decode evictions!)
+ *   - Skips 262K-row lm_head on intermediate tokens 0..n_tokens-2, computing logits only on the last token. */
+bool pr_model_prefill(
+    PrModel         *m,
+    const uint32_t  *token_ids,
+    uint32_t         n_tokens,
+    float           *out_logits, /* Optional; logits for last token */
+    PrStepTelemetry *out_tel     /* Accumulated telemetry over all prompt tokens */
+);
+
+/* Warm-start frequency profile helpers */
+bool     pr_model_save_profile(const PrModel *m, const char *path);
+uint32_t pr_model_preloaded_experts(const PrModel *m);
+void     pr_model_get_cache_stats(const PrModel *m, PrCacheStats *out);
 
 /* Recommended NemoChonk sampler: temperature=1.0, top_p=1.0, min_p=0.005 (temp<=0 => greedy) */
 uint32_t pr_sample_min_p(
