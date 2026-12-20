@@ -392,13 +392,14 @@ def main() -> int:
     short_seqs = [(name, raw_tok.encode(txt, bos=True, eos=False)) for name, txt in LOGIT_PROMPTS]
     if args.ref_dir is not None:
         ref_pre = json.loads((args.ref_dir / "summary.json").read_text(encoding="utf-8"))
-        if "long_ids" in ref_pre:
-            long_ids = [int(x) for x in ref_pre["long_ids"]]
-            args.long_prefix = int(ref_pre["long_meta"]["prefix_len"])
-            args.long_score = len(long_ids) - args.long_prefix
-        else:
-            long_all = raw_tok.encode(build_long_code_doc(repo_root), bos=True, eos=False)
-            long_ids = long_all[: args.long_prefix + args.long_score]
+        if "long_ids" not in ref_pre:
+            raise RuntimeError(
+                f"Reference summary {args.ref_dir / 'summary.json'} is missing saved 'long_ids'; "
+                "regenerate the reference so candidate and reference are guaranteed identical tokens."
+            )
+        long_ids = [int(x) for x in ref_pre["long_ids"]]
+        args.long_prefix = int(ref_pre["long_meta"]["prefix_len"])
+        args.long_score = len(long_ids) - args.long_prefix
     else:
         long_all = raw_tok.encode(build_long_code_doc(repo_root), bos=True, eos=False)
         assert len(long_all) >= args.long_prefix + args.long_score, (

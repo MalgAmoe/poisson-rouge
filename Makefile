@@ -6,6 +6,7 @@ METAL    := xcrun -sdk macosx metal
 METALLIB := xcrun -sdk macosx metallib
 
 BUILD     := build
+RUN_BIN    = $(if $(filter /%,$(1)),$(1),./$(1))
 CFLAGS    := -std=c11 -O2 -g -Wall -Wextra -Iinclude
 OBJCFLAGS := -fobjc-arc -O2 -g -Wall -Wextra -Iinclude
 LDFLAGS   := -framework Foundation -framework Metal -lm
@@ -74,26 +75,26 @@ $(BUILD)/%.metallib: $(BUILD)/%.air
 	$(METALLIB) $< -o $@
 
 test-kernels: $(M2_BIN) $(M2_SHADER)
-	./$(M2_BIN)
+	PR_KERNELS_METALLIB=$(M2_SHADER) $(call RUN_BIN,$(M2_BIN))
 
 test-tokenizer: $(TOK_BIN)
-	./$(TOK_BIN) weights/hf/tekken.json
+	$(call RUN_BIN,$(TOK_BIN)) weights/hf/tekken.json
 
 test-python:
 	python3 tools/repack.py --self-test
 	python3 tools/vibe_bridge.py --self-test
 
 smoke-44: $(M3_BIN) $(M2_SHADER)
-	python3 tools/make_synth_model.py build/synth_model 8192 96
-	./$(M3_BIN) --model-dir build/synth_model --tokens 4 --chunks 1 --max-seq 256 --prompt-ids 1,2,3
-	./$(M3_BIN) --model-dir build/synth_model --chunks 1 --max-seq 256 --verify-features
-	rm -rf build/synth_model
+	python3 tools/make_synth_model.py $(BUILD)/synth_model 8192 96
+	$(call RUN_BIN,$(M3_BIN)) --model-dir $(BUILD)/synth_model --metallib $(M2_SHADER) --tokens 4 --chunks 1 --max-seq 256 --prompt-ids 1,2,3
+	$(call RUN_BIN,$(M3_BIN)) --model-dir $(BUILD)/synth_model --metallib $(M2_SHADER) --chunks 1 --max-seq 256 --verify-features
+	rm -rf $(BUILD)/synth_model
 
 smoke-44-mxfp8: $(M3_BIN) $(M2_SHADER)
-	uv run --no-project --with numpy python3 tools/make_synth_model.py build/synth_mxfp8 8192 96 --mxfp8
-	./$(M3_BIN) --model-dir build/synth_mxfp8 --tokens 4 --chunks 1 --max-seq 256 --prompt-ids 1,2,3
-	./$(M3_BIN) --model-dir build/synth_mxfp8 --chunks 1 --max-seq 256 --verify-features
-	rm -rf build/synth_mxfp8
+	uv run --no-project --with numpy python3 tools/make_synth_model.py $(BUILD)/synth_mxfp8 8192 96 --mxfp8
+	$(call RUN_BIN,$(M3_BIN)) --model-dir $(BUILD)/synth_mxfp8 --metallib $(M2_SHADER) --tokens 4 --chunks 1 --max-seq 256 --prompt-ids 1,2,3
+	$(call RUN_BIN,$(M3_BIN)) --model-dir $(BUILD)/synth_mxfp8 --metallib $(M2_SHADER) --chunks 1 --max-seq 256 --verify-features
+	rm -rf $(BUILD)/synth_mxfp8
 
 fetch-weights:
 	bash tools/fetch_weights.sh

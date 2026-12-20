@@ -584,13 +584,36 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
     };
     /* Startup Mach VM admission guard (inspired by Lunelette):
      *   If other apps are already occupying RAM, auto-clamp initial_chunks to leave >= 3.0 GiB
-     *   headroom for macOS + KV + prefill ring, avoiding startup swap thrashing. The elastic
-     *   cache will smoothly auto-grow back toward max_chunks once RAM frees up! */
+     *   headroom for macOS + KV + Tier-3 prefill ring + lazy prefill/verify scratch, avoiding
+     *   startup swap thrashing. The elastic cache auto-grows back toward max_chunks once RAM frees up. */
     uint64_t avail_bytes = 0;
     if (ccfg.initial_chunks > 1 && pr_vm_available_bytes(&avail_bytes)) {
+        const uint64_t D_est  = m->hdr.dim;
+        const uint64_t BS_est = PR_PREFILL_SUB_MAX;
+        const uint64_t BO_est = PR_PREFILL_OUTER_CAP;
+        const uint64_t gdp_lyr_f32 = (uint64_t)PR_GDP_N_HEADS * PR_GDP_QK_DIM * PR_GDP_V_DIM +
+                                     3u * (3072u + 9216u + 4608u);
         uint64_t kv_bytes = (uint64_t)m->n_mqa_layers * m->max_seq_len *
                             (PR_DSA_IDX_DIM + 2u * PR_MQA_HEAD_DIM) * sizeof(uint16_t);
-        uint64_t fixed_reserve = kv_bytes + (350ULL << 20) + (3ULL << 30);
+        uint64_t ring_bytes = (uint64_t)(2u * PR_PREFILL_RING_HALF) * PR_EXPERT_BYTES;
+        uint64_t pf_sub_bytes =
+            (uint64_t)PR_PREFILL_MOE_TILE * PR_EXPERT_HIDDEN_DIM * sizeof(float) +
+            PR_GDP_WY_SCRATCH_BYTES +
+            BS_est * ((uint64_t)m->max_seq_len + PR_DSA_TOPK +
+                      4u * D_est + PR_DENSE_FFN_DIM + PR_EXPERTS_PER_LAYER +
+                      2u * (3072u + 9216u + 4608u + 72u + 24u + 1536u) +
+                      2u * PR_MQA_Q_HEADS * PR_MQA_HEAD_DIM + 2u * PR_MQA_HEAD_DIM +
+                      PR_DSA_IDX_HEADS * PR_DSA_IDX_DIM + 2u * PR_DSA_IDX_DIM + PR_DSA_IDX_HEADS) * sizeof(float);
+        uint64_t pf_outer_bytes =
+            BO_est * (D_est * sizeof(uint16_t) +
+                      ((PR_WIDE_STREAMS + 1u) * D_est + 3u * PR_EXPERT_LATENT_DIM +
+                       4u * PR_ACTIVE_EXPERTS_PER_TOK) * sizeof(float));
+        uint64_t verify_bytes =
+            (uint64_t)PR_VERIFY_MAX_BATCH * ((uint64_t)m->hdr.vocab_size + (uint64_t)m->n_gdp_layers * gdp_lyr_f32) * sizeof(float);
+        uint64_t base_state_bytes =
+            ((uint64_t)m->n_gdp_layers * gdp_lyr_f32 + (uint64_t)m->hdr.vocab_size) * sizeof(float);
+        uint64_t fixed_reserve = kv_bytes + ring_bytes + pf_sub_bytes + pf_outer_bytes +
+                                 verify_bytes + base_state_bytes + (3ULL << 30);
         uint64_t chunk_bytes   = PR_CHUNK_BYTES;
         uint32_t safe_chunks   = (avail_bytes > fixed_reserve)
                                      ? (uint32_t)((avail_bytes - fixed_reserve) / chunk_bytes)
@@ -598,9 +621,10 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
         if (safe_chunks < ccfg.min_chunks) safe_chunks = ccfg.min_chunks;
         if (safe_chunks < ccfg.initial_chunks) {
             fprintf(stderr,
-                    "[mem_guard] Available RAM %.2f GiB -> clamping initial Tier-2 cache %u -> %u chunks "
-                    "(%.2f GiB; elastic cap %u)\n",
+                    "[mem_guard] Available RAM %.2f GiB (reserve %.2f GiB) -> clamping initial Tier-2 cache "
+                    "%u -> %u chunks (%.2f GiB; elastic cap %u)\n",
                     (double)avail_bytes / (1024.0 * 1024.0 * 1024.0),
+                    (double)fixed_reserve / (1024.0 * 1024.0 * 1024.0),
                     ccfg.initial_chunks, safe_chunks,
                     (double)safe_chunks * (double)chunk_bytes / (1024.0 * 1024.0 * 1024.0), ccfg.max_chunks);
             ccfg.initial_chunks = safe_chunks;
@@ -674,10 +698,26 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
     m->gdp_v_conv_st = pr_metal_alloc_buffer(m->mctx, (uint64_t)m->n_gdp_layers * 3u * 4608u * sizeof(float), false);
 
     /* FP16 KV cache in Shared unified memory -> 10 KiB/tok total across all 8 layers (128K = 1.25 GiB!) */
+    bool base_ok = (m->embed_row_buf && m->streams_buf && m->x_norm_buf && m->sub_out_buf &&
+                    m->ffn_hid_buf && m->sc_norm_buf && m->router_logits && m->router_ids &&
+                    m->router_weights && m->latent_in_buf && m->latent_norm_buf && m->moe_hid_buf &&
+                    m->latent_out_buf && m->gdp_q_raw && m->gdp_k_raw && m->gdp_v_raw &&
+                    m->gdp_q && m->gdp_k && m->gdp_v && m->gdp_beta_raw && m->gdp_decay_raw &&
+                    m->gdp_beta && m->gdp_decay && m->gdp_gate && m->gdp_o &&
+                    m->mqa_q && m->mqa_k && m->mqa_v && m->mqa_o &&
+                    m->idx_qn && m->idx_q && m->idx_k_raw && m->idx_k && m->idx_w &&
+                    m->dsa_scores && m->dsa_sel_idx && m->logits_buf &&
+                    m->gdp_states && m->gdp_q_conv_st && m->gdp_k_conv_st && m->gdp_v_conv_st);
     for (uint32_t i = 0; i < m->n_mqa_layers && i < 8; i++) {
         m->kv_k_idx[i] = pr_metal_alloc_buffer(m->mctx, (uint64_t)m->max_seq_len * PR_DSA_IDX_DIM * sizeof(uint16_t), false);
         m->kv_k[i]     = pr_metal_alloc_buffer(m->mctx, (uint64_t)m->max_seq_len * PR_MQA_HEAD_DIM * sizeof(uint16_t), false);
         m->kv_v[i]     = pr_metal_alloc_buffer(m->mctx, (uint64_t)m->max_seq_len * PR_MQA_HEAD_DIM * sizeof(uint16_t), false);
+        if (!m->kv_k_idx[i] || !m->kv_k[i] || !m->kv_v[i]) base_ok = false;
+    }
+    if (!base_ok) {
+        fprintf(stderr, "[model] failed allocating Tier-3/4 scratch or KV buffers (max_seq=%u)\n", m->max_seq_len);
+        pr_model_destroy(m);
+        return NULL;
     }
 
     if (cfg->prefix_cache_dir && cfg->prefix_cache_dir[0] != '\0') {
@@ -858,7 +898,12 @@ static bool ensure_prefill_scratch(PrModel *m, uint32_t need_outer) {
         pf->idx_w          = pr_metal_alloc_buffer(m->mctx, BS * PR_DSA_IDX_HEADS * sizeof(float), true);
         pf->dsa_scores     = pr_metal_alloc_buffer(m->mctx, BS * (uint64_t)m->max_seq_len * sizeof(float), true);
         pf->dsa_sel_idx    = pr_metal_alloc_buffer(m->mctx, BS * PR_DSA_TOPK * sizeof(uint32_t), true);
-        pf->ready = (pf->moe_hid && pf->gdp_wy_scratch && pf->dsa_scores && pf->dsa_sel_idx);
+        pf->ready = (pf->moe_hid && pf->x_norm && pf->sub_out && pf->sc_norm && pf->ffn_hid &&
+                     pf->router_logits && pf->gdp_q_raw && pf->gdp_k_raw && pf->gdp_v_raw &&
+                     pf->gdp_q && pf->gdp_k && pf->gdp_v && pf->gdp_beta_raw && pf->gdp_decay_raw &&
+                     pf->gdp_beta && pf->gdp_decay && pf->gdp_gate && pf->gdp_o && pf->gdp_wy_scratch &&
+                     pf->mqa_q && pf->mqa_k && pf->mqa_v && pf->mqa_o && pf->idx_qn && pf->idx_q &&
+                     pf->idx_k_raw && pf->idx_k && pf->idx_w && pf->dsa_scores && pf->dsa_sel_idx);
         if (!pf->ready) { free_prefill_scratch(pf); return false; }
     }
 
@@ -875,7 +920,9 @@ static bool ensure_prefill_scratch(PrModel *m, uint32_t need_outer) {
         pf->router_weights = pr_metal_alloc_buffer(m->mctx, BO * PR_ACTIVE_EXPERTS_PER_TOK * sizeof(float), false);
         pf->task_tok_ids   = pr_metal_alloc_buffer(m->mctx, BO * PR_ACTIVE_EXPERTS_PER_TOK * sizeof(uint32_t), false);
         pf->task_weights   = pr_metal_alloc_buffer(m->mctx, BO * PR_ACTIVE_EXPERTS_PER_TOK * sizeof(float), false);
-        if (!pf->embed_rows || !pf->streams || !pf->shared_out || !pf->task_weights) {
+        if (!pf->embed_rows || !pf->streams || !pf->shared_out || !pf->latent_in ||
+            !pf->latent_out || !pf->latent_norm || !pf->router_ids || !pf->router_weights ||
+            !pf->task_tok_ids || !pf->task_weights) {
             free_prefill_outer_bufs(pf);
             return false;
         }
@@ -1625,16 +1672,32 @@ static void enc_grouped_moe_list(PrCmdBatch *b, PrPrefillScratch *pf,
     if (wn > 0) enc_grouped_moe_wave(b, pf, wave, wn);
 }
 
+static void free_verify_scratch(PrModel *m) {
+    pr_metal_buf_destroy(m->verify_v_conv_hist); m->verify_v_conv_hist = NULL;
+    pr_metal_buf_destroy(m->verify_k_conv_hist); m->verify_k_conv_hist = NULL;
+    pr_metal_buf_destroy(m->verify_q_conv_hist); m->verify_q_conv_hist = NULL;
+    pr_metal_buf_destroy(m->verify_gdp_hist);    m->verify_gdp_hist    = NULL;
+    pr_metal_buf_destroy(m->verify_logits);      m->verify_logits      = NULL;
+}
+
 static bool ensure_verify_scratch(PrModel *m) {
-    if (m->verify_logits) return true;
+    if (m->verify_logits && m->verify_gdp_hist &&
+        m->verify_q_conv_hist && m->verify_k_conv_hist && m->verify_v_conv_hist) {
+        return true;
+    }
+    free_verify_scratch(m);
     uint64_t gdp_layer = (uint64_t)PR_GDP_N_HEADS * PR_GDP_QK_DIM * PR_GDP_V_DIM * sizeof(float);
     m->verify_logits      = pr_metal_alloc_buffer(m->mctx, (uint64_t)PR_VERIFY_MAX_BATCH * m->hdr.vocab_size * sizeof(float), false);
     m->verify_gdp_hist    = pr_metal_alloc_buffer(m->mctx, (uint64_t)m->n_gdp_layers * PR_VERIFY_MAX_BATCH * gdp_layer, false);
     m->verify_q_conv_hist = pr_metal_alloc_buffer(m->mctx, (uint64_t)m->n_gdp_layers * PR_VERIFY_MAX_BATCH * 3u * 3072u * sizeof(float), false);
     m->verify_k_conv_hist = pr_metal_alloc_buffer(m->mctx, (uint64_t)m->n_gdp_layers * PR_VERIFY_MAX_BATCH * 3u * 9216u * sizeof(float), false);
     m->verify_v_conv_hist = pr_metal_alloc_buffer(m->mctx, (uint64_t)m->n_gdp_layers * PR_VERIFY_MAX_BATCH * 3u * 4608u * sizeof(float), false);
-    return (m->verify_logits && m->verify_gdp_hist &&
-            m->verify_q_conv_hist && m->verify_k_conv_hist && m->verify_v_conv_hist);
+    if (!m->verify_logits || !m->verify_gdp_hist ||
+        !m->verify_q_conv_hist || !m->verify_k_conv_hist || !m->verify_v_conv_hist) {
+        free_verify_scratch(m);
+        return false;
+    }
+    return true;
 }
 
 static void encode_moe_shared_batch(PrModel *m, PrCmdBatch *b, const MoeOffsets *mo,
