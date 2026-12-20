@@ -40,5 +40,5 @@ uv run --with mistral-common python3 tools/verify_parity.py --model-dir weights/
 uv run --no-project --with mistral-common python3 tools/vibe_bridge.py \
     --model-dir weights/repacked-mxfp8 --tekken weights/hf/tekken.json \
     --profile weights/cache_profile.bin --prefix-cache-dir weights/prefix_cache \
-    --chunks 44 --max-seq 16384 --port 8080
+    --chunks 44 --max-seq 32768 --port 8080
 ```

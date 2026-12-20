@@ -603,7 +603,7 @@ def main() -> int:
         help="Optional persistent on-disk prefix state cache directory (.prstate)",
     )
     ap.add_argument("--chunks", type=int, default=44, help="Tier 2 cache chunks (255 MiB each; 44 ~= 11 GiB)")
-    ap.add_argument("--max-seq", type=int, default=16384)
+    ap.add_argument("--max-seq", type=int, default=32768)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--model-name", default="nemochonk-nano")
