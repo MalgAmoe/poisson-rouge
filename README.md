@@ -1,0 +1,23 @@
+# Poisson Rouge
+
+## Project Goal
+
+1. **Run a 95B model natively on a 32 GiB Apple M5 Mac**: Run `mistralai/NemoChonk-Nano-95B-A7B-Preview` (95.2B total / 6.7B active, ~55 GiB text-only) on this 32 GiB laptop without destroying accuracy or locking up macOS—by exploiting every quirk of both the **model** (native MXFP4 latent experts, pre-mixer shortcut MoE prefetching, tiny $O(1)$ GDP states, 1-KV-head SparseMQA, disk-offloadable embeddings, official MXFP8 trunk) and **macOS / Metal 4** (Mach VM zero-copy slabs, placement sparse buffers, `MTLIOCommandQueue`, Clock-LFU caching, prefill ring isolation, and `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` shrinking).
+2. **Low-level memory & I/O experimentation lab**: Keep the engine as a small, readable **C11 + single `-fobjc-arc` `.m` driver + Metal 4.0** codebase tailored specifically to this chip and model, where every design decision is measured rather than guessed.
+3. **Real-world agentic proof**: Wire the finished engine into **Mistral Vibe** (via a thin OpenAI `/v1/chat/completions` + `mistral-common` shim) as a real coding-agent stress test, not just toy prompts.
+
+## Documentation & Results
+
+- [SPEC.md](SPEC.md) — Hardware baseline, verified M0 model geometry, 4-tier memory design, experiment matrix (E1–E6), and measured M1/M2 benchmark results.
+- [docs/params.json](docs/params.json) & [docs/tensor_manifest.json](docs/tensor_manifest.json) — Upstream config and full 60,861-tensor manifest fetched via HTTP Range requests.
+
+## Quick Build & Run (macOS 26+, Apple Silicon)
+
+```bash
+make                     # Build M1 benchmark harness + M2 Metal 4 kernel suite
+make test-kernels        # Run FP64 parity & M5 microbenchmarks for all 8 core kernels
+
+# Run M1 memory & NVMe I/O experiments (E1–E5) on a synthetic experts file
+./build/bench_io_cache create build/synth_experts.bin 2048
+./build/bench_io_cache all build/synth_experts.bin
+```

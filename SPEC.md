@@ -1,0 +1,254 @@
+# Poisson Rouge — v0.1 Research & Architecture Spec
+
+An experimental **C11 + Metal 4** inference and memory-management engine built specifically to run **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** (Mistral 5 Nano, 95.2B total / 6.7B active) on a **32 GiB Apple M5 Mac** while keeping the machine usable for everyday multitasking.
+
+This document defines **what we know, what is still unknown, and the concrete experiments** that will decide the final architecture before we lock into full kernel implementation.
+
+---
+
+## 1. Verified Hardware & SDK Baseline (Measured on This Machine)
+
+Probed directly on the target laptop (macOS 26.2, Xcode SDK 26.2):
+
+| Property | Measured Value | Design Implication |
+| --- | --- | --- |
+| **Chip / RAM** | Apple M5, **32.00 GiB** unified memory (153.6 GB/s) | Total process footprint must stay polite under OS pressure |
+| **`recommendedMaxWorkingSetSize`** | **24.96 GiB** (`26,800,603,136` B) | Hard ceiling for dedicated profile; target ~15–22 GiB balanced |
+| **`maxBufferLength` (regular)** | **18.72 GiB** (`20,100,448,256` B) | Regular `MTLBuffer`s cannot span the full ~45 GB expert file |
+| **Metal 4 Placement Sparse Buffer** | **48 GiB virtual OK (`allocatedSize = 0`)** | One virtual sparse buffer *can* cover all 14,336 experts with 0 initial RAM |
+| **Supported `MTLSparsePageSize`** | **16 KiB**, **64 KiB**, **256 KiB** | **16 KiB alignment matches both Mach VM pages and Metal 4 sparse tiles** |
+| **Metal Families** | Metal 3 + **Metal 4 (`macos 26.0+`)** | `MTLHeapTypePlacement`, `MTL4CommandQueue`, `MTL4UpdateSparseBufferMappingOperation`, `MTLIOCommandQueue`, `MTLIOScratchBufferAllocator`, `MTLResidencySet`, `MTLTensor` all present |
+| **`MTLTensor` Data Types (SDK 26.2)** | FP32, FP16, BF16, INT8/U8, INT16/U16, INT32/U32 | No native FP4/E8M0 `MTLTensor` plane in SDK 26.2 (that is macOS 27 / MSL 4.1); MXFP4 + E8M0 block dequantization runs in `.metal` kernels |
+| **Free SSD Space** | **453 GiB** available | Plenty of room for raw HF checkpoint + repacked binaries + synthetic benchmarks |
+| **Toolchain** | `xcrun clang` (Apple Clang 17.0.0) + `xcrun -sdk macosx metal` (32023.864) | **Must use `xcrun clang`**, not Homebrew Clang 22 on `PATH`, for `.m` / ARC / SDK 26.2 headers. Offline `.metallib` builds (`-std=metal4.0`) work out of the box. |
+
+---
+
+## 2. Target Model: `NemoChonk-Nano-95B-A7B-Preview` (M0 Verified Ground Truth)
+
+Verified directly from upstream [docs/params.json](docs/params.json) and all 4 safetensors shard headers ([docs/tensor_manifest.json](docs/tensor_manifest.json), 60,861 tensors total, fetched via HTTP Range requests without downloading weights):
+
+### Exact Geometry (`params.json`)
+- **Core dimensions**: `dim = 3072`, `n_layers = 72`, `hidden_dim = 12288`, `vocab_size = 262144` (`tied_embeddings = false`, `unemb_logits_in_fp32 = true`), `max_position_embeddings = 1048576` (1M), `norm_eps = 1e-5`.
+- **Hybrid 72-sublayer pattern**:
+  `M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-`
+  - **32 × Gated DeltaProduct (`M`)**: `n_qk_heads = 24`, `qk_head_dim = 128`, `n_v_heads = 24`, `v_head_dim = 64`, `conv_kernel_size = 4`, `num_householder = 3`, `output_gate = "mamba2"`, `decay = softplus`. **Constant $O(1)$ recurrent state**.
+  - **8 × SparseMQA (`*`)**: NoPE MQA (`n_heads = 16`, `n_kv_heads = 1`, `head_dim = 256`) + DSA Lightning Indexer (`n_heads = 4`, `head_dim = 128`, `topk = 2048`, `fp8_indexer = true`, `fp8_kv_cache = true`).
+  - **4 × Dense MLP (`-`)**: `ffn_type = "squared_relu"`, `squared_relu_tanh_clamp_scale = 16.0` (2-matrix `w1`/`w2`).
+  - **28 × Latent Shortcut MoE (`E`)**: `num_experts = 512`, `num_experts_per_tok = 10`, `expert_latent_dim = 768` (`expert_latent_rms_norm = true`), `expert_hidden_dim = 4096`, `num_shared_experts = 1`, `routed_scale = 3.16`, `renorm_strategy = "NORMALIZED_SIGMOID"`, `use_load_balancing_bias = true` (`router_bias_space = "score"`), `shortcut_moe_pos1 = true`.
+- **3-Stream WideResidual**: `num_residuals = 3`, `wide_embedding = false`, `retention.init = 0.999`, `retention.max_forget = 0.1`.
+  - **Exact Shortcut-MoE Prefetch**: Routed experts read **pre-mixer** streams (`shortcut_moe_reader`, `shortcut_moe_pre_norm`) while the shared expert reads post-mixer streams—so router logits and async SSD reads for layer $L$'s top-10 experts can launch *before* layer $L$'s GDP/SparseMQA mixer runs.
+
+### Exact Checkpoint Size Breakdown (`58.938 GiB` / `63.284 GB` total)
+
+| Component | Exact Size | Tensors | Notes |
+| --- | --- | --- | --- |
+| **Routed Experts (`U8` MXFP4)** | **44.625 GiB** (`47,915,728,896` B) | 57,344 | 28 MoE layers × 512 experts × 4 tensors |
+| **Text Trunk (BF16 + F32 `qscale`)** | **9.454 GiB** (`10.151` GB) | 1,160 | Breakdown below |
+| **Vision Tower + Patch Merger** | **3.110 GiB** (`3.340` GB) | 276 | Stripped in v0.1 |
+| **MTP Head (depth 3)** | **1.749 GiB** (`1.878` GB) | 2,081 | Stripped in v0.1 |
+
+#### Single Routed Expert Layout (Exact — Zero Padding!)
+Every one of the **14,336** routed experts consists of exactly 4 `U8` tensors (2-matrix ReLU² MLP in 768-dim latent space, `expert_hidden_dim = 4096`, MXFP4 block size 32):
+- `w1.weight` (`U8 [4096, 384]`): `1,572,864` B (`1.500 MiB` = 96 × 16 KiB)
+- `w1.weight_scale` (`U8 [4096, 24]`): `98,304` B (`0.09375 MiB` = 6 × 16 KiB)
+- `w2.weight` (`U8 [768, 2048]`): `1,572,864` B (`1.500 MiB` = 96 × 16 KiB)
+- `w2.weight_scale` (`U8 [768, 128]`): `98,304` B (`0.09375 MiB` = 6 × 16 KiB)
+- **Total per expert = `3,342,336` bytes (`3.1875 MiB`) = EXACTLY `204 × 16 KiB` = EXACTLY `51 × 64 KiB`!**
+  - **Zero wasted padding** for both Mach VM (`16 KiB` pages) and Metal 4 placement sparse buffers (`MTLSparsePageSize16` or `MTLSparsePageSize64`)!
+  - **Per-token active experts**: `28 × 10 = 280` experts = **`892.5 MiB`** touched per token.
+
+#### Text Trunk Submodule Breakdown (`9.454 GiB` raw BF16 + `qscale_weight`)
+- `layers.*.attention` (32 GDP + 8 SparseMQA): **`4.132 GiB`** (`4,231.51 MiB`)
+- `tok_embeddings.weight` (`BF16 [262144, 3072]`): **`1.500 GiB`** (`1,536 MiB`) — **offload candidate**: decode reads only 1 row (`6 KiB`) per token! Keeping this on SSD (`pread` 6 KiB) frees **1.50 GiB** of wired GPU RAM (~480 extra experts) for free.
+- `output.weight` (`lm_head`, `BF16 [262144, 3072]`): **`1.500 GiB`** (`1,536 MiB`)
+- `layers.*.shared_experts`: **`1.395 GiB`** (`1,428 MiB`)
+- `layers.*.ffn` (4 dense MLPs): **`0.598 GiB`** (`612 MiB`)
+- `layers.*.routed_expert_down_proj` + `up_proj`: **`0.246 GiB`** (`252 MiB`)
+- `layers.*.gate` (routers): **`0.082 GiB`** (`84 MiB`)
+- Norms / WideResidual connections / router biases: **`<1 MiB`**
+
+### Weight Strategy (Official Weights vs. Further Compression)
+- **Routed experts (`44.625 GiB`)**: Already natively **MXFP4** (4.25 bpw) in the official checkpoint—no re-quantization needed.
+- **Trunk options**:
+  1. **Official BF16 trunk (`9.45 GiB`, or `7.95 GiB` with `tok_embeddings` on disk)**: Zero quantization noise for M2 parity against `llama.cpp`; leaves **~14–16 GiB** for the expert cache (~4,500–5,100 experts) inside the 24.96 GiB working set. Note: `qscale_weight` (`0.144 GiB` F32) defines the FP8 E4M3 quantization grid ($\max|W/\text{scale}| = 448$), **not** a dequantization multiplier—never multiply BF16 weights by `qscale_weight`.
+  2. **Official MXFP8 trunk (`~5.5 GiB`, or `~4.0 GiB` with `tok_embeddings` on disk)**: `params.json` specifies `"qformat_weight": "fp8_e4m3", "use_ue8m0_for_qscales": true, "block_size_in": 32`. Packing the `qscale_weight`-annotated trunk layers to their intended FP8 E4M3 format cuts trunk RAM nearly in half with negligible accuracy loss, buying ~1,200+ extra cached experts (**E6**).
+
+---
+
+## 3. Four-Tier Memory Architecture
+
+| Tier | Role | Target Size (32 GiB M5) | Lifecycle & Strategy |
+| --- | --- | --- | --- |
+| **Tier 1: Pinned Trunk** | Embeddings, `lm_head`, 32 GDP, 4 Dense, 8 SparseMQA, 28 shared experts, latent projections, router biases | ~8.5 GB (official) / ~5.0 GB (quantized) | Loaded once into `MTLStorageModePrivate` heap + permanent `MTLResidencySet`. Never evicted. |
+| **Tier 2: Dynamic Expert Cache** | 14,336 routed MXFP4 experts (~45 GB on disk) competing for RAM | 8–16 GiB (dynamic, 256 MiB chunks) | Flat 57 KiB `expert_to_slot[14336]` table, aging LFU/Clock-LFU eviction, swappable **Path A vs. Path B** backend, shrinks on macOS memory pressure. |
+| **Tier 3: Ephemeral Scratch & Prefill Ring** | Activations + double-buffered prompt-prefill expert streaming | ~128–256 MiB | Single `MTLHeap` with manual byte-offset aliasing. Keeps ~45 GB prefill scans from evicting warm decode experts. |
+| **Tier 4: Recurrent & KV State** | 32 GDP recurrent states + 8 SparseMQA KV + 4-head indexer | ~0.3–0.6 GiB (≤128K ctx) | Fixed Private buffers for GDP; pinned KV up to 128K; optional placement-sparse + SSD spill for 256K–1M context. |
+
+---
+
+## 4. Core Engineering Stack
+
+- **Host Core (`src/*.c`)**: Plain **C11** — flat structs, explicit memory, zero C++ strict-aliasing or template complexity. Direct access to `<mach/mach_vm.h>`, `<sys/mman.h>`, `<os/lock.h>`, and `pread`/`F_NOCACHE`.
+- **Hardware Driver (`src/metal_backend.m`)**: Single Objective-C file compiled with **`-fobjc-arc`** behind a flat C ABI (`include/metal_backend.h`). Owns Metal 4 device/queues, `MTLHeapTypePlacement`, `MTL4UpdateSparseBufferMappingOperation`, `MTLIOCommandQueue`, `MTLResidencySet`, and `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`. ARC eliminates async completion-block lifetime bugs while keeping the C core 100% manual.
+- **Shared Types (`include/shared_types.h`)**: Plain C11 structs included directly by `.c`, `.m`, and `.metal` shaders—zero manual struct mirroring.
+- **Compute Kernels (`shaders/*.metal`)**: MSL (`-std=metal4.0`).
+- **Offline Tools & Test Harness (`tools/*.py`)**:
+  - `inspect_hf.py` / `repack.py`: Fetch/verify `params.json` + tensor index, strip vision/MTP, pack `trunk.bin` + contiguous aligned `experts.bin`.
+  - `verify_parity.py`: Layer-by-layer logit comparison against `llama.cpp`.
+  - `vibe_bridge.py`: Thin OpenAI `/v1/chat/completions` + `mistral-common` shim so we can stress-test the C engine directly with **Mistral Vibe** (`uv run vibe -p ...`).
+
+---
+
+## 5. Experiment Matrix (What We Will Test Before Locking Design)
+
+Rather than guessing on alignment, I/O path, or Path A vs. Path B, **M1** builds a standalone benchmark harness (with synthetic 45 GB expert storage + Zipfian / real routing traces) to measure each question directly on this M5:
+
+### E1 — Storage Alignment & NVMe I/O Path
+- **Question**: What alignment stride (`16 KiB` vs `64 KiB` vs `256 KiB`) and I/O mechanism (`4–8 × pread + F_NOCACHE` vs `MTLIOCommandQueue` with `MTLIOPriorityNormal`/`Low` + bounded `MTLIOScratchBufferAllocator`) gives the best sustained random-read throughput and lowest p99 latency on M5 NVMe for 280 × ~3.2 MB reads/token?
+- **Metrics**: Effective GB/s, p50/p95/p99 read latency, CPU utilization, OS page-cache pollution (`vmmap -summary` / `fs_usage`), and foreground app responsiveness.
+
+### E2 — Tier 2 Expert Cache Backend: Path A vs. Path B
+Both sit behind `include/metal_backend.h` and run the exact same trace:
+- **Path A — Mach VM Zero-Copy Slabs (`MTLStorageModeShared`)**:
+  - C11 allocates 16 KiB–aligned 256 MiB slabs via `vm_allocate` / `mmap(MAP_NOCACHE)` and wraps them via `newBufferWithBytesNoCopy`.
+  - Shaders index experts via a 57 KiB `gpuAddress` table.
+  - Enables CPU-side tricks: `F_NOCACHE pread` direct into slab memory, `mach_vm_remap` page aliasing, and ~20 µs CPU `memcpy` hot-slot salvage during shrink.
+- **Path B — Metal 4 Placement Sparse Buffer (`MTLStorageModePrivate`)**:
+  - Single ~48 GiB virtual `MTLBuffer` (`MTLSparsePageSize16` / `64` / `256`) backed by modular 256 MiB `MTLHeapTypePlacement` heaps.
+  - Cache misses map physical tiles via `MTL4CommandQueue updateBufferMappings:heap:operations:count:` and load via `MTLIOCommandQueue` direct-to-Private DMA.
+  - Shaders address `(layer, expert_id)` linearly with zero indirection table.
+- **Metrics**: Tile-remap / slot-acquire overhead (µs/layer), shader read bandwidth (linear sparse vs `gpuAddress` gather), true memory accounting in `vmmap -summary` (`DIRTY` vs `owned unmapped (graphics)`), and ASan/TSan cleanliness.
+
+### E3 — Eviction Policy, Warm-Start & Prefill Isolation
+- **Question**: On a 10–16 GiB cache budget (~22–36% of experts), how much hit-rate lift do we get from **Clock-LFU (aging `freq >>= 1`)** or **TinyLFU** vs. **LRU** on real NemoChonk routing traces?
+- **Prefill check**: Verify that routing multi-token prefill scans through a dedicated 128–256 MiB ring buffer leaves the decode cache hit rate completely unaffected immediately after prefill.
+
+### E4 — macOS Multitasking Politeness (`MEMORYPRESSURE`)
+- **Question**: Under simulated memory pressure (`memory_pressure` / heavy browser load), how does **Hard Chunk/Heap Release** (`drain → MTLPurgeableStateEmpty → nil`) compare against **Lazy Volatile** (`MTLPurgeableStateVolatile` + content-loss detection)?
+- **Metrics**: Time to drop from 16 GiB → 2 GiB on `WARN`/`CRITICAL`, zero OS swap activity, recovery time on `NORMAL`, and anti-oscillation stability.
+
+### E5 — Shortcut-MoE Compute / I/O Overlap
+- **Question**: When dispatching real M5 GPU work (synthetic GDP + shared-expert compute ~1 ms/layer) concurrently with async SSD expert fetches via `MTLSharedEvent`, what fraction of SSD latency is actually hidden on M5 unified memory without GPU/I/O contention?
+
+### E6 — Precision & Compression Tradeoffs (Post-Parity)
+- **Question**: Once official weights match `llama.cpp` parity, how much real-world tok/s (via higher cache hit rate) do we gain from:
+  1. Compressing the pinned trunk (~8.5 GB → ~5.0 GB, +~1,100 cached experts)
+  2. Dropping cold or all routed experts from MXFP4 (4.25 bpw) to 2–3 bpw?
+- **Quality gate**: Validate tool calling and multi-turn coding accuracy via headless **Mistral Vibe** (`vibe -p ...`).
+
+---
+
+## 6. Proposed Repository Layout & Phased Plan
+
+```text
+poisson-rouge/
+├── SPEC.md                 # This living spec & experiment log
+├── Makefile                # xcrun clang (Apple Clang) + xcrun metal + ASan/TSan targets
+├── include/
+│   ├── shared_types.h      # Plain C11 structs shared across .c, .m, and .metal
+│   └── metal_backend.h     # Swappable Tier 2 ABI (Path A + Path B), MTLIO, pressure hooks
+├── src/
+│   ├── metal_backend.m     # Objective-C (-fobjc-arc) Metal 4 / MTLIO / libdispatch driver
+│   ├── vm_slab.c           # Path A: Mach VM allocation, MAP_NOCACHE, F_NOCACHE pread
+│   ├── cache.c             # Clock-LFU state machine, slab/tile scheduler, prefill ring
+│   ├── model.c             # 72-sublayer execution graph, WideResidual, sampling (M2+)
+│   └── main.c              # CLI + benchmark / inference entrypoints
+├── shaders/
+│   └── kernels.metal       # MXFP4 matvec/matmul, GDP r=3, SparseMQA + indexer, Latent MoE
+├── bench/
+│   └── bench_io_cache.c    # M1 harness for Experiments E1–E5
+└── tools/
+    ├── inspect_hf.py       # Fetch params.json + safetensors index (no 60 GB download)
+    ├── repack.py           # Build trunk.bin + contiguous aligned experts.bin
+    ├── verify_parity.py    # Layer-by-layer parity against llama.cpp
+    └── vibe_bridge.py      # OpenAI /v1/chat/completions + mistral-common shim for Vibe
+```
+
+### Milestones
+1. **M0 — Model Geometry Audit (DONE)**:
+   Fetched [docs/params.json](docs/params.json) and all 4 safetensors headers ([docs/tensor_manifest.json](docs/tensor_manifest.json), 60,861 tensors) via HTTP Range requests. Verified exact single-expert size (`3,342,336` B = `204 × 16 KiB` = `51 × 64 KiB`, zero padding), `44.625 GiB` total routed experts, and `9.454 GiB` raw text trunk (`1.500 GiB` offloadable `tok_embeddings`).
+2. **M1 — Memory & I/O Lab (DONE — Empirical Results Below)**:
+   Built `include/shared_types.h`, `include/metal_backend.h`, `src/metal_backend.m`, `src/vm_slab.c`, `src/cache.c`, `shaders/bench_kernels.metal`, and `bench/bench_io_cache.c` (zero warnings on Apple Clang 17 + Metal 4.0). Ran Experiments E1–E5 on this Apple M5.
+3. **M2 — Repacker, Core Kernels & Numerical Parity**:
+   Build `repack.py` (official MXFP4 experts + lossless trunk first) and implement/verify each kernel in isolation against `llama.cpp`: MXFP4 matvec/matmul, Gated DeltaProduct ($P=3$), SparseMQA + top-2,048 indexer, 3-stream WideResidual, and Latent Shortcut MoE.
+4. **M3 — Full Inference Loop + Shortcut Prefetch**:
+   Wire the 72-sublayer loop, pre-mixer shortcut router → async NVMe prefetch overlap, prefill ring isolation, and `min_p` sampling.
+5. **M4 — Vibe Integration & Compression Experiments (E6)**:
+   Connect `tools/vibe_bridge.py` (`mistral-common` + `/v1/chat/completions`) to **Mistral Vibe** for real agentic stress tests, then experiment with trunk quantization and adaptive precision.
+
+---
+
+## 7. M1 Measured Results (Apple M5, 32 GiB, macOS 26.2)
+
+Benchmark file: 2,048 real non-sparse synthetic experts (`6.375 GiB`, `3,342,336` B/expert, head+tail sentinels verified on GPU with `err = 0`).
+
+### E1 — NVMe Random-Read Bandwidth (`10 experts × 60 batches = 2.01 GB`)
+
+| I/O Path | Throughput | p50 | p95 | p99 | Scratch Peak | Errors |
+| --- | --- | --- | --- | --- | --- | --- |
+| `MTLIO Normal (Shared)` | **7.54 GB/s** | **4.56 ms** | 5.17 ms | 6.59 ms | **0.0 MiB** | 0 |
+| `F_NOCACHE pread (8 thr)` | 6.94 GB/s | 4.81 ms | **4.87 ms** | **4.92 ms** | 0.0 MiB | 0 |
+| `F_NOCACHE pread (4 thr)` | 6.93 GB/s | 4.81 ms | 4.91 ms | 5.09 ms | 0.0 MiB | 0 |
+| `MTLIO Normal (Private)` | 6.58 GB/s | 4.79 ms | 7.81 ms | 9.56 ms | 31.9 MiB | 0 |
+| `F_NOCACHE pread (1 thr)` | 5.66 GB/s | 5.80 ms | 6.74 ms | 8.47 ms | 0.0 MiB | 0 |
+| `MTLIO Low (Private)` | 4.71 GB/s | 7.10 ms | 11.70 ms | 13.10 ms | 31.9 MiB | 0 |
+
+**Takeaway**: `MTLIO Normal (Shared)` is the fastest NVMe path (**7.54 GB/s**, **0 MiB** staging scratch); `F_NOCACHE pread (4–8T)` has the tightest p99 tail (`4.92 ms`); `MTLIO (Private)` pays a 31.9 MiB internal staging copy.
+
+### E2 — Path A (Mach VM Shared) vs. Path B (Metal 4 `44.625 GiB` Placement Sparse)
+*(4 chunks = 320 slots = 1.02 GiB, 60 layers × 10 experts, full 31.9 MiB GPU sweep + sentinel check)*
+
+| Variant | Wall | I/O | Sparse Remap | GPU Sweep | Hit Rate | Δ `phys_footprint` | Errors |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **Path B (Metal 4 Sparse 16K)** | **217.0 ms** | 159.0 ms | **0.62 ms** (~10 µs/lyr) | **43.2 ms (46.4 GB/s)** | 40.8% | 1,084 MiB | 0 |
+| **Path A (Mach VM + MTLIO)** | **226.5 ms** | **119.2 ms** | 0.00 ms | 67.9 ms (29.5 GB/s) | 40.8% | 1,021 MiB | 0 |
+| Path A (Mach VM + pread 4T) | 269.8 ms | 124.4 ms | 0.00 ms | 87.7 ms (22.9 GB/s) | 40.8% | 957 MiB | 0 |
+| Path B (Metal 4 Sparse 64K) | 395.9 ms | 310.2 ms | 0.57 ms | 66.3 ms (30.2 GB/s) | 40.8% | 751 MiB | 0 |
+
+**Takeaway**: Both Path A and Path B (16K) are neck-and-neck (`226.5 ms` vs `217.0 ms`) with `0` errors. Path B's **16 KiB** sparse tiles dramatically beat 64 KiB on M5, and Private linear addressing gives ~1.6× faster GPU sweep throughput than Shared `gpuAddress`, while Path A's Shared `MTLIO` wins raw I/O (`119 ms` vs `159 ms`).
+
+### E3 — Eviction Policy & Prefill Isolation (39% Capacity = 800 / 2,048 Experts)
+- Zipf $\alpha = 0.85$: LRU `69.81%` → **Clock-LFU `74.31%`** (+4.50 pp, -15% misses)
+- Zipf $\alpha = 1.05$: LRU `79.93%` → **Clock-LFU `82.62%`** (+2.69 pp, -13% misses)
+- Zipf $\alpha = 1.25$: LRU `87.22%` → **Clock-LFU `88.60%`** (+1.38 pp, -11% misses)
+- **Prefill Ring Isolation**: `0` decode slots evicted across all runs.
+
+### E4 — Memory-Pressure Reclamation (`phys_footprint` in MiB, 8 Chunks = 2.04 GiB)
+
+| Mode | Warm (8 ch) | `WARN` (6 ch) | `CRITICAL` (1 ch) | Regrow (4 ch) |
+| --- | --- | --- | --- | --- |
+| **Path A + Hard Release** | 2,104 MiB | **1,594 MiB (2.4 ms)** | **318 MiB (5.5 ms)** | 318 MiB (0.1 ms) |
+| **Path A + Lazy Volatile** | 2,104 MiB | **1,594 MiB (2.2 ms)** | **319 MiB (5.0 ms)** | 1,084 MiB (15.5 ms) |
+| Path B + Hard Release | 2,146 MiB | 2,114 MiB (11.8 ms) | 1,349 MiB (241.1 ms) | 1,349 MiB (0.1 ms) |
+| Path B + Lazy Volatile | 2,147 MiB | 2,115 MiB (3.8 ms) | 1,350 MiB (284.7 ms) | 2,115 MiB (0.0 ms) |
+
+**Takeaway**: **Huge differentiator for laptop multitasking.** Path A releases ~1.8 GiB deterministically in **5.0–5.5 ms** (`vm_deallocate` or `MADV_FREE_REUSABLE`), whereas Path B's Private `MTLHeapTypePlacement` takes ~241 ms to unmap+release and retains ~1 GiB in Metal driver pools.
+
+### E5 — Shortcut-MoE Compute / NVMe Overlap (Disjoint Cold Offsets)
+- Calibrated synthetic GDP + Shared mixer: **`1.19 ms/layer`**
+- **Sequential (`Mixer → 3-expert NVMe`)**: **`2.47 ms/layer`** (`69.1 ms` / 28-layer token)
+- **Overlapped (`NVMe || Mixer` via `MTLSharedEvent`)**: **`1.31 ms/layer`** (`36.8 ms` / 28-layer token) — **saved `1.16 ms/layer` (97.5% overlap efficiency, 46.8% speedup)**!
+
+### Architectural Decision Unlocked by M1
+- **Default Tier 2 Backend → Path A (`Mach VM Shared` + `MTLIO Normal` + `Clock-LFU` + `Hard Release` / `MADV_FREE_REUSABLE`)**: Fastest NVMe (`7.54 GB/s`, `0 MiB` scratch), deterministic `5 ms` memory reclamation for multitasking, and simple `gpuAddress` dispatch.
+- **Keep Path B (`Metal 4 Placement Sparse 16K`) behind `metal_backend.h`**: Proved working end-to-end at `44.625 GiB` virtual size with ~10 µs/layer remapping and faster Private GPU reads—ideal for **dedicated-mode** runs and **Tier 4 long-context (256K–1M) SparseMQA KV paging**.
+
+---
+
+## 8. M2 Step 1 — Core Metal 4 Kernel Parity & M5 Microbenchmarks
+
+All 8 core NemoChonk-Nano Metal 4 kernels (`shaders/nemochonk_kernels.metal`) passed exact C11 FP64 parity (`make test-kernels`, zero warnings on Apple Clang 17 + Metal 4.0):
+
+| Kernel (Exact NemoChonk-Nano Dimensions) | Max Abs Err vs FP64 | M5 GPU Time | Notes |
+| --- | --- | --- | --- |
+| **MXFP4 Latent MoE (`w1` + clamped $\text{ReLU}^2$ + `w2` reduce, 10 exp = 33.4 MB)** | `6.87e-07` | **0.593 ms** | `56.4 GB/s` vectorized `uchar4`; `16.6 ms` across all 28 MoE layers |
+| **MoE Router Top-10 (`512 → 10`, `NORMALIZED_SIGMOID` × `3.16`)** | `2.22e-08` | **0.227 ms** | Exact top-10 ID match |
+| **Gated DeltaProduct $P=3$ Step (`24` heads × `128 × 64` + Mamba2 gated RMSNorm)** | `4.58e-07` | **0.079 ms** | `2.5 ms` across all 32 GDP layers; total 32-layer state = `27.1 MiB` |
+| **DSA Lightning Indexer (`4 × 128`, 8K context)** | `3.74e-07` | **0.189 ms** | `1.5 ms` across all 8 attention layers |
+| **SparseMQA Decode (`16Q / 1KV`, `dim=256`, `top_k=2048`)** | `4.38e-08` | **1.128 ms** | `9.0 ms` across all 8 attention layers |
+| **3-Stream WideResidual Read + Fused RMSNorm (`dim=3072`)** | `3.65e-07` | **0.007 ms** | `0.5 ms` across 72 sublayers |
+| **3-Stream WideResidual Write (`max_forget=0.1`, `dim=3072`)** | `8.05e-08` | **0.003 ms** | `0.2 ms` across 72 sublayers |
+
+**Key structural discovery from M0 manifest audit**:
+The 72-sublayer `hybrid_layer_pattern` maps onto **44 distinct `layers.<idx>` blocks** in the checkpoint: every MoE (`E`) is fused into its preceding mixer's `layers.<idx>` block (28 paired `Mixer + Shortcut MoE`, 12 standalone `GDP`, 4 standalone `Dense`), with `shortcut_moe_reader` and `shortcut_moe_pre_norm` reading directly from the pre-mixer 3-stream WideResidual.

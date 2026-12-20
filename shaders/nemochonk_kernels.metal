@@ -1,0 +1,455 @@
+#include "../include/shared_types.h"
+
+/*
+ * Poisson Rouge — Core NemoChonk-Nano-95B-A7B-Preview Metal 4.0 Kernels
+ *
+ * 1. mxfp4_latent_moe_w1        : 10 active experts [768 -> 4096], OCP MXFP4 + tanh-clamped ReLU^2
+ * 2. mxfp4_latent_moe_w2_reduce : 10 active experts [4096 -> 768], OCP MXFP4 + weighted sum across top-10
+ * 3. moe_router_topk_sigmoid    : 512-expert sigmoid + bias top-10 + NORMALIZED_SIGMOID * routed_scale
+ * 4. gdp_recurrent_step_r3      : Gated DeltaProduct P=3 Householder step (24 heads, 128x64 state) + Mamba2 gated RMSNorm
+ * 5. dsa_indexer_score          : 4-head x 128-dim Lightning Indexer scores over KV history
+ * 6. sparse_mqa_decode          : 16 Q-head / 1 KV-head (dim=256) NoPE attention over selected top-K indices
+ * 7. wide_residual_read_norm    : 3-stream WideResidual reader + fused RMSNorm
+ * 8. wide_residual_write        : 3-stream WideResidual writer with bounded retention (max_forget=0.1)
+ */
+
+/* OCP MXFP4 E2M1 nibble lookup table (index 0..15 -> float) */
+constant float kE2M1[16] = {
+     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+};
+
+/* Convert 8-bit UE8M0 scale byte to float power-of-two: 2^(e - 127) */
+static inline float ue8m0_to_float(uchar e) {
+    if (e == 0u) return 0.0f;
+    return as_type<float>(uint(e) << 23u);
+}
+
+/* Clamped squared ReLU: (scale * tanh(relu(x) / scale))^2 */
+static inline float clamped_squared_relu(float x, float scale) {
+    if (x <= 0.0f) return 0.0f;
+    float c = scale * tanh(x / scale);
+    return c * c;
+}
+
+/* Unpack 4 packed MXFP4 bytes (8 E2M1 weights) and dot against two float4 activations */
+static inline float dot8_mxfp4(uchar4 pk, float4 x0, float4 x1) {
+    float4 w0 = float4(kE2M1[pk.x & 0x0Fu], kE2M1[pk.x >> 4u],
+                       kE2M1[pk.y & 0x0Fu], kE2M1[pk.y >> 4u]);
+    float4 w1 = float4(kE2M1[pk.z & 0x0Fu], kE2M1[pk.z >> 4u],
+                       kE2M1[pk.w & 0x0Fu], kE2M1[pk.w >> 4u]);
+    return dot(w0, x0) + dot(w1, x1);
+}
+
+/* ============================================================================
+ * 1. MXFP4 Latent Shortcut MoE — W1 Projection + Clamped ReLU^2 (Vectorized 128B/iter)
+ *    Grid: (hidden_dim / 4, num_experts, 1), TG: (128, 1, 1) -> 4 SIMD-groups (4 rows) per TG
+ *    4 lanes cover 1 MXFP4 block (16 bytes = 4 x uchar4 = 32 weights).
+ *    32 lanes cover 8 blocks (128 bytes = 256 weights) per coalesced iteration -> 3 iters for K=768!
+ * ============================================================================ */
+kernel void mxfp4_latent_moe_w1(
+    const device float           *x_latent   [[buffer(0)]],
+    constant     PrLatentMoeArgs &args       [[buffer(1)]],
+    device       float           *hidden_out [[buffer(2)]],
+    uint2                         tg_id      [[threadgroup_position_in_grid]],
+    uint                          simd_id    [[simdgroup_index_in_threadgroup]],
+    uint                          lane       [[thread_index_in_simdgroup]]
+) {
+    const uint e = tg_id.y;
+    const uint row = tg_id.x * 4u + simd_id;
+    if (e >= args.num_experts || row >= args.hidden_dim) return;
+
+    const uint64_t base = args.gpu_addrs[e];
+    const uint k_bytes  = args.latent_dim / 2u;    /* 384 bytes/row */
+    const uint n_blocks = args.latent_dim / 32u;   /* 24 blocks/row */
+
+    const device uchar4 *w_row4 = reinterpret_cast<const device uchar4 *>(
+        base + PR_EXPERT_OFF_W1 + (uint64_t)row * k_bytes);
+    const device uchar *s_row = reinterpret_cast<const device uchar *>(
+        base + PR_EXPERT_OFF_W1_SCALE + (uint64_t)row * n_blocks);
+
+    /* Load x_latent[768] once into threadgroup memory for all 4 rows in this TG */
+    threadgroup float sx[PR_EXPERT_LATENT_DIM];
+    const uint tid = simd_id * 32u + lane;
+    for (uint i = tid; i < args.latent_dim; i += 128u) {
+        sx[i] = x_latent[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint blk_in_wave = lane >> 2u; /* 0..7 */
+    const uint q_in_blk    = lane & 3u;  /* 0..3 (each = 4 bytes = 8 weights) */
+
+    float acc = 0.0f;
+    for (uint blk = blk_in_wave; blk < n_blocks; blk += 8u) {
+        uchar4 pk = w_row4[blk * 4u + q_in_blk];
+        float  sc = ue8m0_to_float(s_row[blk]);
+        uint   xi = blk * 32u + q_in_blk * 8u;
+        float4 x0 = float4(sx[xi + 0u], sx[xi + 1u], sx[xi + 2u], sx[xi + 3u]);
+        float4 x1 = float4(sx[xi + 4u], sx[xi + 5u], sx[xi + 6u], sx[xi + 7u]);
+        acc += sc * dot8_mxfp4(pk, x0, x1);
+    }
+
+    float sum = simd_sum(acc);
+    if (lane == 0u) {
+        hidden_out[e * args.hidden_dim + row] = clamped_squared_relu(sum, args.clamp_scale);
+    }
+}
+
+/* ============================================================================
+ * 2. MXFP4 Latent Shortcut MoE — W2 Projection + Weighted Reduce (Vectorized 128B/iter)
+ *    Grid: (latent_dim / 4, 1, 1), TG: (128, 1, 1) -> 4 SIMD-groups (4 output dims) per TG
+ *    128-byte coalesced weight loads (uchar4) + float4 hidden reads -> 16 iters/expert for K=4096!
+ * ============================================================================ */
+kernel void mxfp4_latent_moe_w2_reduce(
+    const device float           *hidden_in  [[buffer(0)]],
+    constant     PrLatentMoeArgs &args       [[buffer(1)]],
+    device       float           *latent_out [[buffer(2)]],
+    uint                          tg_id      [[threadgroup_position_in_grid]],
+    uint                          simd_id    [[simdgroup_index_in_threadgroup]],
+    uint                          lane       [[thread_index_in_simdgroup]]
+) {
+    const uint row = tg_id * 4u + simd_id;
+    if (row >= args.latent_dim) return;
+
+    const uint k_bytes     = args.hidden_dim / 2u;  /* 2048 bytes/row */
+    const uint n_blocks    = args.hidden_dim / 32u; /* 128 blocks/row */
+    const uint blk_in_wave = lane >> 2u;            /* 0..7 */
+    const uint q_in_blk    = lane & 3u;             /* 0..3 */
+
+    float total = 0.0f;
+    for (uint e = 0u; e < args.num_experts; e++) {
+        const uint64_t base = args.gpu_addrs[e];
+        const device uchar4 *w_row4 = reinterpret_cast<const device uchar4 *>(
+            base + PR_EXPERT_OFF_W2 + (uint64_t)row * k_bytes);
+        const device uchar *s_row = reinterpret_cast<const device uchar *>(
+            base + PR_EXPERT_OFF_W2_SCALE + (uint64_t)row * n_blocks);
+        const device float4 *h_e4 = reinterpret_cast<const device float4 *>(
+            hidden_in + e * args.hidden_dim);
+
+        float acc = 0.0f;
+        for (uint blk = blk_in_wave; blk < n_blocks; blk += 8u) {
+            uchar4 pk = w_row4[blk * 4u + q_in_blk];
+            float  sc = ue8m0_to_float(s_row[blk]);
+            uint   hi4 = blk * 8u + q_in_blk * 2u;
+            acc += sc * dot8_mxfp4(pk, h_e4[hi4], h_e4[hi4 + 1u]);
+        }
+        total += args.router_weights[e] * simd_sum(acc);
+    }
+
+    if (lane == 0u) {
+        latent_out[row] = total;
+    }
+}
+
+/* ============================================================================
+ * 3. MoE Router Top-K (NORMALIZED_SIGMOID + router_biases + routed_scale)
+ *    Grid: (1, 1, 1), TG: (256, 1, 1)
+ * ============================================================================ */
+kernel void moe_router_topk_sigmoid(
+    const device float        *logits      [[buffer(0)]],
+    const device float        *biases      [[buffer(1)]],
+    constant     PrRouterArgs &args        [[buffer(2)]],
+    device       uint32_t     *out_ids     [[buffer(3)]],
+    device       float        *out_weights [[buffer(4)]],
+    uint                       tid         [[thread_position_in_threadgroup]]
+) {
+    threadgroup float s_sig[PR_EXPERTS_PER_LAYER];
+    threadgroup float s_sel[PR_EXPERTS_PER_LAYER];
+
+    for (uint i = tid; i < args.num_experts; i += 256u) {
+        float sig = 1.0f / (1.0f + exp(-logits[i]));
+        s_sig[i] = sig;
+        s_sel[i] = sig + biases[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    /* Single-thread exact deterministic top-K over 512 elements (~2 us on M5) */
+    if (tid == 0u) {
+        float w_sum = 0.0f;
+        for (uint k = 0u; k < args.top_k; k++) {
+            float best_val = -1e30f;
+            uint  best_idx = 0u;
+            for (uint i = 0u; i < args.num_experts; i++) {
+                float v = s_sel[i];
+                if (v > best_val) {
+                    best_val = v;
+                    best_idx = i;
+                }
+            }
+            s_sel[best_idx] = -1e30f;
+            out_ids[k] = best_idx;
+            float w = s_sig[best_idx];
+            out_weights[k] = w;
+            w_sum += w;
+        }
+        float inv_sum = (w_sum > 0.0f) ? (args.routed_scale / w_sum) : 0.0f;
+        for (uint k = 0u; k < args.top_k; k++) {
+            out_weights[k] *= inv_sum;
+        }
+    }
+}
+
+/* ============================================================================
+ * 4. Gated DeltaProduct (GDP, P=3 Householder steps) Recurrent Decode Step
+ *    Grid: (n_heads=24, 1, 1), TG: (128, 1, 1) -> 1 threadgroup per head!
+ *    Each thread `t` in [0..127] owns row `t` of state S[head, 128, 64] (64 floats in registers/device)!
+ *    Layout:
+ *      state: [24, 128, 64] (fp32, read-write in place)
+ *      q:     [24, 128]     (post-conv1d + SiLU + L2-norm)
+ *      k:     [3, 24, 128]  (3 Householder keys per head, post-conv1d + SiLU + L2-norm)
+ *      v:     [3, 24, 64]   (3 Householder values per head, post-conv1d + SiLU)
+ *      beta:  [3, 24]       (sigmoid step sizes)
+ *      decay: [24]          (g = exp(-exp(A_log) * softplus(w_decay_x + dt_bias)))
+ *      gate:  [24, 64]      (wo_gate output for Mamba2 gated RMSNorm)
+ *      onorm: [24, 64]      (o_norm weight)
+ *      out:   [24, 64]      (fp32 output ready for wo projection)
+ * ============================================================================ */
+kernel void gdp_recurrent_step_r3(
+    device       float         *state [[buffer(0)]],
+    const device float         *q     [[buffer(1)]],
+    const device float         *k     [[buffer(2)]],
+    const device float         *v     [[buffer(3)]],
+    const device float         *beta  [[buffer(4)]],
+    const device float         *decay [[buffer(5)]],
+    const device float         *gate  [[buffer(6)]],
+    const device float         *onorm [[buffer(7)]],
+    constant     PrGdpStepArgs &args  [[buffer(8)]],
+    device       float         *out   [[buffer(9)]],
+    uint                        head  [[threadgroup_position_in_grid]],
+    uint                        tid   [[thread_position_in_threadgroup]]
+) {
+    if (head >= args.n_heads) return;
+
+    const uint Dk = args.qk_dim; /* 128 */
+    const uint Dv = args.v_dim;  /* 64  */
+    device float *S_h = state + (uint64_t)head * Dk * Dv;
+
+    /* Cache row `tid` (64 floats) in thread-local array if tid < Dk */
+    float s_row[64];
+    float g = decay[head];
+
+    /* Step 0: Apply scalar decay S = g * S */
+    if (tid < Dk) {
+        device float *row_ptr = S_h + (uint64_t)tid * Dv;
+        for (uint j = 0u; j < Dv; j++) {
+            s_row[j] = row_ptr[j] * g;
+        }
+    }
+
+    threadgroup float sk[128];
+    threadgroup float pred[64];
+    threadgroup float red_buf[128];
+
+    /* Steps 1..P: Generalized Householder updates:
+     *   pred[j] = sum_i S[i, j] * k_p[i]
+     *   S[i, j] += beta_p * k_p[i] * (v_p[j] - pred[j]) */
+    for (uint p = 0u; p < args.num_p; p++) {
+        const device float *k_p = k + ((uint64_t)p * args.n_heads + head) * Dk;
+        const device float *v_p = v + ((uint64_t)p * args.n_heads + head) * Dv;
+        float b_p = beta[p * args.n_heads + head];
+
+        if (tid < Dk) sk[tid] = k_p[tid];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        /* Compute pred[j] = sum_i s_row[i,j] * sk[i] for each j in 0..63 */
+        float ki = (tid < Dk) ? sk[tid] : 0.0f;
+        for (uint j = 0u; j < Dv; j++) {
+            float prod = (tid < Dk) ? (s_row[j] * ki) : 0.0f;
+            /* 128-thread reduction via 4 SIMD-groups */
+            float ssum = simd_sum(prod);
+            if ((tid & 31u) == 0u) red_buf[tid >> 5u] = ssum;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                pred[j] = red_buf[0] + red_buf[1] + red_buf[2] + red_buf[3];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (tid < Dk) {
+            float bk = b_p * ki;
+            for (uint j = 0u; j < Dv; j++) {
+                s_row[j] += bk * (v_p[j] - pred[j]);
+            }
+        }
+    }
+
+    /* Write updated state back to device memory & compute o[j] = sum_i S[i,j] * q[i] */
+    const device float *q_h = q + (uint64_t)head * Dk;
+    if (tid < Dk) {
+        sk[tid] = q_h[tid];
+        device float *row_ptr = S_h + (uint64_t)tid * Dv;
+        for (uint j = 0u; j < Dv; j++) {
+            row_ptr[j] = s_row[j];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float qi = (tid < Dk) ? sk[tid] : 0.0f;
+    for (uint j = 0u; j < Dv; j++) {
+        float prod = (tid < Dk) ? (s_row[j] * qi) : 0.0f;
+        float ssum = simd_sum(prod);
+        if ((tid & 31u) == 0u) red_buf[tid >> 5u] = ssum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            pred[j] = red_buf[0] + red_buf[1] + red_buf[2] + red_buf[3];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    /* Mamba2-style gated group-RMSNorm per head (Dv = 64) */
+    if (tid < Dv) {
+        float o_val = pred[tid];
+        float sq = o_val * o_val;
+        float ssum = simd_sum(sq);
+        if ((tid & 31u) == 0u) red_buf[tid >> 5u] = ssum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float mean_sq = (red_buf[0] + red_buf[1]) / float(Dv);
+        float inv_rms = rsqrt(mean_sq + args.norm_eps);
+
+        uint off = head * Dv + tid;
+        float g_in = gate[off];
+        float silu_g = g_in / (1.0f + exp(-g_in));
+        out[off] = (o_val * inv_rms) * onorm[off] * silu_g;
+    }
+}
+
+/* ============================================================================
+ * 5. DSA Lightning Indexer Scoring (4 heads x 128 dim over KV history)
+ *    score[t] = sum_{h=0..3} w[h] * ReLU(dot(q_idx[h], k_idx[t]))
+ *    Grid: (ceil(seq_len / 4), 1, 1), TG: (128, 1, 1) -> 4 SIMD-groups (4 tokens) per TG
+ * ============================================================================ */
+kernel void dsa_indexer_score(
+    const device float            *q_idx    [[buffer(0)]], /* [4, 128]      */
+    const device float            *w_idx    [[buffer(1)]], /* [4]           */
+    const device float            *k_cache  [[buffer(2)]], /* [seq_len,128] */
+    constant     PrDsaIndexerArgs &args     [[buffer(3)]],
+    device       float            *scores   [[buffer(4)]], /* [seq_len]     */
+    uint                           tg_id    [[threadgroup_position_in_grid]],
+    uint                           simd_id  [[simdgroup_index_in_threadgroup]],
+    uint                           lane     [[thread_index_in_simdgroup]]
+) {
+    const uint tok = tg_id * 4u + simd_id;
+    if (tok >= args.seq_len) return;
+
+    const device float *k_t = k_cache + (uint64_t)tok * args.idx_dim;
+    float total = 0.0f;
+    for (uint h = 0u; h < args.idx_heads; h++) {
+        const device float *q_h = q_idx + h * args.idx_dim;
+        float acc = 0.0f;
+        for (uint d = lane; d < args.idx_dim; d += 32u) {
+            acc += q_h[d] * k_t[d];
+        }
+        float dot = simd_sum(acc);
+        if (dot > 0.0f) total += w_idx[h] * dot;
+    }
+    if (lane == 0u) {
+        scores[tok] = total;
+    }
+}
+
+/* ============================================================================
+ * 6. SparseMQA Decode Attention (16 Q heads, 1 KV head, dim=256, NoPE)
+ *    Online streaming softmax over the `n_selected <= 2048` top-K KV indices.
+ *    Grid: (q_heads=16, 1, 1), TG: (256, 1, 1) -> 1 thread per head_dim element!
+ * ============================================================================ */
+kernel void sparse_mqa_decode(
+    const device float           *q         [[buffer(0)]], /* [16, 256]     */
+    const device float           *k_cache   [[buffer(1)]], /* [seq_len,256] */
+    const device float           *v_cache   [[buffer(2)]], /* [seq_len,256] */
+    const device uint32_t        *sel_idx   [[buffer(3)]], /* [n_selected]  */
+    constant     PrSparseMqaArgs &args      [[buffer(4)]],
+    device       float           *out       [[buffer(5)]], /* [16, 256]     */
+    uint                          head      [[threadgroup_position_in_grid]],
+    uint                          tid       [[thread_position_in_threadgroup]]
+) {
+    if (head >= args.q_heads || tid >= args.head_dim) return;
+
+    float q_val = q[head * args.head_dim + tid];
+    float m_val = -1e30f;
+    float l_val = 0.0f;
+    float o_acc = 0.0f;
+
+    threadgroup float red[8];
+
+    for (uint i = 0u; i < args.n_selected; i++) {
+        uint64_t kv_off = (uint64_t)sel_idx[i] * args.head_dim + tid;
+        float prod = q_val * k_cache[kv_off];
+        float ssum = simd_sum(prod);
+        if ((tid & 31u) == 0u) red[tid >> 5u] = ssum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float dot = (red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7]) * args.inv_sqrt_d;
+        float new_m = max(m_val, dot);
+        float alpha = exp(m_val - new_m);
+        float p = exp(dot - new_m);
+        l_val = l_val * alpha + p;
+        o_acc = o_acc * alpha + p * v_cache[kv_off];
+        m_val = new_m;
+    }
+
+    out[head * args.head_dim + tid] = (l_val > 0.0f) ? (o_acc / l_val) : 0.0f;
+}
+
+/* ============================================================================
+ * 7. 3-Stream WideResidual Read + Fused RMSNorm
+ *    Grid: (1, 1, 1), TG: (256, 1, 1)
+ * ============================================================================ */
+kernel void wide_residual_read_norm(
+    const device float         *streams    [[buffer(0)]], /* [3, dim] */
+    const device float         *read_logit [[buffer(1)]], /* [3]      */
+    const device float         *norm_w     [[buffer(2)]], /* [dim]    */
+    constant     PrWideResArgs &args       [[buffer(3)]],
+    device       float         *out        [[buffer(4)]], /* [dim]    */
+    uint                        tid        [[thread_position_in_threadgroup]]
+) {
+    /* Softmax over 3 read_logits */
+    float m = max(read_logit[0], max(read_logit[1], read_logit[2]));
+    float e0 = exp(read_logit[0] - m);
+    float e1 = exp(read_logit[1] - m);
+    float e2 = exp(read_logit[2] - m);
+    float inv = 1.0f / (e0 + e1 + e2);
+    float w0 = e0 * inv, w1 = e1 * inv, w2 = e2 * inv;
+
+    float sq_sum = 0.0f;
+    for (uint d = tid; d < args.dim; d += 256u) {
+        float v = w0 * streams[d] + w1 * streams[args.dim + d] + w2 * streams[2u * args.dim + d];
+        out[d] = v;
+        sq_sum += v * v;
+    }
+
+    threadgroup float red[8];
+    float ssum = simd_sum(sq_sum);
+    if ((tid & 31u) == 0u) red[tid >> 5u] = ssum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total_sq = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
+    float inv_rms = rsqrt(total_sq / float(args.dim) + args.norm_eps);
+
+    for (uint d = tid; d < args.dim; d += 256u) {
+        out[d] = out[d] * inv_rms * norm_w[d];
+    }
+}
+
+/* ============================================================================
+ * 8. 3-Stream WideResidual Write with Bounded Retention (max_forget=0.1)
+ *    retention[s] = 1.0 - max_forget * sigmoid(-retention_logit[s])
+ *    streams[s, d] = retention[s] * streams[s, d] + write_w[s] * sublayer_out[d]
+ *    Grid: (ceil(dim / 256), 1, 1), TG: (256, 1, 1)
+ * ============================================================================ */
+kernel void wide_residual_write(
+    device       float         *streams         [[buffer(0)]], /* [3, dim] */
+    const device float         *sublayer_out    [[buffer(1)]], /* [dim]    */
+    const device float         *retention_logit [[buffer(2)]], /* [3]      */
+    const device float         *write_logit     [[buffer(3)]], /* [3]      */
+    constant     PrWideResArgs &args            [[buffer(4)]],
+    uint                        gid             [[thread_position_in_grid]]
+) {
+    if (gid >= args.dim) return;
+    float x = sublayer_out[gid];
+    for (uint s = 0u; s < args.num_streams; s++) {
+        float forget = args.max_forget / (1.0f + exp(retention_logit[s]));
+        float ret = 1.0f - forget;
+        float ww = write_logit[s];
+        uint idx = s * args.dim + gid;
+        streams[idx] = ret * streams[idx] + ww * x;
+    }
+}
