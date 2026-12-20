@@ -718,10 +718,9 @@ static void test_dsa_topk(PrKernelCtx *kctx, bool *all_ok) {
 
     PrMetalBuf *scores  = pr_kbuf_alloc(kctx, (uint64_t)MAX_N * sizeof(float), false);
     PrMetalBuf *sel_new = pr_kbuf_alloc(kctx, (uint64_t)K * sizeof(uint32_t), false);
-    PrMetalBuf *sel_old = pr_kbuf_alloc(kctx, (uint64_t)K * sizeof(uint32_t), false);
     float *sp = (float *)pr_kbuf_ptr(scores);
 
-    /* 1. Single-token decode parity across short/boundary/32K/64K/128K vs legacy & CPU sort */
+    /* 1. Single-token decode parity across short/boundary/32K/64K/128K vs CPU sort */
     for (int ti = 0; ti < 7; ti++) {
         uint32_t N = test_ns[ti];
         uint32_t eff_k = (N < K) ? N : K;
@@ -734,35 +733,25 @@ static void test_dsa_topk(PrKernelCtx *kctx, bool *all_ok) {
         float kth_val = sorted[eff_k - 1u];
 
         PrTopkArgs args = { .seq_len = N, .top_k = K };
-        double ms_new = 0.0, ms_old = 0.0;
+        double ms_new = 0.0;
         PrCmdBatch *cb = pr_batch_begin(kctx);
         pr_enc_dsa_topk(cb, scores, &args, sel_new);
         pr_batch_commit(cb, true, &ms_new);
-        cb = pr_batch_begin(kctx);
-        pr_enc_dsa_topk_legacy(cb, scores, &args, sel_old);
-        pr_batch_commit(cb, true, &ms_old);
 
         const uint32_t *sn = (const uint32_t *)pr_kbuf_ptr(sel_new);
-        const uint32_t *so = (const uint32_t *)pr_kbuf_ptr(sel_old);
         uint8_t *seen_n = calloc(N, 1);
-        uint8_t *seen_o = calloc(N, 1);
         uint32_t bad = 0;
         for (uint32_t i = 0; i < eff_k; i++) {
-            if (so[i] < N) seen_o[so[i]] = 1;
             if (sn[i] >= N || seen_n[sn[i]] || sp[sn[i]] < kth_val) bad++;
             else seen_n[sn[i]] = 1;
         }
         if (N <= K) {
-            for (uint32_t i = 0; i < N; i++) if (sn[i] != i || so[i] != i) bad++;
-        } else {
-            for (uint32_t i = 0; i < N; i++) {
-                if (seen_n[i] != seen_o[i] && sp[i] != kth_val) bad++;
-            }
+            for (uint32_t i = 0; i < N; i++) if (sn[i] != i) bad++;
         }
-        free(seen_o); free(seen_n); free(sorted);
+        free(seen_n); free(sorted);
         if (bad > 0) *all_ok = false;
-        printf("  [%-4s] B=1 Decode Top-K N=%-6u | bad=%u | radix=%.3f ms (legacy=%.3f ms)\n",
-               bad == 0 ? "PASS" : "FAIL", N, bad, ms_new, ms_old);
+        printf("  [%-4s] B=1 Decode Top-K N=%-6u | bad=%u | gpu=%.3f ms\n",
+               bad == 0 ? "PASS" : "FAIL", N, bad, ms_new);
     }
 
     /* 2. Adversarial ties at 128K (threshold cluster, all-0.0f, all--5.25f) */
@@ -782,67 +771,49 @@ static void test_dsa_topk(PrKernelCtx *kctx, bool *all_ok) {
         PrCmdBatch *cb = pr_batch_begin(kctx);
         pr_enc_dsa_topk(cb, scores, &args, sel_new);
         pr_batch_commit(cb, true, NULL);
-        cb = pr_batch_begin(kctx);
-        pr_enc_dsa_topk_legacy(cb, scores, &args, sel_old);
-        pr_batch_commit(cb, true, NULL);
 
-        const uint32_t *outs[2] = {
-            (const uint32_t *)pr_kbuf_ptr(sel_new),
-            (const uint32_t *)pr_kbuf_ptr(sel_old)
-        };
-        for (int impl = 0; impl < 2; impl++) {
-            uint8_t *seen = calloc(MAX_N, 1);
-            uint32_t gt_cnt = 0, eq_cnt = 0;
-            for (uint32_t i = 0; i < K; i++) {
-                uint32_t idx = outs[impl][i];
-                if (idx >= MAX_N || seen[idx]) { adv_bad++; continue; }
-                seen[idx] = 1;
-                if (mode == 0) {
-                    if (sp[idx] > 3.5f) gt_cnt++;
-                    else if (sp[idx] == 3.5f) eq_cnt++;
-                    else adv_bad++;
-                }
+        const uint32_t *sn = (const uint32_t *)pr_kbuf_ptr(sel_new);
+        uint8_t *seen = calloc(MAX_N, 1);
+        uint32_t gt_cnt = 0, eq_cnt = 0;
+        for (uint32_t i = 0; i < K; i++) {
+            uint32_t idx = sn[i];
+            if (idx >= MAX_N || seen[idx]) { adv_bad++; continue; }
+            seen[idx] = 1;
+            if (mode == 0) {
+                if (sp[idx] > 3.5f) gt_cnt++;
+                else if (sp[idx] == 3.5f) eq_cnt++;
+                else adv_bad++;
             }
-            if (mode == 0 && (gt_cnt != 1200u || eq_cnt != K - 1200u)) adv_bad++;
-            free(seen);
         }
+        if (mode == 0 && (gt_cnt != 1200u || eq_cnt != K - 1200u)) adv_bad++;
+        free(seen);
     }
     if (adv_bad > 0) *all_ok = false;
     printf("  [%-4s] B=1 Decode Top-K 128K adversarial ties (cluster + all-0 + all-neg) | bad=%u\n",
            adv_bad == 0 ? "PASS" : "FAIL", adv_bad);
 
-    /* 3. Single-token decode A/B timing benchmark across 2K / 32K / 64K / 128K */
+    /* 3. Single-token decode timing across 2K / 32K / 64K / 128K */
     for (uint32_t i = 0; i < MAX_N; i++) sp[i] = rand_f(&rng, 0.0f, 5.0f);
     const uint32_t bench_ns[4] = { 2048u, 32768u, 65536u, 131072u };
     for (int bi = 0; bi < 4; bi++) {
         uint32_t N = bench_ns[bi];
         PrTopkArgs args = { .seq_len = N, .top_k = K };
-        double ms = 0.0, sum_old = 0.0, sum_new = 0.0;
+        double ms = 0.0, sum_new = 0.0;
         for (int it = 0; it < 5; it++) {
             PrCmdBatch *cb = pr_batch_begin(kctx);
-            pr_enc_dsa_topk_legacy(cb, scores, &args, sel_old);
-            pr_batch_commit(cb, true, &ms);
-            cb = pr_batch_begin(kctx);
             pr_enc_dsa_topk(cb, scores, &args, sel_new);
             pr_batch_commit(cb, true, &ms);
         }
         for (int it = 0; it < 20; it++) {
             PrCmdBatch *cb = pr_batch_begin(kctx);
-            pr_enc_dsa_topk_legacy(cb, scores, &args, sel_old);
-            pr_batch_commit(cb, true, &ms);
-            sum_old += ms;
-            cb = pr_batch_begin(kctx);
             pr_enc_dsa_topk(cb, scores, &args, sel_new);
             pr_batch_commit(cb, true, &ms);
             sum_new += ms;
         }
-        double avg_old = sum_old / 20.0;
-        double avg_new = sum_new / 20.0;
-        printf("  [BENCH] B=1 Decode Top-K N=%-6u: legacy=%.3f ms -> radix=%.3f ms (%.2fx)\n",
-               N, avg_old, avg_new, avg_old / (avg_new > 1e-6 ? avg_new : 1e-6));
+        printf("  [BENCH] B=1 Decode Top-K N=%-6u: radix=%.3f ms\n", N, sum_new / 20.0);
     }
 
-    pr_kbuf_free(sel_old); pr_kbuf_free(sel_new); pr_kbuf_free(scores);
+    pr_kbuf_free(sel_new); pr_kbuf_free(scores);
 }
 
 /* ---------- 15. Official MXFP8 (OCP FP8 E4M3FN + UE8M0 block-32) Matvec ---------- */
@@ -1047,7 +1018,6 @@ static void test_sparse_mqa_shared_kv(PrKernelCtx *kctx, bool *all_ok) {
     PrMetalBuf *q_buf   = pr_kbuf_alloc(kctx, (uint64_t)B_par * H * D * sizeof(float), false);
     PrMetalBuf *si_buf  = pr_kbuf_alloc(kctx, (uint64_t)B_par * TOPK * sizeof(uint32_t), false);
     PrMetalBuf *o_new   = pr_kbuf_alloc(kctx, (uint64_t)B_par * H * D * sizeof(float), false);
-    PrMetalBuf *o_old   = pr_kbuf_alloc(kctx, (uint64_t)B_par * H * D * sizeof(float), false);
     float *qp = (float *)pr_kbuf_ptr(q_buf);
     uint32_t *sip = (uint32_t *)pr_kbuf_ptr(si_buf);
     for (uint32_t i = 0; i < B_par * H * D; i++) qp[i] = rand_f(&rng, -0.4f, 0.4f);
@@ -1068,16 +1038,12 @@ static void test_sparse_mqa_shared_kv(PrKernelCtx *kctx, bool *all_ok) {
             .start_pos = start_pos, .B = B_cur, .q_heads = H, .head_dim = D,
             .top_k = TOPK, .inv_sqrt_d = 1.0f / 16.0f
         };
-        double ms_new = 0.0, ms_old = 0.0;
+        double ms_new = 0.0;
         PrCmdBatch *cb = pr_batch_begin(kctx);
         pr_enc_sparse_mqa_batch(cb, q_buf, k_buf, v_buf, si_buf, &args, o_new);
         pr_batch_commit(cb, true, &ms_new);
 
-        cb = pr_batch_begin(kctx);
-        pr_enc_sparse_mqa_batch_legacy(cb, q_buf, k_buf, v_buf, si_buf, &args, o_old);
-        pr_batch_commit(cb, true, &ms_old);
-
-        /* Compare last token (exact N when N>=16, or token 0 for N=1) vs FP64 and legacy */
+        /* Compare last token (exact N when N>=16, or token 0 for N=1) vs FP64 reference */
         uint32_t chk_t = (N >= B_par) ? (B_cur - 1u) : 0u;
         uint32_t seq_len = start_pos + chk_t + 1u;
         uint32_t n_sel = (seq_len < TOPK) ? seq_len : TOPK;
@@ -1107,14 +1073,8 @@ static void test_sparse_mqa_shared_kv(PrKernelCtx *kctx, bool *all_ok) {
             free(scores);
         }
         const float *on = (const float *)pr_kbuf_ptr(o_new) + (size_t)chk_t * H * D;
-        const float *oo = (const float *)pr_kbuf_ptr(o_old) + (size_t)chk_t * H * D;
-        double max_old_diff = 0.0;
-        for (uint32_t i = 0; i < H * D; i++) {
-            double d = fabs((double)on[i] - (double)oo[i]);
-            if (d > max_old_diff) max_old_diff = d;
-        }
         char lbl[96];
-        snprintf(lbl, sizeof(lbl), "Shared-KV SparseMQA N=%-4u (vsOld=%.1e)", N, max_old_diff);
+        snprintf(lbl, sizeof(lbl), "Shared-KV SparseMQA N=%-4u", N);
         compare_vec(lbl, on, ref, (size_t)H * D, 1e-4, ms_new, 0.0, all_ok);
     }
     free(ref);
@@ -1136,23 +1096,18 @@ static void test_sparse_mqa_shared_kv(PrKernelCtx *kctx, bool *all_ok) {
         .start_pos = MAX_S - B_bench, .B = B_bench, .q_heads = H, .head_dim = D,
         .top_k = TOPK, .inv_sqrt_d = 1.0f / 16.0f
     };
-    double ms_old = 0.0, ms_new = 0.0;
-    /* Warmup + measure */
+    double ms_new = 0.0;
     for (int it = 0; it < 2; it++) {
         PrCmdBatch *cb = pr_batch_begin(kctx);
-        pr_enc_sparse_mqa_batch_legacy(cb, qb, k_buf, v_buf, sib, &ba, ob);
-        pr_batch_commit(cb, true, &ms_old);
-        cb = pr_batch_begin(kctx);
         pr_enc_sparse_mqa_batch(cb, qb, k_buf, v_buf, sib, &ba, ob);
         pr_batch_commit(cb, true, &ms_new);
     }
     double uniq_kv_gb = (double)B_bench * TOPK * 2.0 * D * 2.0 / 1e9;
-    printf("  [BENCH] SparseMQA B=256 N=6144 (uniqKV=%.2f GB): legacy=%.2f ms -> shared_kv=%.2f ms (%.2fx | %.1f GB/s uniq)\n",
-           uniq_kv_gb, ms_old, ms_new, ms_old / (ms_new > 1e-6 ? ms_new : 1e-6),
-           uniq_kv_gb / (ms_new / 1000.0));
+    printf("  [BENCH] SparseMQA B=256 N=6144 (uniqKV=%.2f GB): shared_kv=%.2f ms (%.1f GB/s uniq)\n",
+           uniq_kv_gb, ms_new, uniq_kv_gb / (ms_new / 1000.0));
 
     pr_kbuf_free(ob); pr_kbuf_free(sib); pr_kbuf_free(qb);
-    pr_kbuf_free(o_old); pr_kbuf_free(o_new); pr_kbuf_free(si_buf); pr_kbuf_free(q_buf);
+    pr_kbuf_free(o_new); pr_kbuf_free(si_buf); pr_kbuf_free(q_buf);
     pr_kbuf_free(v_buf); pr_kbuf_free(k_buf);
 }
 
@@ -1174,9 +1129,7 @@ static void test_dsa_indexer_mpp(PrKernelCtx *kctx, bool *all_ok) {
     PrMetalBuf *q_buf   = pr_kbuf_alloc(kctx, (uint64_t)B_par * H * D * sizeof(float), false);
     PrMetalBuf *w_buf   = pr_kbuf_alloc(kctx, (uint64_t)B_par * H * sizeof(float), false);
     PrMetalBuf *sc_new  = pr_kbuf_alloc(kctx, (uint64_t)B_par * MAX_S * sizeof(float), false);
-    PrMetalBuf *sc_old  = pr_kbuf_alloc(kctx, (uint64_t)B_par * MAX_S * sizeof(float), false);
     PrMetalBuf *sel_new = pr_kbuf_alloc(kctx, (uint64_t)B_par * TOPK * sizeof(uint32_t), false);
-    PrMetalBuf *sel_old = pr_kbuf_alloc(kctx, (uint64_t)B_par * TOPK * sizeof(uint32_t), false);
 
     float *qp = (float *)pr_kbuf_ptr(q_buf);
     float *wp = (float *)pr_kbuf_ptr(w_buf);
@@ -1192,14 +1145,10 @@ static void test_dsa_indexer_mpp(PrKernelCtx *kctx, bool *all_ok) {
             .start_pos = start_pos, .B = B_par, .max_seq = MAX_S,
             .idx_heads = H, .idx_dim = D, .top_k = TOPK
         };
-        double ms_new = 0.0, ms_old = 0.0;
+        double ms_new = 0.0;
         PrCmdBatch *cb = pr_batch_begin(kctx);
         pr_enc_dsa_indexer_batch(cb, q_buf, w_buf, k_buf, &args, sc_new);
         pr_batch_commit(cb, true, &ms_new);
-
-        cb = pr_batch_begin(kctx);
-        pr_enc_dsa_indexer_batch_legacy(cb, q_buf, w_buf, k_buf, &args, sc_old);
-        pr_batch_commit(cb, true, &ms_old);
 
         uint32_t chk_t = (N >= B_par) ? (B_par - 1u) : 0u;
         uint32_t seq_len = start_pos + chk_t + 1u;
@@ -1215,30 +1164,24 @@ static void test_dsa_indexer_mpp(PrKernelCtx *kctx, bool *all_ok) {
             ref[k] = tot;
         }
         const float *sn = (const float *)pr_kbuf_ptr(sc_new) + (size_t)chk_t * MAX_S;
-        const float *so = (const float *)pr_kbuf_ptr(sc_old) + (size_t)chk_t * MAX_S;
-        double max_old_diff = 0.0;
-        for (uint32_t k = 0; k < seq_len; k++) {
-            double d = fabs((double)sn[k] - (double)so[k]);
-            if (d > max_old_diff) max_old_diff = d;
-        }
         char lbl[96];
-        snprintf(lbl, sizeof(lbl), "Tiled MPP Indexer N=%-5u (vsOld=%.1e)", N, max_old_diff);
+        snprintf(lbl, sizeof(lbl), "Tiled MPP Indexer N=%-5u", N);
         compare_vec(lbl, sn, ref, seq_len, 2e-3, ms_new, 0.0, all_ok);
 
-        /* On N=32768, verify Top-2048 selected index set overlap between legacy and MPP! */
+        /* On N=32768, verify Top-2048 selected index set overlap vs exact FP64 reference */
         if (N == 32768) {
             cb = pr_batch_begin(kctx);
             pr_enc_dsa_topk_batch(cb, sc_new, &args, sel_new);
-            pr_enc_dsa_topk_batch(cb, sc_old, &args, sel_old);
             pr_batch_commit(cb, true, NULL);
+            float *ref_f32 = malloc((size_t)MAX_S * sizeof(float));
+            for (uint32_t k = 0; k < MAX_S; k++) ref_f32[k] = (float)ref[k];
+            qsort(ref_f32, MAX_S, sizeof(float), cmp_f32_desc);
+            float kth_ref = ref_f32[TOPK - 1u];
+            free(ref_f32);
             const uint32_t *in_n = (const uint32_t *)pr_kbuf_ptr(sel_new) + (size_t)chk_t * TOPK;
-            const uint32_t *in_o = (const uint32_t *)pr_kbuf_ptr(sel_old) + (size_t)chk_t * TOPK;
-            uint8_t *seen = calloc(MAX_S, 1);
-            for (uint32_t i = 0; i < TOPK; i++) seen[in_o[i]] = 1;
             uint32_t overlap = 0;
-            for (uint32_t i = 0; i < TOPK; i++) if (seen[in_n[i]]) overlap++;
-            free(seen);
-            printf("  [PASS] Tiled MPP Indexer N=32768 Top-2048 overlap: %u / %u (%.2f%%)\n",
+            for (uint32_t i = 0; i < TOPK; i++) if ((float)ref[in_n[i]] >= kth_ref) overlap++;
+            printf("  [PASS] Tiled MPP Indexer N=32768 Top-2048 overlap vs FP64: %u / %u (%.2f%%)\n",
                    overlap, TOPK, 100.0 * (double)overlap / (double)TOPK);
             if (overlap < 2040) *all_ok = false;
         }
@@ -1258,23 +1201,19 @@ static void test_dsa_indexer_mpp(PrKernelCtx *kctx, bool *all_ok) {
         .start_pos = MAX_S - B_bench, .B = B_bench, .max_seq = MAX_S,
         .idx_heads = H, .idx_dim = D, .top_k = TOPK
     };
-    double ms_old = 0.0, ms_new = 0.0;
+    double ms_new = 0.0;
     for (int it = 0; it < 2; it++) {
         PrCmdBatch *cb = pr_batch_begin(kctx);
-        pr_enc_dsa_indexer_batch_legacy(cb, qb, wb, k_buf, &ba, scb);
-        pr_batch_commit(cb, true, &ms_old);
-        cb = pr_batch_begin(kctx);
         pr_enc_dsa_indexer_batch(cb, qb, wb, k_buf, &ba, scb);
         pr_batch_commit(cb, true, &ms_new);
     }
     double out_gb = (double)B_bench * MAX_S * sizeof(float) / 1e9;
     double tflops = (double)B_bench * MAX_S * H * D * 2.0 / 1e12;
-    printf("  [BENCH] DSA Indexer B=256 N=32768: legacy=%.2f ms -> mpp=%.2f ms (%.2fx | %.1f TFLOP/s | %.1f GB/s out)\n",
-           ms_old, ms_new, ms_old / (ms_new > 1e-6 ? ms_new : 1e-6),
-           tflops / (ms_new / 1000.0), out_gb / (ms_new / 1000.0));
+    printf("  [BENCH] DSA Indexer B=256 N=32768: mpp=%.2f ms (%.1f TFLOP/s | %.1f GB/s out)\n",
+           ms_new, tflops / (ms_new / 1000.0), out_gb / (ms_new / 1000.0));
 
     pr_kbuf_free(scb); pr_kbuf_free(wb); pr_kbuf_free(qb);
-    pr_kbuf_free(sel_old); pr_kbuf_free(sel_new); pr_kbuf_free(sc_old); pr_kbuf_free(sc_new);
+    pr_kbuf_free(sel_new); pr_kbuf_free(sc_new);
     pr_kbuf_free(w_buf); pr_kbuf_free(q_buf); pr_kbuf_free(k_buf);
 }
 
@@ -1290,61 +1229,47 @@ static void test_dsa_topk_radix(PrKernelCtx *kctx, bool *all_ok) {
 
     PrMetalBuf *sc_buf  = pr_kbuf_alloc(kctx, (uint64_t)4 * MAX_S * sizeof(float), false);
     PrMetalBuf *sel_new = pr_kbuf_alloc(kctx, (uint64_t)4 * TOPK * sizeof(uint32_t), false);
-    PrMetalBuf *sel_old = pr_kbuf_alloc(kctx, (uint64_t)4 * TOPK * sizeof(uint32_t), false);
     float *scp = (float *)pr_kbuf_ptr(sc_buf);
 
     /* Case A: Non-tied random mixed negative/positive scores across N = 1, 31, 2048, 2049, 6144, 32768 */
     for (int ti = 0; ti < 6; ti++) {
         uint32_t N = test_ns[ti];
+        float *sorted = malloc((size_t)N * sizeof(float));
         for (uint32_t i = 0; i < N; i++) {
-            /* Strictly unique floats by perturbing mantissa with index */
             scp[i] = rand_f(&rng, -10.0f, 10.0f) + (float)i * 1e-6f;
+            sorted[i] = scp[i];
         }
+        uint32_t K = (N < TOPK) ? N : TOPK;
+        qsort(sorted, N, sizeof(float), cmp_f32_desc);
+        float kth_val = sorted[K - 1u];
+
         PrDsaBatchArgs args = {
             .start_pos = N - 1u, .B = 1, .max_seq = MAX_S, .idx_heads = 4, .idx_dim = 128, .top_k = TOPK
         };
-        double ms_new = 0.0, ms_old = 0.0;
+        double ms_new = 0.0;
         PrCmdBatch *cb = pr_batch_begin(kctx);
         pr_enc_dsa_topk_batch(cb, sc_buf, &args, sel_new);
         pr_batch_commit(cb, true, &ms_new);
-        cb = pr_batch_begin(kctx);
-        pr_enc_dsa_topk_batch_legacy(cb, sc_buf, &args, sel_old);
-        pr_batch_commit(cb, true, &ms_old);
 
-        uint32_t K = (N < TOPK) ? N : TOPK;
         const uint32_t *sn = (const uint32_t *)pr_kbuf_ptr(sel_new);
-        const uint32_t *so = (const uint32_t *)pr_kbuf_ptr(sel_old);
-        uint8_t *seen_o = calloc(N, 1);
         uint8_t *seen_n = calloc(N, 1);
         uint32_t bad = 0;
         for (uint32_t i = 0; i < K; i++) {
-            if (so[i] < N) seen_o[so[i]] = 1;
-            if (sn[i] >= N || seen_n[sn[i]]) bad++; else seen_n[sn[i]] = 1;
+            if (sn[i] >= N || seen_n[sn[i]] || scp[sn[i]] < kth_val) bad++;
+            else seen_n[sn[i]] = 1;
         }
         if (N <= TOPK) {
             for (uint32_t i = 0; i < N; i++) if (sn[i] != i) bad++;
-        } else {
-            /* Verify exact score multiset equivalence (and set equivalence when unique) */
-            float min_sel = 1e30f, max_unsel = -1e30f;
-            for (uint32_t i = 0; i < N; i++) {
-                if (seen_n[i]) { if (scp[i] < min_sel) min_sel = scp[i]; }
-                else           { if (scp[i] > max_unsel) max_unsel = scp[i]; }
-            }
-            if (min_sel < max_unsel) bad++;
-            for (uint32_t i = 0; i < N; i++) {
-                if (seen_n[i] != seen_o[i] && scp[i] != min_sel) bad++;
-            }
         }
-        free(seen_o); free(seen_n);
+        free(seen_n); free(sorted);
         if (bad > 0) *all_ok = false;
-        printf("  [%s] Radix Top-K random N=%-5u | bad=%u | gpu=%.3f ms (legacy=%.3f ms)\n",
-               bad == 0 ? "PASS" : "FAIL", N, bad, ms_new, ms_old);
+        printf("  [%s] Radix Top-K random N=%-5u | bad=%u | gpu=%.3f ms\n",
+               bad == 0 ? "PASS" : "FAIL", N, bad, ms_new);
     }
 
     /* Case B: Adversarial ties (row 0 = threshold tie cluster, row 1 = all-equal 0.0f, row 2 = all-equal -5.25f) */
     uint32_t N_adv = 8192;
     for (uint32_t i = 0; i < N_adv + 4u; i++) {
-        /* 1200 strictly above 3.5, 2000 tied at 3.5, rest below 3.5 */
         scp[0 * MAX_S + i] = (i < 1200) ? (4.0f + (float)i * 0.001f) : ((i < 3200) ? 3.5f : -1.0f);
         scp[1 * MAX_S + i] = 0.0f;
         scp[2 * MAX_S + i] = -5.25f;
@@ -1386,21 +1311,18 @@ static void test_dsa_topk_radix(PrKernelCtx *kctx, bool *all_ok) {
         .start_pos = MAX_S - B_bench, .B = B_bench, .max_seq = MAX_S,
         .idx_heads = 4, .idx_dim = 128, .top_k = TOPK
     };
-    double ms_old = 0.0, ms_new = 0.0;
+    double ms_new = 0.0;
     for (int it = 0; it < 2; it++) {
-        cb = pr_batch_begin(kctx);
-        pr_enc_dsa_topk_batch_legacy(cb, scb, &ba, slb);
-        pr_batch_commit(cb, true, &ms_old);
         cb = pr_batch_begin(kctx);
         pr_enc_dsa_topk_batch(cb, scb, &ba, slb);
         pr_batch_commit(cb, true, &ms_new);
     }
     double scan_gb = (double)B_bench * MAX_S * sizeof(float) * 5.0 / 1e9;
-    printf("  [BENCH] DSA Top-K B=256 N=32768: legacy=%.2f ms -> radix=%.2f ms (%.2fx | %.1f GB/s 5-pass)\n",
-           ms_old, ms_new, ms_old / (ms_new > 1e-6 ? ms_new : 1e-6), scan_gb / (ms_new / 1000.0));
+    printf("  [BENCH] DSA Top-K B=256 N=32768: radix=%.2f ms (%.1f GB/s 5-pass)\n",
+           ms_new, scan_gb / (ms_new / 1000.0));
 
     pr_kbuf_free(slb); pr_kbuf_free(scb);
-    pr_kbuf_free(sel_old); pr_kbuf_free(sel_new); pr_kbuf_free(sc_buf);
+    pr_kbuf_free(sel_new); pr_kbuf_free(sc_buf);
 }
 
 static void test_gdp_chunkwise_wy(PrKernelCtx *kctx, bool *all_ok) {

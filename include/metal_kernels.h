@@ -220,7 +220,6 @@ void pr_enc_kv_append(PrCmdBatch *b, PrMetalBuf *k_idx, PrMetalBuf *k, PrMetalBu
 void pr_enc_dsa_indexer(PrCmdBatch *b, PrMetalBuf *q_idx, PrMetalBuf *w_idx, PrMetalBuf *k_idx_cache,
                         const PrDsaIndexerArgs *args, PrMetalBuf *scores);
 void pr_enc_dsa_topk(PrCmdBatch *b, PrMetalBuf *scores, const PrTopkArgs *args, PrMetalBuf *sel_idx);
-void pr_enc_dsa_topk_legacy(PrCmdBatch *b, PrMetalBuf *scores, const PrTopkArgs *args, PrMetalBuf *sel_idx);
 void pr_kctx_dsa_topk_info(PrKernelCtx *k, uint32_t *out_max_threads_per_tg,
                            uint32_t *out_static_tg_mem_bytes);
 void pr_enc_sparse_mqa(PrCmdBatch *b, PrMetalBuf *q, PrMetalBuf *k_cache, PrMetalBuf *v_cache,
@@ -293,18 +292,13 @@ void pr_enc_kv_append_batch(PrCmdBatch *b, PrMetalBuf *k_idx, PrMetalBuf *k, PrM
                             PrMetalBuf *k_cache, PrMetalBuf *v_cache);
 void pr_enc_dsa_indexer_batch(PrCmdBatch *b, PrMetalBuf *q_idx, PrMetalBuf *w_idx,
                               PrMetalBuf *k_idx_cache, const PrDsaBatchArgs *args, PrMetalBuf *scores);
-void pr_enc_dsa_indexer_batch_legacy(PrCmdBatch *b, PrMetalBuf *q_idx, PrMetalBuf *w_idx,
-                                     PrMetalBuf *k_idx_cache, const PrDsaBatchArgs *args, PrMetalBuf *scores);
 void pr_kctx_dsa_idx_mpp_info(PrKernelCtx *k, uint32_t *out_max_threads_per_tg,
                               uint32_t *out_static_tg_mem_bytes);
 void pr_enc_dsa_topk_batch(PrCmdBatch *b, PrMetalBuf *scores, const PrDsaBatchArgs *args, PrMetalBuf *sel_idx);
-void pr_enc_dsa_topk_batch_legacy(PrCmdBatch *b, PrMetalBuf *scores, const PrDsaBatchArgs *args, PrMetalBuf *sel_idx);
 void pr_kctx_dsa_topk_radix_info(PrKernelCtx *k, uint32_t *out_max_threads_per_tg,
                                  uint32_t *out_static_tg_mem_bytes);
 void pr_enc_sparse_mqa_batch(PrCmdBatch *b, PrMetalBuf *q, PrMetalBuf *k_cache, PrMetalBuf *v_cache,
                              PrMetalBuf *sel_idx, const PrSparseMqaBatchArgs *args, PrMetalBuf *out);
-void pr_enc_sparse_mqa_batch_legacy(PrCmdBatch *b, PrMetalBuf *q, PrMetalBuf *k_cache, PrMetalBuf *v_cache,
-                                    PrMetalBuf *sel_idx, const PrSparseMqaBatchArgs *args, PrMetalBuf *out);
 void pr_kctx_sparse_mqa_shared_info(PrKernelCtx *k, uint32_t *out_max_threads_per_tg,
                                     uint32_t *out_static_tg_mem_bytes);
 void pr_enc_grouped_moe_w1(PrCmdBatch *b, PrMetalBuf *latent_in, PrMetalBuf *task_tok_ids,

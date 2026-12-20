@@ -396,14 +396,13 @@ Direct BF16→4-bit quantization (exact IEEE ties-to-even rounding) tested by te
 - **Sub-4-bit routed expert pilot (parked on `exp/sub4bit-experts-pilot` at `a24226a`)**: 2×3 factorial on `{L0, L13}` showed `W2` dominates MoE quantization error (`Q3+Q3`: `0.0188 KL`, `Q2+Q3`: `0.0207`, `Q2+Q2`: `0.0498`, `Q2+MXFP4`: `+0.0086` inc KL / `+1.20%` inc dPPL, `Q3+MXFP4`: `+0.0027` inc KL / `+0.21%` inc dPPL). Daily engine keeps 100% native MXFP4 experts.
 
 ### 128K Prefill & Single-Token Decode Kernel Acceleration (Real 95.2B, Near-Lossless Within Tolerance)
-All five optimizations keep legacy fallbacks behind `PR_LEGACY_PREFILL=1` (`0`/unset = fast path):
 
 | Kernel / Stage | Mechanism | Measured Speedup | Parity / Accuracy Gate |
 | --- | --- | --- | --- |
 | `sparse_mqa_batch_shared_kv` | Shared FP16 KV tile across 16 Q heads (`16.06 KiB` TG) | **`4.57×`** (`6.03s → 1.32s` at 24K–30K) | `max_abs ≤ 4.58e-08` vs FP64 |
 | `dsa_indexer_score_batch_mpp` | Native FP16 `half×half→float` MPP `64×64×32` (`21.00 KiB` TG) | **`10.8×`** (`4.10s → 0.38s` at 24K–30K) | **`2048/2048` (100%)** Top-K overlap |
 | `dsa_topk_select_batch_radix` | 4-pass 8-bit radix histogram + single-pass compaction (`1.05 KiB` TG) | **`6.1–6.5×`** (`1.15s → 0.19s`, `144 GB/s`) | `bad = 0` (`N=1..32K` + ties) |
-| `dsa_topk_select` (`B=1` decode) | Single-token 4-pass radix (`dsa_topk_select_legacy` fallback) | **`4.84×`** at 128K (`1.628 → 0.336 ms`) | `bad = 0` (`N=1..128K` + 128K ties) |
+| `dsa_topk_select` (`B=1` decode) | Single-token 4-pass radix (`1.05 KiB` TG) | **`4.84×`** at 128K (`1.628 → 0.336 ms`) | `bad = 0` (`N=1..128K` + 128K ties) |
 | Shared-expert NVMe overlap | Interleave `shared_w1/w2` inside `Step D` NVMe waits | **`-85–94%`** NVMe `io_wait` | Identical math |
 | Chunkwise WY-DeltaProduct GDP | Pure-FP32 `C=16, M=48`, log-decay cumsum (`12 KiB` scan TG) | **`2.17×`** (`2.78s → 1.28s` at 24K–30K) | `st_diff ≤ 2.09e-07`, `out_diff ≤ 3.34e-06` |
 

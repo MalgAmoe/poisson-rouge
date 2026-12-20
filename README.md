@@ -16,8 +16,8 @@
 
 ```bash
 make                     # Build M1 harness, M2 kernel suite, M3 44-block engine, and C11 tokenizer
-make check               # Full gate: zero-warning build, 15 kernel suites (normal + PR_LEGACY_PREFILL=1),
-                         #   BF16 + MXFP8 44-block smoke/feature parity, Python & tokenizer self-tests
+make check               # Full gate: zero-warning build, 15 kernel suites, BF16 + MXFP8 44-block
+                         #   smoke/feature parity, and Python + tokenizer self-tests
 
 # Download official NemoChonk-Nano weights (~59 GiB) & repack into git-ignored weights/
 make fetch-weights

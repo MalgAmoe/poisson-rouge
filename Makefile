@@ -109,8 +109,7 @@ repack-fp4-trunk:
 		--trunk-dtype mxfp8 --lm-head-dtype mxfp8 --fp4-families ffn,gdp --fp4-mode fp4_f16
 
 check: all test-kernels smoke-44 smoke-44-mxfp8 test-python test-tokenizer
-	PR_LEGACY_PREFILL=1 ./$(M2_BIN) > /dev/null
-	@echo "ALL CHECKS PASSED (normal + PR_LEGACY_PREFILL=1)"
+	@echo "ALL CHECKS PASSED"
 
 asan:
 	$(MAKE) clean

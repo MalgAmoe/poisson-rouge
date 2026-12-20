@@ -620,59 +620,6 @@ kernel void dsa_topk_select(
     }
 }
 
-/* 14b. Legacy Single-Token Top-K (32-step binary search fallback for PR_LEGACY_PREFILL=1 & A/B tests) */
-kernel void dsa_topk_select_legacy(
-    const device float      *scores  [[buffer(0)]],
-    constant     PrTopkArgs &args    [[buffer(1)]],
-    device       uint32_t   *sel_idx [[buffer(2)]],
-    uint                     tid     [[thread_position_in_threadgroup]]
-) {
-    const uint N = args.seq_len;
-    const uint K = min(args.top_k, N);
-    if (N <= args.top_k) {
-        for (uint i = tid; i < N; i += 256u) sel_idx[i] = i;
-        return;
-    }
-
-    threadgroup uint        red[8];
-    threadgroup atomic_uint out_pos;
-
-    uint lo = 0u, hi = 0xFFFFFFFFu;
-    for (uint bit = 0u; bit < 32u; bit++) {
-        uint mid = lo + ((hi - lo) >> 1u) + 1u;
-        if (bit == 31u && lo == hi) mid = lo;
-        uint cnt = 0u;
-        for (uint i = tid; i < N; i += 256u) {
-            if (float_to_sortable_u32(scores[i]) >= mid) cnt++;
-        }
-        uint s_c = simd_sum(cnt);
-        if ((tid & 31u) == 0u) red[tid >> 5u] = s_c;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint total = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (total >= K) lo = mid; else hi = mid - 1u;
-        if (lo == hi) break;
-    }
-
-    if (tid == 0u) atomic_store_explicit(&out_pos, 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint thresh = lo;
-    for (uint i = tid; i < N; i += 256u) {
-        if (float_to_sortable_u32(scores[i]) > thresh) {
-            uint pos = atomic_fetch_add_explicit(&out_pos, 1u, memory_order_relaxed);
-            if (pos < K) sel_idx[pos] = i;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = tid; i < N; i += 256u) {
-        if (float_to_sortable_u32(scores[i]) == thresh) {
-            uint pos = atomic_fetch_add_explicit(&out_pos, 1u, memory_order_relaxed);
-            if (pos < K) sel_idx[pos] = i;
-        }
-    }
-}
-
 /* ============================================================================
  * 15. Initialize 3-Stream WideResidual from BF16 Token Embedding Row
  *     Broadcasts embed_row to ALL num_streams (matches modeling_nemochonk.py:846!).
@@ -2139,64 +2086,8 @@ kernel void dsa_indexer_score_batch_mpp(
     }
 }
 
-/* 34. Batched Exact GPU Top-K Selection: Grid (B, 1, 1), TG (256, 1, 1) */
-kernel void dsa_topk_select_batch(
-    const device float          *scores  [[buffer(0)]], /* [B, max_seq] */
-    constant     PrDsaBatchArgs &args    [[buffer(1)]],
-    device       uint32_t       *sel_idx [[buffer(2)]], /* [B, top_k]   */
-    uint                         tg_id   [[threadgroup_position_in_grid]],
-    uint                         tid     [[thread_position_in_threadgroup]]
-) {
-    const uint t = tg_id;
-    const uint N = args.start_pos + t + 1u;
-    const uint K = min(args.top_k, N);
-    const device float *sc = scores  + (uint64_t)t * args.max_seq;
-    device       uint32_t *si = sel_idx + (uint64_t)t * args.top_k;
-
-    if (N <= args.top_k) {
-        for (uint i = tid; i < N; i += 256u) si[i] = i;
-        return;
-    }
-
-    threadgroup uint red[8];
-    threadgroup atomic_uint out_pos;
-    uint lo = 0u, hi = 0xFFFFFFFFu;
-    for (uint bit = 0u; bit < 32u; bit++) {
-        uint mid = lo + ((hi - lo) >> 1u) + 1u;
-        if (bit == 31u && lo == hi) mid = lo;
-        uint cnt = 0u;
-        for (uint i = tid; i < N; i += 256u) {
-            if (float_to_sortable_u32(sc[i]) >= mid) cnt++;
-        }
-        uint s_c = simd_sum(cnt);
-        if ((tid & 31u) == 0u) red[tid >> 5u] = s_c;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint total = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (total >= K) lo = mid; else hi = mid - 1u;
-        if (lo == hi) break;
-    }
-    if (tid == 0u) atomic_store_explicit(&out_pos, 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint thresh = lo;
-    for (uint i = tid; i < N; i += 256u) {
-        if (float_to_sortable_u32(sc[i]) > thresh) {
-            uint pos = atomic_fetch_add_explicit(&out_pos, 1u, memory_order_relaxed);
-            if (pos < K) si[pos] = i;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = tid; i < N; i += 256u) {
-        if (float_to_sortable_u32(sc[i]) == thresh) {
-            uint pos = atomic_fetch_add_explicit(&out_pos, 1u, memory_order_relaxed);
-            if (pos < K) si[pos] = i;
-        }
-    }
-}
-
-/* 34b. 4-Pass 8-Bit Radix-Histogram GPU Top-K + Single-Pass Disjoint Compaction (1.06 KiB TG RAM):
- *      Grid (B, 1, 1), TG (256, 1, 1). 5 DRAM passes total vs 34 passes for 32-bit binary search!
- *      Preserves exact N <= top_k identity early exit and exact threshold/tie semantics. */
+/* 34. 4-Pass 8-Bit Radix-Histogram GPU Top-K + Single-Pass Disjoint Compaction (1.06 KiB TG RAM):
+ *     Grid (B, 1, 1), TG (256, 1, 1). Preserves exact N <= top_k identity early exit & tie semantics. */
 kernel void dsa_topk_select_batch_radix(
     const device float          *scores  [[buffer(0)]], /* [B, max_seq] */
     constant     PrDsaBatchArgs &args    [[buffer(1)]],

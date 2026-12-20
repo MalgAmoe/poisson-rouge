@@ -29,7 +29,6 @@ struct PrKernelCtx {
     id<MTLComputePipelineState> pso_rmsnorm;
     id<MTLComputePipelineState> pso_layernorm;
     id<MTLComputePipelineState> pso_dsa_topk;
-    id<MTLComputePipelineState> pso_dsa_topk_legacy;
     id<MTLComputePipelineState> pso_embed_streams;
     id<MTLComputePipelineState> pso_kv_append;
     id<MTLComputePipelineState> pso_fp8_mv;
@@ -51,7 +50,6 @@ struct PrKernelCtx {
     id<MTLComputePipelineState> pso_kv_append_batch;
     id<MTLComputePipelineState> pso_dsa_idx_batch;
     id<MTLComputePipelineState> pso_dsa_idx_mpp;
-    id<MTLComputePipelineState> pso_dsa_topk_batch;
     id<MTLComputePipelineState> pso_dsa_topk_radix;
     id<MTLComputePipelineState> pso_sparse_mqa_batch;
     id<MTLComputePipelineState> pso_sparse_mqa_shared;
@@ -72,7 +70,6 @@ struct PrKernelCtx {
     id<MTLComputePipelineState> pso_fp4_micro_f16;
     id<MTLComputePipelineState> pso_fp4_mm_batch;
     id<MTLComputePipelineState> pso_fp4_mm_batch_f16;
-    bool                        use_legacy_prefill;
     PrMetalCtx                 *owned_mctx; /* non-NULL only when created via pr_kernels_init() */
 };
 
@@ -150,7 +147,6 @@ static PrKernelCtx *init_internal(id<MTLDevice> dev, id<MTLCommandQueue> q,
         k->pso_rmsnorm         = make_pso(dev, lib, @"rmsnorm_1d");
         k->pso_layernorm       = make_pso(dev, lib, @"layernorm_bias");
         k->pso_dsa_topk        = make_pso(dev, lib, @"dsa_topk_select");
-        k->pso_dsa_topk_legacy = make_pso(dev, lib, @"dsa_topk_select_legacy");
         k->pso_embed_streams   = make_pso(dev, lib, @"embed_bf16_to_streams");
         k->pso_kv_append       = make_pso(dev, lib, @"kv_cache_append");
         k->pso_fp8_mv          = make_pso(dev, lib, @"fp8_e4m3_matvec");
@@ -171,7 +167,6 @@ static PrKernelCtx *init_internal(id<MTLDevice> dev, id<MTLCommandQueue> q,
         k->pso_kv_append_batch = make_pso(dev, lib, @"kv_cache_append_batch");
         k->pso_dsa_idx_batch   = make_pso(dev, lib, @"dsa_indexer_score_batch");
         k->pso_dsa_idx_mpp     = make_pso(dev, lib, @"dsa_indexer_score_batch_mpp");
-        k->pso_dsa_topk_batch  = make_pso(dev, lib, @"dsa_topk_select_batch");
         k->pso_dsa_topk_radix  = make_pso(dev, lib, @"dsa_topk_select_batch_radix");
         k->pso_sparse_mqa_batch = make_pso(dev, lib, @"sparse_mqa_batch");
         k->pso_sparse_mqa_shared= make_pso(dev, lib, @"sparse_mqa_batch_shared_kv");
@@ -190,22 +185,18 @@ static PrKernelCtx *init_internal(id<MTLDevice> dev, id<MTLCommandQueue> q,
         k->pso_fp4_micro_f16   = make_pso_bool_const(dev, lib, @"fp4_e2m1_microbatch", 1, true);
         k->pso_fp4_mm_batch    = make_pso_bool_const(dev, lib, @"fp4_e2m1_matmul_batch", 1, false);
         k->pso_fp4_mm_batch_f16= make_pso_bool_const(dev, lib, @"fp4_e2m1_matmul_batch", 1, true);
-        {
-            const char *leg = getenv("PR_LEGACY_PREFILL");
-            k->use_legacy_prefill = (leg != NULL && leg[0] != '\0' && strcmp(leg, "0") != 0);
-        }
 
         if (!k->pso_moe_w1 || !k->pso_moe_w2 || !k->pso_router ||
             !k->pso_gdp_bf16 || !k->pso_dsa_idx || !k->pso_sparse_mqa ||
             !k->pso_wide_read_bf16 || !k->pso_wide_write_bf16 ||
             !k->pso_bf16_mv || !k->pso_gdp_conv || !k->pso_gdp_gate || !k->pso_rmsnorm ||
-            !k->pso_layernorm || !k->pso_dsa_topk || !k->pso_dsa_topk_legacy || !k->pso_embed_streams || !k->pso_kv_append ||
+            !k->pso_layernorm || !k->pso_dsa_topk || !k->pso_embed_streams || !k->pso_kv_append ||
             !k->pso_fp8_mv || !k->pso_embed_batch || !k->pso_wide_read_batch ||
             !k->pso_wide_write_batch || !k->pso_bf16_mm_batch || !k->pso_fp8_mm_batch ||
             !k->pso_rmsnorm_batch || !k->pso_layernorm_batch || !k->pso_router_batch ||
             !k->pso_gdp_conv_batch || !k->pso_gdp_gate_batch || !k->pso_gdp_batch ||
             !k->pso_gdp_wy_prep || !k->pso_gdp_wy_scan || !k->pso_gdp_wy_norm ||
-            !k->pso_kv_append_batch || !k->pso_dsa_idx_batch || !k->pso_dsa_idx_mpp || !k->pso_dsa_topk_batch || !k->pso_dsa_topk_radix ||
+            !k->pso_kv_append_batch || !k->pso_dsa_idx_batch || !k->pso_dsa_idx_mpp || !k->pso_dsa_topk_radix ||
             !k->pso_sparse_mqa_batch || !k->pso_sparse_mqa_shared || !k->pso_moe_w1_batch || !k->pso_moe_w2_batch ||
             !k->pso_zero_f32 || !k->pso_bf16_micro || !k->pso_fp8_micro ||
             !k->pso_moe_w1_micro || !k->pso_moe_w2_micro ||
@@ -244,8 +235,7 @@ void pr_kernels_destroy(PrKernelCtx *k) {
         k->pso_wide_read_bf16 = nil;  k->pso_wide_write_bf16 = nil; k->pso_bf16_mv = nil;
         k->pso_gdp_conv = nil;        k->pso_gdp_gate = nil;
         k->pso_rmsnorm = nil;         k->pso_layernorm = nil;
-        k->pso_dsa_topk = nil;        k->pso_dsa_topk_legacy = nil;
-        k->pso_embed_streams = nil;
+        k->pso_dsa_topk = nil;        k->pso_embed_streams = nil;
         k->pso_kv_append = nil;       k->pso_fp8_mv = nil;
         k->pso_embed_batch = nil;     k->pso_wide_read_batch = nil;
         k->pso_wide_write_batch = nil;k->pso_bf16_mm_batch = nil;
@@ -255,7 +245,7 @@ void pr_kernels_destroy(PrKernelCtx *k) {
         k->pso_gdp_batch = nil;       k->pso_gdp_wy_prep = nil;
         k->pso_gdp_wy_scan = nil;     k->pso_gdp_wy_norm = nil;
         k->pso_kv_append_batch = nil;
-        k->pso_dsa_idx_batch = nil;   k->pso_dsa_idx_mpp = nil;   k->pso_dsa_topk_batch = nil; k->pso_dsa_topk_radix = nil;
+        k->pso_dsa_idx_batch = nil;   k->pso_dsa_idx_mpp = nil;   k->pso_dsa_topk_radix = nil;
         k->pso_sparse_mqa_batch = nil;k->pso_sparse_mqa_shared = nil;
         k->pso_moe_w1_batch = nil;
         k->pso_moe_w2_batch = nil;    k->pso_zero_f32 = nil;
@@ -679,19 +669,7 @@ void pr_enc_dsa_indexer(PrCmdBatch *b, PrMetalBuf *q_idx, PrMetalBuf *w_idx, PrM
            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
-void pr_enc_dsa_topk_legacy(PrCmdBatch *b, PrMetalBuf *scores, const PrTopkArgs *args, PrMetalBuf *sel_idx) {
-    [b->enc setComputePipelineState:b->k->pso_dsa_topk_legacy];
-    [b->enc setBuffer:pr_metal_buf_objc(scores)  offset:0 atIndex:0];
-    [b->enc setBytes:args length:sizeof(*args) atIndex:1];
-    [b->enc setBuffer:pr_metal_buf_objc(sel_idx) offset:0 atIndex:2];
-    [b->enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-}
-
 void pr_enc_dsa_topk(PrCmdBatch *b, PrMetalBuf *scores, const PrTopkArgs *args, PrMetalBuf *sel_idx) {
-    if (b->k->use_legacy_prefill) {
-        pr_enc_dsa_topk_legacy(b, scores, args, sel_idx);
-        return;
-    }
     [b->enc setComputePipelineState:b->k->pso_dsa_topk];
     [b->enc setBuffer:pr_metal_buf_objc(scores)  offset:0 atIndex:0];
     [b->enc setBytes:args length:sizeof(*args) atIndex:1];
@@ -951,7 +929,7 @@ void pr_enc_gdp_chunkwise_bf16(PrCmdBatch *b, PrMetalBuf *state, uint64_t state_
                                PrMetalBuf *beta, PrMetalBuf *decay, PrMetalBuf *gate,
                                PrMetalBuf *trunk, uint64_t onorm_off,
                                PrMetalBuf *wy_scratch, const PrGdpBatchArgs *args, PrMetalBuf *out) {
-    if (b->k->use_legacy_prefill || !wy_scratch || args->B < 16u || args->B > 256u ||
+    if (!wy_scratch || args->B < 16u || args->B > 256u ||
         args->qk_dim != 128u || args->v_dim != 64u || args->num_p != 3u) {
         pr_enc_gdp_batch_bf16(b, state, state_off, q, k, v, beta, decay, gate, trunk, onorm_off, args, out);
         return;
@@ -1043,23 +1021,10 @@ void pr_enc_kv_append_batch(PrCmdBatch *b, PrMetalBuf *k_idx, PrMetalBuf *k, PrM
     [b->enc dispatchThreadgroups:MTLSizeMake(1, args->B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
-void pr_enc_dsa_indexer_batch_legacy(PrCmdBatch *b, PrMetalBuf *q_idx, PrMetalBuf *w_idx,
-                                     PrMetalBuf *k_idx_cache, const PrDsaBatchArgs *args, PrMetalBuf *scores) {
-    [b->enc setComputePipelineState:b->k->pso_dsa_idx_batch];
-    [b->enc setBuffer:pr_metal_buf_objc(q_idx)       offset:0 atIndex:0];
-    [b->enc setBuffer:pr_metal_buf_objc(w_idx)       offset:0 atIndex:1];
-    [b->enc setBuffer:pr_metal_buf_objc(k_idx_cache) offset:0 atIndex:2];
-    [b->enc setBytes:args length:sizeof(*args) atIndex:3];
-    [b->enc setBuffer:pr_metal_buf_objc(scores)      offset:0 atIndex:4];
-    uint32_t max_len = args->start_pos + args->B;
-    [b->enc dispatchThreadgroups:MTLSizeMake((max_len + 3u) / 4u, args->B, 1)
-           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-}
-
 void pr_enc_dsa_indexer_batch(PrCmdBatch *b, PrMetalBuf *q_idx, PrMetalBuf *w_idx,
                               PrMetalBuf *k_idx_cache, const PrDsaBatchArgs *args, PrMetalBuf *scores) {
-    if (!b->k->use_legacy_prefill && args->B >= 16u && args->idx_heads == 4u && args->idx_dim == 128u) {
-        uint32_t max_len = args->start_pos + args->B;
+    uint32_t max_len = args->start_pos + args->B;
+    if (args->B >= 16u && args->idx_heads == 4u && args->idx_dim == 128u) {
         [b->enc setComputePipelineState:b->k->pso_dsa_idx_mpp];
         [b->enc setBuffer:pr_metal_buf_objc(q_idx)       offset:0 atIndex:0];
         [b->enc setBuffer:pr_metal_buf_objc(w_idx)       offset:0 atIndex:1];
@@ -1070,7 +1035,15 @@ void pr_enc_dsa_indexer_batch(PrCmdBatch *b, PrMetalBuf *q_idx, PrMetalBuf *w_id
                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return;
     }
-    pr_enc_dsa_indexer_batch_legacy(b, q_idx, w_idx, k_idx_cache, args, scores);
+    /* Small-batch path (e.g. B <= 5 speculative verify where 64x64 tiles under-utilize GPU) */
+    [b->enc setComputePipelineState:b->k->pso_dsa_idx_batch];
+    [b->enc setBuffer:pr_metal_buf_objc(q_idx)       offset:0 atIndex:0];
+    [b->enc setBuffer:pr_metal_buf_objc(w_idx)       offset:0 atIndex:1];
+    [b->enc setBuffer:pr_metal_buf_objc(k_idx_cache) offset:0 atIndex:2];
+    [b->enc setBytes:args length:sizeof(*args) atIndex:3];
+    [b->enc setBuffer:pr_metal_buf_objc(scores)      offset:0 atIndex:4];
+    [b->enc dispatchThreadgroups:MTLSizeMake((max_len + 3u) / 4u, args->B, 1)
+           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
 void pr_kctx_dsa_idx_mpp_info(PrKernelCtx *k, uint32_t *out_max_threads_per_tg,
@@ -1080,19 +1053,7 @@ void pr_kctx_dsa_idx_mpp_info(PrKernelCtx *k, uint32_t *out_max_threads_per_tg,
     if (out_static_tg_mem_bytes) *out_static_tg_mem_bytes = (uint32_t)k->pso_dsa_idx_mpp.staticThreadgroupMemoryLength;
 }
 
-void pr_enc_dsa_topk_batch_legacy(PrCmdBatch *b, PrMetalBuf *scores, const PrDsaBatchArgs *args, PrMetalBuf *sel_idx) {
-    [b->enc setComputePipelineState:b->k->pso_dsa_topk_batch];
-    [b->enc setBuffer:pr_metal_buf_objc(scores)  offset:0 atIndex:0];
-    [b->enc setBytes:args length:sizeof(*args) atIndex:1];
-    [b->enc setBuffer:pr_metal_buf_objc(sel_idx) offset:0 atIndex:2];
-    [b->enc dispatchThreadgroups:MTLSizeMake(args->B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-}
-
 void pr_enc_dsa_topk_batch(PrCmdBatch *b, PrMetalBuf *scores, const PrDsaBatchArgs *args, PrMetalBuf *sel_idx) {
-    if (b->k->use_legacy_prefill) {
-        pr_enc_dsa_topk_batch_legacy(b, scores, args, sel_idx);
-        return;
-    }
     [b->enc setComputePipelineState:b->k->pso_dsa_topk_radix];
     [b->enc setBuffer:pr_metal_buf_objc(scores)  offset:0 atIndex:0];
     [b->enc setBytes:args length:sizeof(*args) atIndex:1];
@@ -1107,22 +1068,9 @@ void pr_kctx_dsa_topk_radix_info(PrKernelCtx *k, uint32_t *out_max_threads_per_t
     if (out_static_tg_mem_bytes) *out_static_tg_mem_bytes = (uint32_t)k->pso_dsa_topk_radix.staticThreadgroupMemoryLength;
 }
 
-void pr_enc_sparse_mqa_batch_legacy(PrCmdBatch *b, PrMetalBuf *q, PrMetalBuf *k_cache, PrMetalBuf *v_cache,
-                                    PrMetalBuf *sel_idx, const PrSparseMqaBatchArgs *args, PrMetalBuf *out) {
-    [b->enc setComputePipelineState:b->k->pso_sparse_mqa_batch];
-    [b->enc setBuffer:pr_metal_buf_objc(q)       offset:0 atIndex:0];
-    [b->enc setBuffer:pr_metal_buf_objc(k_cache) offset:0 atIndex:1];
-    [b->enc setBuffer:pr_metal_buf_objc(v_cache) offset:0 atIndex:2];
-    [b->enc setBuffer:pr_metal_buf_objc(sel_idx) offset:0 atIndex:3];
-    [b->enc setBytes:args length:sizeof(*args) atIndex:4];
-    [b->enc setBuffer:pr_metal_buf_objc(out)     offset:0 atIndex:5];
-    [b->enc dispatchThreadgroups:MTLSizeMake(args->q_heads, args->B, 1)
-           threadsPerThreadgroup:MTLSizeMake(args->head_dim, 1, 1)];
-}
-
 void pr_enc_sparse_mqa_batch(PrCmdBatch *b, PrMetalBuf *q, PrMetalBuf *k_cache, PrMetalBuf *v_cache,
                              PrMetalBuf *sel_idx, const PrSparseMqaBatchArgs *args, PrMetalBuf *out) {
-    if (!b->k->use_legacy_prefill && args->B >= 16u && args->q_heads == 16u && args->head_dim == 256u) {
+    if (args->B >= 16u && args->q_heads == 16u && args->head_dim == 256u) {
         [b->enc setComputePipelineState:b->k->pso_sparse_mqa_shared];
         [b->enc setBuffer:pr_metal_buf_objc(q)       offset:0 atIndex:0];
         [b->enc setBuffer:pr_metal_buf_objc(k_cache) offset:0 atIndex:1];
@@ -1134,7 +1082,16 @@ void pr_enc_sparse_mqa_batch(PrCmdBatch *b, PrMetalBuf *q, PrMetalBuf *k_cache, 
                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         return;
     }
-    pr_enc_sparse_mqa_batch_legacy(b, q, k_cache, v_cache, sel_idx, args, out);
+    /* Small-batch path (e.g. B <= 5 speculative verify: 16 Q-head TGs/tok for full GPU occupancy) */
+    [b->enc setComputePipelineState:b->k->pso_sparse_mqa_batch];
+    [b->enc setBuffer:pr_metal_buf_objc(q)       offset:0 atIndex:0];
+    [b->enc setBuffer:pr_metal_buf_objc(k_cache) offset:0 atIndex:1];
+    [b->enc setBuffer:pr_metal_buf_objc(v_cache) offset:0 atIndex:2];
+    [b->enc setBuffer:pr_metal_buf_objc(sel_idx) offset:0 atIndex:3];
+    [b->enc setBytes:args length:sizeof(*args) atIndex:4];
+    [b->enc setBuffer:pr_metal_buf_objc(out)     offset:0 atIndex:5];
+    [b->enc dispatchThreadgroups:MTLSizeMake(args->q_heads, args->B, 1)
+           threadsPerThreadgroup:MTLSizeMake(args->head_dim, 1, 1)];
 }
 
 void pr_kctx_sparse_mqa_shared_info(PrKernelCtx *k, uint32_t *out_max_threads_per_tg,

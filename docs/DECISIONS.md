@@ -48,8 +48,8 @@ Concise record of why the engine is shaped the way it is, backed by direct measu
   - **FP16-scale vs UE8M0 tradeoff (controlled vs official BF16)**: `fp4_f16` (`2.85 GiB`) beat bounded-MSE UE8M0 (`2.77 GiB`, `de ∈ {-4..+2}`) on ranking fidelity (`avg_KL 0.0144 vs 0.0273`, `max_KL 0.0872 vs 0.2823`, `60/60 vs 58/60` Top-1) and fresh speed for `+80 MiB`; UE8M0 was slightly lower on dPPL (`+1.61% vs +2.08%`) and `-80 MiB`. Including SparseMQA jumped dPPL to `+5.17%` / `max_KL 0.252`, so SparseMQA stays protected.
   - **Why sub-4-bit routed experts were parked** (preserved on branch `exp/sub4bit-experts-pilot` at `a24226a`): A controlled 2×3 factorial on `{L0, L13}` proved `W2` dominates sensitivity (`Q3+Q3`: `0.0188 KL`, `Q2+Q3`: `0.0207`, `Q2+Q2`: `0.0498`, `Q2+MXFP4`: `+0.0086` incremental KL / `+1.20%` dPPL on just 2 layers). Keeping native MXFP4 experts protects quality without the cache-geometry complexity.
 
-## 10. 128K Prefill & Decode Kernel Suite (Near-Lossless Within Tolerance + `PR_LEGACY_PREFILL=1` Fallback)
-- **Choice**: Add five targeted Metal 4.0 kernels while preserving legacy fallbacks behind `PR_LEGACY_PREFILL=1` (`0` / unset = fast path):
+## 10. 128K Prefill & Decode Kernel Suite (Near-Lossless Within Tolerance)
+- **Choice**: Five targeted Metal 4.0 kernels for large batches (`B >= 16`) and single-token decode (with dedicated small-batch `B < 16` kernels for speculative verification):
   1. `sparse_mqa_batch_shared_kv`: Exact FP32 Q × FP16 KV (`16.06 KiB` TG, `max_abs ≤ 4.58e-08`), cutting MQA attention at `24K–30K` **`4.57×`** (`6.03s → 1.32s`).
   2. `dsa_indexer_score_batch_mpp`: Native FP16 `half × half → float` MPP `64×64×32` (`21.00 KiB` TG, **`2048/2048` 100% Top-K overlap**), cutting indexer scoring **`10.8×`** (`4.10s → 0.38s`).
   3. `dsa_topk_select_batch_radix` + single-token `dsa_topk_select`: 4-pass 8-bit radix histogram + single-pass disjoint compaction (`1.05 KiB` TG, exact `N ≤ 2048` identity early exit), speeding up batch Top-K **`6.1–6.5×`** and single-token 128K decode Top-K **`4.84×`** (`1.628 ms → 0.336 ms`, `-10.3 ms/tok` across 8 layers).
@@ -59,4 +59,3 @@ Concise record of why the engine is shaped the way it is, backed by direct measu
 - **Reproduction Fingerprints**:
   - Repack daily trunk: `make repack-fp4-trunk` (`weights/repacked-fp4-trunk/trunk.bin`, `2.85 GiB`, `trunk_sha16 = 303dc08b2ad971cf`).
   - Frozen eval doc hash (`long_prefix=2400, long_score=60`): `long_ids_sha16 = 4577cbf6d963e852`.
-  - Fallback toggle: `PR_LEGACY_PREFILL=1` selects `sparse_mqa_batch`, `dsa_indexer_score_batch`, `dsa_topk_select_batch`, `dsa_topk_select_legacy`, and sequential `gdp_recurrent_batch_r3_bf16`; `PR_LEGACY_PREFILL=0` or unset uses the fast kernels.
