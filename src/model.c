@@ -164,6 +164,7 @@ typedef struct {
     uint32_t trunk_quant_mode;
     uint64_t hash_lo;
     uint64_t hash_hi;
+    uint64_t trunk_fingerprint;
 } PrPrefixFileHdr;
 
 typedef struct {
@@ -179,6 +180,7 @@ struct PrModel {
     PrKernelCtx   *kctx;
     PrExpertCache *cache;
     PrTrunkHeader  hdr;
+    uint64_t       trunk_fingerprint;
     PrEmbedHeader  embed_hdr;
     int            embed_fd;
 
@@ -501,6 +503,17 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
         pr_model_destroy(m);
         return NULL;
     }
+    /* Compute 64-bit FNV-1a fingerprint over trunk header + tensor directory so any repack
+     * or precision-policy change automatically invalidates & prunes stale .prstate caches! */
+    {
+        uint64_t fp = 0xCBF29CE484222325ULL;
+        const uint8_t *hb = (const uint8_t *)&m->hdr;
+        for (size_t i = 0; i < sizeof(m->hdr); i++) { fp ^= hb[i]; fp *= 0x100000001B3ULL; }
+        const uint8_t *eb = (const uint8_t *)entries;
+        size_t elen = (size_t)m->hdr.n_tensors * sizeof(PrTensorEntry);
+        for (size_t i = 0; i < elen; i++) { fp ^= eb[i]; fp *= 0x100000001B3ULL; }
+        m->trunk_fingerprint = fp;
+    }
     free(entries);
 
     if (!pr_vm_slab_alloc(&m->trunk_slab, m->hdr.payload_bytes, PR_VM_ALLOC_VM_ALLOCATE)) {
@@ -664,6 +677,7 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
         DIR *dir = opendir(m->prefix_cache_dir);
         if (dir) {
             struct dirent *de;
+            uint32_t pruned = 0;
             while ((de = readdir(dir)) != NULL && m->n_disk_prefixes < PR_PREFIX_DISK_MAX_SLOTS) {
                 size_t nl = strlen(de->d_name);
                 if (nl < 9 || strcmp(de->d_name + nl - 8, ".prstate") != 0) continue;
@@ -674,7 +688,7 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
                 PrPrefixFileHdr fh;
                 bool obsolete = false;
                 if (fread(&fh, sizeof(fh), 1, f) == 1 && fh.magic == PR_PREFIX_MAGIC) {
-                    if (fh.version != 2) {
+                    if (fh.version != 3 || fh.trunk_fingerprint != m->trunk_fingerprint) {
                         obsolete = true;
                     } else if (fh.n_tokens > 0 && fh.n_tokens < m->max_seq_len &&
                                fh.n_gdp_layers == m->n_gdp_layers && fh.n_mqa_layers == m->n_mqa_layers &&
@@ -695,9 +709,14 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
                 fclose(f);
                 if (obsolete) {
                     remove(fpath);
+                    pruned++;
                 }
             }
             closedir(dir);
+            if (pruned > 0) {
+                fprintf(stderr, "[prefix_cache] pruned %u stale/incompatible .prstate file(s) from '%s'\n",
+                        pruned, m->prefix_cache_dir);
+            }
             if (m->n_disk_prefixes > 0) {
                 fprintf(stderr, "[prefix_cache] indexed %u on-disk prefix state(s) in '%s'\n",
                         m->n_disk_prefixes, m->prefix_cache_dir);
@@ -2063,14 +2082,15 @@ static bool save_prefix_to_disk(PrModel *m, const uint32_t *token_ids, uint32_t 
     if (!f) return false;
 
     PrPrefixFileHdr fh = {
-        .magic            = PR_PREFIX_MAGIC,
-        .version          = 2,
-        .n_tokens         = n_tokens,
-        .n_gdp_layers     = m->n_gdp_layers,
-        .n_mqa_layers     = m->n_mqa_layers,
-        .trunk_quant_mode = m->hdr.trunk_quant_mode,
-        .hash_lo          = h_lo,
-        .hash_hi          = h_hi,
+        .magic             = PR_PREFIX_MAGIC,
+        .version           = 3,
+        .n_tokens          = n_tokens,
+        .n_gdp_layers      = m->n_gdp_layers,
+        .n_mqa_layers      = m->n_mqa_layers,
+        .trunk_quant_mode  = m->hdr.trunk_quant_mode,
+        .hash_lo           = h_lo,
+        .hash_hi           = h_hi,
+        .trunk_fingerprint = m->trunk_fingerprint,
     };
 
     bool ok = write_exact_file(f, &fh, sizeof(fh)) &&
@@ -2109,7 +2129,8 @@ static bool load_prefix_from_disk(PrModel *m, const PrDiskPrefixEntry *e) {
     FILE *f = fopen(e->path, "rb");
     if (!f) return false;
     PrPrefixFileHdr fh;
-    if (!read_exact_file(f, &fh, sizeof(fh)) || fh.magic != PR_PREFIX_MAGIC || fh.version != 2 || fh.n_tokens != e->n_tokens) {
+    if (!read_exact_file(f, &fh, sizeof(fh)) || fh.magic != PR_PREFIX_MAGIC || fh.version != 3 ||
+        fh.trunk_fingerprint != m->trunk_fingerprint || fh.n_tokens != e->n_tokens) {
         fclose(f);
         return false;
     }
