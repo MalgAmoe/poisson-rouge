@@ -196,7 +196,10 @@ static PrKernelCtx *init_internal(id<MTLDevice> dev, id<MTLCommandQueue> q,
         k->pso_fp4_micro_f16   = make_pso_bool_const(dev, lib, @"fp4_e2m1_microbatch", 1, true);
         k->pso_fp4_mm_batch    = make_pso_bool_const(dev, lib, @"fp4_e2m1_matmul_batch", 1, false);
         k->pso_fp4_mm_batch_f16= make_pso_bool_const(dev, lib, @"fp4_e2m1_matmul_batch", 1, true);
-        k->use_legacy_prefill  = (getenv("PR_LEGACY_PREFILL") != NULL);
+        {
+            const char *leg = getenv("PR_LEGACY_PREFILL");
+            k->use_legacy_prefill = (leg != NULL && leg[0] != '\0' && strcmp(leg, "0") != 0);
+        }
 
         if (!k->pso_moe_w1 || !k->pso_moe_w2 || !k->pso_router || !k->pso_gdp ||
             !k->pso_gdp_bf16 || !k->pso_dsa_idx || !k->pso_sparse_mqa || !k->pso_wide_read ||

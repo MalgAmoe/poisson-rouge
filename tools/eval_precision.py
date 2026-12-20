@@ -353,12 +353,16 @@ def validate_c11_compile(text: str) -> tuple[bool, str]:
             err_lines = [ln for ln in lines if "error:" in ln]
             first_err = (err_lines or lines or ["compile error"])[0]
             return False, first_err
-        if not has_main:
-            rr = subprocess.run([str(exe)], capture_output=True, text=True, timeout=5)
-            if rr.returncode != 0:
-                return False, f"functional SPSC test failed (rc={rr.returncode})"
-            return True, "clang -std=c11 + SPSC functional test PASS"
-        return True, "clang -std=c11 compile OK (model supplied main)"
+        rr = subprocess.run([str(exe)], capture_output=True, text=True, timeout=5)
+        if rr.returncode != 0:
+            kind = "model main()" if has_main else "functional SPSC test"
+            return False, f"{kind} failed (rc={rr.returncode})"
+        return (
+            True,
+            "clang -std=c11 + model main() PASS"
+            if has_main
+            else "clang -std=c11 + SPSC functional test PASS",
+        )
 
 
 def main() -> int:
@@ -374,6 +378,8 @@ def main() -> int:
     ap.add_argument("--spec-draft", type=int, default=0)
     ap.add_argument("--save-ref-dir", type=Path, default=None, help="Directory to save reference logits + JSON")
     ap.add_argument("--ref-dir", type=Path, default=None, help="Reference directory to compare against")
+    ap.add_argument("--max-avg-kl", type=float, default=None, help="Optional CI gate: max long-context avg KL")
+    ap.add_argument("--max-dppl-pct", type=float, default=None, help="Optional CI gate: max long-context dPPL %%")
     args = ap.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -501,7 +507,7 @@ def main() -> int:
             f"| cache={tool_gen['hit_pct']:5.1f}% | tool={tc_ok} ({tc_msg})"
         )
 
-        failed = False
+        failed = (not tc_ok) or (not c11_ok)
         if args.ref_dir is not None:
             ref = json.loads((args.ref_dir / "summary.json").read_text(encoding="utf-8"))
             print(f"\n=== Exact Full-Vocabulary FP64 Comparison vs {ref['model_dir']} ===")
@@ -543,7 +549,11 @@ def main() -> int:
                 f"  SPEED (fresh)   | code={code_gen['tps']:.2f} vs {rcg['tps']:.2f} tok/s "
                 f"({code_gen['tps']/max(1e-6, rcg['tps']):.2f}x) | tool_valid={tc_ok} | c11_compile={c11_ok}"
             )
-            if not tc_ok:
+            if args.max_avg_kl is not None and lst["avg_kl"] > args.max_avg_kl:
+                print(f"  [GATE FAIL] long avg_KL {lst['avg_kl']:.6f} > {args.max_avg_kl:.6f}")
+                failed = True
+            if args.max_dppl_pct is not None and dppl_pct > args.max_dppl_pct:
+                print(f"  [GATE FAIL] long dPPL {dppl_pct:+.2f}% > {args.max_dppl_pct:+.2f}%")
                 failed = True
 
         return 1 if failed else 0
