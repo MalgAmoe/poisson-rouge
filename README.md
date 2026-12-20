@@ -14,10 +14,20 @@
 ## Quick Build & Run (macOS 26+, Apple Silicon)
 
 ```bash
-make                     # Build M1 benchmark harness + M2 Metal 4 kernel suite
-make test-kernels        # Run FP64 parity & M5 microbenchmarks for all 8 core kernels
+make                     # Build M1 benchmark harness, M2 kernel suite, and M3 44-block engine
+make test-kernels        # Run FP64 parity & M5 microbenchmarks for all 14 core kernels
+make smoke-44            # End-to-end 44-block synthetic generation smoke test
 
 # Run M1 memory & NVMe I/O experiments (E1–E5) on a synthetic experts file
 ./build/bench_io_cache create build/synth_experts.bin 2048
 ./build/bench_io_cache all build/synth_experts.bin
+
+# Download official NemoChonk-Nano weights (~59 GiB) & repack into git-ignored weights/
+make fetch-weights
+
+# Inspect top-10 logits & greedy output (M3.5 parity check)
+uv run --with mistral-common python3 tools/verify_parity.py --model-dir weights/repacked --tekken weights/hf/tekken.json
+
+# Start OpenAI /v1/chat/completions server for Mistral Vibe (M4)
+uv run --with mistral-common python3 tools/vibe_bridge.py --model-dir weights/repacked --tekken weights/hf/tekken.json --chunks 44
 ```
