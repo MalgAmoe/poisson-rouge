@@ -8,7 +8,8 @@
 
 ## Documentation & Results
 
-- [SPEC.md](SPEC.md) — Hardware baseline, verified M0 model geometry, 4-tier memory design, experiment matrix (E1–E6), and measured M1/M2 benchmark results.
+- [docs/DECISIONS.md](docs/DECISIONS.md) — Concise ADR summary of key measured architecture decisions (Path A vs B, MXFP8, M5 MPP `matmul2d`, FP16 KV, `.prstate` v2, elastic cache).
+- [SPEC.md](SPEC.md) — Hardware baseline, verified M0 model geometry, 4-tier memory design, experiment matrix (E1–E6), and measured M1–M5 benchmark results.
 - [docs/params.json](docs/params.json) & [docs/tensor_manifest.json](docs/tensor_manifest.json) — Upstream config and full 60,861-tensor manifest fetched via HTTP Range requests.
 
 ## Quick Build & Run (macOS 26+, Apple Silicon)

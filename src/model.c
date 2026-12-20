@@ -640,24 +640,30 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
                 FILE *f = fopen(fpath, "rb");
                 if (!f) continue;
                 PrPrefixFileHdr fh;
-                if (fread(&fh, sizeof(fh), 1, f) == 1 &&
-                    fh.magic == PR_PREFIX_MAGIC && fh.version == 2 &&
-                    fh.n_tokens > 0 && fh.n_tokens < m->max_seq_len &&
-                    fh.n_gdp_layers == m->n_gdp_layers && fh.n_mqa_layers == m->n_mqa_layers &&
-                    fh.trunk_quant_mode == m->hdr.trunk_quant_mode) {
-                    uint32_t *toks = malloc((size_t)fh.n_tokens * sizeof(uint32_t));
-                    if (toks && fread(toks, sizeof(uint32_t), fh.n_tokens, f) == fh.n_tokens) {
-                        PrDiskPrefixEntry *e = &m->disk_prefixes[m->n_disk_prefixes++];
-                        snprintf(e->path, sizeof(e->path), "%s", fpath);
-                        e->n_tokens = fh.n_tokens;
-                        e->hash_lo  = fh.hash_lo;
-                        e->hash_hi  = fh.hash_hi;
-                        e->tokens   = toks;
-                    } else {
-                        free(toks);
+                bool obsolete = false;
+                if (fread(&fh, sizeof(fh), 1, f) == 1 && fh.magic == PR_PREFIX_MAGIC) {
+                    if (fh.version != 2) {
+                        obsolete = true;
+                    } else if (fh.n_tokens > 0 && fh.n_tokens < m->max_seq_len &&
+                               fh.n_gdp_layers == m->n_gdp_layers && fh.n_mqa_layers == m->n_mqa_layers &&
+                               fh.trunk_quant_mode == m->hdr.trunk_quant_mode) {
+                        uint32_t *toks = malloc((size_t)fh.n_tokens * sizeof(uint32_t));
+                        if (toks && fread(toks, sizeof(uint32_t), fh.n_tokens, f) == fh.n_tokens) {
+                            PrDiskPrefixEntry *e = &m->disk_prefixes[m->n_disk_prefixes++];
+                            snprintf(e->path, sizeof(e->path), "%s", fpath);
+                            e->n_tokens = fh.n_tokens;
+                            e->hash_lo  = fh.hash_lo;
+                            e->hash_hi  = fh.hash_hi;
+                            e->tokens   = toks;
+                        } else {
+                            free(toks);
+                        }
                     }
                 }
                 fclose(f);
+                if (obsolete) {
+                    remove(fpath);
+                }
             }
             closedir(dir);
             if (m->n_disk_prefixes > 0) {
