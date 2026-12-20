@@ -56,10 +56,12 @@ static void usage(const char *prog) {
  */
 /* 3-4-gram prompt-lookup drafter (inspired by Lunelette): scans history backwards for the
  * most recent occurrence of the last 4-gram (or 3-gram) and drafts up to max_draft tokens. */
+/* Prompt-lookup n-gram drafter (5->4-gram): requires >=4-token match so a 512-expert MoE
+ * only pays multi-token verify fan-out on high-confidence copies (code, identifiers, quotes). */
 static uint32_t find_ngram_draft(const uint32_t *hist, uint32_t len, uint32_t eos_id,
                                  uint32_t vocab, uint32_t *draft, uint32_t max_draft) {
-    if (!max_draft || len < 4u) return 0;
-    for (uint32_t n = 4u; n >= 3u; n--) {
+    if (!max_draft || len < 5u) return 0;
+    for (uint32_t n = 5u; n >= 4u; n--) {
         if (len <= n) continue;
         const uint32_t *needle = hist + (len - n);
         for (uint32_t pos = len - n; pos-- > 0;) {

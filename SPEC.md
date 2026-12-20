@@ -341,3 +341,21 @@ Unlocked Apple M5's dedicated per-core **GPU Neural Accelerators** (`MetalPerfor
 - **UX Polish (`--max-chunks` + `SIGUSR1` cancel)**:
   - Elastic Tier-2 cache auto-grows `+1` chunk (up to `56` = `13.95 GiB`) when `OS pressure == 1` with `>= 2.5 GiB` headroom below `recommendedMaxWorkingSetSize`, and shrinks immediately on `MEMORYPRESSURE_WARN`/`CRITICAL`.
   - Disconnecting an SSE client (e.g. pressing `Esc` in Mistral Vibe) triggers `SIGUSR1` in `vibe_bridge.py`, aborting 95B decode in **`94.2 ms`** (`< 1` token).
+
+---
+
+## 13. M6 (`exp/lunelette-ideas`) — First-Principles Speculative Decoding, Micro-Batch MXFP4 Kernels, FP8 LUT & Mach VM Guard
+
+Adapted three concepts from the dense 3B predecessor (`Lunelette`) to the physics of a 95.2B 512-expert SSD-streaming MoE on 32 GiB M5, validated head-to-head on real 95.2B MXFP8 weights (frozen `3,520`-expert warm profile, `44` chunks):
+
+- **Startup Mach VM Admission Guard (`pr_vm_available_bytes`)**: Queries Mach `(free + inactive) * page_size` before allocating Tier-2 slabs and auto-clamps initial `--chunks` (leaving a `3 GiB` OS reserve) when the laptop is already loaded, letting elastic growth expand back later.
+- **256-Entry Constant FP8 E4M3 LUT (`kFp8E4M3[256]`)**: Replaced bit-unpacking in `fp8_e4m3_matvec`, `fp8_e4m3_matmul_batch`, and `fp8_e4m3_microbatch` (`+3.6%` faster on M5: `6.14` vs `5.93 TFLOPS`).
+- **Prompt-Lookup Speculative Decoding (`--spec-draft 4`, `0` = off)**:
+  - **First-principles finding**: Reusing `32×64` BF16 MPP tiles for `B=5` verification wasted `97%` of tile rows on `1–5`-token experts (`res_moe = 100–120 ms`, `~371 ms` per verify step = `4.0×` single-token cost), introduced BF16 truncation drift at greedy ties, and 3-gram drafting fired prematurely during `[THINK]` (`18.8%` acceptance → `0.83×` slowdown at `T=0.7`).
+  - **Fix**: Added exact-FP32 register-tiled micro-batch kernels (`bf16_microbatch`, `fp8_e4m3_microbatch`, `mxfp4_expert_w1/w2_microbatch` auto-dispatched for `tok_count <= 8`, also accelerating sparse tail experts in regular prefill), fused small-batch MoE + Shared Expert + `MTLSharedEvent` NVMe wait into **one** command buffer, added per-step GDP/conv rollback (`pr_model_rollback_verify`), and tightened drafting to `4–5`-gram minimum.
+  - **Measured Real 95.2B MXFP8 Head-to-Head (`--spec-draft 0` vs `--spec-draft 4`, identical `3,520`-expert warm start)**:
+    - `B=5` verify latency: **`~371 ms` → `~171 ms` (`2.17×` faster**, peak burst **`29.2 tok/s`**).
+    - **400-token Makefile edit (`T=0.0`)**: `10.25 tok/s` (`38.94 s`) → **`16.18 tok/s` (`24.66 s`, `1.58×` speedup, `206/237 = 86.9%` acceptance, `400/400` exact greedy token match!)**.
+    - **140-token Makefile edit (`T=0.0`, mostly `[THINK]`)**: `10.91 tok/s` → **`12.93 tok/s` (`1.19×`, `63.5%` acceptance, `140/140` exact match)**.
+    - **120-token Makefile edit (`T=0.7`, stochastic residual rejection)**: `11.94 tok/s` → **`12.97 tok/s` (`1.09×`, `60.5%` acceptance)**.
+    - **120-token novel prose (`T=0.0`)**: `9.52 tok/s` → **`10.28 tok/s` (`1.08×`, `28/28 = 100%` acceptance)**.

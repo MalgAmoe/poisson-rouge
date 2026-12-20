@@ -2266,3 +2266,147 @@ kernel void gdp_recurrent_verify_r3_bf16(
 
     for (uint j4 = 0u; j4 < Dv4; j4++) my_row4[j4] = s_row4[j4];
 }
+
+/* 43. Grouped-Token Single-Expert MXFP4 W1 Micro-Batch (1 <= tok_count <= 8):
+ *     Exact FP32 register-tiled GEMV — reads each 4-bit weight ONCE across 1..8 tokens!
+ *     Eliminates 32-row MPP padding waste AND bfloat activation truncation during verify/sparse prefill.
+ *     Grid: (ceil(hidden_dim / 4), 1, 1), TG: (128, 1, 1) */
+kernel void mxfp4_expert_w1_microbatch(
+    const device float4           *latent_in4   [[buffer(0)]], /* [B_outer, 768/4] */
+    const device uint32_t         *task_tok_ids [[buffer(1)]], /* [N_tasks]        */
+    constant     PrGroupedMoeArgs &args         [[buffer(2)]],
+    device       float            *moe_hid      [[buffer(3)]], /* [tok_count, 4096]*/
+    uint                           tg_id        [[threadgroup_position_in_grid]],
+    uint                           simd_id      [[simdgroup_index_in_threadgroup]],
+    uint                           lane         [[thread_index_in_simdgroup]]
+) {
+    const uint row = tg_id * 4u + simd_id;
+    if (row >= args.hidden_dim) return;
+
+    const uint T        = args.tok_count;
+    const uint L4       = args.latent_dim >> 2u;   /* 192 */
+    const uint k_bytes  = args.latent_dim >> 1u;   /* 384 */
+    const uint n_blocks = args.latent_dim >> 5u;   /* 24  */
+
+    const device uchar4 *w_row = reinterpret_cast<const device uchar4 *>(
+        args.expert_gpu_addr + PR_EXPERT_OFF_W1 + (uint64_t)row * k_bytes);
+    const device uchar  *s_row = reinterpret_cast<const device uchar *>(
+        args.expert_gpu_addr + PR_EXPERT_OFF_W1_SCALE + (uint64_t)row * n_blocks);
+
+    uint t0 = task_tok_ids[args.tok_offset + 0u];
+    uint t1 = (T > 1u) ? task_tok_ids[args.tok_offset + 1u] : 0u;
+    uint t2 = (T > 2u) ? task_tok_ids[args.tok_offset + 2u] : 0u;
+    uint t3 = (T > 3u) ? task_tok_ids[args.tok_offset + 3u] : 0u;
+    uint t4 = (T > 4u) ? task_tok_ids[args.tok_offset + 4u] : 0u;
+    uint t5 = (T > 5u) ? task_tok_ids[args.tok_offset + 5u] : 0u;
+    uint t6 = (T > 6u) ? task_tok_ids[args.tok_offset + 6u] : 0u;
+    uint t7 = (T > 7u) ? task_tok_ids[args.tok_offset + 7u] : 0u;
+
+    const uint blk_in_wave = lane >> 1u; /* 0..15 */
+    const uint half_in_blk = lane & 1u;  /* 0..1  */
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+
+    for (uint blk = blk_in_wave; blk < n_blocks; blk += 16u) {
+        uint   wi = blk * 4u + half_in_blk * 2u;
+        float  sc = ue8m0_to_float(s_row[blk]);
+        uchar4 p0 = w_row[wi];
+        uchar4 p1 = w_row[wi + 1u];
+
+        float4 w0 = sc * float4(kE2M1[p0.x & 0xFu], kE2M1[p0.x >> 4u], kE2M1[p0.y & 0xFu], kE2M1[p0.y >> 4u]);
+        float4 w1 = sc * float4(kE2M1[p0.z & 0xFu], kE2M1[p0.z >> 4u], kE2M1[p0.w & 0xFu], kE2M1[p0.w >> 4u]);
+        float4 w2 = sc * float4(kE2M1[p1.x & 0xFu], kE2M1[p1.x >> 4u], kE2M1[p1.y & 0xFu], kE2M1[p1.y >> 4u]);
+        float4 w3 = sc * float4(kE2M1[p1.z & 0xFu], kE2M1[p1.z >> 4u], kE2M1[p1.w & 0xFu], kE2M1[p1.w >> 4u]);
+
+        uint xi4 = blk * 8u + half_in_blk * 4u;
+        {
+            const device float4 *xr = latent_in4 + (uint64_t)t0 * L4 + xi4;
+            a0 += dot(w0, xr[0]) + dot(w1, xr[1]) + dot(w2, xr[2]) + dot(w3, xr[3]);
+        }
+        if (T > 1u) { const device float4 *xr = latent_in4 + (uint64_t)t1 * L4 + xi4; a1 += dot(w0, xr[0]) + dot(w1, xr[1]) + dot(w2, xr[2]) + dot(w3, xr[3]); }
+        if (T > 2u) { const device float4 *xr = latent_in4 + (uint64_t)t2 * L4 + xi4; a2 += dot(w0, xr[0]) + dot(w1, xr[1]) + dot(w2, xr[2]) + dot(w3, xr[3]); }
+        if (T > 3u) { const device float4 *xr = latent_in4 + (uint64_t)t3 * L4 + xi4; a3 += dot(w0, xr[0]) + dot(w1, xr[1]) + dot(w2, xr[2]) + dot(w3, xr[3]); }
+        if (T > 4u) { const device float4 *xr = latent_in4 + (uint64_t)t4 * L4 + xi4; a4 += dot(w0, xr[0]) + dot(w1, xr[1]) + dot(w2, xr[2]) + dot(w3, xr[3]); }
+        if (T > 5u) { const device float4 *xr = latent_in4 + (uint64_t)t5 * L4 + xi4; a5 += dot(w0, xr[0]) + dot(w1, xr[1]) + dot(w2, xr[2]) + dot(w3, xr[3]); }
+        if (T > 6u) { const device float4 *xr = latent_in4 + (uint64_t)t6 * L4 + xi4; a6 += dot(w0, xr[0]) + dot(w1, xr[1]) + dot(w2, xr[2]) + dot(w3, xr[3]); }
+        if (T > 7u) { const device float4 *xr = latent_in4 + (uint64_t)t7 * L4 + xi4; a7 += dot(w0, xr[0]) + dot(w1, xr[1]) + dot(w2, xr[2]) + dot(w3, xr[3]); }
+    }
+
+    float s0 = simd_sum(a0); if (lane == 0u) moe_hid[(uint64_t)0u * args.hidden_dim + row] = clamped_squared_relu(s0, args.clamp_scale);
+    if (T > 1u) { float s = simd_sum(a1); if (lane == 0u) moe_hid[(uint64_t)1u * args.hidden_dim + row] = clamped_squared_relu(s, args.clamp_scale); }
+    if (T > 2u) { float s = simd_sum(a2); if (lane == 0u) moe_hid[(uint64_t)2u * args.hidden_dim + row] = clamped_squared_relu(s, args.clamp_scale); }
+    if (T > 3u) { float s = simd_sum(a3); if (lane == 0u) moe_hid[(uint64_t)3u * args.hidden_dim + row] = clamped_squared_relu(s, args.clamp_scale); }
+    if (T > 4u) { float s = simd_sum(a4); if (lane == 0u) moe_hid[(uint64_t)4u * args.hidden_dim + row] = clamped_squared_relu(s, args.clamp_scale); }
+    if (T > 5u) { float s = simd_sum(a5); if (lane == 0u) moe_hid[(uint64_t)5u * args.hidden_dim + row] = clamped_squared_relu(s, args.clamp_scale); }
+    if (T > 6u) { float s = simd_sum(a6); if (lane == 0u) moe_hid[(uint64_t)6u * args.hidden_dim + row] = clamped_squared_relu(s, args.clamp_scale); }
+    if (T > 7u) { float s = simd_sum(a7); if (lane == 0u) moe_hid[(uint64_t)7u * args.hidden_dim + row] = clamped_squared_relu(s, args.clamp_scale); }
+}
+
+/* 44. Grouped-Token Single-Expert MXFP4 W2 Micro-Batch + Atomic Accum (1 <= tok_count <= 8):
+ *     Exact FP32 register-tiled GEMV — reads each 4-bit weight ONCE across 1..8 tokens!
+ *     Grid: (ceil(latent_dim / 4), 1, 1), TG: (128, 1, 1) */
+kernel void mxfp4_expert_w2_microbatch_accum(
+    const device float4           *moe_hid4     [[buffer(0)]], /* [tok_count, 4096/4] */
+    const device uint32_t         *task_tok_ids [[buffer(1)]],
+    const device float            *task_weights [[buffer(2)]],
+    constant     PrGroupedMoeArgs &args         [[buffer(3)]],
+    device       atomic<float>    *latent_out   [[buffer(4)]], /* [B_outer, 768]      */
+    uint                           tg_id        [[threadgroup_position_in_grid]],
+    uint                           simd_id      [[simdgroup_index_in_threadgroup]],
+    uint                           lane         [[thread_index_in_simdgroup]]
+) {
+    const uint row = tg_id * 4u + simd_id;
+    if (row >= args.latent_dim) return;
+
+    const uint T        = args.tok_count;
+    const uint H4       = args.hidden_dim >> 2u;   /* 1024 */
+    const uint k_bytes  = args.hidden_dim >> 1u;   /* 2048 */
+    const uint n_blocks = args.hidden_dim >> 5u;   /* 128  */
+
+    const device uchar4 *w_row = reinterpret_cast<const device uchar4 *>(
+        args.expert_gpu_addr + PR_EXPERT_OFF_W2 + (uint64_t)row * k_bytes);
+    const device uchar  *s_row = reinterpret_cast<const device uchar *>(
+        args.expert_gpu_addr + PR_EXPERT_OFF_W2_SCALE + (uint64_t)row * n_blocks);
+
+    const uint blk_in_wave = lane >> 1u; /* 0..15 */
+    const uint half_in_blk = lane & 1u;  /* 0..1  */
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+
+    for (uint blk = blk_in_wave; blk < n_blocks; blk += 16u) {
+        uint   wi = blk * 4u + half_in_blk * 2u;
+        float  sc = ue8m0_to_float(s_row[blk]);
+        uchar4 p0 = w_row[wi];
+        uchar4 p1 = w_row[wi + 1u];
+
+        float4 w0 = sc * float4(kE2M1[p0.x & 0xFu], kE2M1[p0.x >> 4u], kE2M1[p0.y & 0xFu], kE2M1[p0.y >> 4u]);
+        float4 w1 = sc * float4(kE2M1[p0.z & 0xFu], kE2M1[p0.z >> 4u], kE2M1[p0.w & 0xFu], kE2M1[p0.w >> 4u]);
+        float4 w2 = sc * float4(kE2M1[p1.x & 0xFu], kE2M1[p1.x >> 4u], kE2M1[p1.y & 0xFu], kE2M1[p1.y >> 4u]);
+        float4 w3 = sc * float4(kE2M1[p1.z & 0xFu], kE2M1[p1.z >> 4u], kE2M1[p1.w & 0xFu], kE2M1[p1.w >> 4u]);
+
+        uint hi4 = blk * 8u + half_in_blk * 4u;
+        {
+            const device float4 *hr = moe_hid4 + hi4;
+            a0 += dot(w0, hr[0]) + dot(w1, hr[1]) + dot(w2, hr[2]) + dot(w3, hr[3]);
+        }
+        if (T > 1u) { const device float4 *hr = moe_hid4 + (uint64_t)1u * H4 + hi4; a1 += dot(w0, hr[0]) + dot(w1, hr[1]) + dot(w2, hr[2]) + dot(w3, hr[3]); }
+        if (T > 2u) { const device float4 *hr = moe_hid4 + (uint64_t)2u * H4 + hi4; a2 += dot(w0, hr[0]) + dot(w1, hr[1]) + dot(w2, hr[2]) + dot(w3, hr[3]); }
+        if (T > 3u) { const device float4 *hr = moe_hid4 + (uint64_t)3u * H4 + hi4; a3 += dot(w0, hr[0]) + dot(w1, hr[1]) + dot(w2, hr[2]) + dot(w3, hr[3]); }
+        if (T > 4u) { const device float4 *hr = moe_hid4 + (uint64_t)4u * H4 + hi4; a4 += dot(w0, hr[0]) + dot(w1, hr[1]) + dot(w2, hr[2]) + dot(w3, hr[3]); }
+        if (T > 5u) { const device float4 *hr = moe_hid4 + (uint64_t)5u * H4 + hi4; a5 += dot(w0, hr[0]) + dot(w1, hr[1]) + dot(w2, hr[2]) + dot(w3, hr[3]); }
+        if (T > 6u) { const device float4 *hr = moe_hid4 + (uint64_t)6u * H4 + hi4; a6 += dot(w0, hr[0]) + dot(w1, hr[1]) + dot(w2, hr[2]) + dot(w3, hr[3]); }
+        if (T > 7u) { const device float4 *hr = moe_hid4 + (uint64_t)7u * H4 + hi4; a7 += dot(w0, hr[0]) + dot(w1, hr[1]) + dot(w2, hr[2]) + dot(w3, hr[3]); }
+    }
+
+    float s0 = simd_sum(a0);
+    if (lane == 0u) atomic_fetch_add_explicit(&latent_out[(uint64_t)task_tok_ids[args.tok_offset + 0u] * args.latent_dim + row], task_weights[args.tok_offset + 0u] * s0, memory_order_relaxed);
+    if (T > 1u) { float s = simd_sum(a1); if (lane == 0u) atomic_fetch_add_explicit(&latent_out[(uint64_t)task_tok_ids[args.tok_offset + 1u] * args.latent_dim + row], task_weights[args.tok_offset + 1u] * s, memory_order_relaxed); }
+    if (T > 2u) { float s = simd_sum(a2); if (lane == 0u) atomic_fetch_add_explicit(&latent_out[(uint64_t)task_tok_ids[args.tok_offset + 2u] * args.latent_dim + row], task_weights[args.tok_offset + 2u] * s, memory_order_relaxed); }
+    if (T > 3u) { float s = simd_sum(a3); if (lane == 0u) atomic_fetch_add_explicit(&latent_out[(uint64_t)task_tok_ids[args.tok_offset + 3u] * args.latent_dim + row], task_weights[args.tok_offset + 3u] * s, memory_order_relaxed); }
+    if (T > 4u) { float s = simd_sum(a4); if (lane == 0u) atomic_fetch_add_explicit(&latent_out[(uint64_t)task_tok_ids[args.tok_offset + 4u] * args.latent_dim + row], task_weights[args.tok_offset + 4u] * s, memory_order_relaxed); }
+    if (T > 5u) { float s = simd_sum(a5); if (lane == 0u) atomic_fetch_add_explicit(&latent_out[(uint64_t)task_tok_ids[args.tok_offset + 5u] * args.latent_dim + row], task_weights[args.tok_offset + 5u] * s, memory_order_relaxed); }
+    if (T > 6u) { float s = simd_sum(a6); if (lane == 0u) atomic_fetch_add_explicit(&latent_out[(uint64_t)task_tok_ids[args.tok_offset + 6u] * args.latent_dim + row], task_weights[args.tok_offset + 6u] * s, memory_order_relaxed); }
+    if (T > 7u) { float s = simd_sum(a7); if (lane == 0u) atomic_fetch_add_explicit(&latent_out[(uint64_t)task_tok_ids[args.tok_offset + 7u] * args.latent_dim + row], task_weights[args.tok_offset + 7u] * s, memory_order_relaxed); }
+}

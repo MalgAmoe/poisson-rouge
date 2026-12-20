@@ -1544,7 +1544,7 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
     PrCacheStats st_before;
     pr_cache_get_stats(m->cache, &st_before);
 
-    const bool do_prof = (B >= 64 && getenv("PR_PROFILE") != NULL);
+    const bool do_prof = ((B >= 64 && getenv("PR_PROFILE") != NULL) || getenv("PR_PROFILE_ALL") != NULL);
     double t_std_gdp = 0.0, t_std_dense = 0.0, t_pair_gdp = 0.0, t_pair_mqa = 0.0;
     double t_res_moe = 0.0, t_miss_moe = 0.0, t_shared_up = 0.0;
 
@@ -1701,6 +1701,7 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
             }
         }
 
+        const bool fused_small = (!do_prof && B <= PR_PREFILL_SUB_MAX && miss_n <= PR_PREFILL_RING_HALF);
         {
             double tp_m0 = do_prof ? now_ms() : 0.0;
             PrCmdBatch *b = pr_batch_begin(m->kctx);
@@ -1756,10 +1757,54 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
             }
             enc_grouped_moe_list(b, pf, res_addrs, res_offs, res_cnts, res_n);
 
-            bool ok = pr_batch_commit(b, true, NULL);
+            if (fused_small) {
+                /* Small-batch fused path (verify / small prefill): overlap Shared Expert with NVMe I/O,
+                 * then wait on ring_sig[0], run missing experts, routed_norm + up_proj + wide_write in ONE CB! */
+                pr_enc_wide_read_norm_bf16_batch(b, pf->streams, 0, m->trunk_buf,
+                                                 mo->ffn_read_logit, mo->ffn_norm, B, &wargs, pf->x_norm, 0);
+                pr_batch_barrier(b);
+                PrMatmulBatchArgs sw1 = { .M = PR_SHARED_HIDDEN_DIM, .K = D, .B = B, .mode = PR_MATVEC_CLAMPED_RELU2, .clamp_scale = 16.0f };
+                PrMatmulBatchArgs sw2 = { .M = D, .K = PR_SHARED_HIDDEN_DIM, .B = B, .mode = PR_MATVEC_PLAIN };
+                enc_trunk_matmul_batch(b, m->trunk_buf, mo->shared_w1, pf->x_norm,  0, &sw1, pf->ffn_hid, 0);
+                pr_batch_barrier(b);
+                enc_trunk_matmul_batch(b, m->trunk_buf, mo->shared_w2, pf->ffn_hid, 0, &sw2, pf->sub_out, 0);
+                pr_batch_barrier(b);
+
+                if (miss_n > 0) {
+                    if (ring_sig[0] > 0) {
+                        pr_batch_wait_event(b, pr_cache_io_event(m->cache), ring_sig[0]);
+                    }
+                    pr_enc_use_resource_read(b, ring_buf);
+                    uint32_t m_offs[PR_PREFILL_RING_HALF];
+                    uint32_t m_cnts[PR_PREFILL_RING_HALF];
+                    for (uint32_t k = 0; k < miss_n; k++) {
+                        uint32_t le = miss_list[k].local_e;
+                        m_offs[k] = exp_off[le];
+                        m_cnts[k] = exp_cnt[le];
+                    }
+                    enc_grouped_moe_list(b, pf, ring_addrs[0], m_offs, m_cnts, miss_n);
+                }
+
+                PrNormArgs rn = { .dim = PR_EXPERT_LATENT_DIM, .eps = 1e-5f };
+                pr_enc_rmsnorm_bf16_batch(b, pf->latent_out, 0, m->trunk_buf, mo->routed_norm,
+                                          B, &rn, pf->latent_norm, 0);
+                pr_batch_barrier(b);
+                PrMatmulBatchArgs mup = { .M = D, .K = PR_EXPERT_LATENT_DIM, .B = B, .mode = PR_MATVEC_ACCUM };
+                enc_trunk_matmul_batch(b, m->trunk_buf, mo->up_proj, pf->latent_norm, 0, &mup, pf->sub_out, 0);
+                pr_batch_barrier(b);
+                pr_enc_wide_write_bf16_batch(b, pf->streams, 0, pf->sub_out, 0,
+                                             m->trunk_buf, mo->ffn_ret_logit, mo->ffn_write_logit, B, &wargs);
+                pr_batch_barrier(b);
+            }
+
+            bool ok = pr_batch_commit(b, (res_n > 0 || !fused_small), NULL);
             for (uint32_t r = 0; r < res_n; r++) pr_cache_unpin_packed(m->cache, res_list[r].packed);
             if (do_prof) t_res_moe += (now_ms() - tp_m0);
             if (!ok) return false;
+        }
+        if (fused_small) {
+            tel.overlap_block_ms += (now_ms() - t_ov0);
+            continue;
         }
 
         /* Step D: Double-buffered NVMe-overlapped grouped streaming (48 experts/batch; 2 batches ahead!) */
@@ -2064,6 +2109,11 @@ static bool load_prefix_from_disk(PrModel *m, const PrDiskPrefixEntry *e) {
     return true;
 }
 
+/* Save in-RAM prefix snapshot (and optionally persist full .prstate v2 to disk).
+ * Invariant: SparseMQA KV buffers are strictly append-only indexed by pos, so decode tokens
+ * generated after snap_pos never overwrite [0 .. snap_pos-1]. Only the ~30 MiB in-place GDP +
+ * conv1d recurrent states need a RAM copy; pr_model_reset_state() clears snap_pos = 0 whenever
+ * pos resets, and save/load_prefix_to_disk() serialize all 8 FP16 KV caches alongside GDP state. */
 bool pr_model_save_prefix_snapshot(PrModel *m, const uint32_t *token_ids, uint32_t n_tokens, bool persist_disk) {
     if (!m || !token_ids || n_tokens == 0 || n_tokens != m->pos) return false;
     size_t sz_st = (size_t)pr_metal_buf_allocated_size(m->gdp_states);
