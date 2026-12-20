@@ -272,13 +272,14 @@ kernel void gdp_recurrent_step_r3(
     threadgroup float pred[64];
     threadgroup float red_buf[128];
 
-    /* Steps 1..P: Generalized Householder updates:
-     *   pred[j] = sum_i S[i, j] * k_p[i]
-     *   S[i, j] += beta_p * k_p[i] * (v_p[j] - pred[j]) */
+    /* Steps 1..P: Generalized Householder updates (HEAD-BEFORE-HOUSEHOLDER axis order:
+     *   k: [H, P, Dk], v: [H, P, Dv], beta: [H, P] matching modeling_nemochonk.py!).
+     *   pred[j] = sum_i S[i, j] * k[h, p, i]
+     *   S[i, j] += beta[h, p] * k[h, p, i] * (v[h, p, j] - pred[j]) */
     for (uint p = 0u; p < args.num_p; p++) {
-        const device float *k_p = k + ((uint64_t)p * args.n_heads + head) * Dk;
-        const device float *v_p = v + ((uint64_t)p * args.n_heads + head) * Dv;
-        float b_p = beta[p * args.n_heads + head];
+        const device float *k_p = k + ((uint64_t)head * args.num_p + p) * Dk;
+        const device float *v_p = v + ((uint64_t)head * args.num_p + p) * Dv;
+        float b_p = beta[head * args.num_p + p];
 
         if (tid < Dk) sk[tid] = k_p[tid];
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -328,20 +329,19 @@ kernel void gdp_recurrent_step_r3(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    /* Mamba2-style gated group-RMSNorm per head (Dv = 64) */
+    /* Mamba2-style gated group-RMSNorm per head (norm_before_gate = False):
+     *   u = o * silu(gate); out = rmsnorm(u) * o_norm */
     if (tid < Dv) {
-        float o_val = pred[tid];
-        float sq = o_val * o_val;
-        float ssum = simd_sum(sq);
+        uint off = head * Dv + tid;
+        float g_in = gate[off];
+        float silu_g = g_in / (1.0f + exp(-g_in));
+        float u_val = pred[tid] * silu_g;
+        float ssum = simd_sum(u_val * u_val);
         if ((tid & 31u) == 0u) red_buf[tid >> 5u] = ssum;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float mean_sq = (red_buf[0] + red_buf[1]) / float(Dv);
         float inv_rms = rsqrt(mean_sq + args.norm_eps);
-
-        uint off = head * Dv + tid;
-        float g_in = gate[off];
-        float silu_g = g_in / (1.0f + exp(-g_in));
-        out[off] = (o_val * inv_rms) * onorm[off] * silu_g;
+        out[off] = (u_val * inv_rms) * onorm[off];
     }
 }
 
@@ -364,6 +364,7 @@ kernel void dsa_indexer_score(
     if (tok >= args.seq_len) return;
 
     const device float *k_t = k_cache + (uint64_t)tok * args.idx_dim;
+    const float w_scale = rsqrt(float(args.idx_heads * args.idx_dim)); /* (4*128)^-0.5 */
     float total = 0.0f;
     for (uint h = 0u; h < args.idx_heads; h++) {
         const device float *q_h = q_idx + h * args.idx_dim;
@@ -372,7 +373,7 @@ kernel void dsa_indexer_score(
             acc += q_h[d] * k_t[d];
         }
         float dot = simd_sum(acc);
-        if (dot > 0.0f) total += w_idx[h] * dot;
+        if (dot > 0.0f) total += (w_idx[h] * w_scale) * dot;
     }
     if (lane == 0u) {
         scores[tok] = total;
@@ -472,13 +473,10 @@ kernel void wide_residual_read_norm(
     device       float         *out        [[buffer(4)]], /* [dim]    */
     uint                        tid        [[thread_position_in_threadgroup]]
 ) {
-    /* Softmax over 3 read_logits */
-    float m = max(read_logit[0], max(read_logit[1], read_logit[2]));
-    float e0 = exp(read_logit[0] - m);
-    float e1 = exp(read_logit[1] - m);
-    float e2 = exp(read_logit[2] - m);
-    float inv = 1.0f / (e0 + e1 + e2);
-    float w0 = e0 * inv, w1 = e1 * inv, w2 = e2 * inv;
+    /* Sigmoid per-stream weights (matches WideResidualReader in modeling_nemochonk.py!) */
+    float w0 = 1.0f / (1.0f + exp(-read_logit[0]));
+    float w1 = 1.0f / (1.0f + exp(-read_logit[1]));
+    float w2 = 1.0f / (1.0f + exp(-read_logit[2]));
 
     float sq_sum = 0.0f;
     for (uint d = tid; d < args.dim; d += 256u) {
@@ -518,7 +516,7 @@ kernel void wide_residual_write(
     for (uint s = 0u; s < args.num_streams; s++) {
         float forget = args.max_forget / (1.0f + exp(retention_logit[s]));
         float ret = 1.0f - forget;
-        float ww = write_logit[s];
+        float ww = 2.0f / (1.0f + exp(-write_logit[s]));
         uint idx = s * args.dim + gid;
         streams[idx] = ret * streams[idx] + ww * x;
     }
@@ -617,7 +615,9 @@ kernel void gdp_conv1d_silu_l2norm(
     uint n_sg = (args.head_dim + 31u) >> 5u;
     float total_sq = 0.0f;
     for (uint i = 0u; i < n_sg; i++) total_sq += red[i];
-    out[ch] = act * rsqrt(total_sq + args.eps);
+    /* apply_l2norm == 2 (GDP q) also applies Dk^-0.5 scaling! */
+    float scale = (args.apply_l2norm == 2u) ? rsqrt(float(args.head_dim)) : 1.0f;
+    out[ch] = act * rsqrt(total_sq + args.eps) * scale;
 }
 
 /* ============================================================================
@@ -784,7 +784,7 @@ kernel void dsa_topk_select(
 
 /* ============================================================================
  * 15. Initialize 3-Stream WideResidual from BF16 Token Embedding Row
- *     wide_embedding = false -> stream 0 gets embedding, streams 1..2 zeroed.
+ *     Broadcasts embed_row to ALL num_streams (matches modeling_nemochonk.py:846!).
  *     Grid: (ceil(dim / 256), 1, 1), TG: (256, 1, 1)
  * ============================================================================ */
 kernel void embed_bf16_to_streams(
@@ -795,15 +795,13 @@ kernel void embed_bf16_to_streams(
 ) {
     if (gid >= args.dim) return;
     float v = float(embed_row[gid]);
-    streams[gid] = v;
-    for (uint s = 1u; s < args.num_streams; s++) {
-        streams[s * args.dim + gid] = 0.0f;
+    for (uint s = 0u; s < args.num_streams; s++) {
+        streams[s * args.dim + gid] = v;
     }
 }
 
 /* ============================================================================
  * 16. 3-Stream WideResidual Read + Fused RMSNorm (BF16 weights direct from trunk.bin)
- *     If norm_w_valid == 0 (readout before final norm), writes unnormalized stream mix.
  * ============================================================================ */
 kernel void wide_residual_read_norm_bf16(
     const device float         *streams    [[buffer(0)]],
@@ -813,15 +811,9 @@ kernel void wide_residual_read_norm_bf16(
     device       float         *out        [[buffer(4)]],
     uint                        tid        [[thread_position_in_threadgroup]]
 ) {
-    float r0 = float(read_logit[0]);
-    float r1 = float(read_logit[1]);
-    float r2 = float(read_logit[2]);
-    float m  = max(r0, max(r1, r2));
-    float e0 = exp(r0 - m);
-    float e1 = exp(r1 - m);
-    float e2 = exp(r2 - m);
-    float inv = 1.0f / (e0 + e1 + e2);
-    float w0 = e0 * inv, w1 = e1 * inv, w2 = e2 * inv;
+    float w0 = 1.0f / (1.0f + exp(-float(read_logit[0])));
+    float w1 = 1.0f / (1.0f + exp(-float(read_logit[1])));
+    float w2 = 1.0f / (1.0f + exp(-float(read_logit[2])));
 
     float sq_sum = 0.0f;
     for (uint d = tid; d < args.dim; d += 256u) {
@@ -858,14 +850,14 @@ kernel void wide_residual_write_bf16(
     for (uint s = 0u; s < args.num_streams; s++) {
         float forget = args.max_forget / (1.0f + exp(float(retention_logit[s])));
         float ret = 1.0f - forget;
-        float ww  = float(write_logit[s]);
+        float ww  = 2.0f / (1.0f + exp(-float(write_logit[s])));
         uint idx  = s * args.dim + gid;
         streams[idx] = ret * streams[idx] + ww * x;
     }
 }
 
 /* ============================================================================
- * 18. GDP P=3 Step with BF16 o_norm direct from trunk.bin
+ * 18. GDP P=3 Step with BF16 o_norm direct from trunk.bin (Head-before-Householder + gate-before-norm)
  * ============================================================================ */
 kernel void gdp_recurrent_step_r3_bf16(
     device       float         *state [[buffer(0)]],
@@ -900,9 +892,9 @@ kernel void gdp_recurrent_step_r3_bf16(
     threadgroup float red_buf[128];
 
     for (uint p = 0u; p < args.num_p; p++) {
-        const device float *k_p = k + ((uint64_t)p * args.n_heads + head) * Dk;
-        const device float *v_p = v + ((uint64_t)p * args.n_heads + head) * Dv;
-        float b_p = beta[p * args.n_heads + head];
+        const device float *k_p = k + ((uint64_t)head * args.num_p + p) * Dk;
+        const device float *v_p = v + ((uint64_t)head * args.num_p + p) * Dv;
+        float b_p = beta[head * args.num_p + p];
 
         if (tid < Dk) sk[tid] = k_p[tid];
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -942,16 +934,15 @@ kernel void gdp_recurrent_step_r3_bf16(
     }
 
     if (tid < Dv) {
-        float o_val = pred[tid];
-        float ssum = simd_sum(o_val * o_val);
-        if ((tid & 31u) == 0u) red_buf[tid >> 5u] = ssum;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float inv_rms = rsqrt((red_buf[0] + red_buf[1]) / float(Dv) + args.norm_eps);
-
         uint off = head * Dv + tid;
         float g_in = gate[off];
         float silu_g = g_in / (1.0f + exp(-g_in));
-        out[off] = (o_val * inv_rms) * float(onorm[off]) * silu_g;
+        float u_val = pred[tid] * silu_g;
+        float ssum = simd_sum(u_val * u_val);
+        if ((tid & 31u) == 0u) red_buf[tid >> 5u] = ssum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv_rms = rsqrt((red_buf[0] + red_buf[1]) / float(Dv) + args.norm_eps);
+        out[off] = (u_val * inv_rms) * float(onorm[off]);
     }
 }
 

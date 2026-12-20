@@ -581,8 +581,8 @@ static void encode_gdp_mixer(PrModel *m, PrCmdBatch *b, const BlockWeights *bw) 
     pr_enc_bf16_matvec(b, m->trunk_buf, g->w_decay, m->x_norm_buf, &mdc, m->gdp_decay_raw);
     pr_batch_barrier(b);
 
-    /* Conv1D (k=4) + SiLU + L2-norm + beta/decay prep */
-    PrGdpConvNormArgs cq = { .channels = 3072, .head_dim = 128, .apply_l2norm = 1, .eps = 1e-6f };
+    /* Conv1D (k=4) + SiLU + L2-norm (apply_l2norm=2 on q adds Dk^-0.5 scale!) + beta/decay prep */
+    PrGdpConvNormArgs cq = { .channels = 3072, .head_dim = 128, .apply_l2norm = 2, .eps = 1e-6f };
     PrGdpConvNormArgs ck = { .channels = 9216, .head_dim = 128, .apply_l2norm = 1, .eps = 1e-6f };
     PrGdpConvNormArgs cv = { .channels = 4608, .head_dim = 64,  .apply_l2norm = 0, .eps = 1e-6f };
     PrGdpGateDecayArgs gd = { .n_heads = 24, .num_p = 3 };
@@ -742,10 +742,8 @@ bool pr_model_forward_token(PrModel *m, uint32_t token_id, float *out_logits, Pr
             pr_batch_barrier(b);
 
             PrRouterArgs rargs = { .num_experts = PR_EXPERTS_PER_LAYER, .top_k = PR_ACTIVE_EXPERTS_PER_TOK, .routed_scale = 3.16f };
-            PrNormArgs   rn    = { .dim = PR_EXPERT_LATENT_DIM, .eps = 1e-5f };
             pr_enc_router_topk(b, m->router_logits, m->trunk_buf, mo->router_biases,
                                &rargs, m->router_ids, m->router_weights);
-            pr_enc_rmsnorm_bf16(b, m->latent_in_buf, m->trunk_buf, mo->routed_norm, &rn, m->latent_norm_buf);
             if (!pr_batch_commit(b, true, NULL)) return false;
         }
         tel.router_ms += (now_ms() - t_r0);
@@ -796,7 +794,7 @@ bool pr_model_forward_token(PrModel *m, uint32_t token_id, float *out_logits, Pr
             pr_batch_barrier(b);
         }
 
-        /* Routed MXFP4 Experts (top-10) -> up_proj accumulated directly onto shared_experts output! */
+        /* Routed MXFP4 Experts (top-10 on latent_in_buf) -> routed_expert_norm -> up_proj accumulated onto shared_experts! */
         PrLatentMoeArgs margs = {0};
         margs.num_experts = acq.count;
         margs.latent_dim  = PR_EXPERT_LATENT_DIM;
@@ -806,12 +804,16 @@ bool pr_model_forward_token(PrModel *m, uint32_t token_id, float *out_logits, Pr
             margs.gpu_addrs[k] = acq.gpu_addrs[k];
             margs.router_weights[k] = rweights[k];
         }
-        pr_enc_latent_moe(b, m->latent_norm_buf, m->moe_hid_buf, m->latent_out_buf,
+        pr_enc_latent_moe(b, m->latent_in_buf, m->moe_hid_buf, m->latent_out_buf,
                           &margs, acq.chunks, acq.unique_chunk_count);
         pr_batch_barrier(b);
 
+        PrNormArgs rn = { .dim = PR_EXPERT_LATENT_DIM, .eps = 1e-5f };
+        pr_enc_rmsnorm_bf16(b, m->latent_out_buf, m->trunk_buf, mo->routed_norm, &rn, m->latent_norm_buf);
+        pr_batch_barrier(b);
+
         PrBf16MatvecArgs mup = { .M = D, .K = PR_EXPERT_LATENT_DIM, .mode = PR_MATVEC_ACCUM };
-        pr_enc_bf16_matvec(b, m->trunk_buf, mo->up_proj, m->latent_out_buf, &mup, m->sub_out_buf);
+        pr_enc_bf16_matvec(b, m->trunk_buf, mo->up_proj, m->latent_norm_buf, &mup, m->sub_out_buf);
         pr_batch_barrier(b);
 
         pr_enc_wide_write_bf16(b, m->streams_buf, m->sub_out_buf, m->trunk_buf,

@@ -31,6 +31,7 @@ try:
         UserMessage,
     )
     from mistral_common.protocol.instruct.request import ChatCompletionRequest
+    from mistral_common.protocol.instruct.tool_calls import Function, FunctionCall, Tool, ToolCall
     from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
 except ImportError:
     MistralTokenizer = None  # type: ignore[assignment,misc]
@@ -113,21 +114,81 @@ def encode_openai_messages(tokenizer, body: dict) -> list[int]:
         if isinstance(content, list):
             content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
         if role == "system":
-            msgs.append(SystemMessage(content=content))
+            msgs.append(SystemMessage(content=content or ""))
         elif role == "assistant":
-            msgs.append(AssistantMessage(content=content))
+            tc_list = None
+            if m.get("tool_calls"):
+                tc_list = []
+                for tc in m["tool_calls"]:
+                    fn = tc.get("function", {})
+                    tc_list.append(
+                        ToolCall(
+                            id=tc.get("id", "call_0"),
+                            function=FunctionCall(
+                                name=fn.get("name", ""),
+                                arguments=fn.get("arguments", "{}"),
+                            ),
+                        )
+                    )
+            msgs.append(AssistantMessage(content=content, tool_calls=tc_list))
         elif role == "tool":
             msgs.append(
                 ToolMessage(
-                    content=content,
-                    tool_call_id=m.get("tool_call_id", "0"),
+                    content=content or "",
+                    tool_call_id=m.get("tool_call_id", "call_0"),
                     name=m.get("name", "tool"),
                 )
             )
         else:
-            msgs.append(UserMessage(content=content))
-    req = ChatCompletionRequest(messages=msgs)
+            msgs.append(UserMessage(content=content or ""))
+
+    tools = None
+    if body.get("tools"):
+        tools = []
+        for t in body["tools"]:
+            fn = t.get("function", {})
+            tools.append(
+                Tool(
+                    function=Function(
+                        name=fn.get("name", ""),
+                        description=fn.get("description", ""),
+                        parameters=fn.get("parameters", {"type": "object", "properties": {}}),
+                    )
+                )
+            )
+    req = ChatCompletionRequest(messages=msgs, tools=tools)
     return tokenizer.encode_chat_completion(req).tokens
+
+
+def parse_mistral_tool_calls(text: str) -> tuple[str, list[dict]]:
+    """Parse Mistral `[TOOL_CALLS]` blocks into OpenAI tool_calls objects."""
+    marker = "[TOOL_CALLS]"
+    idx = text.find(marker)
+    if idx < 0:
+        return text, []
+    prefix = text[:idx].strip()
+    raw = text[idx + len(marker) :].strip()
+    calls: list[dict] = []
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            parsed = [parsed]
+        if isinstance(parsed, list):
+            for i, item in enumerate(parsed):
+                if isinstance(item, dict) and "name" in item:
+                    args = item.get("arguments", {})
+                    args_str = args if isinstance(args, str) else json.dumps(args)
+                    calls.append(
+                        {
+                            "id": item.get("id", f"call_{uuid.uuid4().hex[:9]}"),
+                            "type": "function",
+                            "function": {"name": item["name"], "arguments": args_str},
+                            "index": i,
+                        }
+                    )
+    except json.JSONDecodeError:
+        return text, []
+    return prefix, calls
 
 
 def make_handler(engine: EngineClient, tokenizer, model_name: str, eos_id: int):
@@ -211,7 +272,15 @@ def make_handler(engine: EngineClient, tokenizer, model_name: str, eos_id: int):
                     for tid in engine.generate_stream(prompt_ids, max_tokens, temperature, min_p, eos_id)
                     if tid != eos_id
                 ]
-                text = tokenizer.decode(gen_ids)
+                full_text = tokenizer.decode(gen_ids)
+                text, tool_calls = parse_mistral_tool_calls(full_text)
+                msg_obj: dict = {"role": "assistant", "content": text if text else None}
+                finish_reason = "stop"
+                if tool_calls:
+                    msg_obj["tool_calls"] = [
+                        {k: v for k, v in tc.items() if k != "index"} for tc in tool_calls
+                    ]
+                    finish_reason = "tool_calls"
                 self._send_json(
                     200,
                     {
@@ -222,8 +291,8 @@ def make_handler(engine: EngineClient, tokenizer, model_name: str, eos_id: int):
                         "choices": [
                             {
                                 "index": 0,
-                                "message": {"role": "assistant", "content": text},
-                                "finish_reason": "stop",
+                                "message": msg_obj,
+                                "finish_reason": finish_reason,
                             }
                         ],
                         "usage": {

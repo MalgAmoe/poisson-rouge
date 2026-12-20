@@ -290,9 +290,9 @@ static void test_gdp_step(PrKernelCtx *kctx, bool *all_ok) {
         double *Sh = ref_state + (size_t)h * Dk * Dv;
         for (size_t i = 0; i < Dk * Dv; i++) Sh[i] *= (double)dp[h];
         for (uint32_t p = 0; p < P; p++) {
-            const float *kh = kp + ((size_t)p * H + h) * Dk;
-            const float *vh = vp + ((size_t)p * H + h) * Dv;
-            double b_p = (double)bp[p * H + h];
+            const float *kh = kp + ((size_t)h * P + p) * Dk;
+            const float *vh = vp + ((size_t)h * P + p) * Dv;
+            double b_p = (double)bp[h * P + p];
             double pred[64] = {0};
             for (uint32_t i = 0; i < Dk; i++) {
                 for (uint32_t j = 0; j < Dv; j++) pred[j] += Sh[i * Dv + j] * (double)kh[i];
@@ -308,13 +308,17 @@ static void test_gdp_step(PrKernelCtx *kctx, bool *all_ok) {
         for (uint32_t i = 0; i < Dk; i++) {
             for (uint32_t j = 0; j < Dv; j++) o[j] += Sh[i * Dv + j] * (double)qh[i];
         }
+        double u[64];
         double sq = 0.0;
-        for (uint32_t j = 0; j < Dv; j++) sq += o[j] * o[j];
-        double inv_rms = 1.0 / sqrt(sq / (double)Dv + 1e-5);
         for (uint32_t j = 0; j < Dv; j++) {
             double g = (double)gp[h * Dv + j];
             double silu_g = g / (1.0 + exp(-g));
-            ref_out[h * Dv + j] = (o[j] * inv_rms) * (double)np[h * Dv + j] * silu_g;
+            u[j] = o[j] * silu_g;
+            sq += u[j] * u[j];
+        }
+        double inv_rms = 1.0 / sqrt(sq / (double)Dv + 1e-5);
+        for (uint32_t j = 0; j < Dv; j++) {
+            ref_out[h * Dv + j] = (u[j] * inv_rms) * (double)np[h * Dv + j];
         }
     }
 
@@ -357,6 +361,7 @@ static void test_sparse_mqa(PrKernelCtx *kctx, bool *all_ok) {
     for (uint32_t i = 0; i < seq_len * PR_DSA_IDX_DIM; i++)          kip[i] = rand_f(&rng, -0.5f, 0.5f);
 
     double *ref_scores = calloc(seq_len, sizeof(double));
+    double w_scale = 1.0 / sqrt((double)(PR_DSA_IDX_HEADS * PR_DSA_IDX_DIM));
     for (uint32_t t = 0; t < seq_len; t++) {
         double tot = 0.0;
         for (uint32_t h = 0; h < PR_DSA_IDX_HEADS; h++) {
@@ -364,7 +369,7 @@ static void test_sparse_mqa(PrKernelCtx *kctx, bool *all_ok) {
             for (uint32_t d = 0; d < PR_DSA_IDX_DIM; d++) {
                 dot += (double)qip[h * PR_DSA_IDX_DIM + d] * (double)kip[t * PR_DSA_IDX_DIM + d];
             }
-            if (dot > 0.0) tot += (double)wip[h] * dot;
+            if (dot > 0.0) tot += ((double)wip[h] * w_scale) * dot;
         }
         ref_scores[t] = tot;
     }
@@ -472,26 +477,27 @@ static void test_wide_residual(PrKernelCtx *kctx, bool *all_ok) {
         wrtp[s] = rand_f(&rng, -0.2f, 0.2f);
     }
 
-    /* Reference Read + RMSNorm */
+    /* Reference Read + RMSNorm (WideResidualReader uses sigmoid(read_logit)!) */
     double ref_read[PR_MODEL_DIM];
-    double m = fmax(rlp[0], fmax(rlp[1], rlp[2]));
-    double e0 = exp(rlp[0] - m), e1 = exp(rlp[1] - m), e2 = exp(rlp[2] - m);
-    double inv = 1.0 / (e0 + e1 + e2);
+    double w0 = 1.0 / (1.0 + exp(-(double)rlp[0]));
+    double w1 = 1.0 / (1.0 + exp(-(double)rlp[1]));
+    double w2 = 1.0 / (1.0 + exp(-(double)rlp[2]));
     double sq = 0.0;
     for (uint32_t d = 0; d < D; d++) {
-        double v = (e0 * inv) * stp[d] + (e1 * inv) * stp[D + d] + (e2 * inv) * stp[2 * D + d];
+        double v = w0 * stp[d] + w1 * stp[D + d] + w2 * stp[2 * D + d];
         ref_read[d] = v;
         sq += v * v;
     }
     double inv_rms = 1.0 / sqrt(sq / (double)D + 1e-5);
     for (uint32_t d = 0; d < D; d++) ref_read[d] *= inv_rms * (double)nwp[d];
 
-    /* Reference Write */
+    /* Reference Write (WideResidualWriter uses 2.0 * sigmoid(write_logit)!) */
     double ref_streams[PR_WIDE_STREAMS * PR_MODEL_DIM];
     for (uint32_t s = 0; s < S; s++) {
         double ret = 1.0 - 0.1 / (1.0 + exp((double)retp[s]));
+        double ww  = 2.0 / (1.0 + exp(-(double)wrtp[s]));
         for (uint32_t d = 0; d < D; d++) {
-            ref_streams[s * D + d] = ret * (double)stp[s * D + d] + (double)wrtp[s] * (double)sop[d];
+            ref_streams[s * D + d] = ret * (double)stp[s * D + d] + ww * (double)sop[d];
         }
     }
 
