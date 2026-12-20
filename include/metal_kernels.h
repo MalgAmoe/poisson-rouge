@@ -274,11 +274,20 @@ void pr_enc_gdp_gate_decay_batch(PrCmdBatch *b, PrMetalBuf *beta_raw, PrMetalBuf
                                  PrMetalBuf *trunk, uint64_t alog_off, uint64_t dt_off,
                                  uint32_t B, const PrGdpGateDecayArgs *args,
                                  PrMetalBuf *beta_out, PrMetalBuf *decay_out);
+#define PR_GDP_WY_SCRATCH_BYTES 29495296u /* 28.13 MiB scratch for S <= 256 chunkwise WY GDP */
+
 void pr_enc_gdp_batch_bf16(PrCmdBatch *b, PrMetalBuf *state, uint64_t state_off,
                            PrMetalBuf *q, PrMetalBuf *k, PrMetalBuf *v,
                            PrMetalBuf *beta, PrMetalBuf *decay, PrMetalBuf *gate,
                            PrMetalBuf *trunk, uint64_t onorm_off,
                            const PrGdpBatchArgs *args, PrMetalBuf *out);
+void pr_enc_gdp_chunkwise_bf16(PrCmdBatch *b, PrMetalBuf *state, uint64_t state_off,
+                               PrMetalBuf *q, PrMetalBuf *k, PrMetalBuf *v,
+                               PrMetalBuf *beta, PrMetalBuf *decay, PrMetalBuf *gate,
+                               PrMetalBuf *trunk, uint64_t onorm_off,
+                               PrMetalBuf *wy_scratch, const PrGdpBatchArgs *args, PrMetalBuf *out);
+void pr_kctx_gdp_chunkwise_info(PrKernelCtx *k, uint32_t *out_prep_tg_mem, uint32_t *out_prep_max_t,
+                                uint32_t *out_scan_tg_mem, uint32_t *out_scan_max_t);
 void pr_enc_gdp_verify_bf16(PrCmdBatch *b, PrMetalBuf *state, uint64_t state_off,
                             PrMetalBuf *q, PrMetalBuf *k, PrMetalBuf *v,
                             PrMetalBuf *beta, PrMetalBuf *decay, PrMetalBuf *gate,
@@ -290,14 +299,45 @@ void pr_enc_kv_append_batch(PrCmdBatch *b, PrMetalBuf *k_idx, PrMetalBuf *k, PrM
                             PrMetalBuf *k_cache, PrMetalBuf *v_cache);
 void pr_enc_dsa_indexer_batch(PrCmdBatch *b, PrMetalBuf *q_idx, PrMetalBuf *w_idx,
                               PrMetalBuf *k_idx_cache, const PrDsaBatchArgs *args, PrMetalBuf *scores);
+void pr_enc_dsa_indexer_batch_legacy(PrCmdBatch *b, PrMetalBuf *q_idx, PrMetalBuf *w_idx,
+                                     PrMetalBuf *k_idx_cache, const PrDsaBatchArgs *args, PrMetalBuf *scores);
+void pr_kctx_dsa_idx_mpp_info(PrKernelCtx *k, uint32_t *out_max_threads_per_tg,
+                              uint32_t *out_static_tg_mem_bytes);
 void pr_enc_dsa_topk_batch(PrCmdBatch *b, PrMetalBuf *scores, const PrDsaBatchArgs *args, PrMetalBuf *sel_idx);
+void pr_enc_dsa_topk_batch_legacy(PrCmdBatch *b, PrMetalBuf *scores, const PrDsaBatchArgs *args, PrMetalBuf *sel_idx);
+void pr_kctx_dsa_topk_radix_info(PrKernelCtx *k, uint32_t *out_max_threads_per_tg,
+                                 uint32_t *out_static_tg_mem_bytes);
 void pr_enc_sparse_mqa_batch(PrCmdBatch *b, PrMetalBuf *q, PrMetalBuf *k_cache, PrMetalBuf *v_cache,
                              PrMetalBuf *sel_idx, const PrSparseMqaBatchArgs *args, PrMetalBuf *out);
+void pr_enc_sparse_mqa_batch_legacy(PrCmdBatch *b, PrMetalBuf *q, PrMetalBuf *k_cache, PrMetalBuf *v_cache,
+                                    PrMetalBuf *sel_idx, const PrSparseMqaBatchArgs *args, PrMetalBuf *out);
+void pr_kctx_sparse_mqa_shared_info(PrKernelCtx *k, uint32_t *out_max_threads_per_tg,
+                                    uint32_t *out_static_tg_mem_bytes);
 void pr_enc_grouped_moe_w1(PrCmdBatch *b, PrMetalBuf *latent_in, PrMetalBuf *task_tok_ids,
                            PrMetalBuf *moe_hid, uint64_t moe_hid_off, const PrGroupedMoeArgs *args);
 void pr_enc_grouped_moe_w2(PrCmdBatch *b, PrMetalBuf *moe_hid, uint64_t moe_hid_off,
                            PrMetalBuf *task_tok_ids, PrMetalBuf *task_weights,
                            PrMetalBuf *latent_out, const PrGroupedMoeArgs *args);
+
+/* 4-Bit E2M1 Trunk Encoders (f16_scale=false -> UE8M0 MXFP4 4.25 bpw, true -> FP16 4.50 bpw) */
+void pr_enc_fp4_matvec(PrCmdBatch *b, PrMetalBuf *trunk, uint64_t W_off, PrMetalBuf *x,
+                       const PrBf16MatvecArgs *args, PrMetalBuf *out, bool f16_scale);
+void pr_enc_fp4_matmul_batch(PrCmdBatch *b, PrMetalBuf *trunk, uint64_t W_off,
+                             PrMetalBuf *x, uint64_t x_off, const PrMatmulBatchArgs *args,
+                             PrMetalBuf *out, uint64_t out_off, bool f16_scale);
+
+/* Sub-4-bit Lloyd-Max FP16-scale Expert Encoders (w1_fmt / w2_fmt: PR_EXP_MAT_MXFP4/Q3/Q2) */
+void pr_enc_latent_moe_fmt(PrCmdBatch *b, PrMetalBuf *x_latent, PrMetalBuf *hidden_scratch,
+                           PrMetalBuf *latent_out, const PrLatentMoeArgs *args,
+                           PrMetalBuf *const *resident_slabs, size_t slab_count,
+                           uint32_t w1_fmt, uint32_t w2_fmt);
+void pr_enc_grouped_moe_w1_fmt(PrCmdBatch *b, PrMetalBuf *latent_in, PrMetalBuf *task_tok_ids,
+                               PrMetalBuf *moe_hid, uint64_t moe_hid_off,
+                               const PrGroupedMoeArgs *args, uint32_t w1_fmt);
+void pr_enc_grouped_moe_w2_fmt(PrCmdBatch *b, PrMetalBuf *moe_hid, uint64_t moe_hid_off,
+                               PrMetalBuf *task_tok_ids, PrMetalBuf *task_weights,
+                               PrMetalBuf *latent_out, const PrGroupedMoeArgs *args,
+                               uint32_t w1_fmt, uint32_t w2_fmt);
 
 #ifdef __cplusplus
 }

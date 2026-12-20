@@ -20,6 +20,8 @@ typedef struct {
     bool               allow_missing_experts; /* For lightweight smoke tests with fewer experts */
     const char        *profile_path;          /* Optional warm-start expert frequency profile */
     const char        *prefix_cache_dir;      /* Optional on-disk content-addressed prefix state cache */
+    const char        *experts_q_path;        /* Optional sub-4-bit experts_q.bin (full or pilot) */
+    uint32_t           experts_q_mask;        /* Optional layer bitmask override (0 = all in file) */
 } PrModelConfig;
 
 typedef struct {

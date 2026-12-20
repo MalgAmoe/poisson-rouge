@@ -92,10 +92,10 @@ static int run_stdio_server(PrModel *m, uint64_t seed, uint32_t spec_draft, uint
     printf("READY vocab=%u\n", vocab);
     fflush(stdout);
 
-    char *line = malloc(1 << 20); /* 1 MiB line buffer for long prompt token lists */
+    char *line = malloc(4 << 20); /* 4 MiB line buffer for 128K-256K+ token lists */
     if (!line) return 1;
 
-    while (fgets(line, 1 << 20, stdin)) {
+    while (fgets(line, 4 << 20, stdin)) {
         size_t len = strlen(line);
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
         if (len == 0) continue;
@@ -105,6 +105,115 @@ static int run_stdio_server(PrModel *m, uint64_t seed, uint32_t spec_draft, uint
         } else if (strcmp(line, "RESET") == 0) {
             pr_model_reset_state(m);
             printf("OK\n");
+            fflush(stdout);
+        } else if (strcmp(line, "STATUS") == 0) {
+            PrCacheStats st = {0};
+            PrProcMemStats mem = {0};
+            pr_model_get_cache_stats(m, &st);
+            pr_proc_mem_stats(&mem);
+            printf("STATUS pos=%u phys_mib=%.1f pressure=%d hits=%llu misses=%llu\n",
+                   pr_model_pos(m),
+                   (double)mem.phys_footprint / (1024.0 * 1024.0),
+                   (int)pr_os_pressure_level(),
+                   (unsigned long long)st.hits, (unsigned long long)st.misses);
+            fflush(stdout);
+        } else if (strncmp(line, "SCORE ", 6) == 0) {
+            /* SCORE <csv_ids> <prefix_len> <out_bin_path>
+             *   Runs continuous state from pos=0 (no prefix-cache skip), prefills [0..prefix_len-1],
+             *   and dumps exact FP32 full-vocab logits:
+             *     - if prefix_len == n_ids: 1 vector (after final token)
+             *     - if prefix_len <  n_ids: (n_ids - prefix_len) vectors scoring targets [prefix_len..n_ids-1]
+             *   Prints: SCORED <n_vecs> <vocab> <mean_nll_fp64> */
+            char *p = line + 6;
+            char *sp1 = strchr(p, ' ');
+            if (!sp1) { printf("ERR bad_args\n"); fflush(stdout); continue; }
+            *sp1 = '\0';
+            char *sp2 = strchr(sp1 + 1, ' ');
+            if (!sp2) { printf("ERR bad_args\n"); fflush(stdout); continue; }
+            *sp2 = '\0';
+            uint32_t prefix_len = (uint32_t)strtoul(sp1 + 1, NULL, 10);
+            const char *out_path = sp2 + 1;
+
+            uint32_t cap = 4096, n_ids = 0;
+            uint32_t *pids = malloc(cap * sizeof(uint32_t));
+            char *q = p;
+            while (*q) {
+                char *end = NULL;
+                unsigned long id = strtoul(q, &end, 10);
+                if (end == q) break;
+                if (n_ids == cap) { cap *= 2; pids = realloc(pids, cap * sizeof(uint32_t)); }
+                pids[n_ids++] = (uint32_t)id;
+                q = (*end == ',') ? (end + 1) : end;
+            }
+            if (n_ids == 0 || prefix_len == 0 || prefix_len > n_ids) {
+                free(pids);
+                printf("ERR bad_prefix_len\n");
+                fflush(stdout);
+                continue;
+            }
+
+            pr_model_reset_state(m);
+            bool ok = pr_model_prefill(m, pids, prefix_len, NULL, NULL);
+            FILE *fp = ok ? fopen(out_path, "wb") : NULL;
+            if (!ok || !fp) {
+                if (fp) fclose(fp);
+                free(pids);
+                printf("ERR score_prefill_or_io\n");
+                fflush(stdout);
+                continue;
+            }
+
+            uint32_t n_vecs = 0;
+            double nll_sum = 0.0;
+            uint32_t nll_cnt = 0;
+
+            /* Helper macro for exact FP64 max-shifted NLL accumulation */
+            #define PR_SCORE_ACCUM_NLL(lptr, tgt_id) do { \
+                double _mx = (double)(lptr)[0]; \
+                for (uint32_t _v = 1; _v < vocab; _v++) { \
+                    double _x = (double)(lptr)[_v]; \
+                    if (_x > _mx) _mx = _x; \
+                } \
+                double _se = 0.0; \
+                for (uint32_t _v = 0; _v < vocab; _v++) _se += exp((double)(lptr)[_v] - _mx); \
+                double _lse = _mx + log(_se); \
+                nll_sum += (_lse - (double)(lptr)[(tgt_id)]); \
+                nll_cnt++; \
+            } while (0)
+
+            const float *l0 = pr_model_logits_ptr(m);
+            ok = (fwrite(l0, sizeof(float), vocab, fp) == vocab);
+            n_vecs = 1;
+            if (ok && prefix_len < n_ids) {
+                PR_SCORE_ACCUM_NLL(l0, pids[prefix_len]);
+                /* Score remaining targets pids[prefix_len + 1 .. n_ids - 1] from inputs pids[prefix_len .. n_ids - 2] */
+                uint32_t cur = prefix_len;
+                uint32_t last_in = n_ids - 1u; /* exclusive */
+                while (ok && cur < last_in) {
+                    uint32_t B = last_in - cur;
+                    if (B > PR_VERIFY_MAX_BATCH) B = PR_VERIFY_MAX_BATCH;
+                    ok = pr_model_verify_batch(m, pids + cur, B, NULL);
+                    for (uint32_t i = 0; ok && i < B; i++) {
+                        const float *vi = pr_model_verify_logits_ptr(m, i);
+                        ok = (fwrite(vi, sizeof(float), vocab, fp) == vocab);
+                        if (ok) {
+                            PR_SCORE_ACCUM_NLL(vi, pids[cur + i + 1u]);
+                            n_vecs++;
+                        }
+                    }
+                    cur += B;
+                }
+            }
+            #undef PR_SCORE_ACCUM_NLL
+
+            fclose(fp);
+            free(pids);
+            if (!ok) {
+                printf("ERR score_failed\n");
+            } else {
+                double mean_nll = nll_cnt ? (nll_sum / (double)nll_cnt) : 0.0;
+                printf("SCORED %u %u %.8f\n", n_vecs, vocab, mean_nll);
+            }
             fflush(stdout);
         } else if (strncmp(line, "GEN ", 4) == 0 || strncmp(line, "TOP ", 4) == 0) {
             bool is_top = (line[0] == 'T');
@@ -480,6 +589,8 @@ int main(int argc, char **argv) {
     const char *system_tx = NULL;
     const char *profile_p = NULL;
     const char *prefix_dir = NULL;
+    const char *experts_q_p = NULL;
+    uint32_t    experts_q_mask = 0;
     uint32_t    n_tokens  = 8;
     uint32_t    chunks    = 4;
     uint32_t    max_chunks = 0;
@@ -508,6 +619,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--system") == 0 && i + 1 < argc) system_tx = argv[++i];
         else if (strcmp(argv[i], "--profile") == 0 && i + 1 < argc) profile_p = argv[++i];
         else if (strcmp(argv[i], "--prefix-cache-dir") == 0 && i + 1 < argc) prefix_dir = argv[++i];
+        else if (strcmp(argv[i], "--experts-q") == 0 && i + 1 < argc) experts_q_p = argv[++i];
+        else if (strcmp(argv[i], "--experts-q-mask") == 0 && i + 1 < argc) experts_q_mask = (uint32_t)strtoul(argv[++i], NULL, 0);
         else if (strcmp(argv[i], "--verify-features") == 0) verify_features = true;
         else if (strcmp(argv[i], "--serve-stdio") == 0) serve_stdio = true;
         else { usage(argv[0]); return 1; }
@@ -532,6 +645,8 @@ int main(int argc, char **argv) {
         .allow_missing_experts = false,
         .profile_path          = profile_p,
         .prefix_cache_dir      = prefix_dir,
+        .experts_q_path        = experts_q_p,
+        .experts_q_mask        = experts_q_mask,
     };
 
     printf("Loading Poisson Rouge model from %s (cache=%u chunks = %.2f GiB)...\n",

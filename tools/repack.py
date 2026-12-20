@@ -53,6 +53,8 @@ DTYPE_MAP = {
     "F16": 2,
     "U8": 3,
     "F8_E4M3": 4,
+    "F4_E2M1": 5,
+    "F4_E2M1_F16": 6,
 }
 
 # Struct formats matching C11 layout in include/model_format.h
@@ -265,6 +267,192 @@ def quantize_bf16_to_mxfp8(raw_bf16: bytes, rows: int, cols: int) -> bytes:
     return bytes(w_out) + bytes(s_out)
 
 
+def _e2m1_ties_even_py(val: float) -> int:
+    """Exact IEEE round-to-nearest-ties-to-even quantization to 4-bit OCP E2M1 nibble.
+    Magnitudes [0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]:
+      - even->odd midpoints (0.25, 1.25, 2.50, 5.00) stay at even via strict `>`
+      - odd->even midpoints (0.75, 1.75, 3.50)       round to even via `>=`
+    """
+    sign = 8 if val < 0.0 else 0
+    av = -val if val < 0.0 else val
+    mag = (
+        (1 if av > 0.25 else 0)
+        + (1 if av >= 0.75 else 0)
+        + (1 if av > 1.25 else 0)
+        + (1 if av >= 1.75 else 0)
+        + (1 if av > 2.50 else 0)
+        + (1 if av >= 3.50 else 0)
+        + (1 if av > 5.00 else 0)
+    )
+    return sign | mag
+
+
+def quantize_bf16_to_fp4(
+    raw_bf16: bytes, rows: int, cols: int, *, mode: str = "mxfp4"
+) -> bytes:
+    """Direct BF16 -> 4-bit E2M1 block-32 quantization with exact ties-to-even rounding.
+
+    Modes:
+      - "mxfp4"     : Standard OCP MXFP4 (UE8M0 power-of-2 scale, 4.25 bpw)
+      - "mxfp4_mse" : MSE-optimized UE8M0 scale (tests e0-2..e0+1, 4.25 bpw)
+      - "fp4_f16"   : MSE-optimized FP16 scale (exact same E2M1 codebook, 4.50 bpw)
+    """
+    import math
+
+    assert cols % 32 == 0, f"FP4 requires cols % 32 == 0, got {cols}"
+    assert mode in ("mxfp4", "mxfp4_mse", "fp4_f16"), f"Unknown fp4 mode: {mode}"
+    n_blocks_row = cols // 32
+
+    try:
+        import numpy as np  # type: ignore
+
+        e2m1_lut = np.array(
+            [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+            dtype=np.float32,
+        )
+
+        def q_nib_np(scaled: np.ndarray) -> np.ndarray:
+            av = np.abs(scaled)
+            mag = (
+                (av > 0.25).astype(np.uint8)
+                + (av >= 0.75).astype(np.uint8)
+                + (av > 1.25).astype(np.uint8)
+                + (av >= 1.75).astype(np.uint8)
+                + (av > 2.50).astype(np.uint8)
+                + (av >= 3.50).astype(np.uint8)
+                + (av > 5.00).astype(np.uint8)
+            )
+            sign = np.where(scaled < 0.0, np.uint8(8), np.uint8(0))
+            return sign | mag
+
+        w_chunks: list[bytes] = []
+        s_chunks: list[bytes] = []
+        row_step = 4096
+        row_bytes_in = cols * 2
+        for r0 in range(0, rows, row_step):
+            rn = min(row_step, rows - r0)
+            u16 = np.frombuffer(
+                raw_bf16, dtype="<u2", count=rn * cols, offset=r0 * row_bytes_in
+            ).reshape(rn * n_blocks_row, 32)
+            x = (u16.astype(np.uint32) << 16).view(np.float32)
+            mx = np.max(np.abs(x), axis=1)
+            nz = mx > 0.0
+
+            if mode == "fp4_f16":
+                s = np.where(nz, mx / 6.0, 1.0).astype(np.float32)[:, None]
+                for _ in range(4):
+                    q = e2m1_lut[q_nib_np(x / s)]
+                    denom = np.sum(q * q, axis=1, keepdims=True)
+                    s = np.where(denom > 1e-12, np.sum(x * q, axis=1, keepdims=True) / denom, 1.0)
+                s_f16 = np.where(nz[:, None], np.clip(s, 6e-8, 65504.0), 0.0).astype("<f2")
+                s_use = np.where(s_f16.astype(np.float32) > 1e-12, s_f16.astype(np.float32), 1.0)
+                nib = q_nib_np(x / s_use)
+                packed = nib[:, 0::2] | (nib[:, 1::2] << np.uint8(4))
+                w_chunks.append(np.ascontiguousarray(packed).tobytes())
+                s_chunks.append(np.ascontiguousarray(s_f16).tobytes())
+            else:
+                e0 = np.full(mx.shape, 127, dtype=np.int32)
+                if np.any(nz):
+                    e0[nz] = np.clip(np.ceil(np.log2(mx[nz] / 6.0)).astype(np.int32) + 127, 1, 254)
+                inv0 = ((254 - e0.astype(np.uint32)) << 23).view(np.float32)[:, None]
+                best_e = e0.astype(np.uint8)
+                best_nib = q_nib_np(x * inv0)
+                if mode == "mxfp4_mse":
+                    sc0 = (e0.astype(np.uint32) << 23).view(np.float32)[:, None]
+                    best_err = np.sum((x - e2m1_lut[best_nib] * sc0) ** 2, axis=1)
+                    for de in (-4, -3, -2, -1, 1, 2):
+                        ec = np.clip(e0 + de, 1, 254).astype(np.uint32)
+                        invc = ((254 - ec) << 23).view(np.float32)[:, None]
+                        scc = (ec << 23).view(np.float32)[:, None]
+                        nc = q_nib_np(x * invc)
+                        err = np.sum((x - e2m1_lut[nc] * scc) ** 2, axis=1)
+                        better = nz & (err < best_err)
+                        best_err = np.where(better, err, best_err)
+                        best_e = np.where(better, ec.astype(np.uint8), best_e)
+                        best_nib = np.where(better[:, None], nc, best_nib)
+                packed = best_nib[:, 0::2] | (best_nib[:, 1::2] << np.uint8(4))
+                w_chunks.append(np.ascontiguousarray(packed).tobytes())
+                s_chunks.append(np.ascontiguousarray(best_e).tobytes())
+
+        return b"".join(w_chunks) + b"".join(s_chunks)
+    except ImportError:
+        pass
+
+    # Pure-Python fallback (exact bit-for-bit ties-to-even parity for --self-test without numpy)
+    e2m1_py = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
+    w_out = bytearray(rows * (cols // 2))
+    s_out = bytearray(rows * n_blocks_row * (2 if mode == "fp4_f16" else 1))
+    u16_view = memoryview(raw_bf16).cast("H")
+    for r in range(rows):
+        row_u16 = r * cols
+        for b in range(n_blocks_row):
+            base = row_u16 + b * 32
+            blk = [struct.unpack("<f", struct.pack("<I", u16_view[base + j] << 16))[0] for j in range(32)]
+            max_abs = max(abs(v) for v in blk)
+            if mode == "fp4_f16":
+                if max_abs == 0.0:
+                    nibs = [0] * 32
+                    s16_b = struct.pack("<e", 0.0)
+                else:
+                    s = max_abs / 6.0
+                    for _ in range(4):
+                        qs = [e2m1_py[_e2m1_ties_even_py(v / s)] for v in blk]
+                        den = sum(q * q for q in qs)
+                        s = (sum(v * q for v, q in zip(blk, qs)) / den) if den > 1e-12 else 1.0
+                    s16_b = struct.pack("<e", max(6e-8, min(65504.0, s)))
+                    s16 = struct.unpack("<e", s16_b)[0]
+                    inv_s = 1.0 / s16 if s16 > 1e-12 else 1.0
+                    nibs = [_e2m1_ties_even_py(v * inv_s) for v in blk]
+                so = (r * n_blocks_row + b) * 2
+                s_out[so : so + 2] = s16_b
+            else:
+                if max_abs == 0.0:
+                    best_e = 127
+                    nibs = [0] * 32
+                else:
+                    e0 = max(1, min(254, math.ceil(math.log2(max_abs / 6.0)) + 127))
+                    cands = [e0] if mode == "mxfp4" else [max(1, min(254, e0 + d)) for d in (0, -2, -1, 1)]
+                    best_e, best_err, nibs = e0, float("inf"), [0] * 32
+                    for ec in cands:
+                        inv_sc = math.ldexp(1.0, 127 - ec)
+                        sc = math.ldexp(1.0, ec - 127)
+                        cn = [_e2m1_ties_even_py(v * inv_sc) for v in blk]
+                        err = sum((v - e2m1_py[n] * sc) ** 2 for v, n in zip(blk, cn))
+                        if err < best_err:
+                            best_err, best_e, nibs = err, ec, cn
+                s_out[r * n_blocks_row + b] = best_e
+            w_base = r * (cols // 2) + b * 16
+            for j in range(16):
+                w_out[w_base + j] = nibs[2 * j] | (nibs[2 * j + 1] << 4)
+    return bytes(w_out) + bytes(s_out)
+
+
+def is_fp4_family_match(name: str, dtype: str, shape: list[int], families: set[str], pattern: str) -> bool:
+    """Surgical per-family selector for direct BF16 -> 4-bit trunk ablations.
+    NEVER touches protected controls: routed_expert_down/up_proj, wo_gate, indexer.*,
+    gate.weight, w_decay, w_beta, norms, conv1d, or output.weight.
+    """
+    if not families or dtype != "BF16" or len(shape) != 2 or shape[1] % 32 != 0:
+        return False
+    if ".shared_experts.w" in name or ".ffn.ffn.w" in name:
+        return "ffn" in families
+    if name.startswith("layers.") and name.endswith(
+        (".attention.wq.weight", ".attention.wk.weight", ".attention.wv.weight", ".attention.wo.weight")
+    ):
+        parts = name.split(".")
+        if len(parts) >= 2 and parts[1].isdigit():
+            lidx = int(parts[1])
+            ch = pattern[lidx] if lidx < len(pattern) else ""
+            if ch == "M":
+                if "gdp" in families:
+                    return True
+                if "gdp_mid" in families and 6 <= lidx <= 61:
+                    return True
+            elif ch == "*":
+                return "mqa" in families
+    return False
+
+
 def is_mxfp8_candidate(name: str, dtype: str, shape: list[int]) -> bool:
     """Heavy 2D trunk weight matrices safe for local RTN MXFP8 quantization.
 
@@ -297,6 +485,9 @@ def repack_checkpoint(
     *,
     keep_qscale: bool = False,
     trunk_dtype: str = "bf16",
+    lm_head_dtype: str = "bf16",
+    fp4_families: set[str] | None = None,
+    fp4_mode: str = "mxfp4_mse",
     trunk_only: bool = False,
     expert_stride: int = PR_EXPERT_BYTES,
 ) -> dict[str, int]:
@@ -361,19 +552,35 @@ def repack_checkpoint(
 
     # Pass 2: Write trunk.bin
     use_mxfp8 = (trunk_dtype == "mxfp8")
+    fams = fp4_families or set()
     n_trunk = len(trunk_plan)
     dir_end = struct.calcsize(TRUNK_HEADER_FMT) + n_trunk * struct.calcsize(TENSOR_ENTRY_FMT)
     payload_offset = align_up(dir_end, PR_PAGE_16K)
 
     entries_bytes = bytearray()
     cur_rel_off = 0
-    write_jobs: list[tuple[Path, int, int, int, bool, list[int]]] = []
+    write_jobs: list[tuple[Path, int, int, int, str, list[int]]] = []
+    fp4_count = 0
     for name, dtype, shape, shard, abs_off, nbytes in trunk_plan:
         cur_rel_off = align_up(cur_rel_off, 64)
         padded_shape = (shape + [0, 0, 0, 0])[:4]
-        quant_this = use_mxfp8 and is_mxfp8_candidate(name, dtype, shape)
-        out_dtype_code = DTYPE_MAP["F8_E4M3"] if quant_this else DTYPE_MAP[dtype]
-        out_nbytes = (shape[0] * shape[1] + shape[0] * (shape[1] // 32)) if quant_this else nbytes
+        if is_fp4_family_match(name, dtype, shape, fams, pattern):
+            qmode = fp4_mode
+            is_f16 = (fp4_mode == "fp4_f16")
+            out_dtype_code = DTYPE_MAP["F4_E2M1_F16"] if is_f16 else DTYPE_MAP["F4_E2M1"]
+            out_nbytes = shape[0] * (shape[1] // 2) + shape[0] * (shape[1] // 32) * (2 if is_f16 else 1)
+            fp4_count += 1
+        elif (
+            (use_mxfp8 and is_mxfp8_candidate(name, dtype, shape))
+            or (name == "output.weight" and lm_head_dtype == "mxfp8" and dtype == "BF16")
+        ):
+            qmode = "mxfp8"
+            out_dtype_code = DTYPE_MAP["F8_E4M3"]
+            out_nbytes = shape[0] * shape[1] + shape[0] * (shape[1] // 32)
+        else:
+            qmode = "copy"
+            out_dtype_code = DTYPE_MAP[dtype]
+            out_nbytes = nbytes
         entries_bytes += struct.pack(
             TENSOR_ENTRY_FMT,
             name.encode("utf-8"),
@@ -386,7 +593,7 @@ def repack_checkpoint(
             cur_rel_off,
             out_nbytes,
         )
-        write_jobs.append((shard, abs_off, payload_offset + cur_rel_off, nbytes, quant_this, shape))
+        write_jobs.append((shard, abs_off, payload_offset + cur_rel_off, nbytes, qmode, shape))
         cur_rel_off += out_nbytes
 
     total_payload = align_up(cur_rel_off, 64)
@@ -421,10 +628,14 @@ def repack_checkpoint(
             os.pwrite(tfd, trunk_hdr, 0)
             os.pwrite(tfd, bytes(entries_bytes), len(trunk_hdr))
             os.ftruncate(tfd, payload_offset + total_payload)
-            for shard, src_off, dst_off, nbytes, quant_this, shape in write_jobs:
-                if quant_this:
+            for shard, src_off, dst_off, nbytes, qmode, shape in write_jobs:
+                if qmode == "mxfp8":
                     raw_bf16 = os.pread(open_shards[shard], nbytes, src_off)
                     qbytes = quantize_bf16_to_mxfp8(raw_bf16, shape[0], shape[1])
+                    os.pwrite(tfd, qbytes, dst_off)
+                elif qmode in ("mxfp4", "mxfp4_mse", "fp4_f16"):
+                    raw_bf16 = os.pread(open_shards[shard], nbytes, src_off)
+                    qbytes = quantize_bf16_to_fp4(raw_bf16, shape[0], shape[1], mode=qmode)
                     os.pwrite(tfd, qbytes, dst_off)
                 else:
                     copy_range(open_shards[shard], src_off, tfd, dst_off, nbytes)
@@ -602,7 +813,18 @@ def run_self_test() -> int:
         assert is_mxfp8_candidate("layers.0.attention.wo_gate.weight", "BF16", [1536, 3072])
         assert is_mxfp8_candidate("layers.1.ffn.ffn.w1.weight", "BF16", [4096, 3072])
 
-        print("[PASS] repack.py self-test: PrTrunkHeader (152B), PrTensorEntry (120B), PrEmbedHeader (32B), experts.bin (3,342,336B exact), BF16 + MXFP8 policy OK")
+        # Verify exact ties-to-even E2M1 midpoint rounding at all 7 midpoints (matches IEEE + NumPy)
+        expected_mid = [(0.25, 0), (0.75, 2), (1.25, 2), (1.75, 4), (2.50, 4), (3.50, 6), (5.00, 6)]
+        for v, exp_mag in expected_mid:
+            assert _e2m1_ties_even_py(v) == exp_mag, (v, _e2m1_ties_even_py(v), exp_mag)
+            assert _e2m1_ties_even_py(-v) == (8 | exp_mag), (-v, _e2m1_ties_even_py(-v))
+        # Verify quantize_bf16_to_fp4 round-trip sizes for all 3 modes
+        q4_m = quantize_bf16_to_fp4(bf16_sample, 4, 64, mode="mxfp4")
+        q4_o = quantize_bf16_to_fp4(bf16_sample, 4, 64, mode="mxfp4_mse")
+        q4_h = quantize_bf16_to_fp4(bf16_sample, 4, 64, mode="fp4_f16")
+        assert len(q4_m) == 4 * 32 + 4 * 2 and len(q4_o) == 4 * 32 + 4 * 2 and len(q4_h) == 4 * 32 + 4 * 4
+
+        print("[PASS] repack.py self-test: PrTrunkHeader (152B), PrTensorEntry (120B), PrEmbedHeader (32B), experts.bin (3,342,336B exact), BF16 + MXFP8 + ties-to-even FP4 OK")
     return 0
 
 
@@ -612,6 +834,12 @@ def main() -> int:
     ap.add_argument("--out", type=Path, help="Output directory for trunk.bin, tok_embeddings.bin, experts.bin")
     ap.add_argument("--trunk-dtype", choices=("bf16", "mxfp8"), default="bf16",
                     help="Trunk 2D matrix precision: bf16 (~7.95 GiB lossless) or mxfp8 (~4.8 GiB)")
+    ap.add_argument("--lm-head-dtype", choices=("bf16", "mxfp8"), default="bf16",
+                    help="Precision for output.weight (lm_head): bf16 (1.50 GiB) or mxfp8 (0.77 GiB)")
+    ap.add_argument("--fp4-families", default="",
+                    help="Comma-separated trunk families to quantize directly from BF16 to 4-bit: ffn,gdp_mid,gdp,mqa")
+    ap.add_argument("--fp4-mode", choices=("mxfp4", "mxfp4_mse", "fp4_f16"), default="mxfp4_mse",
+                    help="4-bit scale format for --fp4-families: mxfp4 (UE8M0 RTN), mxfp4_mse (UE8M0 MSE), fp4_f16 (FP16 MSE)")
     ap.add_argument("--trunk-only", action="store_true",
                     help="Write only trunk.bin (skip tok_embeddings.bin and experts.bin)")
     ap.add_argument("--keep-qscale", action="store_true", help="Keep F32 qscale_weight sidecars in trunk.bin")
@@ -623,8 +851,10 @@ def main() -> int:
     if not args.src or not args.out:
         ap.error("--src and --out are required unless --self-test is set")
 
+    fp4_fams = {s.strip() for s in args.fp4_families.split(",") if s.strip()}
     stats = repack_checkpoint(
         args.src, args.out, keep_qscale=args.keep_qscale, trunk_dtype=args.trunk_dtype,
+        lm_head_dtype=args.lm_head_dtype, fp4_families=fp4_fams, fp4_mode=args.fp4_mode,
         trunk_only=args.trunk_only,
     )
     print(json.dumps(stats, indent=2))

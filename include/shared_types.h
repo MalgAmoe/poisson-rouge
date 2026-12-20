@@ -29,6 +29,17 @@ using namespace metal;
 #define PR_EXPERT_W2_SCALE_BYTES  98304u    /* U8 [768, 128]   = 0.09375 MiB */
 #define PR_EXPERT_BYTES           3342336u  /* 3.1875 MiB = 204*16KiB = 51*64KiB */
 
+/* Sub-4-bit Lloyd-Max FP16-scale expert matrix byte sizes (all exact multiples of 16 KiB!) */
+#define PR_EXP_MAT_MXFP4          0u        /* Native 4.25 bpw: 1,671,168 B (102 x 16 KiB) */
+#define PR_EXP_MAT_Q3             1u        /* Lloyd-Max 3.5 bpw: 1,376,256 B (84 x 16 KiB) */
+#define PR_EXP_MAT_Q2             2u        /* Lloyd-Max 2.5 bpw:   983,040 B (60 x 16 KiB) */
+#define PR_EXP_Q3_W_BYTES         1179648u  /* 4096*24*12 or 768*128*12 (3 x u32/blk) */
+#define PR_EXP_Q3_S_BYTES         196608u   /* 4096*24*2  or 768*128*2  (FP16/blk)    */
+#define PR_EXP_Q3_MAT_BYTES       1376256u  /* 84 x 16 KiB exact                      */
+#define PR_EXP_Q2_W_BYTES         786432u   /* 4096*24*8  or 768*128*8  (2 x u32/blk) */
+#define PR_EXP_Q2_S_BYTES         196608u   /* 4096*24*2  or 768*128*2  (FP16/blk)    */
+#define PR_EXP_Q2_MAT_BYTES       983040u   /* 60 x 16 KiB exact                      */
+
 #define PR_PAGE_16K               16384u
 #define PR_PAGE_64K               65536u
 #define PR_PAGE_256K              262144u
@@ -36,8 +47,9 @@ using namespace metal;
 #define PR_EXPERT_TILES_16K       (PR_EXPERT_BYTES / PR_PAGE_16K) /* 204 exact */
 #define PR_EXPERT_TILES_64K       (PR_EXPERT_BYTES / PR_PAGE_64K) /* 51 exact  */
 
-/* Exact 255.0 MiB chunk = 80 experts (zero leftover bytes at 16K or 64K!) */
+/* Exact 255.0 MiB chunk = 80 native experts (up to 136 slots for Q2+Q2 2.5 bpw!) */
 #define PR_SLOTS_PER_CHUNK        80u
+#define PR_MAX_SLOTS_PER_CHUNK    160u
 #define PR_CHUNK_BYTES            ((uint64_t)PR_SLOTS_PER_CHUNK * (uint64_t)PR_EXPERT_BYTES) /* 267,386,880 B */
 #define PR_MAX_CHUNKS             80u       /* up to ~20 GiB expert cache */
 

@@ -38,6 +38,9 @@ typedef struct {
     uint64_t           io_scratch_cap_bytes;
     PrIOPriority       io_priority;
     const char        *experts_path;
+    uint32_t           expert_bytes;    /* 0 -> default PR_EXPERT_BYTES (3,342,336) */
+    uint32_t           slots_per_chunk; /* 0 -> default PR_SLOTS_PER_CHUNK (80)     */
+    uint64_t           file_base_offset;/* 0 for raw experts.bin; 64 for pilot sidecar */
 } PrCacheConfig;
 
 typedef struct {

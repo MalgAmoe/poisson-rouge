@@ -56,13 +56,18 @@ typedef struct {
     /* Path B backing */
     PrMetalHeap *heap;
 
-    SlotMeta     slots[PR_SLOTS_PER_CHUNK];
+    SlotMeta     slots[PR_MAX_SLOTS_PER_CHUNK];
 } SlabChunk;
 
 struct PrExpertCache {
     PrMetalCtx    *mctx;
     PrCacheConfig  cfg;
     os_unfair_lock lock;
+
+    uint32_t       expert_bytes;
+    uint32_t       slots_per_chunk;
+    uint64_t       chunk_bytes;
+    uint64_t       file_base_offset;
 
     /* Path B single virtual placement sparse buffer covering all 14,336 experts */
     PrMetalBuf    *sparse_buf;
@@ -100,13 +105,13 @@ static bool alloc_chunk_locked(PrExpertCache *c, uint32_t cid) {
     if (ch->allocated) return true;
     memset(ch, 0, sizeof(*ch));
     ch->chunk_id = cid;
-    for (uint32_t i = 0; i < PR_SLOTS_PER_CHUNK; i++) {
+    for (uint32_t i = 0; i < c->slots_per_chunk; i++) {
         ch->slots[i].expert_id = -1;
         ch->slots[i].state = SLOT_EMPTY;
     }
 
     if (c->cfg.backend == PR_BACKEND_PATH_A) {
-        if (!pr_vm_slab_alloc(&ch->vm_slab, PR_CHUNK_BYTES, PR_VM_ALLOC_VM_ALLOCATE)) {
+        if (!pr_vm_slab_alloc(&ch->vm_slab, c->chunk_bytes, PR_VM_ALLOC_VM_ALLOCATE)) {
             return false;
         }
         ch->metal_buf = pr_metal_wrap_nocopy_buffer(c->mctx, ch->vm_slab.ptr, ch->vm_slab.length);
@@ -116,7 +121,7 @@ static bool alloc_chunk_locked(PrExpertCache *c, uint32_t cid) {
         }
         ch->gpu_base = pr_metal_buf_gpu_addr(ch->metal_buf);
     } else {
-        ch->heap = pr_metal_create_placement_heap(c->mctx, PR_CHUNK_BYTES, c->cfg.sparse_page_size);
+        ch->heap = pr_metal_create_placement_heap(c->mctx, c->chunk_bytes, c->cfg.sparse_page_size);
         if (!ch->heap) {
             return false;
         }
@@ -131,9 +136,9 @@ static bool alloc_chunk_locked(PrExpertCache *c, uint32_t cid) {
 
 static void unmap_chunk_slots_path_b(PrExpertCache *c, SlabChunk *ch) {
     if (c->cfg.backend != PR_BACKEND_PATH_B || !c->sparse_buf) return;
-    PrSparseMapOp ops[PR_SLOTS_PER_CHUNK];
+    PrSparseMapOp ops[PR_MAX_SLOTS_PER_CHUNK];
     size_t op_count = 0;
-    for (uint32_t i = 0; i < PR_SLOTS_PER_CHUNK; i++) {
+    for (uint32_t i = 0; i < c->slots_per_chunk; i++) {
         int32_t eid = ch->slots[i].expert_id;
         if (eid >= 0) {
             ops[op_count].map = false;
@@ -157,7 +162,7 @@ static void finalize_chunk_release(PrExpertCache *c, uint32_t cid) {
     PrMetalHeap *victim_heap = NULL;
     PrVmSlab     victim_vm = {0};
     bool         need_unmap = false;
-    PrSparseMapOp unmap_ops[PR_SLOTS_PER_CHUNK];
+    PrSparseMapOp unmap_ops[PR_MAX_SLOTS_PER_CHUNK];
     size_t       unmap_count = 0;
 
     os_unfair_lock_lock(&c->lock);
@@ -167,7 +172,7 @@ static void finalize_chunk_release(PrExpertCache *c, uint32_t cid) {
         return;
     }
 
-    for (uint32_t i = 0; i < PR_SLOTS_PER_CHUNK; i++) {
+    for (uint32_t i = 0; i < c->slots_per_chunk; i++) {
         int32_t eid = ch->slots[i].expert_id;
         if (eid >= 0) {
             if (c->expert_to_slot[eid] == pack_slot(cid, i)) {
@@ -256,16 +261,22 @@ PrExpertCache *pr_cache_create(PrMetalCtx *mctx, const PrCacheConfig *cfg) {
     if (c->cfg.sparse_page_size == 0) c->cfg.sparse_page_size = PR_SPARSE_64K;
     if (c->cfg.pread_threads == 0) c->cfg.pread_threads = 4;
 
-    c->tiles_per_expert = PR_EXPERT_BYTES / (uint64_t)c->cfg.sparse_page_size;
+    c->expert_bytes     = c->cfg.expert_bytes ? c->cfg.expert_bytes : PR_EXPERT_BYTES;
+    c->slots_per_chunk  = c->cfg.slots_per_chunk ? c->cfg.slots_per_chunk : PR_SLOTS_PER_CHUNK;
+    if (c->slots_per_chunk > PR_MAX_SLOTS_PER_CHUNK) c->slots_per_chunk = PR_MAX_SLOTS_PER_CHUNK;
+    c->chunk_bytes      = (uint64_t)c->slots_per_chunk * (uint64_t)c->expert_bytes;
+    c->file_base_offset = c->cfg.file_base_offset;
+
+    c->tiles_per_expert = c->expert_bytes / (uint64_t)c->cfg.sparse_page_size;
     for (uint32_t i = 0; i < PR_TOTAL_EXPERTS; i++) {
         c->expert_to_slot[i] = -1;
     }
 
     if (c->cfg.backend == PR_BACKEND_PATH_B) {
-        uint64_t total_virtual = (uint64_t)PR_TOTAL_EXPERTS * (uint64_t)PR_EXPERT_BYTES;
+        uint64_t total_virtual = (uint64_t)PR_TOTAL_EXPERTS * (uint64_t)c->expert_bytes;
         c->sparse_buf = pr_metal_create_sparse_buffer(mctx, total_virtual, c->cfg.sparse_page_size);
         if (!c->sparse_buf) {
-            fprintf(stderr, "[cache] failed to create 44.625 GiB placement sparse buffer\n");
+            fprintf(stderr, "[cache] failed to create placement sparse buffer\n");
             pr_cache_destroy(c);
             return NULL;
         }
@@ -295,9 +306,9 @@ PrExpertCache *pr_cache_create(PrMetalCtx *mctx, const PrCacheConfig *cfg) {
         }
     }
 
-    /* Dedicated Tier 3 prefill isolation ring (2 x PR_PREFILL_RING_HALF = 96 slots = 306 MiB) */
+    /* Dedicated Tier 3 prefill isolation ring (2 x PR_PREFILL_RING_HALF = 96 slots) */
     c->prefill_ring_slots = 2u * PR_PREFILL_RING_HALF;
-    uint64_t prefill_bytes = (uint64_t)c->prefill_ring_slots * PR_EXPERT_BYTES;
+    uint64_t prefill_bytes = (uint64_t)c->prefill_ring_slots * c->expert_bytes;
     if (c->cfg.backend == PR_BACKEND_PATH_A) {
         if (pr_vm_slab_alloc(&c->prefill_slab, prefill_bytes, PR_VM_ALLOC_VM_ALLOCATE)) {
             c->prefill_buf = pr_metal_wrap_nocopy_buffer(mctx, c->prefill_slab.ptr, c->prefill_slab.length);
@@ -354,14 +365,14 @@ static bool pick_victim_locked(PrExpertCache *c, uint32_t *out_cid, uint32_t *ou
         uint32_t cid = (c->clock_chunk + step) % PR_MAX_CHUNKS;
         SlabChunk *ch = &c->chunks[cid];
         if (!ch->allocated || ch->draining || ch->is_volatile) continue;
-        if (ch->live_slots < PR_SLOTS_PER_CHUNK) {
-            for (uint32_t s = 0; s < PR_SLOTS_PER_CHUNK; s++) {
-                uint32_t sid = (c->clock_slot + s) % PR_SLOTS_PER_CHUNK;
+        if (ch->live_slots < c->slots_per_chunk) {
+            for (uint32_t s = 0; s < c->slots_per_chunk; s++) {
+                uint32_t sid = (c->clock_slot + s) % c->slots_per_chunk;
                 if (ch->slots[sid].state == SLOT_EMPTY && ch->slots[sid].pin_count == 0) {
                     *out_cid = cid;
                     *out_sid = sid;
                     c->clock_chunk = cid;
-                    c->clock_slot = (sid + 1) % PR_SLOTS_PER_CHUNK;
+                    c->clock_slot = (sid + 1) % c->slots_per_chunk;
                     return true;
                 }
             }
@@ -372,7 +383,7 @@ static bool pick_victim_locked(PrExpertCache *c, uint32_t *out_cid, uint32_t *ou
     for (uint32_t cid = 0; cid < PR_MAX_CHUNKS; cid++) {
         SlabChunk *ch = &c->chunks[cid];
         if (!ch->allocated || ch->draining || ch->is_volatile) continue;
-        for (uint32_t sid = 0; sid < PR_SLOTS_PER_CHUNK; sid++) {
+        for (uint32_t sid = 0; sid < c->slots_per_chunk; sid++) {
             SlotMeta *sm = &ch->slots[sid];
             if (sm->pin_count > 0 || sm->state != SLOT_RESIDENT) continue;
             bool better = false;
@@ -453,7 +464,7 @@ bool pr_cache_acquire_layer(
                 sm->last_tick = c->tick;
                 out->packed_slots[i] = packed;
                 if (c->cfg.backend == PR_BACKEND_PATH_A) {
-                    out->gpu_addrs[i] = ch->gpu_base + (uint64_t)sid * PR_EXPERT_BYTES;
+                    out->gpu_addrs[i] = ch->gpu_base + (uint64_t)sid * c->expert_bytes;
                 }
                 c->stats.hits++;
                 hit = true;
@@ -495,7 +506,7 @@ bool pr_cache_acquire_layer(
 
             out->packed_slots[i] = pack_slot(vcid, vsid);
             if (c->cfg.backend == PR_BACKEND_PATH_A) {
-                out->gpu_addrs[i] = ch->gpu_base + (uint64_t)vsid * PR_EXPERT_BYTES;
+                out->gpu_addrs[i] = ch->gpu_base + (uint64_t)vsid * c->expert_bytes;
             }
             misses[miss_n].expert_id = eid;
             misses[miss_n].evicted_expert_id = old_eid;
@@ -593,13 +604,13 @@ bool pr_cache_acquire_layer(
             for (uint32_t m = 0; m < miss_n; m++) {
                 if (c->cfg.backend == PR_BACKEND_PATH_A) {
                     reqs[m].dst_buf = c->chunks[misses[m].cid].metal_buf;
-                    reqs[m].dst_offset = (uint64_t)misses[m].sid * PR_EXPERT_BYTES;
+                    reqs[m].dst_offset = (uint64_t)misses[m].sid * c->expert_bytes;
                 } else {
                     reqs[m].dst_buf = c->sparse_buf;
-                    reqs[m].dst_offset = (uint64_t)misses[m].expert_id * PR_EXPERT_BYTES;
+                    reqs[m].dst_offset = (uint64_t)misses[m].expert_id * c->expert_bytes;
                 }
-                reqs[m].file_offset = (uint64_t)misses[m].expert_id * PR_EXPERT_BYTES;
-                reqs[m].size = PR_EXPERT_BYTES;
+                reqs[m].file_offset = c->file_base_offset + (uint64_t)misses[m].expert_id * c->expert_bytes;
+                reqs[m].size = c->expert_bytes;
             }
             uint64_t sig_val = pr_metal_event_next_value(c->io_event);
             out->io_signal_val = sig_val;
@@ -613,9 +624,9 @@ bool pr_cache_acquire_layer(
             PrPreadReq reqs[PR_ACTIVE_EXPERTS_PER_TOK];
             for (uint32_t m = 0; m < miss_n; m++) {
                 uint8_t *base = (uint8_t *)c->chunks[misses[m].cid].vm_slab.ptr;
-                reqs[m].dst = base + (uint64_t)misses[m].sid * PR_EXPERT_BYTES;
-                reqs[m].file_offset = (uint64_t)misses[m].expert_id * PR_EXPERT_BYTES;
-                reqs[m].size = PR_EXPERT_BYTES;
+                reqs[m].dst = base + (uint64_t)misses[m].sid * c->expert_bytes;
+                reqs[m].file_offset = c->file_base_offset + (uint64_t)misses[m].expert_id * c->expert_bytes;
+                reqs[m].size = c->expert_bytes;
             }
             io_ok = pr_pread_pool_exec(c->pread_pool, reqs, miss_n);
         }
@@ -623,7 +634,7 @@ bool pr_cache_acquire_layer(
         if (!async_io) {
             c->stats.io_ms_total += (now_ms() - t_io0);
         }
-        c->stats.io_bytes_read += (uint64_t)miss_n * PR_EXPERT_BYTES;
+        c->stats.io_bytes_read += (uint64_t)miss_n * c->expert_bytes;
 
         if (!io_ok) {
             /* Clean up failed miss slots */
@@ -691,7 +702,7 @@ void pr_cache_on_token_done(PrExpertCache *c) {
         for (uint32_t cid = 0; cid < PR_MAX_CHUNKS; cid++) {
             SlabChunk *ch = &c->chunks[cid];
             if (!ch->allocated || ch->is_volatile) continue;
-            for (uint32_t s = 0; s < PR_SLOTS_PER_CHUNK; s++) {
+            for (uint32_t s = 0; s < c->slots_per_chunk; s++) {
                 ch->slots[s].freq >>= 1;
             }
         }
@@ -714,9 +725,9 @@ bool pr_cache_stream_prefill_batch(
             PrIOReadReq reqs[PR_PREFILL_RING_HALF];
             for (uint32_t i = 0; i < batch; i++) {
                 reqs[i].dst_buf = c->prefill_buf;
-                reqs[i].dst_offset = (uint64_t)i * PR_EXPERT_BYTES;
-                reqs[i].file_offset = (uint64_t)expert_ids[off + i] * PR_EXPERT_BYTES;
-                reqs[i].size = PR_EXPERT_BYTES;
+                reqs[i].dst_offset = (uint64_t)i * c->expert_bytes;
+                reqs[i].file_offset = c->file_base_offset + (uint64_t)expert_ids[off + i] * c->expert_bytes;
+                reqs[i].size = c->expert_bytes;
             }
             if (!pr_metal_io_load_batch(c->metal_io, reqs, batch, NULL, 0, NULL, 0, true)) {
                 return false;
@@ -725,9 +736,9 @@ bool pr_cache_stream_prefill_batch(
             PrPreadReq reqs[PR_PREFILL_RING_HALF];
             uint8_t *base = (uint8_t *)c->prefill_slab.ptr;
             for (uint32_t i = 0; i < batch; i++) {
-                reqs[i].dst = base + (uint64_t)i * PR_EXPERT_BYTES;
-                reqs[i].file_offset = (uint64_t)expert_ids[off + i] * PR_EXPERT_BYTES;
-                reqs[i].size = PR_EXPERT_BYTES;
+                reqs[i].dst = base + (uint64_t)i * c->expert_bytes;
+                reqs[i].file_offset = c->file_base_offset + (uint64_t)expert_ids[off + i] * c->expert_bytes;
+                reqs[i].size = c->expert_bytes;
             }
             if (!pr_pread_pool_exec(c->pread_pool, reqs, batch)) {
                 return false;
@@ -778,7 +789,7 @@ bool pr_cache_acquire_prefill_layer(
                 ch->slots[sid].pin_count++;
                 ch->pinned_refs++;
                 out->packed_slots[i] = packed;
-                out->gpu_addrs[i] = ch->gpu_base + (uint64_t)sid * PR_EXPERT_BYTES;
+                out->gpu_addrs[i] = ch->gpu_base + (uint64_t)sid * c->expert_bytes;
                 bool dup = false;
                 for (size_t k = 0; k < out->unique_chunk_count; k++) {
                     if (out->chunks[k] == ch->metal_buf) { dup = true; break; }
@@ -790,15 +801,15 @@ bool pr_cache_acquire_prefill_layer(
         }
         if (!hit) {
             uint32_t rslot = ring_base + miss_n;
-            out->gpu_addrs[i] = ring_gpu + (uint64_t)rslot * PR_EXPERT_BYTES;
+            out->gpu_addrs[i] = ring_gpu + (uint64_t)rslot * c->expert_bytes;
             reqs[miss_n].dst_buf = c->prefill_buf;
-            reqs[miss_n].dst_offset = (uint64_t)rslot * PR_EXPERT_BYTES;
-            reqs[miss_n].file_offset = (uint64_t)eid * PR_EXPERT_BYTES;
-            reqs[miss_n].size = PR_EXPERT_BYTES;
+            reqs[miss_n].dst_offset = (uint64_t)rslot * c->expert_bytes;
+            reqs[miss_n].file_offset = c->file_base_offset + (uint64_t)eid * c->expert_bytes;
+            reqs[miss_n].size = c->expert_bytes;
             if (c->prefill_slab.ptr) {
-                preqs[miss_n].dst = (uint8_t *)c->prefill_slab.ptr + (uint64_t)rslot * PR_EXPERT_BYTES;
-                preqs[miss_n].file_offset = (uint64_t)eid * PR_EXPERT_BYTES;
-                preqs[miss_n].size = PR_EXPERT_BYTES;
+                preqs[miss_n].dst = (uint8_t *)c->prefill_slab.ptr + (uint64_t)rslot * c->expert_bytes;
+                preqs[miss_n].file_offset = c->file_base_offset + (uint64_t)eid * c->expert_bytes;
+                preqs[miss_n].size = c->expert_bytes;
             }
             miss_n++;
             c->stats.misses++;
@@ -832,7 +843,7 @@ bool pr_cache_acquire_prefill_layer(
             return false;
         }
     }
-    c->stats.io_bytes_read += (uint64_t)miss_n * PR_EXPERT_BYTES;
+    c->stats.io_bytes_read += (uint64_t)miss_n * c->expert_bytes;
     return true;
 }
 
@@ -853,7 +864,7 @@ bool pr_cache_pin_if_resident(PrExpertCache *c, uint32_t expert_id,
             ch->slots[sid].state == SLOT_RESIDENT) {
             ch->slots[sid].pin_count++;
             ch->pinned_refs++;
-            if (out_gpu_addr)  *out_gpu_addr  = ch->gpu_base + (uint64_t)sid * PR_EXPERT_BYTES;
+            if (out_gpu_addr)  *out_gpu_addr  = ch->gpu_base + (uint64_t)sid * c->expert_bytes;
             if (out_chunk_buf) *out_chunk_buf = ch->metal_buf;
             if (out_packed)    *out_packed    = packed;
             c->stats.hits++;
@@ -896,15 +907,15 @@ bool pr_cache_load_prefill_ring_batch(PrExpertCache *c, const uint32_t *expert_i
     PrPreadReq  preqs[PR_PREFILL_RING_HALF];
     for (uint32_t i = 0; i < count; i++) {
         uint32_t rslot = ring_base + i;
-        if (out_gpu_addrs) out_gpu_addrs[i] = ring_gpu + (uint64_t)rslot * PR_EXPERT_BYTES;
+        if (out_gpu_addrs) out_gpu_addrs[i] = ring_gpu + (uint64_t)rslot * c->expert_bytes;
         reqs[i].dst_buf     = c->prefill_buf;
-        reqs[i].dst_offset  = (uint64_t)rslot * PR_EXPERT_BYTES;
-        reqs[i].file_offset = (uint64_t)expert_ids[i] * PR_EXPERT_BYTES;
-        reqs[i].size        = PR_EXPERT_BYTES;
+        reqs[i].dst_offset  = (uint64_t)rslot * c->expert_bytes;
+        reqs[i].file_offset = c->file_base_offset + (uint64_t)expert_ids[i] * c->expert_bytes;
+        reqs[i].size        = c->expert_bytes;
         if (c->prefill_slab.ptr) {
-            preqs[i].dst         = (uint8_t *)c->prefill_slab.ptr + (uint64_t)rslot * PR_EXPERT_BYTES;
-            preqs[i].file_offset = (uint64_t)expert_ids[i] * PR_EXPERT_BYTES;
-            preqs[i].size        = PR_EXPERT_BYTES;
+            preqs[i].dst         = (uint8_t *)c->prefill_slab.ptr + (uint64_t)rslot * c->expert_bytes;
+            preqs[i].file_offset = c->file_base_offset + (uint64_t)expert_ids[i] * c->expert_bytes;
+            preqs[i].size        = c->expert_bytes;
         }
     }
 
@@ -918,7 +929,7 @@ bool pr_cache_load_prefill_ring_batch(PrExpertCache *c, const uint32_t *expert_i
     } else if (c->pread_pool) {
         if (!pr_pread_pool_exec(c->pread_pool, preqs, count)) return false;
     }
-    c->stats.io_bytes_read += (uint64_t)count * PR_EXPERT_BYTES;
+    c->stats.io_bytes_read += (uint64_t)count * c->expert_bytes;
     return true;
 }
 
@@ -961,7 +972,7 @@ bool pr_cache_admit_and_load_batch(PrExpertCache *c, const uint32_t *expert_ids,
                 ech->slots[esid].pin_count++;
                 ech->pinned_refs++;
                 out_packed[i] = existing;
-                if (out_gpu_addrs)  out_gpu_addrs[i]  = ech->gpu_base + (uint64_t)esid * PR_EXPERT_BYTES;
+                if (out_gpu_addrs)  out_gpu_addrs[i]  = ech->gpu_base + (uint64_t)esid * c->expert_bytes;
                 if (out_chunk_bufs) out_chunk_bufs[i] = ech->metal_buf;
                 undo[i] = (AdmitUndo){ .was_new = false, .had_victim = false, .new_eid = (int32_t)eid };
                 admitted++;
@@ -999,17 +1010,17 @@ bool pr_cache_admit_and_load_batch(PrExpertCache *c, const uint32_t *expert_ids,
         c->expert_to_slot[eid] = pk;
 
         out_packed[i] = pk;
-        if (out_gpu_addrs)  out_gpu_addrs[i]  = ch->gpu_base + (uint64_t)vsid * PR_EXPERT_BYTES;
+        if (out_gpu_addrs)  out_gpu_addrs[i]  = ch->gpu_base + (uint64_t)vsid * c->expert_bytes;
         if (out_chunk_bufs) out_chunk_bufs[i] = ch->metal_buf;
 
         reqs[io_n].dst_buf     = ch->metal_buf;
-        reqs[io_n].dst_offset  = (uint64_t)vsid * PR_EXPERT_BYTES;
-        reqs[io_n].file_offset = (uint64_t)eid * PR_EXPERT_BYTES;
-        reqs[io_n].size        = PR_EXPERT_BYTES;
+        reqs[io_n].dst_offset  = (uint64_t)vsid * c->expert_bytes;
+        reqs[io_n].file_offset = c->file_base_offset + (uint64_t)eid * c->expert_bytes;
+        reqs[io_n].size        = c->expert_bytes;
         if (ch->vm_slab.ptr) {
-            preqs[io_n].dst         = (uint8_t *)ch->vm_slab.ptr + (uint64_t)vsid * PR_EXPERT_BYTES;
-            preqs[io_n].file_offset = (uint64_t)eid * PR_EXPERT_BYTES;
-            preqs[io_n].size        = PR_EXPERT_BYTES;
+            preqs[io_n].dst         = (uint8_t *)ch->vm_slab.ptr + (uint64_t)vsid * c->expert_bytes;
+            preqs[io_n].file_offset = c->file_base_offset + (uint64_t)eid * c->expert_bytes;
+            preqs[io_n].size        = c->expert_bytes;
         }
         io_n++;
         admitted++;
@@ -1032,7 +1043,7 @@ bool pr_cache_admit_and_load_batch(PrExpertCache *c, const uint32_t *expert_ids,
         os_unfair_lock_lock(&c->lock);
         goto fail_rollback;
     }
-    c->stats.io_bytes_read += (uint64_t)io_n * PR_EXPERT_BYTES;
+    c->stats.io_bytes_read += (uint64_t)io_n * c->expert_bytes;
     return true;
 
 fail_rollback:
@@ -1130,7 +1141,7 @@ uint32_t pr_cache_load_and_preload(PrExpertCache *c, const char *path, uint32_t 
     }
     qsort(pairs, non_zero, sizeof(PrFreqPair), cmp_freq_desc);
 
-    uint32_t cap_slots = c->live_chunks * PR_SLOTS_PER_CHUNK;
+    uint32_t cap_slots = c->live_chunks * c->slots_per_chunk;
     uint32_t to_load = non_zero;
     if (to_load > cap_slots) to_load = cap_slots;
     if (max_preload > 0 && to_load > max_preload) to_load = max_preload;
@@ -1161,7 +1172,7 @@ static void salvage_hot_slots_path_a(PrExpertCache *c, uint32_t drain_cid) {
     SlabChunk *src_ch = &c->chunks[drain_cid];
     if (!src_ch->vm_slab.ptr) return;
 
-    for (uint32_t s = 0; s < PR_SLOTS_PER_CHUNK; s++) {
+    for (uint32_t s = 0; s < c->slots_per_chunk; s++) {
         os_unfair_lock_lock(&c->lock);
         SlotMeta *sm = &src_ch->slots[s];
         if (sm->state != SLOT_RESIDENT || sm->pin_count > 0 || sm->freq < 4 || sm->expert_id < 0) {
@@ -1189,11 +1200,11 @@ static void salvage_hot_slots_path_a(PrExpertCache *c, uint32_t drain_cid) {
         src_ch->pinned_refs++;
         dm->pin_count++;
         dst_ch->pinned_refs++;
-        void *src_ptr = (uint8_t *)src_ch->vm_slab.ptr + (uint64_t)s * PR_EXPERT_BYTES;
-        void *dst_ptr = (uint8_t *)dst_ch->vm_slab.ptr + (uint64_t)dst_sid * PR_EXPERT_BYTES;
+        void *src_ptr = (uint8_t *)src_ch->vm_slab.ptr + (uint64_t)s * c->expert_bytes;
+        void *dst_ptr = (uint8_t *)dst_ch->vm_slab.ptr + (uint64_t)dst_sid * c->expert_bytes;
         os_unfair_lock_unlock(&c->lock);
 
-        memcpy(dst_ptr, src_ptr, PR_EXPERT_BYTES);
+        memcpy(dst_ptr, src_ptr, c->expert_bytes);
 
         os_unfair_lock_lock(&c->lock);
         if (old_dst_eid >= 0 && c->expert_to_slot[old_dst_eid] == pack_slot(dst_cid, dst_sid)) {
@@ -1244,7 +1255,7 @@ void pr_cache_handle_pressure(PrExpertCache *c, PrPressureLevel level) {
             SlabChunk *ch = &c->chunks[cid];
             if (!ch->allocated || ch->draining || ch->is_volatile) continue;
             uint64_t heat = 0;
-            for (uint32_t s = 0; s < PR_SLOTS_PER_CHUNK; s++) {
+            for (uint32_t s = 0; s < c->slots_per_chunk; s++) {
                 if (ch->slots[s].state == SLOT_RESIDENT) heat += ch->slots[s].freq;
             }
             if (ch->pinned_refs > 0) heat += 100000; /* Bias toward immediately releasable */
@@ -1295,7 +1306,7 @@ bool pr_cache_try_grow_chunk(PrExpertCache *c) {
             if (prev == PR_PURGE_EMPTY) {
                 c->stats.volatile_reclaimed_chunks++;
             }
-            for (uint32_t s = 0; s < PR_SLOTS_PER_CHUNK; s++) {
+            for (uint32_t s = 0; s < c->slots_per_chunk; s++) {
                 ch->slots[s].expert_id = -1;
                 ch->slots[s].state = SLOT_EMPTY;
                 ch->slots[s].freq = 0;

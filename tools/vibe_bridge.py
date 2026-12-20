@@ -687,9 +687,9 @@ def main() -> int:
         default=None,
         help="Optional persistent on-disk prefix state cache directory (.prstate)",
     )
-    ap.add_argument("--chunks", type=int, default=44, help="Initial Tier 2 cache chunks (255 MiB each; 44 ~= 11 GiB)")
+    ap.add_argument("--chunks", type=int, default=48, help="Initial Tier 2 cache chunks (255 MiB each; 48 ~= 12 GiB)")
     ap.add_argument("--max-chunks", type=int, default=56, help="Elastic Tier 2 cache cap (grows when OS pressure=Normal)")
-    ap.add_argument("--max-seq", type=int, default=65536)
+    ap.add_argument("--max-seq", type=int, default=131072)
     ap.add_argument("--spec-draft", type=int, default=4, help="Prompt-lookup speculative draft tokens (0=off, default: 4)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
