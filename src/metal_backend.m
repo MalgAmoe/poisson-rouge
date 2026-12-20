@@ -125,6 +125,7 @@ struct PrMetalCtx {
     _Atomic uint64_t            internal_sync_val;
     dispatch_queue_t            pressure_q;
     dispatch_source_t           pressure_src;
+    dispatch_semaphore_t        pressure_cancel_sem;
 };
 
 struct PrMetalBuf {
@@ -302,6 +303,11 @@ bool pr_metal_pressure_start(PrMetalCtx *ctx, PrPressureCallback cb, void *user_
     if (!ctx->pressure_src) return false;
 
     dispatch_source_t src = ctx->pressure_src;
+    dispatch_semaphore_t cancel_sem = dispatch_semaphore_create(0);
+    ctx->pressure_cancel_sem = cancel_sem;
+    dispatch_source_set_cancel_handler(src, ^{
+        dispatch_semaphore_signal(cancel_sem);
+    });
     dispatch_source_set_event_handler(src, ^{
         unsigned long flags = dispatch_source_get_data(src);
         PrPressureLevel lvl = PR_PRESSURE_NORMAL;
@@ -320,8 +326,12 @@ void pr_metal_pressure_stop(PrMetalCtx *ctx) {
     if (!ctx) return;
     if (ctx->pressure_src) {
         dispatch_source_cancel(ctx->pressure_src);
+        if (ctx->pressure_cancel_sem) {
+            dispatch_semaphore_wait(ctx->pressure_cancel_sem, DISPATCH_TIME_FOREVER);
+        }
         ctx->pressure_src = nil;
     }
+    ctx->pressure_cancel_sem = nil;
     ctx->pressure_q = nil;
 }
 

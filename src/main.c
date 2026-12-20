@@ -295,20 +295,22 @@ static int run_feature_verification(const PrModelConfig *base_cfg, PrModel *m) {
     const uint32_t vocab = pr_model_vocab_size(m);
     uint32_t seq[4] = {1, 7 % vocab, 42 % vocab, 99 % vocab};
 
-    /* 1. Reference: 4 tokens via standard decode path (populates Tier 2 cache) */
+    /* 1. Reference: 4 tokens via standard decode path (captures logits at ALL 4 positions!) */
+    float *ref_all = malloc(4u * (size_t)vocab * sizeof(float));
+    if (!ref_all) return 1;
     pr_model_reset_state(m);
     for (uint32_t i = 0; i < 4; i++) {
-        if (!pr_model_forward_token(m, seq[i], NULL, NULL)) return 1;
+        if (!pr_model_forward_token(m, seq[i], NULL, NULL)) { free(ref_all); return 1; }
+        memcpy(ref_all + (size_t)i * vocab, pr_model_logits_ptr(m), (size_t)vocab * sizeof(float));
     }
-    float *ref_logits = malloc((size_t)vocab * sizeof(float));
-    memcpy(ref_logits, pr_model_logits_ptr(m), (size_t)vocab * sizeof(float));
+    const float *ref_logits = ref_all + 3u * (size_t)vocab;
 
     /* 2. Prefill isolation: Tier 2 already has warm experts; run pr_model_prefill */
     PrCacheStats st_before, st_after;
     pr_model_get_cache_stats(m, &st_before);
     pr_model_reset_state(m);
     PrStepTelemetry ptel = {0};
-    if (!pr_model_prefill(m, seq, 4, NULL, &ptel)) { free(ref_logits); return 1; }
+    if (!pr_model_prefill(m, seq, 4, NULL, &ptel)) { free(ref_all); return 1; }
     pr_model_get_cache_stats(m, &st_after);
 
     const float *got_logits = pr_model_logits_ptr(m);
@@ -321,14 +323,49 @@ static int run_feature_verification(const PrModelConfig *base_cfg, PrModel *m) {
     printf("  [Prefill Parity]   max_logit_diff=%.3e | prefill_4tok=%.1f ms | Tier-2 evictions=%llu\n",
            max_diff, ptel.total_ms, (unsigned long long)prefill_evictions);
     if (max_diff > 1e-4 || prefill_evictions != 0) {
-        free(ref_logits);
+        free(ref_all);
         fprintf(stderr, "  [FAIL] Prefill parity/isolation check failed!\n");
         return 1;
     }
 
+    /* 3a. Per-position speculative verify logits parity + cold Tier-2 cache warming check */
+    {
+        PrModelConfig cold_cfg = *base_cfg;
+        cold_cfg.profile_path = NULL;
+        cold_cfg.prefix_cache_dir = NULL;
+        cold_cfg.enable_pressure_hook = false;
+        PrModel *mc = pr_model_load(&cold_cfg);
+        if (!mc) { free(ref_all); return 1; }
+        PrStepTelemetry t1 = {0}, t2 = {0};
+        bool ok1 = pr_model_verify_batch(mc, seq, 4, &t1);
+        double pos_max_diff = 0.0;
+        if (ok1) {
+            for (uint32_t i = 0; i < 4; i++) {
+                const float *vl = pr_model_verify_logits_ptr(mc, i);
+                const float *rl = ref_all + (size_t)i * vocab;
+                for (uint32_t v = 0; v < vocab; v++) {
+                    double d = fabs((double)vl[v] - (double)rl[v]);
+                    if (d > pos_max_diff) pos_max_diff = d;
+                }
+            }
+            /* Run a second cold-started verify batch: must hit Tier-2 experts admitted by batch 1! */
+            pr_model_reset_state(mc);
+            ok1 = pr_model_verify_batch(mc, seq, 4, &t2);
+        }
+        pr_model_destroy(mc);
+        printf("  [Spec Per-Pos]     all_4_pos_max_diff=%.3e | cold_warmed_hits=%llu/%llu\n",
+               pos_max_diff, (unsigned long long)t2.expert_hits,
+               (unsigned long long)(t2.expert_hits + t2.expert_misses));
+        if (!ok1 || pos_max_diff > 1e-4 || t2.expert_hits == 0) {
+            free(ref_all);
+            fprintf(stderr, "  [FAIL] Speculative per-position parity or cold Tier-2 admission failed!\n");
+            return 1;
+        }
+    }
+
     /* 3b. Speculative verify + exact GDP/KV rollback parity test */
     pr_model_reset_state(m);
-    if (!pr_model_forward_token(m, seq[0], NULL, NULL)) { free(ref_logits); return 1; }
+    if (!pr_model_forward_token(m, seq[0], NULL, NULL)) { free(ref_all); return 1; }
     /* Feed [seq[1], seq[2], WRONG_TOK, WRONG_TOK2], rollback to keep_n=2 (seq[1], seq[2]),
      * then feed seq[3] and verify logits match ref_logits (exact 4-token sequence)! */
     uint32_t vbatch[4] = { seq[1], seq[2], (seq[3] + 5u) % vocab, (seq[3] + 9u) % vocab };
@@ -347,26 +384,26 @@ static int run_feature_verification(const PrModelConfig *base_cfg, PrModel *m) {
     }
     printf("  [Spec Rollback]    pos=%u (expect 4) | max_logit_diff=%.3e\n", pr_model_pos(m), spec_diff);
     if (!vb_ok || pr_model_pos(m) != 4 || spec_diff > 1e-4) {
-        free(ref_logits);
+        free(ref_all);
         fprintf(stderr, "  [FAIL] Speculative verify/rollback parity check failed!\n");
         return 1;
     }
 
-    /* 3. On-disk prefix state cache: save 2-token prefix -> fresh PrModel -> restore -> finish 2 tokens -> exact parity! */
+    /* 3c. On-disk prefix state cache: save 2-token prefix -> fresh PrModel -> restore -> finish 2 tokens -> exact parity! */
     const char *tmp_pcdir = "/tmp/pr_verify_prefix_cache";
     PrModelConfig pc_cfg = *base_cfg;
     pc_cfg.profile_path = NULL;
     pc_cfg.prefix_cache_dir = tmp_pcdir;
     pc_cfg.enable_pressure_hook = false;
     PrModel *mp1 = pr_model_load(&pc_cfg);
-    if (!mp1) { free(ref_logits); return 1; }
+    if (!mp1) { free(ref_all); return 1; }
     bool p1_ok = pr_model_prefill(mp1, seq, 2, NULL, NULL) &&
                  pr_model_save_prefix_snapshot(mp1, seq, 2, true);
     pr_model_destroy(mp1);
-    if (!p1_ok) { free(ref_logits); fprintf(stderr, "  [FAIL] prefix disk save failed\n"); return 1; }
+    if (!p1_ok) { free(ref_all); fprintf(stderr, "  [FAIL] prefix disk save failed\n"); return 1; }
 
     PrModel *mp2 = pr_model_load(&pc_cfg);
-    if (!mp2) { free(ref_logits); return 1; }
+    if (!mp2) { free(ref_all); return 1; }
     uint32_t skipped = 0;
     bool p2_ok = pr_model_prefill_smart(mp2, seq, 4, false, &skipped);
     double pc_diff = 0.0;
@@ -378,7 +415,7 @@ static int run_feature_verification(const PrModelConfig *base_cfg, PrModel *m) {
         }
     }
     pr_model_destroy(mp2);
-    free(ref_logits);
+    free(ref_all);
     /* Clean up temporary .prstate files & directory */
     DIR *dp = opendir(tmp_pcdir);
     if (dp) {

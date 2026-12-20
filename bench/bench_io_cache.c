@@ -449,7 +449,7 @@ static void run_e3_policy(PrMetalCtx *mctx, const char *label, PrEvictPolicy pol
     PrCacheStats st;
     pr_cache_get_stats(cache, &st);
 
-    /* Simulate a full-scan prefill of all 2048 experts through the isolated prefill ring */
+    /* Simulate a 64-expert prefill scan through the isolated prefill ring (verifies 0 Tier-2 evictions) */
     uint32_t prefill_ids[64];
     for (uint32_t i = 0; i < 64; i++) prefill_ids[i] = i;
     uint32_t res_before = pr_cache_resident_experts(cache);
@@ -643,6 +643,91 @@ static void run_e5(PrMetalCtx *mctx, const char *path) {
     pr_metal_buf_destroy(mixer_buf);
 }
 
+/* ---------- Experiment E6: Concurrent MTLIO Per-Ring-Half Event Race Regression Test ---------- */
+
+static int run_e6_mtlio_race(PrMetalCtx *mctx, const char *path) {
+    uint32_t n = file_expert_count(path);
+    if (n < 97) {
+        fprintf(stderr, "E6 requires at least 97 experts in %s (got %u)\n", path, n);
+        return 1;
+    }
+    printf("\n=== E6: Concurrent MTLIO Ring-Half Event Race Regression (48-exp half0 vs 1-exp half1) ===\n");
+    PrCacheConfig cfg = {
+        .backend              = PR_BACKEND_PATH_A,
+        .evict_policy         = PR_EVICT_CLOCK_LFU,
+        .shrink_mode          = PR_SHRINK_HARD_RELEASE,
+        .initial_chunks       = 1,
+        .max_chunks           = 1,
+        .min_chunks           = 1,
+        .io_priority          = PR_IO_PRIO_NORMAL,
+        .use_mtlio_for_path_a = true,
+        .experts_path         = path,
+    };
+    PrExpertCache *cache = pr_cache_create(mctx, &cfg);
+    if (!cache) return 1;
+
+    uint64_t total_errs = 0;
+    const int iters = 8;
+    for (int it = 0; it < iters; it++) {
+        /* Alternate disjoint 48-expert sets in half 0 so any stale buffer immediately fails sentinel check! */
+        uint32_t base0 = (it & 1) ? 48u : 0u;
+        uint32_t eids0[PR_PREFILL_RING_HALF];
+        for (uint32_t k = 0; k < PR_PREFILL_RING_HALF; k++) eids0[k] = base0 + k;
+        uint32_t eid1 = 96u;
+
+        uint64_t addrs0[PR_PREFILL_RING_HALF], addrs1[1];
+        uint64_t sig0 = 0, sig1 = 0;
+        PrMetalBuf *ring_buf = NULL;
+
+        /* Enqueue large 153 MiB read on half 0, then tiny 3.2 MiB read on half 1 on the concurrent queue */
+        if (!pr_cache_load_prefill_ring_batch(cache, eids0, PR_PREFILL_RING_HALF, 0u, true, addrs0, &ring_buf, &sig0) ||
+            !pr_cache_load_prefill_ring_batch(cache, &eid1, 1u, 1u, true, addrs1, &ring_buf, &sig1)) {
+            pr_cache_destroy(cache);
+            return 1;
+        }
+
+        /* GPU verifies the LAST 10 experts of half 0 (bytes 121..153 MiB) waiting ONLY on prefill_io_event[0]! */
+        PrPathADispatchArgs a0 = {0};
+        a0.num_experts = PR_ACTIVE_EXPERTS_PER_TOK;
+        a0.expert_bytes = PR_EXPERT_BYTES;
+        a0.stride_words = 4096;
+        for (uint32_t k = 0; k < PR_ACTIVE_EXPERTS_PER_TOK; k++) {
+            uint32_t idx = PR_PREFILL_RING_HALF - PR_ACTIVE_EXPERTS_PER_TOK + k;
+            a0.gpu_addrs[k] = addrs0[idx];
+            a0.expert_ids[k] = eids0[idx];
+        }
+        PrVerifyResult res0[PR_ACTIVE_EXPERTS_PER_TOK];
+        if (!pr_metal_dispatch_verify_path_a(mctx, &a0, &ring_buf, 1,
+                                             pr_cache_prefill_io_event(cache, 0u), sig0, res0, NULL)) {
+            pr_cache_destroy(cache);
+            return 1;
+        }
+        for (uint32_t k = 0; k < PR_ACTIVE_EXPERTS_PER_TOK; k++) {
+            if (!res0[k].magic_ok || !res0[k].id_ok || !res0[k].tail_ok) total_errs++;
+        }
+
+        /* Also verify half 1 waiting on prefill_io_event[1] */
+        PrPathADispatchArgs a1 = {0};
+        a1.num_experts = 1;
+        a1.expert_bytes = PR_EXPERT_BYTES;
+        a1.stride_words = 4096;
+        a1.gpu_addrs[0] = addrs1[0];
+        a1.expert_ids[0] = eid1;
+        PrVerifyResult res1[1];
+        if (!pr_metal_dispatch_verify_path_a(mctx, &a1, &ring_buf, 1,
+                                             pr_cache_prefill_io_event(cache, 1u), sig1, res1, NULL)) {
+            pr_cache_destroy(cache);
+            return 1;
+        }
+        if (!res1[0].magic_ok || !res1[0].id_ok || !res1[0].tail_ok) total_errs++;
+    }
+
+    pr_cache_destroy(cache);
+    printf("  [%s] %d asymmetric concurrent iterations (48x3.2MiB vs 1x3.2MiB) | sentinel_errors=%llu\n",
+           total_errs == 0 ? "PASS" : "FAIL", iters, (unsigned long long)total_errs);
+    return (total_errs == 0) ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr,
@@ -653,8 +738,9 @@ int main(int argc, char **argv) {
                 "  %s e3\n"
                 "  %s e4     <experts.bin>\n"
                 "  %s e5     <experts.bin>\n"
+                "  %s e6     <experts.bin>\n"
                 "  %s all    <experts.bin>\n",
-                argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
+                argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 1;
     }
 
@@ -693,12 +779,19 @@ int main(int argc, char **argv) {
         run_e4(mctx, argv[2]);
     } else if (strcmp(cmd, "e5") == 0) {
         run_e5(mctx, argv[2]);
+    } else if (strcmp(cmd, "e6") == 0) {
+        int rc = run_e6_mtlio_race(mctx, argv[2]);
+        pr_metal_destroy(mctx);
+        return rc;
     } else if (strcmp(cmd, "all") == 0) {
         run_e1(mctx, argv[2]);
         run_e2(mctx, argv[2]);
         run_e3(mctx);
         run_e4(mctx, argv[2]);
         run_e5(mctx, argv[2]);
+        int rc = run_e6_mtlio_race(mctx, argv[2]);
+        pr_metal_destroy(mctx);
+        return rc;
     } else {
         fprintf(stderr, "Unknown command: %s\n", cmd);
         pr_metal_destroy(mctx);

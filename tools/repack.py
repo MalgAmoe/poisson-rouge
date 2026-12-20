@@ -113,7 +113,7 @@ def should_skip_tensor(name: str, keep_qscale: bool) -> bool:
             "mm_projector.",
             "patch_merger.",
             "pre_mm_projector_norm.",
-            "mtp_layers.",
+            "mtp_",
         )
     ):
         return True
@@ -266,12 +266,27 @@ def quantize_bf16_to_mxfp8(raw_bf16: bytes, rows: int, cols: int) -> bytes:
 
 
 def is_mxfp8_candidate(name: str, dtype: str, shape: list[int]) -> bool:
-    """Heavy 2D trunk weight matrices safe to pack into official MXFP8 (excludes lm_head & 1D norms)."""
+    """Heavy 2D trunk weight matrices safe for local RTN MXFP8 quantization.
+
+    Preserves BF16 for upstream-unquantized / precision-sensitive tensors:
+    lm_head (output.weight), embeddings, 1D norms/conv1d, GDP decay/beta gates,
+    DSA indexer wk/weights_proj, and MoE router gates.
+    """
     if dtype != "BF16" or len(shape) != 2 or shape[1] % 32 != 0:
         return False
     if name in ("output.weight", "tok_embeddings.weight"):
         return False
     if "conv1d" in name or "norm" in name:
+        return False
+    if name.endswith(
+        (
+            ".w_decay.weight",
+            ".w_beta.weight",
+            ".indexer.wk.weight",
+            ".indexer.weights_proj.weight",
+            ".gate.weight",
+        )
+    ):
         return False
     return name.endswith(".weight")
 
@@ -575,7 +590,19 @@ def run_self_test() -> int:
         assert e0[0].rstrip(b"\x00") == b"layers.1.ffn.ffn.w1.weight"
         assert e0[1] == DTYPE_MAP["F8_E4M3"] and e0[8] == 4 * 64 + 4 * 2
 
-        print("[PASS] repack.py self-test: PrTrunkHeader (152B), PrTensorEntry (120B), PrEmbedHeader (32B), experts.bin (3,342,336B exact), BF16 + MXFP8 end-to-end OK")
+        # Verify skip rules (all mtp_*) and upstream-aligned MXFP8 exclusion rules
+        assert should_skip_tensor("mtp_linear.weight", False)
+        assert should_skip_tensor("mtp_norm.weight", False)
+        assert not is_mxfp8_candidate("output.weight", "BF16", [262144, 3072])
+        assert not is_mxfp8_candidate("layers.0.attention.w_decay.weight", "BF16", [24, 3072])
+        assert not is_mxfp8_candidate("layers.0.attention.w_beta.weight", "BF16", [72, 3072])
+        assert not is_mxfp8_candidate("layers.3.attention.indexer.wk.weight", "BF16", [128, 3072])
+        assert not is_mxfp8_candidate("layers.3.attention.indexer.weights_proj.weight", "BF16", [4, 3072])
+        assert not is_mxfp8_candidate("layers.1.gate.weight", "BF16", [512, 3072])
+        assert is_mxfp8_candidate("layers.0.attention.wo_gate.weight", "BF16", [1536, 3072])
+        assert is_mxfp8_candidate("layers.1.ffn.ffn.w1.weight", "BF16", [4096, 3072])
+
+        print("[PASS] repack.py self-test: PrTrunkHeader (152B), PrTensorEntry (120B), PrEmbedHeader (32B), experts.bin (3,342,336B exact), BF16 + MXFP8 policy OK")
     return 0
 
 

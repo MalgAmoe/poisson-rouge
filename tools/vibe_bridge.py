@@ -229,6 +229,40 @@ def decode_keep_special(tokenizer, token_ids: list[int]) -> str:
     return tokenizer.decode(token_ids)
 
 
+class IncrementalTokenDecoder:
+    """Prefix-safe streaming token decoder that holds back incomplete split UTF-8 sequences.
+
+    When a multi-byte UTF-8 character (e.g. a 4-byte emoji) spans multiple BPE tokens,
+    prefix decoding temporarily appends U+FFFD ('\\ufffd') until the final byte token arrives.
+    Holding back trailing U+FFFD characters until subsequent bytes resolve (or flush() on EOS)
+    prevents emitting stray replacement characters or dropping the resolved character.
+    """
+
+    def __init__(self, tokenizer) -> None:
+        self._tok = tokenizer
+        self._ids: list[int] = []
+        self._emitted = ""
+        self._last_full = ""
+
+    def step(self, tid: int) -> str:
+        self._ids.append(tid)
+        full = decode_keep_special(self._tok, self._ids)
+        self._last_full = full
+        stable = full.rstrip("\ufffd")
+        if len(stable) <= len(self._emitted):
+            return ""
+        piece = stable[len(self._emitted) :]
+        self._emitted = stable
+        return piece
+
+    def flush(self) -> str:
+        if len(self._last_full) <= len(self._emitted):
+            return ""
+        piece = self._last_full[len(self._emitted) :]
+        self._emitted = self._last_full
+        return piece
+
+
 def parse_tool_calls_payload(raw_after_first_marker: str) -> list[dict]:
     """Parse tool calls from either:
       1. Classic JSON format: `[{"name": "...", "arguments": {...}, "id": "..."}]`
@@ -461,7 +495,7 @@ def make_handler(engine: EngineClient, tokenizer, model_name: str, eos_id: int):
                 self.end_headers()
 
                 parser = IncrementalMistralParser()
-                prev_text = ""
+                dec = IncrementalTokenDecoder(tokenizer)
                 gen_ids: list[int] = []
                 sent_role = False
 
@@ -489,10 +523,14 @@ def make_handler(engine: EngineClient, tokenizer, model_name: str, eos_id: int):
                                 flush=True,
                             )
                         gen_ids.append(tid)
-                        full_text = decode_keep_special(tokenizer, gen_ids)
-                        piece = full_text[len(prev_text) :]
-                        prev_text = full_text
-                        for d in parser.feed(piece):
+                        piece = dec.step(tid)
+                        if piece:
+                            for d in parser.feed(piece):
+                                send_delta(d)
+
+                    rem_piece = dec.flush()
+                    if rem_piece:
+                        for d in parser.feed(rem_piece):
                             send_delta(d)
 
                     tail_deltas, tool_calls, finish_reason = parser.finish()
@@ -547,6 +585,8 @@ def make_handler(engine: EngineClient, tokenizer, model_name: str, eos_id: int):
                         {k: v for k, v in tc.items() if k != "index"} for tc in tool_calls
                     ]
                     finish_reason = "tool_calls"
+                elif len(gen_ids) >= max_tokens:
+                    finish_reason = "length"
                 self._send_json(
                     200,
                     {
@@ -619,7 +659,18 @@ def run_self_test() -> int:
     assert tcs4[1]["index"] == 1 and tcs4[1]["function"]["name"] == "read_file"
     assert json.loads(tcs4[1]["function"]["arguments"]) == {"path": "src/model.c"}
 
-    print("[PASS] vibe_bridge.py self-test: streaming [THINK] + content + JSON & v15 multi-[TOOL_CALLS] OK")
+    # 5. Split multi-byte UTF-8 (4-byte emoji '🐟' split across 3 BPE byte tokens!)
+    class _FakeSplitUtf8Tokenizer:
+        _chunks = [b"ascii ", b"\xf0", b"\x9f\x90", b"\x9f", b" ASCII"]
+
+        def decode(self, ids: list[int], **_kwargs) -> str:
+            return b"".join(self._chunks[i] for i in ids).decode("utf-8", errors="replace")
+
+    dec = IncrementalTokenDecoder(_FakeSplitUtf8Tokenizer())
+    streamed = "".join(dec.step(i) for i in range(5)) + dec.flush()
+    assert streamed == "ascii 🐟 ASCII", repr(streamed)
+
+    print("[PASS] vibe_bridge.py self-test: streaming [THINK] + content + split UTF-8 + JSON & v15 multi-[TOOL_CALLS] OK")
     return 0
 
 

@@ -1714,31 +1714,47 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
             }
         }
 
-        /* Step C: Double-Half Pre-Mixer NVMe Prefetch — kick off BOTH batch 0 (0..47 -> half 0)
-         * AND batch 1 (48..95 -> half 1) = up to 96 experts (~306 MiB!) asynchronously BEFORE
-         * GPU starts the Mixer + packed resident experts so NVMe streams continuously! */
+        /* Step C: Pre-Mixer NVMe Prefetch —
+         *   - During speculative verification (verify_all_logits, miss_n <= 48), admit misses
+         *     directly into Tier 2 via Clock-LFU so cold speculative runs warm the decode cache.
+         *   - During prompt prefill (or fallback if Tier 2 is saturated), stream into the
+         *     double-half Tier 3 isolation ring (up to 96 experts = 306 MiB, 0 Tier-2 evictions). */
+        const bool fused_small = (!do_prof && B <= PR_PREFILL_SUB_MAX && miss_n <= PR_PREFILL_RING_HALF);
         uint64_t    ring_addrs[2][PR_PREFILL_RING_HALF];
         uint64_t    ring_sig[2] = {0, 0};
         PrMetalBuf *ring_buf = NULL;
-        for (uint32_t h = 0; h < 2u; h++) {
-            uint32_t off0 = h * PR_PREFILL_RING_HALF;
-            if (off0 >= miss_n) break;
-            uint32_t bn = (miss_n - off0 < PR_PREFILL_RING_HALF) ? (miss_n - off0) : PR_PREFILL_RING_HALF;
+        PrMetalBuf *admit_bufs[PR_PREFILL_RING_HALF];
+        int32_t     admit_packed[PR_PREFILL_RING_HALF];
+        uint32_t    admit_n = 0;
+
+        if (verify_all_logits && fused_small && miss_n > 0) {
             uint32_t gids[PR_PREFILL_RING_HALF];
-            for (uint32_t k = 0; k < bn; k++) gids[k] = miss_list[off0 + k].global_e;
-            if (!pr_cache_load_prefill_ring_batch(m->cache, gids, bn, h, true,
-                                                  ring_addrs[h], &ring_buf, &ring_sig[h])) {
-                for (uint32_t r = 0; r < res_n; r++) pr_cache_unpin_packed(m->cache, res_list[r].packed);
-                return false;
+            for (uint32_t k = 0; k < miss_n; k++) gids[k] = miss_list[k].global_e;
+            if (pr_cache_admit_and_load_batch(m->cache, gids, miss_n, true,
+                                              ring_addrs[0], admit_bufs, admit_packed, &ring_sig[0])) {
+                admit_n = miss_n;
             }
         }
-
-        const bool fused_small = (!do_prof && B <= PR_PREFILL_SUB_MAX && miss_n <= PR_PREFILL_RING_HALF);
+        if (admit_n == 0) {
+            for (uint32_t h = 0; h < 2u; h++) {
+                uint32_t off0 = h * PR_PREFILL_RING_HALF;
+                if (off0 >= miss_n) break;
+                uint32_t bn = (miss_n - off0 < PR_PREFILL_RING_HALF) ? (miss_n - off0) : PR_PREFILL_RING_HALF;
+                uint32_t gids[PR_PREFILL_RING_HALF];
+                for (uint32_t k = 0; k < bn; k++) gids[k] = miss_list[off0 + k].global_e;
+                if (!pr_cache_load_prefill_ring_batch(m->cache, gids, bn, h, true,
+                                                      ring_addrs[h], &ring_buf, &ring_sig[h])) {
+                    for (uint32_t r = 0; r < res_n; r++) pr_cache_unpin_packed(m->cache, res_list[r].packed);
+                    return false;
+                }
+            }
+        }
         {
             double tp_m0 = do_prof ? now_ms() : 0.0;
             PrCmdBatch *b = pr_batch_begin(m->kctx);
             if (!b) {
                 for (uint32_t r = 0; r < res_n; r++) pr_cache_unpin_packed(m->cache, res_list[r].packed);
+                for (uint32_t k = 0; k < admit_n; k++) pr_cache_unpin_packed(m->cache, admit_packed[k]);
                 return false;
             }
             for (uint32_t sub0 = 0; sub0 < B; sub0 += PR_PREFILL_SUB_MAX) {
@@ -1753,6 +1769,7 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
             if (do_prof) {
                 if (!pr_batch_commit(b, true, NULL)) {
                     for (uint32_t r = 0; r < res_n; r++) pr_cache_unpin_packed(m->cache, res_list[r].packed);
+                    for (uint32_t k = 0; k < admit_n; k++) pr_cache_unpin_packed(m->cache, admit_packed[k]);
                     return false;
                 }
                 double dt_m = now_ms() - tp_m0;
@@ -1761,6 +1778,7 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
                 b = pr_batch_begin(m->kctx);
                 if (!b) {
                     for (uint32_t r = 0; r < res_n; r++) pr_cache_unpin_packed(m->cache, res_list[r].packed);
+                    for (uint32_t k = 0; k < admit_n; k++) pr_cache_unpin_packed(m->cache, admit_packed[k]);
                     return false;
                 }
             }
@@ -1796,9 +1814,24 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
 
                 if (miss_n > 0) {
                     if (ring_sig[0] > 0) {
-                        pr_batch_wait_event(b, pr_cache_io_event(m->cache), ring_sig[0]);
+                        pr_batch_wait_event(b, pr_cache_prefill_io_event(m->cache, 0u), ring_sig[0]);
                     }
-                    pr_enc_use_resource_read(b, ring_buf);
+                    if (admit_n > 0) {
+                        PrMetalBuf *mseen[PR_MAX_CHUNKS];
+                        uint32_t mseen_n = 0;
+                        for (uint32_t k = 0; k < admit_n; k++) {
+                            bool dup = false;
+                            for (uint32_t s = 0; s < mseen_n; s++) {
+                                if (mseen[s] == admit_bufs[k]) { dup = true; break; }
+                            }
+                            if (!dup && mseen_n < PR_MAX_CHUNKS) {
+                                mseen[mseen_n++] = admit_bufs[k];
+                                pr_enc_use_resource_read(b, admit_bufs[k]);
+                            }
+                        }
+                    } else {
+                        pr_enc_use_resource_read(b, ring_buf);
+                    }
                     uint32_t m_offs[PR_PREFILL_RING_HALF];
                     uint32_t m_cnts[PR_PREFILL_RING_HALF];
                     for (uint32_t k = 0; k < miss_n; k++) {
@@ -1812,8 +1845,9 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
                 encode_moe_up_write_batch(m, b, mo, 0, 0, B, &wargs);
             }
 
-            bool ok = pr_batch_commit(b, (res_n > 0 || !fused_small), NULL);
+            bool ok = pr_batch_commit(b, (res_n > 0 || admit_n > 0 || !fused_small), NULL);
             for (uint32_t r = 0; r < res_n; r++) pr_cache_unpin_packed(m->cache, res_list[r].packed);
+            for (uint32_t k = 0; k < admit_n; k++) pr_cache_unpin_packed(m->cache, admit_packed[k]);
             if (do_prof) t_res_moe += (now_ms() - tp_m0);
             if (!ok) return false;
         }
@@ -1831,7 +1865,7 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
             PrCmdBatch *b = pr_batch_begin(m->kctx);
             if (!b) return false;
             if (ring_sig[cur_half] > 0) {
-                pr_batch_wait_event(b, pr_cache_io_event(m->cache), ring_sig[cur_half]);
+                pr_batch_wait_event(b, pr_cache_prefill_io_event(m->cache, cur_half), ring_sig[cur_half]);
             }
             pr_enc_use_resource_read(b, ring_buf);
             uint32_t m_offs[PR_PREFILL_RING_HALF];
@@ -2310,7 +2344,9 @@ uint32_t pr_sample_min_p(const float *logits, uint32_t vocab_size, float tempera
 bool pr_model_verify_batch(PrModel *m, const uint32_t *token_ids, uint32_t B,
                            PrStepTelemetry *out_tel) {
     if (!m || !token_ids || B == 0 || B > PR_VERIFY_MAX_BATCH) return false;
-    return prefill_chunk_batched(m, token_ids, B, false, true, out_tel);
+    bool ok = prefill_chunk_batched(m, token_ids, B, false, true, out_tel);
+    if (ok) pr_cache_on_token_done(m->cache);
+    return ok;
 }
 
 const float *pr_model_verify_logits_ptr(const PrModel *m, uint32_t idx) {

@@ -134,6 +134,19 @@ bool pr_cache_load_prefill_ring_batch(
     PrMetalBuf    **out_ring_buf,
     uint64_t       *out_sig_val
 );
+/* Admit up to PR_PREFILL_RING_HALF missing experts into Tier 2 (Path A) and stream them
+ * directly into their pinned Tier 2 slots via prefill_io_event[0] (used by speculative verify
+ * so cold speculative decoding populates Tier 2 instead of bypassing it via Tier 3). */
+bool pr_cache_admit_and_load_batch(
+    PrExpertCache  *cache,
+    const uint32_t *expert_ids,
+    uint32_t        count,
+    bool            async_io,
+    uint64_t       *out_gpu_addrs,
+    PrMetalBuf    **out_chunk_bufs,
+    int32_t        *out_packed,
+    uint64_t       *out_sig_val
+);
 
 /* Warm-start frequency profile persistence (saves/loads 14,336 cumulative expert hit counts
  * and preloads the hottest experts into live Tier 2 cache slots via MTLIO at startup!) */
@@ -146,9 +159,10 @@ bool     pr_cache_try_grow_chunk(PrExpertCache *cache);
 uint32_t pr_cache_live_chunks(const PrExpertCache *cache);
 uint32_t pr_cache_resident_experts(const PrExpertCache *cache);
 
-/* Accessors for Path B sparse buffer & shared event */
+/* Accessors for Path B sparse buffer & shared events */
 PrMetalBuf   *pr_cache_sparse_buffer(const PrExpertCache *cache);
 PrMetalEvent *pr_cache_io_event(const PrExpertCache *cache);
+PrMetalEvent *pr_cache_prefill_io_event(const PrExpertCache *cache, uint32_t ring_half);
 void          pr_cache_get_stats(const PrExpertCache *cache, PrCacheStats *out);
 void          pr_cache_reset_stats(PrExpertCache *cache);
 

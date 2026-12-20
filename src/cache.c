@@ -72,6 +72,7 @@ struct PrExpertCache {
     PrMetalIO     *metal_io;
     PrPreadPool   *pread_pool;
     PrMetalEvent  *io_event;
+    PrMetalEvent  *prefill_io_event[2]; /* Independent per-ring-half events (avoids concurrent cumulative-wait race) */
     PrMetalEvent  *map_event;
 
     /* Dedicated prefill isolation ring (Tier 3, 2 × 10 experts = ~64 MiB) */
@@ -270,8 +271,10 @@ PrExpertCache *pr_cache_create(PrMetalCtx *mctx, const PrCacheConfig *cfg) {
         }
     }
 
-    c->io_event  = pr_metal_event_create(mctx);
-    c->map_event = pr_metal_event_create(mctx);
+    c->io_event            = pr_metal_event_create(mctx);
+    c->prefill_io_event[0] = pr_metal_event_create(mctx);
+    c->prefill_io_event[1] = pr_metal_event_create(mctx);
+    c->map_event           = pr_metal_event_create(mctx);
 
     if (c->cfg.experts_path && c->cfg.experts_path[0] != '\0') {
         if (c->cfg.backend == PR_BACKEND_PATH_B || c->cfg.use_mtlio_for_path_a) {
@@ -332,6 +335,8 @@ void pr_cache_destroy(PrExpertCache *c) {
     if (c->metal_io) pr_metal_io_close(c->metal_io);
     if (c->pread_pool) pr_pread_pool_close(c->pread_pool);
     if (c->io_event) pr_metal_event_destroy(c->io_event);
+    if (c->prefill_io_event[0]) pr_metal_event_destroy(c->prefill_io_event[0]);
+    if (c->prefill_io_event[1]) pr_metal_event_destroy(c->prefill_io_event[1]);
     if (c->map_event) pr_metal_event_destroy(c->map_event);
     if (c->sparse_buf) pr_metal_buf_destroy(c->sparse_buf);
     free(c);
@@ -903,9 +908,10 @@ bool pr_cache_load_prefill_ring_batch(PrExpertCache *c, const uint32_t *expert_i
     }
 
     if (c->metal_io) {
-        uint64_t sig = pr_metal_event_next_value(c->io_event);
+        PrMetalEvent *ev = c->prefill_io_event[ring_half & 1u];
+        uint64_t sig = pr_metal_event_next_value(ev);
         if (out_sig_val) *out_sig_val = sig;
-        if (!pr_metal_io_load_batch(c->metal_io, reqs, count, NULL, 0, c->io_event, sig, !async_io)) {
+        if (!pr_metal_io_load_batch(c->metal_io, reqs, count, NULL, 0, ev, sig, !async_io)) {
             return false;
         }
     } else if (c->pread_pool) {
@@ -913,6 +919,126 @@ bool pr_cache_load_prefill_ring_batch(PrExpertCache *c, const uint32_t *expert_i
     }
     c->stats.io_bytes_read += (uint64_t)count * PR_EXPERT_BYTES;
     return true;
+}
+
+bool pr_cache_admit_and_load_batch(PrExpertCache *c, const uint32_t *expert_ids, uint32_t count,
+                                   bool async_io, uint64_t *out_gpu_addrs,
+                                   PrMetalBuf **out_chunk_bufs, int32_t *out_packed,
+                                   uint64_t *out_sig_val) {
+    if (!c || !expert_ids || count == 0 || count > PR_PREFILL_RING_HALF ||
+        c->cfg.backend != PR_BACKEND_PATH_A || !out_packed) {
+        return false;
+    }
+    if (out_sig_val) *out_sig_val = 0;
+
+    PrIOReadReq reqs[PR_PREFILL_RING_HALF];
+    PrPreadReq  preqs[PR_PREFILL_RING_HALF];
+
+    os_unfair_lock_lock(&c->lock);
+    uint32_t admitted = 0;
+    uint32_t io_n = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t eid = expert_ids[i];
+        if (eid >= PR_TOTAL_EXPERTS) goto fail_rollback;
+        /* Handle duplicate global IDs (synthetic wrapped-expert models): reuse already-admitted slot */
+        int32_t existing = c->expert_to_slot[eid];
+        if (existing >= 0) {
+            uint32_t ecid = unpack_chunk(existing);
+            uint32_t esid = unpack_slot(existing);
+            SlabChunk *ech = &c->chunks[ecid];
+            if (ech->allocated && !ech->draining && !ech->is_volatile &&
+                ech->slots[esid].expert_id == (int32_t)eid &&
+                ech->slots[esid].state == SLOT_RESIDENT) {
+                ech->slots[esid].pin_count++;
+                ech->pinned_refs++;
+                out_packed[i] = existing;
+                if (out_gpu_addrs)  out_gpu_addrs[i]  = ech->gpu_base + (uint64_t)esid * PR_EXPERT_BYTES;
+                if (out_chunk_bufs) out_chunk_bufs[i] = ech->metal_buf;
+                admitted++;
+                continue;
+            }
+        }
+        uint32_t vcid = 0, vsid = 0;
+        if (!pick_victim_locked(c, &vcid, &vsid)) goto fail_rollback;
+
+        SlabChunk *ch = &c->chunks[vcid];
+        SlotMeta  *s  = &ch->slots[vsid];
+        if (s->state == SLOT_RESIDENT && s->expert_id >= 0) {
+            if (c->expert_to_slot[s->expert_id] == pack_slot(vcid, vsid)) {
+                c->expert_to_slot[s->expert_id] = -1;
+            }
+            c->stats.evictions++;
+        } else {
+            ch->live_slots++;
+        }
+
+        s->expert_id = (int32_t)eid;
+        s->state     = SLOT_RESIDENT;
+        s->freq      = 1;
+        s->pin_count = 1;
+        s->last_tick = ++c->tick;
+        ch->pinned_refs++;
+        int32_t pk = pack_slot(vcid, vsid);
+        c->expert_to_slot[eid] = pk;
+
+        out_packed[i] = pk;
+        if (out_gpu_addrs)  out_gpu_addrs[i]  = ch->gpu_base + (uint64_t)vsid * PR_EXPERT_BYTES;
+        if (out_chunk_bufs) out_chunk_bufs[i] = ch->metal_buf;
+
+        reqs[io_n].dst_buf     = ch->metal_buf;
+        reqs[io_n].dst_offset  = (uint64_t)vsid * PR_EXPERT_BYTES;
+        reqs[io_n].file_offset = (uint64_t)eid * PR_EXPERT_BYTES;
+        reqs[io_n].size        = PR_EXPERT_BYTES;
+        if (ch->vm_slab.ptr) {
+            preqs[io_n].dst         = (uint8_t *)ch->vm_slab.ptr + (uint64_t)vsid * PR_EXPERT_BYTES;
+            preqs[io_n].file_offset = (uint64_t)eid * PR_EXPERT_BYTES;
+            preqs[io_n].size        = PR_EXPERT_BYTES;
+        }
+        io_n++;
+        admitted++;
+    }
+    os_unfair_lock_unlock(&c->lock);
+
+    bool io_ok = true;
+    if (io_n > 0) {
+        if (c->metal_io) {
+            PrMetalEvent *ev = c->prefill_io_event[0];
+            uint64_t sig = pr_metal_event_next_value(ev);
+            if (out_sig_val) *out_sig_val = sig;
+            io_ok = pr_metal_io_load_batch(c->metal_io, reqs, io_n, NULL, 0, ev, sig, !async_io);
+        } else if (c->pread_pool) {
+            io_ok = pr_pread_pool_exec(c->pread_pool, preqs, io_n);
+        }
+    }
+    if (!io_ok) {
+        os_unfair_lock_lock(&c->lock);
+        goto fail_rollback;
+    }
+    c->stats.io_bytes_read += (uint64_t)io_n * PR_EXPERT_BYTES;
+    return true;
+
+fail_rollback:
+    for (uint32_t j = 0; j < admitted; j++) {
+        if (out_packed[j] < 0) continue;
+        uint32_t cid = unpack_chunk(out_packed[j]);
+        uint32_t sid = unpack_slot(out_packed[j]);
+        SlabChunk *ch = &c->chunks[cid];
+        SlotMeta  *s  = &ch->slots[sid];
+        if (s->pin_count > 0) s->pin_count--;
+        if (ch->pinned_refs > 0) ch->pinned_refs--;
+        if (s->pin_count == 0) {
+            if (s->expert_id >= 0 && c->expert_to_slot[s->expert_id] == out_packed[j]) {
+                c->expert_to_slot[s->expert_id] = -1;
+            }
+            s->expert_id = -1;
+            s->state     = SLOT_EMPTY;
+            s->freq      = 0;
+            if (ch->live_slots > 0) ch->live_slots--;
+        }
+        out_packed[j] = -1;
+    }
+    os_unfair_lock_unlock(&c->lock);
+    return false;
 }
 
 #define PR_PROFILE_MAGIC 0x46525050u /* "PPRF" */
@@ -1185,6 +1311,10 @@ PrMetalBuf *pr_cache_sparse_buffer(const PrExpertCache *c) {
 
 PrMetalEvent *pr_cache_io_event(const PrExpertCache *c) {
     return c ? c->io_event : NULL;
+}
+
+PrMetalEvent *pr_cache_prefill_io_event(const PrExpertCache *c, uint32_t ring_half) {
+    return c ? c->prefill_io_event[ring_half & 1u] : NULL;
 }
 
 void pr_cache_get_stats(const PrExpertCache *c, PrCacheStats *out) {

@@ -329,15 +329,18 @@ kernel void gdp_recurrent_step_r3(
     }
 
     /* Mamba2-style gated group-RMSNorm per head (norm_before_gate = False):
-     *   u = o * silu(gate); out = rmsnorm(u) * o_norm */
+     *   u = o * silu(gate); out = rmsnorm(u) * o_norm (uniform barrier across all 128 threads!) */
+    float u_val = 0.0f;
+    uint off = head * Dv + tid;
     if (tid < Dv) {
-        uint off = head * Dv + tid;
         float g_in = gate[off];
         float silu_g = g_in / (1.0f + exp(-g_in));
-        float u_val = pred[tid] * silu_g;
-        float ssum = simd_sum(u_val * u_val);
-        if ((tid & 31u) == 0u) red_buf[tid >> 5u] = ssum;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        u_val = pred[tid] * silu_g;
+    }
+    float ssum = simd_sum(u_val * u_val);
+    if ((tid & 31u) == 0u) red_buf[tid >> 5u] = ssum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < Dv) {
         float mean_sq = (red_buf[0] + red_buf[1]) / float(Dv);
         float inv_rms = rsqrt(mean_sq + args.norm_eps);
         out[off] = (u_val * inv_rms) * onorm[off];
@@ -692,6 +695,7 @@ kernel void layernorm_bias(
     if ((tid & 31u) == 0u) red[tid >> 5u] = ssum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float mean = (red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7]) / float(args.dim);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float var = 0.0f;
     for (uint i = tid; i < args.dim; i += 256u) {
@@ -749,6 +753,7 @@ kernel void dsa_topk_select(
         if ((tid & 31u) == 0u) red[tid >> 5u] = sc;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint total = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (total >= K) {
             lo = mid;
         } else {
@@ -932,14 +937,17 @@ kernel void gdp_recurrent_step_r3_bf16(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    float u_val = 0.0f;
+    uint off = head * Dv + tid;
     if (tid < Dv) {
-        uint off = head * Dv + tid;
         float g_in = gate[off];
         float silu_g = g_in / (1.0f + exp(-g_in));
-        float u_val = pred[tid] * silu_g;
-        float ssum = simd_sum(u_val * u_val);
-        if ((tid & 31u) == 0u) red_buf[tid >> 5u] = ssum;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        u_val = pred[tid] * silu_g;
+    }
+    float ssum = simd_sum(u_val * u_val);
+    if ((tid & 31u) == 0u) red_buf[tid >> 5u] = ssum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < Dv) {
         float inv_rms = rsqrt((red_buf[0] + red_buf[1]) / float(Dv) + args.norm_eps);
         out[off] = (u_val * inv_rms) * float(onorm[off]);
     }
@@ -1388,6 +1396,7 @@ kernel void layernorm_bias_bf16_batch(
     if ((tid & 31u) == 0u) red[tid >> 5u] = s1;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float mean = (red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7]) / float(args.dim);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     float var = 0.0f;
     for (uint d = tid; d < args.dim; d += 256u) { float df = xt[d] - mean; var += df * df; }
     float s2 = simd_sum(var);
@@ -1731,6 +1740,7 @@ kernel void dsa_topk_select_batch(
         if ((tid & 31u) == 0u) red[tid >> 5u] = s_c;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint total = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (total >= K) lo = mid; else hi = mid - 1u;
         if (lo == hi) break;
     }
