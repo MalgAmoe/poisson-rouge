@@ -242,6 +242,7 @@ struct PrModel {
 
     uint32_t       max_seq_len;
     uint32_t       pos;
+    bool           has_logits;
     PrMetalBuf    *kv_k_idx[8];     /* [max_seq, 128] FP32 per SparseMQA layer */
     PrMetalBuf    *kv_k[8];         /* [max_seq, 256] FP32 */
     PrMetalBuf    *kv_v[8];         /* [max_seq, 256] FP32 */
@@ -780,6 +781,7 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
 void pr_model_reset_state(PrModel *m) {
     if (!m) return;
     m->pos = 0;
+    m->has_logits = false;
     m->snap_pos = 0;
     if (m->gdp_states) {
         memset(pr_metal_buf_contents(m->gdp_states), 0, (size_t)pr_metal_buf_allocated_size(m->gdp_states));
@@ -1312,6 +1314,7 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
     if (!final_ok) return false;
 
     m->pos++;
+    m->has_logits = compute_logits;
     if (!is_prefill) {
         pr_cache_on_token_done(m->cache);
         m->decode_step_count++;
@@ -2256,6 +2259,14 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
     tel.lm_head_ms = now_ms() - t_lm0;
 
     m->pos += B;
+    if (verify_all_logits) {
+        memcpy(pr_metal_buf_contents(m->logits_buf),
+               (const float *)pr_metal_buf_contents(m->verify_logits) + (size_t)(B - 1u) * m->hdr.vocab_size,
+               (size_t)m->hdr.vocab_size * sizeof(float));
+        m->has_logits = true;
+    } else {
+        m->has_logits = compute_last_logits;
+    }
 
     if (out_tel) {
         PrCacheStats st_after;
@@ -2269,22 +2280,31 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
     return true;
 }
 
-bool pr_model_prefill(PrModel *m, const uint32_t *token_ids, uint32_t n_tokens,
-                      float *out_logits, PrStepTelemetry *out_tel) {
+bool pr_model_prefill_ex(PrModel *m, const uint32_t *token_ids, uint32_t n_tokens,
+                         float *out_logits, PrStepTelemetry *out_tel,
+                         PrPrefillProgressFn progress_fn, void *progress_ctx,
+                         uint32_t *out_done) {
+    if (out_done) *out_done = 0;
     if (!m || !token_ids || n_tokens == 0) return false;
     if (n_tokens == 1) {
-        return forward_token_impl(m, token_ids[0], true, true, out_logits, out_tel);
+        bool ok = forward_token_impl(m, token_ids[0], true, true, out_logits, out_tel);
+        if (ok && out_done) *out_done = 1;
+        return ok;
     }
 
     PrStepTelemetry acc = {0};
     double t_start = now_ms();
+    uint32_t committed = 0;
     for (uint32_t off = 0; off < n_tokens; off += PR_PREFILL_OUTER_CAP) {
         uint32_t B = (n_tokens - off < PR_PREFILL_OUTER_CAP) ? (n_tokens - off) : PR_PREFILL_OUTER_CAP;
         bool is_last = (off + B == n_tokens);
         PrStepTelemetry ctel = {0};
         if (!prefill_chunk_batched(m, token_ids + off, B, is_last, false, &ctel)) {
+            if (out_done) *out_done = committed;
+            if (out_tel) *out_tel = acc;
             return false;
         }
+        committed += B;
         acc.total_ms         += ctel.total_ms;
         acc.embed_pread_ms   += ctel.embed_pread_ms;
         acc.router_ms        += ctel.router_ms;
@@ -2297,16 +2317,27 @@ bool pr_model_prefill(PrModel *m, const uint32_t *token_ids, uint32_t n_tokens,
         if (n_tokens >= 64) {
             double el_s = (now_ms() - t_start) / 1000.0;
             fprintf(stderr, "[prefill_batched] %u/%u tokens (%.2fs, %.1f tok/s | chunk=%u in %.2fs)\n",
-                    off + B, n_tokens, el_s, el_s > 0 ? (double)(off + B) / el_s : 0.0,
+                    committed, n_tokens, el_s, el_s > 0 ? (double)committed / el_s : 0.0,
                     B, ctel.total_ms / 1000.0);
         }
+        if (progress_fn && !progress_fn(committed, n_tokens, ctel.total_ms, progress_ctx)) {
+            if (out_done) *out_done = committed;
+            if (out_tel) *out_tel = acc;
+            return false;
+        }
     }
+    if (out_done) *out_done = committed;
     if (out_logits) {
         memcpy(out_logits, pr_metal_buf_contents(m->logits_buf),
                (size_t)m->hdr.vocab_size * sizeof(float));
     }
     if (out_tel) *out_tel = acc;
     return true;
+}
+
+bool pr_model_prefill(PrModel *m, const uint32_t *token_ids, uint32_t n_tokens,
+                      float *out_logits, PrStepTelemetry *out_tel) {
+    return pr_model_prefill_ex(m, token_ids, n_tokens, out_logits, out_tel, NULL, NULL, NULL);
 }
 
 bool pr_model_save_profile(const PrModel *m, const char *path) {
@@ -2570,6 +2601,125 @@ bool pr_model_prefill_smart(PrModel *m, const uint32_t *token_ids, uint32_t n_to
     return true;
 }
 
+#define PR_CKPT_MAGIC 0x54504B43U /* "CKPT" */
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t n_tokens;
+    uint32_t vocab_size;
+    uint32_t n_gdp_layers;
+    uint32_t n_mqa_layers;
+    uint32_t has_logits;
+    uint32_t _pad;
+    uint64_t trunk_fingerprint;
+} PrCkptFileHdr;
+
+bool pr_model_checkpoint_save(PrModel *m, const char *path,
+                              const uint32_t *token_ids, uint32_t n_tokens) {
+    if (!m || !path || path[0] == '\0') return false;
+    if (n_tokens != m->pos) return false;
+    if (n_tokens > 0 && !token_ids) return false;
+
+    char tmp_path[1040];
+    int n_wr = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    if (n_wr <= 0 || (size_t)n_wr >= sizeof(tmp_path)) return false;
+
+    FILE *f = fopen(tmp_path, "wb");
+    if (!f) return false;
+
+    PrCkptFileHdr fh = {
+        .magic             = PR_CKPT_MAGIC,
+        .version           = 1u,
+        .n_tokens          = n_tokens,
+        .vocab_size        = m->hdr.vocab_size,
+        .n_gdp_layers      = m->n_gdp_layers,
+        .n_mqa_layers      = m->n_mqa_layers,
+        .has_logits        = m->has_logits ? 1u : 0u,
+        ._pad              = 0u,
+        .trunk_fingerprint = m->trunk_fingerprint,
+    };
+
+    bool ok = write_exact_file(f, &fh, sizeof(fh));
+    if (ok && n_tokens > 0) {
+        ok = write_exact_file(f, token_ids, (size_t)n_tokens * sizeof(uint32_t));
+    }
+    if (ok) {
+        ok = write_exact_file(f, pr_metal_buf_contents(m->gdp_states),    (size_t)pr_metal_buf_allocated_size(m->gdp_states)) &&
+             write_exact_file(f, pr_metal_buf_contents(m->gdp_q_conv_st), (size_t)pr_metal_buf_allocated_size(m->gdp_q_conv_st)) &&
+             write_exact_file(f, pr_metal_buf_contents(m->gdp_k_conv_st), (size_t)pr_metal_buf_allocated_size(m->gdp_k_conv_st)) &&
+             write_exact_file(f, pr_metal_buf_contents(m->gdp_v_conv_st), (size_t)pr_metal_buf_allocated_size(m->gdp_v_conv_st));
+    }
+    for (uint32_t i = 0; ok && n_tokens > 0 && i < m->n_mqa_layers && i < 8u; i++) {
+        ok = write_exact_file(f, pr_metal_buf_contents(m->kv_k_idx[i]), (size_t)n_tokens * PR_DSA_IDX_DIM * sizeof(uint16_t)) &&
+             write_exact_file(f, pr_metal_buf_contents(m->kv_k[i]),     (size_t)n_tokens * PR_MQA_HEAD_DIM * sizeof(uint16_t)) &&
+             write_exact_file(f, pr_metal_buf_contents(m->kv_v[i]),     (size_t)n_tokens * PR_MQA_HEAD_DIM * sizeof(uint16_t));
+    }
+    if (ok && fh.has_logits) {
+        ok = write_exact_file(f, pr_metal_buf_contents(m->logits_buf), (size_t)m->hdr.vocab_size * sizeof(float));
+    }
+
+    fclose(f);
+    if (!ok) { remove(tmp_path); return false; }
+    if (rename(tmp_path, path) != 0) { remove(tmp_path); return false; }
+    return true;
+}
+
+bool pr_model_checkpoint_load(PrModel *m, const char *path,
+                              uint32_t *out_tokens, uint32_t max_tokens,
+                              uint32_t *out_n_tokens) {
+    if (!m || !path || path[0] == '\0') return false;
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+
+    PrCkptFileHdr fh;
+    if (!read_exact_file(f, &fh, sizeof(fh)) ||
+        fh.magic != PR_CKPT_MAGIC || fh.version != 1u ||
+        fh.trunk_fingerprint != m->trunk_fingerprint ||
+        fh.vocab_size != m->hdr.vocab_size ||
+        fh.n_gdp_layers != m->n_gdp_layers ||
+        fh.n_mqa_layers != m->n_mqa_layers ||
+        fh.n_tokens > m->max_seq_len) {
+        fclose(f);
+        return false;
+    }
+    if (fh.n_tokens > 0 && out_tokens && fh.n_tokens > max_tokens) {
+        fclose(f);
+        return false;
+    }
+
+    bool ok = true;
+    if (fh.n_tokens > 0) {
+        if (out_tokens) {
+            ok = read_exact_file(f, out_tokens, (size_t)fh.n_tokens * sizeof(uint32_t));
+        } else {
+            ok = (fseek(f, (long)((size_t)fh.n_tokens * sizeof(uint32_t)), SEEK_CUR) == 0);
+        }
+    }
+    if (ok) {
+        ok = read_exact_file(f, pr_metal_buf_contents(m->gdp_states),    (size_t)pr_metal_buf_allocated_size(m->gdp_states)) &&
+             read_exact_file(f, pr_metal_buf_contents(m->gdp_q_conv_st), (size_t)pr_metal_buf_allocated_size(m->gdp_q_conv_st)) &&
+             read_exact_file(f, pr_metal_buf_contents(m->gdp_k_conv_st), (size_t)pr_metal_buf_allocated_size(m->gdp_k_conv_st)) &&
+             read_exact_file(f, pr_metal_buf_contents(m->gdp_v_conv_st), (size_t)pr_metal_buf_allocated_size(m->gdp_v_conv_st));
+    }
+    for (uint32_t i = 0; ok && fh.n_tokens > 0 && i < m->n_mqa_layers && i < 8u; i++) {
+        ok = read_exact_file(f, pr_metal_buf_contents(m->kv_k_idx[i]), (size_t)fh.n_tokens * PR_DSA_IDX_DIM * sizeof(uint16_t)) &&
+             read_exact_file(f, pr_metal_buf_contents(m->kv_k[i]),     (size_t)fh.n_tokens * PR_MQA_HEAD_DIM * sizeof(uint16_t)) &&
+             read_exact_file(f, pr_metal_buf_contents(m->kv_v[i]),     (size_t)fh.n_tokens * PR_MQA_HEAD_DIM * sizeof(uint16_t));
+    }
+    if (ok && fh.has_logits) {
+        ok = read_exact_file(f, pr_metal_buf_contents(m->logits_buf), (size_t)m->hdr.vocab_size * sizeof(float));
+    }
+    fclose(f);
+    if (!ok) return false;
+
+    m->pos        = fh.n_tokens;
+    m->has_logits = (fh.has_logits != 0u);
+    m->snap_pos   = 0;
+    if (out_n_tokens) *out_n_tokens = fh.n_tokens;
+    return true;
+}
+
 /* ---------- Recommended NemoChonk min_p / top_p Sampler ---------- */
 
 typedef struct {
@@ -2695,6 +2845,12 @@ void pr_model_rollback_verify(PrModel *m, uint32_t batch_len, uint32_t keep_n) {
         memcpy(dst_kc + gid * kc_sz, src_kc + ((size_t)gid * PR_VERIFY_MAX_BATCH + t) * kc_sz, kc_sz);
         memcpy(dst_vc + gid * vc_sz, src_vc + ((size_t)gid * PR_VERIFY_MAX_BATCH + t) * vc_sz, vc_sz);
     }
+    if (m->verify_logits && m->logits_buf) {
+        memcpy(pr_metal_buf_contents(m->logits_buf),
+               (const float *)pr_metal_buf_contents(m->verify_logits) + (size_t)t * m->hdr.vocab_size,
+               (size_t)m->hdr.vocab_size * sizeof(float));
+        m->has_logits = true;
+    }
 }
 
 bool pr_sample_verify_step(const float *logits, uint32_t vocab_size, uint32_t draft_tok,
@@ -2747,6 +2903,8 @@ bool pr_sample_verify_step(const float *logits, uint32_t vocab_size, uint32_t dr
 
 uint32_t pr_model_vocab_size(const PrModel *m) { return m ? m->hdr.vocab_size : 0; }
 uint32_t pr_model_pos(const PrModel *m) { return m ? m->pos : 0; }
+uint32_t pr_model_max_seq(const PrModel *m) { return m ? m->max_seq_len : 0; }
+bool     pr_model_has_logits(const PrModel *m) { return m ? m->has_logits : false; }
 const float *pr_model_logits_ptr(const PrModel *m) {
     return (m && m->logits_buf) ? (const float *)pr_metal_buf_contents(m->logits_buf) : NULL;
 }

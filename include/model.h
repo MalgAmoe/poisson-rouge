@@ -47,6 +47,15 @@ bool pr_model_forward_token(
     PrStepTelemetry *out_tel
 );
 
+/* Optional per-chunk progress & cancellation callback for pr_model_prefill_ex().
+ * Return true to continue, false to abort cleanly between outer chunks. */
+typedef bool (*PrPrefillProgressFn)(
+    uint32_t done_tokens,
+    uint32_t total_tokens,
+    double   chunk_ms,
+    void    *user_ctx
+);
+
 /* Prefill a sequence of prompt tokens with Tier 3 ring isolation:
  *   - Expert misses stream through the dedicated prefill ring (0 Tier 2 decode evictions!)
  *   - Skips 262K-row lm_head on intermediate tokens 0..n_tokens-2, computing logits only on the last token. */
@@ -56,6 +65,17 @@ bool pr_model_prefill(
     uint32_t         n_tokens,
     float           *out_logits, /* Optional; logits for last token */
     PrStepTelemetry *out_tel     /* Accumulated telemetry over all prompt tokens */
+);
+
+bool pr_model_prefill_ex(
+    PrModel            *m,
+    const uint32_t     *token_ids,
+    uint32_t            n_tokens,
+    float              *out_logits,
+    PrStepTelemetry    *out_tel,
+    PrPrefillProgressFn progress_fn,
+    void               *progress_ctx,
+    uint32_t           *out_done /* Optional; tokens committed before completion or cancel */
 );
 
 /* Warm-start frequency profile helpers */
@@ -74,6 +94,15 @@ bool     pr_model_save_prefix_snapshot(PrModel *m, const uint32_t *token_ids, ui
 uint32_t pr_model_restore_prefix_if_match(PrModel *m, const uint32_t *token_ids, uint32_t n_tokens);
 bool     pr_model_prefill_smart(PrModel *m, const uint32_t *token_ids, uint32_t n_tokens,
                                 bool allow_save, uint32_t *out_skipped);
+
+/* Explicit named state checkpoints (.prckpt):
+ *   Saves/restores full GDP + conv + SparseMQA FP16 KV + final logits + token history,
+ *   enabling exact branching/rewind and immediate generation after restore. */
+bool     pr_model_checkpoint_save(PrModel *m, const char *path,
+                                  const uint32_t *token_ids, uint32_t n_tokens);
+bool     pr_model_checkpoint_load(PrModel *m, const char *path,
+                                  uint32_t *out_tokens, uint32_t max_tokens,
+                                  uint32_t *out_n_tokens);
 
 /* Prompt-lookup speculative decoding (inspired by Lunelette):
  *   - `pr_model_verify_batch` runs B <= PR_VERIFY_MAX_BATCH tokens in one micro-batch
@@ -114,6 +143,8 @@ bool pr_sample_verify_step(
 
 uint32_t pr_model_vocab_size(const PrModel *m);
 uint32_t pr_model_pos(const PrModel *m);
+uint32_t pr_model_max_seq(const PrModel *m);
+bool     pr_model_has_logits(const PrModel *m);
 const float *pr_model_logits_ptr(const PrModel *m);
 
 #endif /* POISSON_ROUGE_MODEL_H */

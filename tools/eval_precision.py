@@ -11,8 +11,8 @@ Addresses all rigorous precision-gate requirements:
          selection, 2,400-step GDP recurrent state, and all 28 MoE routers!
   2. Real end-to-end task validation in fresh processes (no cache-order confounding,
      stderr drained via temp files so pipes never deadlock):
-       - Vibe tool-call turn validated with vibe_bridge.py's real StreamingContentParser
-         + json.loads() checking exact tool name (`read_file`) and `path == "Makefile"`.
+       - Mistral v15 `[TOOL_CALLS]` turn validated with JSON / v15 tool-call parsing
+         checking exact tool name (`read_file`) and `path == "Makefile"`.
        - C11 SPSC ring buffer generation extracted and syntax/compile-checked with
          `xcrun clang -std=c11 -Wall -Wextra`.
   3. Fresh-process speed metrics: TTFT (ms), decode tok/s, cache hit %, and OS pressure.
@@ -42,7 +42,41 @@ from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
 from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from vibe_bridge import parse_mistral_output  # noqa: E402
+from pr_client import PoissonRougeClient  # noqa: E402
+
+
+def parse_mistral_tool_calls(full_text: str) -> list[dict[str, object]]:
+    """Parse Mistral JSON or Tekken v15 `[TOOL_CALLS]name([CALL_ID]id)?[ARGS]{json}` payloads."""
+    if "[TOOL_CALLS]" not in full_text:
+        return []
+    raw = full_text.split("[TOOL_CALLS]", 1)[1].strip()
+    if not raw:
+        return []
+    calls: list[dict[str, object]] = []
+    if raw.startswith("[") or raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                parsed = [parsed]
+            if isinstance(parsed, list):
+                for item in parsed:
+                    if isinstance(item, dict) and "name" in item:
+                        args = item.get("arguments", {})
+                        args_str = args if isinstance(args, str) else json.dumps(args)
+                        calls.append({"function": {"name": item["name"], "arguments": args_str}})
+                if calls:
+                    return calls
+        except json.JSONDecodeError:
+            pass
+    for seg in (s.strip() for s in raw.split("[TOOL_CALLS]") if s.strip()):
+        if "[ARGS]" not in seg:
+            continue
+        head, args_part = seg.split("[ARGS]", 1)
+        name = head.split("[CALL_ID]", 1)[0].strip() if "[CALL_ID]" in head else head.strip()
+        if not name:
+            continue
+        calls.append({"function": {"name": name, "arguments": args_part.strip()}})
+    return calls
 
 LOGIT_PROMPTS: list[tuple[str, str]] = [
     ("factual", "The capital of France is"),
@@ -158,60 +192,38 @@ def spawn_engine(
     max_seq: int,
     profile: Path | None,
     spec_draft: int,
-) -> tuple[subprocess.Popen[str], Path, Path | None]:
+) -> tuple[PoissonRougeClient, Path, Path | None]:
     err_fd, err_p = tempfile.mkstemp(prefix="pr_eval_err_", suffix=".log")
     err_f = os.fdopen(err_fd, "w")
     tmp_prof = None
-    prof_args: list[str] = []
     if profile and profile.exists():
         pfd, ppath = tempfile.mkstemp(prefix="pr_eval_prof_", suffix=".bin")
         os.close(pfd)
         shutil.copyfile(profile, ppath)
         tmp_prof = Path(ppath)
-        prof_args = ["--profile", str(tmp_prof)]
 
-    cmd = [
-        str(binary),
-        "--model-dir",
-        str(model_dir),
-        "--chunks",
-        str(chunks),
-        "--max-seq",
-        str(max_seq),
-        "--spec-draft",
-        str(spec_draft),
-        "--serve-stdio",
-    ] + prof_args
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=err_f,
-        text=True,
-        bufsize=1,
-    )
-    err_f.close()
-    assert proc.stdout is not None
-    while True:
-        ln = proc.stdout.readline()
-        if not ln:
-            err_txt = Path(err_p).read_text(encoding="utf-8", errors="replace")
-            raise RuntimeError(f"Engine exited before READY:\n{err_txt}")
-        if ln.strip().startswith("READY"):
-            break
-    return proc, Path(err_p), tmp_prof
-
-
-def close_engine(proc: subprocess.Popen[str], err_p: Path, tmp_prof: Path | None) -> str:
     try:
-        if proc.poll() is None and proc.stdin is not None:
-            proc.stdin.write("QUIT\n")
-            proc.stdin.flush()
-            proc.wait(timeout=10)
+        client = PoissonRougeClient.spawn(
+            binary,
+            model_dir,
+            chunks=chunks,
+            max_seq=max_seq,
+            spec_draft=spec_draft,
+            profile=tmp_prof,
+            stderr=err_f,
+        )
+    except Exception:
+        err_f.close()
+        err_txt = Path(err_p).read_text(encoding="utf-8", errors="replace")
+        raise RuntimeError(f"Engine exited before ready:\n{err_txt}")
+    err_f.close()
+    return client, Path(err_p), tmp_prof
+
+
+def close_engine(client: PoissonRougeClient, err_p: Path, tmp_prof: Path | None) -> str:
+    try:
+        client.close(quit_server=True)
     finally:
-        if proc.poll() is None:
-            proc.terminate()
-            proc.wait(timeout=5)
         err_txt = err_p.read_text(encoding="utf-8", errors="replace") if err_p.exists() else ""
         if err_p.exists():
             err_p.unlink()
@@ -232,35 +244,30 @@ def run_fresh_gen(
     eos_id: int,
     tok: MistralTokenizer,
 ) -> dict[str, object]:
-    proc, err_p, tmp_prof = spawn_engine(
+    client, err_p, tmp_prof = spawn_engine(
         binary, model_dir, chunks, max_seq, profile, spec_draft
     )
-    assert proc.stdin is not None and proc.stdout is not None
     try:
         t_req = time.perf_counter()
-        proc.stdin.write(f"GEN {','.join(str(x) for x in ids)} {max_tokens} 0.0 0.005 {eos_id}\n")
-        proc.stdin.flush()
         out_toks: list[int] = []
         t_first: float | None = None
         t_done: float | None = None
-        done_parts: list[str] = []
-        while True:
-            ln = proc.stdout.readline().strip()
-            if ln.startswith("TOK "):
+        done_ev: dict[str, object] = {}
+        for ev in client.generate_stream(
+            ids=ids, max_tokens=max_tokens, temp=0.0, min_p=0.005, eos_id=eos_id
+        ):
+            if ev["ev"] == "tok":
                 if t_first is None:
                     t_first = time.perf_counter()
-                out_toks.append(int(ln.split()[1]))
-            elif ln.startswith("DONE "):
+                out_toks.append(int(ev["id"]))
+            elif ev["ev"] == "done":
                 t_done = time.perf_counter()
-                done_parts = ln.split()
-                break
-            elif not ln:
-                raise RuntimeError("Engine died mid-GEN")
+                done_ev = ev
         ttft_ms = ((t_first or time.perf_counter()) - t_req) * 1000.0
         dt = max(1e-6, (t_done or time.perf_counter()) - (t_first or time.perf_counter()))
         tps = (len(out_toks) - 1) / dt if len(out_toks) > 1 else 0.0
-        hits = int(done_parts[3]) if len(done_parts) >= 5 else 0
-        misses = int(done_parts[4]) if len(done_parts) >= 5 else 0
+        hits = int(done_ev.get("hits", 0))
+        misses = int(done_ev.get("misses", 0))
         text_keep = tok.instruct_tokenizer.tokenizer.decode(
             out_toks, special_token_policy=SpecialTokenPolicy.KEEP
         )
@@ -274,12 +281,12 @@ def run_fresh_gen(
             "hit_pct": round(100.0 * hits / max(1, hits + misses), 2),
         }
     finally:
-        close_engine(proc, err_p, tmp_prof)
+        close_engine(client, err_p, tmp_prof)
 
 
 def validate_tool_call_real(text: str) -> tuple[bool, str]:
     clean = text.replace("</s>", "").strip()
-    _reasoning, _content, tcs = parse_mistral_output(clean)
+    tcs = parse_mistral_tool_calls(clean)
     if not tcs:
         return False, "no tool call parsed"
     fn = tcs[0]["function"]
@@ -417,39 +424,34 @@ def main() -> int:
 
     try:
         # 1. Exact full-vocabulary SCORE pass (7 short continuations + 60-token long-context past DSA_TOPK=2048)
-        proc, err_p, tmp_prof = spawn_engine(
+        client, err_p, tmp_prof = spawn_engine(
             args.binary, args.model_dir, args.chunks, args.max_seq, args.profile, 0,
         )
-        assert proc.stdin is not None and proc.stdout is not None
         short_meta: dict[str, dict[str, object]] = {}
         try:
             for name, ids in short_seqs:
                 bp = out_dir / f"short_{name}.f32"
-                proc.stdin.write(f"SCORE {','.join(map(str, ids))} {len(ids)} {bp}\n")
-                proc.stdin.flush()
-                resp = proc.stdout.readline().strip()
-                assert resp.startswith("SCORED "), f"SCORE failed for {name}: {resp!r}"
-                _, n_vecs_s, vocab_s, _ = resp.split()
-                short_meta[name] = {"n_vecs": int(n_vecs_s), "vocab": int(vocab_s), "file": bp.name}
+                sc = client.score(ids, len(ids), bp)
+                short_meta[name] = {
+                    "n_vecs": int(sc["n_vecs"]),
+                    "vocab": int(sc["vocab"]),
+                    "file": bp.name,
+                }
 
             long_bp = out_dir / "long_tail.f32"
-            proc.stdin.write(f"SCORE {','.join(map(str, long_ids))} {args.long_prefix} {long_bp}\n")
-            proc.stdin.flush()
-            resp = proc.stdout.readline().strip()
-            assert resp.startswith("SCORED "), f"Long SCORE failed: {resp!r}"
-            _, l_vecs_s, l_vocab_s, l_nll_s = resp.split()
-            long_nll = float(l_nll_s)
+            lsc = client.score(long_ids, args.long_prefix, long_bp)
+            long_nll = float(lsc["mean_nll"])
             long_ppl = math.exp(long_nll)
             long_meta = {
                 "prefix_len": args.long_prefix,
-                "n_vecs": int(l_vecs_s),
-                "vocab": int(l_vocab_s),
+                "n_vecs": int(lsc["n_vecs"]),
+                "vocab": int(lsc["vocab"]),
                 "mean_nll": long_nll,
                 "ppl": long_ppl,
                 "file": long_bp.name,
             }
         finally:
-            close_engine(proc, err_p, tmp_prof)
+            close_engine(client, err_p, tmp_prof)
 
         # 2. Fresh-process real generation + task validation + unconfounded speed
         #    Append empty [THINK][/THINK] (ids 34, 35) on code_gen so the model writes

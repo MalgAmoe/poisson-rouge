@@ -69,9 +69,9 @@ Verified from upstream [docs/params.json](docs/params.json) and [docs/tensor_man
 - **Chunkwise Parallel WY-DeltaProduct GDP**: 3-stage pure-FP32 `C=16, M=48` WY scan with log-decay cumsum (`12 KiB` scan TG RAM, `st_diff ≤ 2.09e-07`).
 - **Long-Context SparseMQA**: `dsa_indexer_score_batch_mpp` (FP16 `half×half→float` MPP `64×64×32`), `dsa_topk_select_batch_radix` (4-pass 8-bit radix), and `sparse_mqa_batch_shared_kv` (shared FP16 KV tile across all 16 Q heads, `16.06 KiB` TG RAM).
 
-### Memory Politeness & Agent Bridge
+### Memory Politeness & Native NDJSON Engine Server
 - **Startup Mach VM Admission Guard** (`pr_vm_available_bytes`) clamps initial `--chunks` to preserve `>= 3 GiB` OS headroom; **elastic growth** expands `+1` chunk when `OS pressure == 1`; `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` hard-releases coldest chunks in `5 ms` on `WARN`/`CRITICAL`.
-- **[tools/vibe_bridge.py](tools/vibe_bridge.py)**: OpenAI `/v1/chat/completions` + SSE server over `--serve-stdio` (`mistral-common` v15 templates, incremental split-UTF-8 + `[THINK]`/`[TOOL_CALLS]` parser, `SIGUSR1` client-cancel in `94 ms`, defaults: `--max-seq 131072 --chunks 48 --max-chunks 56 --spec-draft 4`).
+- **[src/server.c](src/server.c) & [tools/pr_client.py](tools/pr_client.py)**: Native stateful NDJSON protocol over `--serve-sock <path>` (`AF_UNIX` daemon, default `--max-seq 32768`) and `--serve-stdio`: delta-only `append`, native Tekken `think`/`content`/`tool` token classification with split-UTF-8 buffering, explicit `.prckpt` `checkpoint`/`restore` (GDP + FP16 KV + final logits + token history), `subscribe` event fan-out for sidecar observers/monitors, and non-blocking `poll()` `cancel`.
 
 ---
 
@@ -104,15 +104,16 @@ poisson-rouge/
 │   ├── model_format.h      # On-disk trunk.bin / tok_embeddings.bin / experts.bin ABI
 │   ├── metal_backend.h     # Swappable Tier 2 ABI (Path A + Path B), MTLIO, pressure hooks
 │   ├── metal_kernels.h     # Batched GPU compute encoder & pipeline declarations
-│   └── vm_slab.h / cache.h / tokenizer.h / model.h
+│   └── vm_slab.h / cache.h / tokenizer.h / model.h / server.h
 ├── src/
 │   ├── metal_backend.m     # Objective-C (-fobjc-arc) Metal 4 / MTLIO / libdispatch driver
 │   ├── metal_kernels.m     # Objective-C (-fobjc-arc) compute pipelines & command batching
 │   ├── vm_slab.c           # Path A: Mach VM allocation, MAP_NOCACHE, F_NOCACHE pread
 │   ├── cache.c             # Clock-LFU state machine, slab/tile scheduler, prefill ring
 │   ├── tokenizer.c         # Native C11 n4-v6 Tekken tokenizer (ICU regex + BPE)
-│   ├── model.c             # 44-block execution graph, WideResidual, .prstate v3, sampling
-│   └── main.c              # CLI + --serve-stdio + --verify-features entrypoints
+│   ├── model.c             # 44-block execution graph, WideResidual, .prstate/.prckpt, sampling
+│   ├── server.c            # Native stateful NDJSON server (--serve-sock AF_UNIX & --serve-stdio)
+│   └── main.c              # CLI + server + --verify-features entrypoints
 ├── shaders/
 │   ├── bench_kernels.metal     # M1 I/O & sparse-cache verification kernels
 │   └── nemochonk_kernels.metal # Production Metal 4.0 kernels
@@ -127,5 +128,5 @@ poisson-rouge/
     ├── make_synth_model.py # Tiny 44-block synthetic model generator for smoke tests
     ├── eval_precision.py   # Exact full-vocab FP64 NLL/KL + fresh-process speed + C11/tool gate
     ├── verify_parity.py    # Single-prompt top-10 logit & greedy inspector
-    └── vibe_bridge.py      # OpenAI /v1/chat/completions + mistral-common shim (128K default)
+    └── pr_client.py        # Zero-dependency NDJSON AF_UNIX/stdio client & server test suite
 ```

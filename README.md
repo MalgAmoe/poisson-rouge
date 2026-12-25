@@ -4,13 +4,14 @@
 
 1. **Run a 95B model natively on a 32 GiB Apple M5 Mac**: Run `mistralai/NemoChonk-Nano-95B-A7B-Preview` (95.2B total / 6.7B active, ~55 GiB text-only) up to **128K context (`131,072` tokens)** on a 32 GiB laptop without locking up macOS—by exploiting both the **model** (native MXFP4 latent experts, pre-mixer shortcut MoE prefetching, tiny $O(1)$ GDP states, 1-KV-head SparseMQA, disk-offloadable embeddings, surgical FP4-F16 trunk) and **macOS / Metal 4** (Mach VM zero-copy slabs, `MTLIOCommandQueue`, Clock-LFU caching, prefill ring isolation, M5 Neural Accelerators `mpp::tensor_ops::matmul2d`, and `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` shrinking).
 2. **Low-level memory & I/O experimentation lab**: Keep the engine as a small, readable **C11 + ARC Objective-C + Metal 4.0** codebase tailored to this chip and model, where every precision and kernel choice is measured against exact full-vocabulary NLL/KL and real-weight benchmarks.
-3. **OpenAI-compatible agent bridge**: Expose `/v1/chat/completions` (streaming `[THINK]` + `[TOOL_CALLS]` + `.prstate` v3 on-disk prefix cache) for **Mistral Vibe**, **Pi**, and other OpenAI-compatible clients.
+3. **Native stateful NDJSON daemon**: Expose a minimal local AF_UNIX socket (`--serve-sock`) and stdio (`--serve-stdio`) NDJSON protocol with delta-only `append`, native Tekken `think`/`content`/`tool` token tagging, explicit `.prckpt` checkpoint/restore branching, `subscribe` event fan-out (for CoT sidecar observers & live telemetry), and non-blocking `cancel`—keeping the engine hot in RAM while harnesses/UIs iterate freely.
 
 ## Documentation & Results
 
 - [SPEC.md](SPEC.md) — Current-state architecture specification (hardware baseline, exact model geometry, 4-tier memory & binary formats, Metal 4.0 pipeline, and 128K performance baseline).
 - [docs/DECISIONS.md](docs/DECISIONS.md) — Measured architecture decisions, tradeoffs, and reproduction fingerprints.
 - [docs/LOG.md](docs/LOG.md) — Full chronological M0–M7 experiment & benchmark journal.
+- [docs/HARNESS_AND_MEMORY_IDEAS.md](docs/HARNESS_AND_MEMORY_IDEAS.md) — Native harness, observability, and layered working-memory design notes.
 - [docs/params.json](docs/params.json) & [docs/tensor_manifest.json](docs/tensor_manifest.json) — Upstream config and full 60,861-tensor manifest fetched via HTTP Range requests.
 
 ## Quick Build & Run (macOS 26+, Apple Silicon)
@@ -37,9 +38,12 @@ uv run --no-project --with numpy --with mistral-common python3 tools/eval_precis
     --profile weights/cache_profile.bin --chunks 48 --max-seq 131072 \
     --prompt "Explain Mach VM zero-copy buffers."
 
-# Start OpenAI /v1/chat/completions server (defaults: --chunks 48 --max-chunks 56 --max-seq 131072 --spec-draft 4)
-uv run --no-project --with mistral-common python3 tools/vibe_bridge.py \
-    --model-dir weights/repacked-fp4-trunk \
-    --profile weights/cache_profile.bin \
-    --prefix-cache-dir weights/prefix_cache
+# Start persistent native NDJSON Unix-socket daemon (32K default working window; weights stay warm across harness restarts)
+./build/poisson_rouge --model-dir weights/repacked-fp4-trunk --tekken weights/hf/tekken.json \
+    --profile weights/cache_profile.bin --checkpoint-dir weights/checkpoints \
+    --chunks 48 --max-chunks 56 --max-seq 32768 --spec-draft 4 \
+    --serve-sock /tmp/poisson-rouge.sock
+
+# Query running daemon status (or connect via tools/pr_client.py / `nc -U /tmp/poisson-rouge.sock`)
+python3 tools/pr_client.py --sock /tmp/poisson-rouge.sock
 ```

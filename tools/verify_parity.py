@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Single-prompt top-K logit & greedy generation inspector for Poisson Rouge.
 
-Runs `poisson_rouge --serve-stdio` to print:
-  1. Top-10 next-token IDs + logits for a prompt (decodable via tekken.json / mistral-common)
+Runs `poisson_rouge --serve-stdio` (via the native NDJSON protocol) to print:
+  1. Top-10 next-token IDs + logits for a prompt
   2. Greedy generation (temp=0) for quick manual inspection
 
 For exact full-vocabulary NLL/KL regression checks against a saved reference, use
@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-import subprocess
 import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pr_client import PoissonRougeClient  # noqa: E402
 
 
 def main() -> int:
@@ -29,77 +31,42 @@ def main() -> int:
     ap.add_argument("--tokens", type=int, default=16)
     args = ap.parse_args()
 
-    tokenizer = None
-    if not args.prompt_ids:
-        try:
-            from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
-
-            tokenizer = MistralTokenizer.from_file(str(args.tekken))
-            prompt_ids = tokenizer.instruct_tokenizer.tokenizer.encode(args.prompt, bos=True, eos=False)
-            eos_id = tokenizer.instruct_tokenizer.tokenizer.eos_id
-        except ImportError:
-            print("Install/run with `uv run --with mistral-common` or pass --prompt-ids 1,2,3", file=sys.stderr)
-            return 1
-    else:
-        prompt_ids = [int(x) for x in args.prompt_ids.split(",") if x.strip()]
-        eos_id = 2
-
-    print(f"Prompt IDs ({len(prompt_ids)}): {prompt_ids}")
-
-    proc = subprocess.Popen(
-        [
-            str(args.binary),
-            "--model-dir", str(args.model_dir),
-            "--metallib", str(args.metallib),
-            "--chunks", str(args.chunks),
-            "--serve-stdio",
-        ],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=sys.stderr,
-        text=True,
-        bufsize=1,
+    tekken_path = args.tekken if (not args.prompt_ids and args.tekken.exists()) else None
+    client = PoissonRougeClient.spawn(
+        args.binary,
+        args.model_dir,
+        metallib=args.metallib,
+        tekken=tekken_path,
+        chunks=args.chunks,
     )
-    assert proc.stdin is not None and proc.stdout is not None
+    try:
+        print(f"READY: {client.ready}")
+        if args.prompt_ids:
+            prompt_ids = [int(x) for x in args.prompt_ids.split(",") if x.strip()]
+            client.append(ids=prompt_ids, reset=True)
+        else:
+            r = client.append(text=args.prompt, bos=True, reset=True)
+            print(f"Appended prompt ({r['added']} tokens)")
 
-    for line in proc.stdout:
-        if line.startswith("READY "):
-            print(line.strip())
-            break
+        print("\nTop-10 Next-Token Logits:")
+        for item in client.top(k=10):
+            s = repr(item["s"]) if "s" in item else ""
+            print(f"  id={int(item['id']):7d}  logit={float(item['logit']):10.4f}  {s}")
 
-    csv = ",".join(str(i) for i in prompt_ids)
-    proc.stdin.write(f"TOP {csv} 10\n")
-    proc.stdin.flush()
-    top_line = proc.stdout.readline().strip()
-    print("\nTop-10 Next-Token Logits:")
-    if top_line.startswith("TOPK "):
-        for pair in top_line[5:].split():
-            tid_s, val_s = pair.split(":")
-            tid = int(tid_s)
-            tok_str = repr(tokenizer.decode([tid])) if tokenizer else ""
-            print(f"  id={tid:7d}  logit={float(val_s):10.4f}  {tok_str}")
-    else:
-        print(f"  {top_line}")
-
-    proc.stdin.write(f"GEN {csv} {args.tokens} 0.0 0.0 {eos_id}\n")
-    proc.stdin.flush()
-    gen_ids: list[int] = []
-    for line in proc.stdout:
-        line = line.strip()
-        if line.startswith("TOK "):
-            tid = int(line[4:])
-            gen_ids.append(tid)
-            if tokenizer:
-                print(tokenizer.decode([tid]), end="", flush=True)
-            else:
-                print(f"{tid} ", end="", flush=True)
-        elif line.startswith("DONE "):
-            print(f"\n\n[{line}]")
-            break
-
-    proc.stdin.write("QUIT\n")
-    proc.stdin.flush()
-    proc.wait(timeout=5)
+        print("\nGreedy generation:")
+        for ev in client.generate_stream(max_tokens=args.tokens, temp=0.0, min_p=0.0):
+            if ev["ev"] == "tok":
+                if "s" in ev:
+                    print(ev["s"], end="", flush=True)
+                else:
+                    print(f"{ev['id']} ", end="", flush=True)
+            elif ev["ev"] == "done":
+                print(
+                    f"\n\n[done reason={ev['reason']} generated={ev['generated']} "
+                    f"tok_s={ev['tok_s']:.2f} hits={ev['hits']} misses={ev['misses']}]"
+                )
+    finally:
+        client.close(quit_server=True)
     return 0
 
 
