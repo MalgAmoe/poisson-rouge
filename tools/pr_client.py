@@ -231,6 +231,15 @@ class PoissonRougeClient:
             cmd["name"] = name
         return self.request(cmd)
 
+    def kv_evict(self, start: int, end: int) -> dict[str, Any]:
+        return self.request({"op": "kv_evict", "start": start, "end": end})
+
+    def kv_save(self, start: int, end: int, path: str | Path) -> dict[str, Any]:
+        return self.request({"op": "kv_save", "start": start, "end": end, "path": str(path)})
+
+    def kv_mount(self, path: str | Path) -> dict[str, Any]:
+        return self.request({"op": "kv_mount", "path": str(path)})
+
     def top(self, *, k: int = 10, ids: list[int] | None = None) -> list[dict[str, Any]]:
         cmd: dict[str, Any] = {"op": "top", "k": k}
         if ids is not None:
@@ -393,6 +402,16 @@ def run_server_test(
             score_bin = tdir / "score.f32"
             sc = c2.score(prompt, len(prompt), score_bin)
             assert sc["n_vecs"] == 1 and sc["vocab"] == vocab and score_bin.stat().st_size == vocab * 4
+
+            # 5b. NoPE KV slice save / evict / mount round-trip
+            c2.restore(name="base")
+            kv_file = tdir / "slice.prkv"
+            ks = c2.kv_save(1, 3, kv_file)
+            assert ks["tokens"] == 2 and kv_file.exists()
+            ke = c2.kv_evict(1, 3)
+            assert ke["evicted"] == 2 and ke["pos"] == len(prompt) - 2
+            km = c2.kv_mount(kv_file)
+            assert km["mounted"] == 2 and km["pos"] == len(prompt)
 
             # 6. Native C11 tokenizer append (only when tekken vocab fits synthetic/real model)
             if tekken and tekken.exists() and vocab >= 262144:

@@ -82,22 +82,23 @@ Ranked from **100% mathematically exact** to **experimental**:
 - **L2 (Ephemeral Scratch):** messy tool logs, verbose `[THINK]`, trial-and-error exploration.
 - When a subtask finishes, **discard L2**, restore L1 in ~20–30 ms, and append only the clean summary + artifact pointers. Neither GDP nor KV carries dead weight.
 
-### Idea 2 — Zero-Prefill SparseMQA Slot Masking, Pinning & Compaction *(near-lossless, tiny Metal change)*
+### Idea 2 — Zero-Prefill SparseMQA Slot Compaction / GC *(VERIFIED on real 95.2B — M8a PASS!)*
 Because `dsa_indexer_score` and `sparse_mqa_decode` have **no RoPE / positional index**, KV slots are permutation-invariant:
-- Tag appended spans with a `block_id` (`system`, `think`, `tool`, `file:...`) and pass a small `slot_bias[max_seq]` buffer into `dsa_indexer_score`.
-- **Mute / GC dead blocks** (finished `[THINK]`, stale tool outputs): mask (`score = -inf`) or physically compact/overwrite slots with zero re-prefill so a 32K KV pool can run much longer sessions.
-- **Pin critical blocks** (goal, active diff) so they are guaranteed in top-2048.
-- **Focus / dim layers dynamically** in 0 ms as the agent switches subtasks.
-- *Caveat:* the 32 GDP layers cannot surgically "un-read" a muted span already folded into their recurrent matrices, though GDP's learned decay naturally fades older tokens while SparseMQA handles exact recall.
+- Implemented as `pr_model_kv_evict_range` / `{"op":"kv_evict","start":S,"end":E}` (zero shader changes!).
+- **Measured on real 95.2B weights (`4,722t` context):** evicting `2,900` middle slots (`61.4%` of KV) took **`0.168 ms`** with zero re-prefill, kept 100% exact recall of earlier and later facts (`'Summary:'` Top-1 logit `16.18 → 16.20`), and cleanly erased the evicted middle fact (`NOT_FOUND`).
+- Optional next step: add `slot_bias[max_seq]` in `dsa_indexer_score` for non-destructive pinning/dimming past `2,048` tokens.
 
 ### Idea 3 — Live Decode-Loop Steering *(100% exact)*
-- Enforce `[THINK]` budgets or let the CoT sidecar inject `[/THINK]` / a steering hint if the 95B model starts looping.
+- Enforce `[THINK]` budgets (inject `[/THINK]` when thinking exceeds a step budget—validated live during our C11 code-gen test where the model spent ~550–720 tokens inside `[THINK]` even when told to keep thinking brief).
 - Pause mid-generation to run a quick lookup/tool, append the result, and continue seamlessly.
 
-### Idea 4 — Mountable Pre-Encoded NoPE KV "Cartridges" *(experimental)*
-- Pre-encode individual repo files/docs starting from L0 Base `.prstate`, saving *only* their SparseMQA KV slices (`10 KiB/tok` → 4K-token file = `40 MiB` on disk).
-- Dynamically mount/unmount file KV slices directly into SparseMQA's lookup pool (`~5 ms` SSD read instead of `~10 s` 95B prefill).
-- *Caveat / test needed:* the 32 GDP layers never walked through the mounted file, and the mounted KV keys came from an L0 GDP trajectory rather than the live turn's GDP state. Needs a direct needle-in-a-haystack + NLL retrieval benchmark on real weights before relying on it.
+### Idea 4 — Mountable Pre-Encoded NoPE KV "Cartridges" *(VERIFIED on real 95.2B — M8b PASS!)*
+- Implemented as `pr_model_kv_save_slice` / `pr_model_kv_mount_slice` (`kv_save` / `kv_mount`, `.prkv` = `10 KiB/tok`).
+- **Measured on real 95.2B weights:**
+  - Single file (`1,550t`, `15.1 MiB`): mounted in **`8.19 ms`** vs `5,337 ms` prefill (**`652×` faster**), 100% exact needle recall AND exact real C code comprehension (`vm_allocate`, `MADV_FREE_REUSABLE`, `F_NOCACHE` + exact function names from `src/vm_slab.c`!).
+  - Mid-conversation mount after Turn 1 GDP drift: **still 100% exact** (`10.54 ms`)!
+  - Hot-swap (evict File A + mount File B): **`5.65 ms`**, exact on B, cleanly forgot A.
+  - Dual mount past `2,048` tokens (`3,284t`, `16.76 ms` = **`670×` faster**): **4/4 exact** on direct answer; **subtlety caught:** with `[THINK]` enabled past `2,048` tokens, generic `[THINK]` assumed `alpha_spec.c` wasn't provided because GDP never saw a mounted-file manifest. **Fix for harness:** append a tiny 1-line manifest (e.g. `"Mounted files: alpha_spec.c, beta_spec.c"`) whenever mounting cartridges.
 
 ---
 

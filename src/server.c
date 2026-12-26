@@ -516,6 +516,10 @@ typedef struct {
     bool      has_prefix_len;
     uint32_t  spec_draft;
     bool      has_spec_draft;
+    uint32_t  start;
+    bool      has_start;
+    uint32_t  end;
+    bool      has_end;
     uint64_t  seed;
     bool      has_seed;
     double    temp;
@@ -614,6 +618,10 @@ static bool jcmd_parse(const char *line, size_t len, JsonCmd *c) {
             uint64_t v = 0; ok = j_parse_u64(&j, &v); c->prefix_len = (uint32_t)v; c->has_prefix_len = ok;
         } else if (strcmp(key, "spec_draft") == 0) {
             uint64_t v = 0; ok = j_parse_u64(&j, &v); c->spec_draft = (uint32_t)v; c->has_spec_draft = ok;
+        } else if (strcmp(key, "start") == 0) {
+            uint64_t v = 0; ok = j_parse_u64(&j, &v); c->start = (uint32_t)v; c->has_start = ok;
+        } else if (strcmp(key, "end") == 0) {
+            uint64_t v = 0; ok = j_parse_u64(&j, &v); c->end = (uint32_t)v; c->has_end = ok;
         } else if (strcmp(key, "seed") == 0) {
             uint64_t v = 0; ok = j_parse_u64(&j, &v); c->seed = v; c->has_seed = ok;
         } else if (strcmp(key, "temp") == 0 || strcmp(key, "temperature") == 0) {
@@ -1021,7 +1029,7 @@ static uint32_t find_ngram_draft(const uint32_t *hist, uint32_t len, uint32_t eo
                 uint32_t out = 0;
                 for (uint32_t i = 0; i < count; i++) {
                     uint32_t tok = hist[pos + n + i];
-                    if (tok >= vocab || tok == eos_id) break;
+                    if (tok == 0 || tok >= vocab || tok == eos_id) break;
                     draft[out++] = tok;
                 }
                 if (out > 0) return out;
@@ -1648,6 +1656,98 @@ static void handle_restore(PrServer *s, Client *c, const JsonCmd *cmd) {
     sb_free(&sb);
 }
 
+static void handle_kv_evict(PrServer *s, Client *c, const JsonCmd *cmd) {
+    if (!cmd->has_start || !cmd->has_end) {
+        send_err(s, c, cmd->req_id_raw, "kv_evict_requires_start_and_end");
+        return;
+    }
+    if (!flush_pending_tok(s)) {
+        send_err(s, c, cmd->req_id_raw, "flush_pending_failed");
+        return;
+    }
+    double t0 = now_ms();
+    if (!pr_model_kv_evict_range(s->m, cmd->start, cmd->end)) {
+        send_err(s, c, cmd->req_id_raw, "kv_evict_invalid_range");
+        return;
+    }
+    double ms = now_ms() - t0;
+    uint32_t evicted = cmd->end - cmd->start;
+    if (cmd->end <= s->hist_len) {
+        memmove(s->hist + cmd->start, s->hist + cmd->end,
+                (size_t)(s->hist_len - cmd->end) * sizeof(uint32_t));
+        s->hist_len -= evicted;
+    }
+
+    StrBuf sb;
+    sb_init(&sb, 160);
+    sb_puts(&sb, "{\"ev\":\"ok\",\"op\":\"kv_evict\"");
+    sb_append_req_id(&sb, cmd->req_id_raw);
+    sb_printf(&sb, ",\"evicted\":%u,\"pos\":%u,\"ms\":%.3f}\n",
+              evicted, pr_model_pos(s->m), ms);
+    server_broadcast(s, c, sb.data, sb.len);
+    sb_free(&sb);
+}
+
+static void handle_kv_save(PrServer *s, Client *c, const JsonCmd *cmd) {
+    if (!cmd->has_start || !cmd->has_end || !cmd->path || cmd->path[0] == '\0') {
+        send_err(s, c, cmd->req_id_raw, "kv_save_requires_start_end_path");
+        return;
+    }
+    if (!flush_pending_tok(s)) {
+        send_err(s, c, cmd->req_id_raw, "flush_pending_failed");
+        return;
+    }
+    double t0 = now_ms();
+    if (!pr_model_kv_save_slice(s->m, cmd->start, cmd->end, cmd->path)) {
+        send_err(s, c, cmd->req_id_raw, "kv_save_failed");
+        return;
+    }
+    double ms = now_ms() - t0;
+
+    StrBuf sb;
+    sb_init(&sb, 256);
+    sb_puts(&sb, "{\"ev\":\"ok\",\"op\":\"kv_save\"");
+    sb_append_req_id(&sb, cmd->req_id_raw);
+    sb_puts(&sb, ",\"path\":");
+    sb_json_str(&sb, cmd->path, strlen(cmd->path));
+    sb_printf(&sb, ",\"tokens\":%u,\"ms\":%.3f}\n", cmd->end - cmd->start, ms);
+    client_send(s, c, sb.data, sb.len);
+    sb_free(&sb);
+}
+
+static void handle_kv_mount(PrServer *s, Client *c, const JsonCmd *cmd) {
+    if (!cmd->path || cmd->path[0] == '\0') {
+        send_err(s, c, cmd->req_id_raw, "kv_mount_requires_path");
+        return;
+    }
+    if (!flush_pending_tok(s)) {
+        send_err(s, c, cmd->req_id_raw, "flush_pending_failed");
+        return;
+    }
+    double t0 = now_ms();
+    uint32_t mounted = 0;
+    if (!pr_model_kv_mount_slice(s->m, cmd->path, &mounted)) {
+        send_err(s, c, cmd->req_id_raw, "kv_mount_failed");
+        return;
+    }
+    double ms = now_ms() - t0;
+    if (hist_ensure(s, s->hist_len + mounted)) {
+        memset(s->hist + s->hist_len, 0, (size_t)mounted * sizeof(uint32_t));
+        s->hist_len += mounted;
+    }
+
+    StrBuf sb;
+    sb_init(&sb, 256);
+    sb_puts(&sb, "{\"ev\":\"ok\",\"op\":\"kv_mount\"");
+    sb_append_req_id(&sb, cmd->req_id_raw);
+    sb_puts(&sb, ",\"path\":");
+    sb_json_str(&sb, cmd->path, strlen(cmd->path));
+    sb_printf(&sb, ",\"mounted\":%u,\"pos\":%u,\"ms\":%.3f}\n",
+              mounted, pr_model_pos(s->m), ms);
+    server_broadcast(s, c, sb.data, sb.len);
+    sb_free(&sb);
+}
+
 static void handle_top(PrServer *s, Client *c, const JsonCmd *cmd) {
     uint32_t vocab = pr_model_vocab_size(s->m);
     uint32_t topk  = (cmd->has_k && cmd->k > 0 && cmd->k <= 64u) ? cmd->k : 10u;
@@ -1846,6 +1946,12 @@ static void dispatch_line(PrServer *s, Client *c, const char *line, size_t len) 
         handle_checkpoint(s, c, &cmd);
     } else if (strcmp(cmd.op, "restore") == 0) {
         handle_restore(s, c, &cmd);
+    } else if (strcmp(cmd.op, "kv_evict") == 0) {
+        handle_kv_evict(s, c, &cmd);
+    } else if (strcmp(cmd.op, "kv_save") == 0) {
+        handle_kv_save(s, c, &cmd);
+    } else if (strcmp(cmd.op, "kv_mount") == 0) {
+        handle_kv_mount(s, c, &cmd);
     } else if (strcmp(cmd.op, "top") == 0) {
         handle_top(s, c, &cmd);
     } else if (strcmp(cmd.op, "score") == 0) {

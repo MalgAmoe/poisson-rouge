@@ -187,3 +187,41 @@ Verified live multi-turn Mistral Vibe sessions (`read_file("Makefile")` and `rea
   - **Footprint & Politeness**: `phys_footprint = 15.5–16.6 GiB`, **`OS pressure = 1` (Normal)** throughout (host swap delta `+1.17 GiB`).
   - **128K `.prstate` v3 (`1.25 GiB`)**: save `242.3 ms`, fresh-process restore **`207.5 ms`**, warm 128K follow-up TTFT **`1,065.2 ms`** with exact greedy match.
   - **95.2B Kernel Parity vs pre-change baseline (`pos 2400..2459`)**: **`60/60` (100.0%) Top-1**, `dPPL = -0.01%`, `avg_KL = 0.000679`, `max_KL = 0.0106`.
+
+---
+
+## M8 — Native Stateful NDJSON Daemon & NoPE SparseMQA Working-Memory Experiments (Real 95.2B)
+
+Replaced the OpenAI `/v1/chat/completions` bridge (`vibe_bridge.py`) with a single native stateful NDJSON server ([src/server.c](../src/server.c), `--serve-sock` `AF_UNIX` daemon + `--serve-stdio`) and added zero-shader-change NoPE SparseMQA KV primitives (`kv_evict`, `kv_save`, `kv_mount`, `.prkv` format = `10 KiB/tok`).
+
+### Live Daemon & Code-Gen Baseline (`repacked-fp4-trunk`, `--chunks 48 --max-seq 32768 --spec-draft 4`)
+- **Startup / IPC / Reconnect**: cold daemon ready in **`0.53 s`**, `AF_UNIX` NDJSON RTT **`18.6 µs`**, hot client reconnect **`0.53 ms`** (zero reload, live state preserved), mid-gen `poll()` cancel **`53.9 ms`** (exact subscriber fan-out match).
+- **`.prckpt` Checkpoint**: save **`3.3 ms`** (`31.3 MiB` at `pos=16`), restore **`21.3 ms`**, **`16/16`** exact greedy replay match.
+- **C11 Code Gen (`725` toks, `reason=eos`)**: **`15.17 tok/s`** (`spec 135/231 = 58.4%`, `phys = 17.47 GiB`, `OS pressure = 1`), native Tekken `34`/`35` `[THINK]`/`[CONTENT]` split, compiled with `xcrun clang -std=c11 -Wall -Wextra` with zero warnings and exact output.
+
+### M8a — Zero-Prefill SparseMQA KV Eviction / Compaction (`kv_evict`)
+Context: `4,722` tokens (`> 2048` DSA Top-K active) = `Span0` (`0..1068`, `EARLY_CODE`/`EARLY_PORT`) + `Span1` (`1068..3968`, `2,900` tokens of bulky code/noise + `MIDDLE_CODE`) + `Span2` (`3968..4722`, `LATE_CODE`/`LATE_TIMEOUT_MS`).
+
+| Condition | KV Slots | Cost | `EARLY` Recall | `MIDDLE` (Evicted) | `LATE` Recall | Continuation Top-1 (`'Summary:'`) |
+| --- | ---: | --- | --- | --- | --- | --- |
+| Baseline (full) | `4,722` | — | **EXACT** | **EXACT** | **EXACT** | `' The'` (`16.1816`) |
+| **`kv_evict(1068..3968)`** | **`1,822` (`-61.4%`)** | **`0.168 ms`, `0` prefill** | **EXACT** | **`NOT_FOUND` (cleanly erased)** | **EXACT** | **`' The'` (`16.2011`, `Δ=+0.02`)** |
+
+- **Takeaway**: Because SparseMQA is 100% NoPE, physically compacting out dead middle spans (`[THINK]` traces, stale tool dumps) reclaims KV capacity in sub-millisecond time with zero re-prefill, zero corruption of earlier/later recall, and clean erasure of evicted facts (proving long-range exact recall lives in SparseMQA, not GDP).
+
+### M8b — Mountable Pre-Encoded NoPE KV "Cartridges" (`kv_save` / `kv_mount`, `.prkv`)
+Pre-encoded two real repo-code files independently from a shared `L0` base (`pos=43`): `file_a.prkv` (`1,550t`, `15.1 MiB`, prefill `5.34 s`, save `3.0 ms`) and `file_b.prkv` (`1,691t`, `16.5 MiB`, prefill `5.75 s`, save `2.8 ms`). Mounted directly into SparseMQA FP16 KV without running 95B prefill or traversing GDP:
+
+| Condition | Total Pos | Load Cost vs. Prefill | Retrieval / Comprehension Result |
+| --- | ---: | --- | --- |
+| **M8b-0 Negative control (`L0` only)** | `43` | — | Correctly refused / did not hallucinate |
+| **M8b-1 Oracle full prefill (`L0 + A + B`)** | `3,284` | `11,227.5 ms` | **4/4 EXACT** |
+| **M8b-2 Single mounted cartridge (`A`)** | `1,593` | **`8.19 ms`** (**`652×` faster**) | **2/2 EXACT** (`VERMILION-3917-HERON`, `4096`) |
+| **M8b-3a Dual mount (`<= 2048`, direct)** | `1,627` | `~9 ms` | **4/4 EXACT** across both independently encoded files |
+| **M8b-3b Dual mount (`> 2048`, direct)** | `3,284` | **`16.76 ms`** (**`670×` faster**) | **4/4 EXACT** (DSA Top-2048 actively searching both cartridges!) |
+| **M8b-3c Dual mount (`> 2048`, with `[THINK]`)** | `3,284` | `16.76 ms` | **2/4** (File B exact; generic `[THINK]` talked itself into `alpha_spec.c` missing because GDP never saw a mounted-file manifest) |
+| **M8b-4 Mid-conversation mount after GDP drift** | `109 → 1,659` | **`10.54 ms`** | **2/2 EXACT** even after unrelated Turn 1 drifted all 32 GDP layers! |
+| **M8b-5 Hot-swap (`kv_evict(A)` + `kv_mount(B)`)** | `43 → 1,734` | **`5.65 ms`** total | **2/2 EXACT** on File B; cleanly forgot evicted File A |
+| **M8b-6 Real C code comprehension (`src/vm_slab.c`)** | `1,593` | **`~8 ms`** | **EXACT** (`vm_allocate(..., VM_FLAGS_ANYWHERE)`, `MADV_FREE_REUSABLE`/`MADV_FREE_REUSE`, `F_NOCACHE` in exact function names!) |
+
+- **Key Finding & Practical Rule**: Mountable NoPE KV cartridges work dramatically well on real 95.2B weights (~650× faster context loading, full C code comprehension, survives mid-conversation GDP drift, instant hot-swap). When mounting multiple cartridges past `2,048` tokens with `[THINK]` enabled, include a tiny 1-line manifest in the prompt (e.g., `"Mounted files: alpha_spec.c, beta_spec.c"`) so GDP knows which cartridges exist and `[THINK]` queries them instead of assuming they are absent.

@@ -59,3 +59,9 @@ Concise record of why the engine is shaped the way it is, backed by direct measu
 - **Reproduction Fingerprints**:
   - Repack daily trunk: `make repack-fp4-trunk` (`weights/repacked-fp4-trunk/trunk.bin`, `2.85 GiB`, `trunk_sha16 = 303dc08b2ad971cf`).
   - Frozen eval doc hash (`long_prefix=2400, long_score=60`): `long_ids_sha16 = 4577cbf6d963e852`.
+
+## 11. NoPE SparseMQA Working-Memory Primitives (`kv_evict`, `kv_save`, `kv_mount`)
+- **Choice**: Expose zero-shader-change NoPE SparseMQA KV compaction (`pr_model_kv_evict_range`) and pre-encoded FP16 KV cartridge capture/mounting (`pr_model_kv_save_slice` / `pr_model_kv_mount_slice`, `.prkv` = `10 KiB/tok`) directly through [src/server.c](src/server.c).
+- **Why**: Direct controlled experiments on real 95.2B weights ([docs/LOG.md](docs/LOG.md#m8--native-stateful-ndjson-daemon--nope-sparsemqa-working-memory-experiments-real-952b)) proved:
+  - **M8a (`kv_evict`)**: Physically deleting `2,900` middle KV slots (`61.4%` of a `4,722`-token context) takes **`0.168 ms`** with zero re-prefill, preserves `100%` recall of earlier and later facts (`'Summary:'` Top-1 logit `16.1816 → 16.2011`), and cleanly erases the evicted middle fact (`NOT_FOUND`).
+  - **M8b (`kv_mount` `.prkv` cartridges)**: Mounting pre-encoded `1.5K–3.2K`-token code files takes **`8–17 ms`** vs **`5.3–11.2 s`** full prefill (**`652–670×` faster**), achieves exact recall & real C code comprehension (exact function names, args, flags), survives mid-conversation GDP drift, and supports `5.6 ms` hot-swaps. When mounting multiple cartridges past `2,048` tokens with `[THINK]` active, pair with a 1-line mounted-file manifest in the prompt so GDP knows which files are mounted.
