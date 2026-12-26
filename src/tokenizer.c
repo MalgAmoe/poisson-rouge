@@ -611,14 +611,19 @@ size_t pr_tok_decode(
     return pos;
 }
 
-int64_t pr_tok_encode_chat_turn(
+static bool valid_reasoning_effort(const char *eff) {
+    return eff && (strcmp(eff, "low") == 0 || strcmp(eff, "high") == 0 || strcmp(eff, "max") == 0);
+}
+
+int64_t pr_tok_encode_chat_turn_ex(
     const PrTokenizer *tok,
     const char        *system_prompt,
+    const char        *reasoning_effort,
     const char        *user_prompt,
     uint32_t          *out_ids,
     size_t             max_ids
 ) {
-    if (!tok || !user_prompt || !out_ids || max_ids < 8) return -1;
+    if (!tok || !user_prompt || !out_ids || max_ids < 16) return -1;
     size_t n = 0;
     out_ids[n++] = pr_tok_bos_id(tok);
 
@@ -633,6 +638,24 @@ int64_t pr_tok_encode_chat_turn(
         if (sp_close >= 0 && n < max_ids) out_ids[n++] = (uint32_t)sp_close;
     }
 
+    if (valid_reasoning_effort(reasoning_effort)) {
+        int32_t ms_open  = pr_tok_special_id(tok, "[MODEL_SETTINGS]");
+        int32_t ms_close = pr_tok_special_id(tok, "[/MODEL_SETTINGS]");
+        if (ms_open >= 0 && ms_close >= 0 && n < max_ids) {
+            char settings[64];
+            int slen = snprintf(settings, sizeof(settings),
+                                "{\"reasoning_effort\": \"%s\"}", reasoning_effort);
+            if (slen > 0 && (size_t)slen < sizeof(settings)) {
+                out_ids[n++] = (uint32_t)ms_open;
+                int64_t m = pr_tok_encode(tok, settings, (size_t)slen, false, false,
+                                          out_ids + n, max_ids - n);
+                if (m < 0) return -1;
+                n += (size_t)m;
+                if (n < max_ids) out_ids[n++] = (uint32_t)ms_close;
+            }
+        }
+    }
+
     int32_t inst_open  = pr_tok_special_id(tok, "[INST]");
     int32_t inst_close = pr_tok_special_id(tok, "[/INST]");
     if (inst_open >= 0 && n < max_ids) out_ids[n++] = (uint32_t)inst_open;
@@ -642,4 +665,14 @@ int64_t pr_tok_encode_chat_turn(
     n += (size_t)m;
     if (inst_close >= 0 && n < max_ids) out_ids[n++] = (uint32_t)inst_close;
     return (int64_t)n;
+}
+
+int64_t pr_tok_encode_chat_turn(
+    const PrTokenizer *tok,
+    const char        *system_prompt,
+    const char        *user_prompt,
+    uint32_t          *out_ids,
+    size_t             max_ids
+) {
+    return pr_tok_encode_chat_turn_ex(tok, system_prompt, NULL, user_prompt, out_ids, max_ids);
 }

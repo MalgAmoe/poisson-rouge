@@ -497,6 +497,7 @@ typedef struct {
     char     *text;
     size_t    text_len;
     char     *system;
+    char     *effort;
     char     *user;
     char     *path;
     char     *name;
@@ -544,6 +545,7 @@ static void jcmd_free(JsonCmd *c) {
     free(c->op);
     free(c->text);
     free(c->system);
+    free(c->effort);
     free(c->user);
     free(c->path);
     free(c->name);
@@ -590,6 +592,10 @@ static bool jcmd_parse(const char *line, size_t len, JsonCmd *c) {
             free(c->system); c->system = NULL;
             if (j.pos + 4u <= j.len && memcmp(j.s + j.pos, "null", 4) == 0) { j.pos += 4u; }
             else ok = j_parse_string(&j, &c->system, NULL);
+        } else if (strcmp(key, "effort") == 0 || strcmp(key, "reasoning_effort") == 0) {
+            free(c->effort); c->effort = NULL;
+            if (j.pos + 4u <= j.len && memcmp(j.s + j.pos, "null", 4) == 0) { j.pos += 4u; }
+            else ok = j_parse_string(&j, &c->effort, NULL);
         } else if (strcmp(key, "user") == 0) {
             free(c->user); c->user = NULL;
             ok = j_parse_string(&j, &c->user, NULL);
@@ -1221,16 +1227,35 @@ static void handle_append(PrServer *s, Client *c, const JsonCmd *cmd) {
 
         uint32_t cur_logical = pr_model_pos(s->m) + (s->has_pending_tok ? 1u : 0u);
         if (cur_logical == 0) {
-            int64_t got = pr_tok_encode_chat_turn(s->tok, cmd->system, cmd->user, new_ids, cap);
+            int64_t got = pr_tok_encode_chat_turn_ex(s->tok, cmd->system, cmd->effort, cmd->user, new_ids, cap);
             if (got < 0) { free(new_ids); send_err(s, c, cmd->req_id_raw, "tokenize_failed"); return; }
             n_new = (uint32_t)got;
         } else {
-            /* Continuation turn: optional </s> if previous turn didn't end with EOS, then [INST] user [/INST] */
+            /* Continuation turn: optional </s>, optional [MODEL_SETTINGS], then [INST] user [/INST] */
             size_t pos = 0;
             uint32_t last_tok = s->has_pending_tok ? s->pending_tok
                                                    : (s->hist_len > 0 ? s->hist[s->hist_len - 1u] : 0u);
             if (last_tok != s->eos_id && pos < cap) {
                 new_ids[pos++] = s->eos_id;
+            }
+            if (cmd->effort && (strcmp(cmd->effort, "low") == 0 ||
+                                strcmp(cmd->effort, "high") == 0 ||
+                                strcmp(cmd->effort, "max") == 0)) {
+                int32_t ms_open  = pr_tok_special_id(s->tok, "[MODEL_SETTINGS]");
+                int32_t ms_close = pr_tok_special_id(s->tok, "[/MODEL_SETTINGS]");
+                if (ms_open >= 0 && ms_close >= 0 && pos < cap) {
+                    char settings[64];
+                    int slen = snprintf(settings, sizeof(settings),
+                                        "{\"reasoning_effort\": \"%s\"}", cmd->effort);
+                    if (slen > 0 && (size_t)slen < sizeof(settings)) {
+                        new_ids[pos++] = (uint32_t)ms_open;
+                        int64_t mg = pr_tok_encode(s->tok, settings, (size_t)slen, false, false,
+                                                   new_ids + pos, cap - pos);
+                        if (mg < 0) { free(new_ids); send_err(s, c, cmd->req_id_raw, "tokenize_failed"); return; }
+                        pos += (size_t)mg;
+                        if (pos < cap) new_ids[pos++] = (uint32_t)ms_close;
+                    }
+                }
             }
             int32_t inst_open  = pr_tok_special_id(s->tok, "[INST]");
             int32_t inst_close = pr_tok_special_id(s->tok, "[/INST]");

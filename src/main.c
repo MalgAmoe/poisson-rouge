@@ -30,6 +30,7 @@ static void usage(const char *prog) {
             "  --tekken PATH        Path to tekken.json for native C11 tokenization/decoding\n"
             "  --prompt TEXT        Text prompt (requires --tekken; wraps in [INST]...[/INST])\n"
             "  --system TEXT        Optional system prompt (requires --tekken)\n"
+            "  --effort LEVEL       Native reasoning_effort: low, high, max (requires --tekken)\n"
             "  --profile PATH       Load/preload hot expert profile on start & save updated counts on exit\n"
             "  --prefix-cache-dir D Persistent on-disk prefix state cache directory (.prstate)\n"
             "  --checkpoint-dir D   Directory for named state checkpoints (.prckpt)\n"
@@ -230,6 +231,7 @@ int main(int argc, char **argv) {
     const char *tekken_p  = NULL;
     const char *prompt_tx = NULL;
     const char *system_tx = NULL;
+    const char *effort_tx = NULL;
     const char *profile_p = NULL;
     const char *prefix_dir = NULL;
     const char *ckpt_dir  = NULL;
@@ -262,6 +264,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--tekken") == 0 && i + 1 < argc) tekken_p = argv[++i];
         else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt_tx = argv[++i];
         else if (strcmp(argv[i], "--system") == 0 && i + 1 < argc) system_tx = argv[++i];
+        else if (strcmp(argv[i], "--effort") == 0 && i + 1 < argc) effort_tx = argv[++i];
         else if (strcmp(argv[i], "--profile") == 0 && i + 1 < argc) profile_p = argv[++i];
         else if (strcmp(argv[i], "--prefix-cache-dir") == 0 && i + 1 < argc) prefix_dir = argv[++i];
         else if (strcmp(argv[i], "--checkpoint-dir") == 0 && i + 1 < argc) ckpt_dir = argv[++i];
@@ -346,7 +349,7 @@ int main(int argc, char **argv) {
     uint32_t prompt[4096];
     uint32_t n_prompt = 0;
     if (tokzr && prompt_tx) {
-        int64_t np = pr_tok_encode_chat_turn(tokzr, system_tx, prompt_tx, prompt, 4096);
+        int64_t np = pr_tok_encode_chat_turn_ex(tokzr, system_tx, effort_tx, prompt_tx, prompt, 4096);
         if (np <= 0) { pr_tok_destroy(tokzr); pr_model_destroy(m); return 1; }
         n_prompt = (uint32_t)np;
         printf("Encoded prompt (%u tokens)\n", n_prompt);

@@ -161,6 +161,7 @@ class PoissonRougeClient:
         text: str | None = None,
         user: str | None = None,
         system: str | None = None,
+        effort: str | None = None,
         bos: bool = False,
         reset: bool = False,
     ) -> dict[str, Any]:
@@ -171,6 +172,8 @@ class PoissonRougeClient:
             cmd["user"] = user
             if system is not None:
                 cmd["system"] = system
+            if effort is not None:
+                cmd["effort"] = effort
         elif text is not None:
             cmd["text"] = text
             cmd["bos"] = bos
@@ -470,6 +473,7 @@ def run_chat(
     client: PoissonRougeClient,
     *,
     system: str | None = None,
+    effort: str | None = "low",
     temp: float = 1.0,
     min_p: float = 0.005,
     max_tokens: int = 2048,
@@ -491,17 +495,19 @@ def run_chat(
     cyan = "\033[36m"
     reset_c = "\033[0m"
     first_turn_sys = system
+    pending_effort = effort
 
     def print_help() -> None:
         print(
-            "Commands: /help  /status  /context  /reset  /budget <N|off>  /gc <on|off>  "
-            "/temp <T>  /max <N>  /think  /save <name>  /restore <name>  /quit"
+            "Commands: /help  /status  /context  /reset  /effort <low|high|max|off>  "
+            "/budget <N|off>  /gc <on|off>  /temp <T>  /max <N>  /think  /save <name>  /restore <name>  /quit"
         )
 
     st0 = client.status()
     print(
         f"Connected to Poisson Rouge (pos={st0['pos']}/{st0['max_seq']} | "
-        f"temp={temp} | budget={think_budget if think_budget is not None else 'off'} | "
+        f"effort={effort or 'default'} | temp={temp} | "
+        f"budget={think_budget if think_budget is not None else 'off'} | "
         f"gc_think={'on' if gc_think else 'off'}). Type /help for commands."
     )
 
@@ -540,7 +546,21 @@ def run_chat(
             elif cmd == "/reset":
                 client.reset()
                 first_turn_sys = system
+                pending_effort = effort
                 print("[reset] cleared conversation state (pos=0)")
+            elif cmd == "/effort":
+                if not arg:
+                    print(f"[effort] reasoning_effort={effort or 'default'}")
+                elif arg.lower() in ("low", "high", "max"):
+                    effort = arg.lower()
+                    pending_effort = effort
+                    print(f"[effort] reasoning_effort={effort}")
+                elif arg.lower() in ("off", "none", "default"):
+                    effort = None
+                    pending_effort = None
+                    print("[effort] reasoning_effort=default (omitted)")
+                else:
+                    print("[effort] expected low, high, max, or off")
             elif cmd == "/budget":
                 if not arg:
                     print(f"[budget] think_budget={think_budget if think_budget is not None else 'off'}")
@@ -599,8 +619,9 @@ def run_chat(
             continue
 
         try:
-            app = client.append(user=line, system=first_turn_sys)
+            app = client.append(user=line, system=first_turn_sys, effort=pending_effort)
             first_turn_sys = None
+            pending_effort = None
         except PoissonRougeError as exc:
             print(f"[err] {exc}")
             continue
@@ -702,6 +723,8 @@ def main() -> int:
     ap.add_argument("--mtp-depth", type=int, default=1)
     ap.add_argument("--sock", type=Path, default=None, help="AF_UNIX daemon socket path (default: /tmp/poisson-rouge.sock for --chat)")
     ap.add_argument("--system", default=None, help="Optional initial system prompt for --chat")
+    ap.add_argument("--effort", choices=("low", "high", "max", "off"), default="low",
+                    help="Native [MODEL_SETTINGS] reasoning_effort for --chat (default: low)")
     ap.add_argument("--temp", type=float, default=1.0, help="Sampling temperature for --chat (0=greedy)")
     ap.add_argument("--max-tokens", type=int, default=2048, help="Max tokens per turn for --chat")
     ap.add_argument("--think-budget", type=int, default=256, help="Think token cap for --chat (-1=unlimited)")
@@ -713,6 +736,7 @@ def main() -> int:
 
     if args.chat:
         budget = None if args.think_budget < 0 else args.think_budget
+        chat_effort = None if args.effort == "off" else args.effort
         if args.spawn:
             c = PoissonRougeClient.spawn(
                 args.binary,
@@ -729,7 +753,7 @@ def main() -> int:
             )
             try:
                 return run_chat(
-                    c, system=args.system, temp=args.temp, max_tokens=args.max_tokens,
+                    c, system=args.system, effort=chat_effort, temp=args.temp, max_tokens=args.max_tokens,
                     think_budget=budget, gc_think=not args.no_gc_think,
                 )
             finally:
@@ -752,7 +776,7 @@ def main() -> int:
             c = PoissonRougeClient.connect(sock_p)
             try:
                 return run_chat(
-                    c, system=args.system, temp=args.temp, max_tokens=args.max_tokens,
+                    c, system=args.system, effort=chat_effort, temp=args.temp, max_tokens=args.max_tokens,
                     think_budget=budget, gc_think=not args.no_gc_think,
                 )
             finally:

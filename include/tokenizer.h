@@ -36,7 +36,17 @@ size_t pr_tok_decode(
     size_t             max_len
 );
 
-/* Format a single user turn `[INST] prompt [/INST]` (with optional `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]`) */
+/* Format a single user turn `[INST] prompt [/INST]` with optional `[SYSTEM_PROMPT]` and
+ * optional `[MODEL_SETTINGS]{"reasoning_effort": "low"|"high"|"max"}[/MODEL_SETTINGS]`. */
+int64_t pr_tok_encode_chat_turn_ex(
+    const PrTokenizer *tok,
+    const char        *system_prompt,    /* may be NULL */
+    const char        *reasoning_effort, /* may be NULL; valid: "low", "high", "max" */
+    const char        *user_prompt,
+    uint32_t          *out_ids,
+    size_t             max_ids
+);
+
 int64_t pr_tok_encode_chat_turn(
     const PrTokenizer *tok,
     const char        *system_prompt, /* may be NULL */
