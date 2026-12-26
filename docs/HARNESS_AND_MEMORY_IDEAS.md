@@ -148,3 +148,23 @@ A clean harness pattern that avoids fighting the model's training while keeping 
    - When the working window fills up, silently `kv_evict` the least-recently-used cartridge in `< 0.5 ms`; its `.prkv` stays on SSD for `~5 ms` re-mount if needed again later.
 5. **Open verification before wiring a tool loop**:
    - Verify mid-tool-loop `kv_mount` paired with a short `[TOOL_RESULTS]Loaded <file> into context.[/TOOL_RESULTS]` manifest on real 95.2B weights (extending M8c/M8e's turn-start cartridge proof).
+
+---
+
+## 9. Deterministic-First "Librarian" Loop & Concrete App Flows
+
+### 4-Beat Loop (Zero Contention with the 95B Model)
+1. **Pre-flight (`< 5 ms` deterministic, 95B idle)**: Match explicit filenames + `rg`/BM25 over the Knowledge Map + `git status`/LRU → pre-mount 1–4 `.prkv` cartridges (`~15 ms`), evict stale slices (`< 1 ms`), pick `think_budget`. If pre-mount misses a file, the 95B model simply calls `read_file()` (`~5 ms` mount).
+2. **Main Turn (`18–21 tok/s`, 95B on GPU)**: Runs on clean, normal context (manifest + mounted cartridges + recent turns + standard tools); `gc_think` evicts `[THINK]` in `< 0.5 ms`.
+3. **Tool Gap (while shell/compiler/tests run, 95B idle)**: Deterministic log filter keeps `error:`/`FAIL`/tracebacks + head/tail verbatim (never let a small model lossily summarize compiler errors and drop line numbers!).
+4. **Idle Between Turns (while user reads/types, 95B idle)**: Update Knowledge Map entries for changed files (deterministic symbol/header extraction for code; optional tiny ANE/CoreML model later *only* for unstructured prose summaries / semantic note routing).
+
+### Trust Boundary for an Optional Tiny ANE (`0.5B–1.5B`) Sidecar
+- **Golden rule**: Never let a tiny model hide or mutate ground truth; run it *only* during natural 95B-idle windows (pre-flight, tool wait, between turns) so it never competes for M5's `153.6 GB/s` unified memory bus.
+- **Safe jobs**: 1-line prose summaries, `think_budget` hints, semantic candidate ranking (constrained to valid map IDs, with 95B fallback).
+- **Keep deterministic**: exact code search, exact compiler/test error filtering, file/cartridge cache validity (`mtime`/`sha256`).
+
+### 3 App Flows Sharing the Exact Same Skeleton
+- **Flow A — Local Repo Companion (Coding & Debugging)**: Needs **zero ANE sidecar** — deterministic Python Librarian + lazy per-file/chunked `.prkv` cache + standard tools (`read_file`, `grep`, `edit_file`, `run_cmd`).
+- **Flow B — Private Notes / Research Workbench (Markdown, Specs, PDFs)**: Starts with BM25 over headings + `.prkv` cartridges; optional ANE sidecar adds value later for semantic routing and 1-line summaries of unstructured prose.
+- **Flow C — On-Demand Screen / Browser Companion**: Pairs the same loop with the on-demand Vision tower (`~1.6 GiB` MXFP8, unmapped right after encoding → `0 GiB` steady-state RAM).
