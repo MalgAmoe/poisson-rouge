@@ -126,4 +126,25 @@ Because `dsa_indexer_score` and `sparse_mqa_decode` have **no RoPE / positional 
 - [ ] **Drop `mistral-common` completely?** Extend [src/tokenizer.c](../src/tokenizer.c) to handle full Mistral v15 tool/system framing in C so there is zero Python dependency in the inference path.
 - [ ] **Harness stack:** Python (FastAPI/stdlib + thin HTML/JS) vs. TypeScript/Bun/Node for the local web UI & event bus?
 - [ ] **CoT sidecar runtime:** Small local model via MLX / llama.cpp / CoreML, and which size (`0.5B–3B`) fits best without perturbing M5 decode latency?
-- [ ] **Future model features to keep room for:** MTP head (`1.749 GiB`, faster speculative decode) and vision tower (`3.110 GiB`, native image input).
+- [x] **MTP head (`1.749 GiB`, faster speculative decode):** Done in M9 + M9.1 (`make repack-mtp`, hybrid `ngram-4 + MTP depth=1`, `16–21 tok/s`).
+- [ ] **Vision tower (`3.110 GiB` BF16 / `~1.6 GiB` MXFP8, native image input):** Load on demand, encode image, unmap immediately (`0 GiB` steady-state RAM); encoded images can also be saved as `.prkv` cartridges.
+
+---
+
+## 8. Knowledge Map + Invisible `.prkv` Cartridges (Working-Memory Architecture)
+
+A clean harness pattern that avoids fighting the model's training while keeping the `1,000×` `.prkv` speed advantage:
+
+1. **Keep cartridges invisible to the model (no custom KV tools)**:
+   - NemoChonk-Nano was never trained to call `kv_mount` or `kv_evict` (asking it to manage or introspect its own hidden state/KV triggers RLHF quirks).
+   - Instead, expose only normal, familiar tools (`read_file`, `open_doc`, `grep`, `edit_file`) — and serve `read_file` / `open_doc` underneath via `kv_mount(<cached>.prkv)` in **`~5–15 ms`** (encoding and caching lazily on first read or mtime change).
+2. **Pinned "Knowledge Map" (~200–600 tokens)**:
+   - Give the session a compact table of contents of accessible files, docs, and large-file sections (e.g. `src/model.c [p1: load/structs | p2: decode | p3: prefill/verify | p4: MTP]`).
+   - The 95B model navigates the map deliberately and pulls exact coherent sections on demand—avoiding both 100K-token prefill/attention dilution and blind 500-token embedding RAG chunks.
+3. **Chunked large-file cartridges (`10 KiB/tok`, arbitrary `[start..end)` slices)**:
+   - Prefill a large file **once** from bare `<s>` (`[1]`), then `kv_save` logical chunks/sections. Later chunks retain KV context from top-of-file types/structs while remaining independently mountable in milliseconds.
+4. **Virtual-memory LRU paging on the active working window**:
+   - Maintain a target working set of **`~2K–15K` mounted tokens** (optimal sharpness for DSA `top_k = 2048`), alongside a 1-line `Currently loaded: ...` manifest and automatic `gc_think` (`kv_evict` on `[THINK]` spans, which we also verified NemoChonk-Nano ignores across turns anyway).
+   - When the working window fills up, silently `kv_evict` the least-recently-used cartridge in `< 0.5 ms`; its `.prkv` stays on SSD for `~5 ms` re-mount if needed again later.
+5. **Open verification before wiring a tool loop**:
+   - Verify mid-tool-loop `kv_mount` paired with a short `[TOOL_RESULTS]Loaded <file> into context.[/TOOL_RESULTS]` manifest on real 95.2B weights (extending M8c/M8e's turn-start cartridge proof).
