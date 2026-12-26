@@ -142,6 +142,9 @@ class PoissonRougeClient:
     def status(self) -> dict[str, Any]:
         return self.request({"op": "status"})
 
+    def history(self) -> dict[str, Any]:
+        return self.request({"op": "history"})
+
     def reset(self) -> dict[str, Any]:
         return self.request({"op": "reset"})
 
@@ -424,6 +427,8 @@ def run_server_test(
             assert ke["evicted"] == 2 and ke["pos"] == len(prompt) - 2
             km = c2.kv_mount(kv_file)
             assert km["mounted"] == 2 and km["pos"] == len(prompt)
+            hist = c2.history()
+            assert hist["ev"] == "history" and hist["pos"] == len(prompt) and hist["tokens"] == len(prompt)
 
             # 6. Native C11 tokenizer append (only when tekken vocab fits synthetic/real model)
             if tekken and tekken.exists() and vocab >= 262144:
@@ -489,7 +494,7 @@ def run_chat(
 
     def print_help() -> None:
         print(
-            "Commands: /help  /status  /reset  /budget <N|off>  /gc <on|off>  "
+            "Commands: /help  /status  /context  /reset  /budget <N|off>  /gc <on|off>  "
             "/temp <T>  /max <N>  /think  /save <name>  /restore <name>  /quit"
         )
 
@@ -527,6 +532,11 @@ def run_chat(
                     f"[status] pos={st['pos']}/{st['max_seq']} | phys={st['phys_mib']:.0f} MiB "
                     f"| pressure={st['pressure']} | cache_hits={st['hits']} misses={st['misses']}"
                 )
+            elif cmd in ("/context", "/ctx"):
+                h = client.history()
+                print(f"{dim}--- Live KV Context (pos={h['pos']}, tokens={h['tokens']}, pending={h['pending']}) ---{reset_c}")
+                print(h.get("text", ""))
+                print(f"{dim}--- End Live KV Context ---{reset_c}")
             elif cmd == "/reset":
                 client.reset()
                 first_turn_sys = system

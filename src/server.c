@@ -2028,6 +2028,46 @@ static void handle_score(PrServer *s, Client *c, const JsonCmd *cmd) {
     sb_free(&sb);
 }
 
+static void handle_history(PrServer *s, Client *c, const JsonCmd *cmd) {
+    uint32_t kv_pos  = pr_model_pos(s->m);
+    uint32_t total   = s->hist_len + (s->has_pending_tok ? 1u : 0u);
+
+    StrBuf dec;
+    sb_init(&dec, (size_t)total * 6u + 64u);
+    if (s->tok) {
+        uint32_t i = 0;
+        while (i < s->hist_len) {
+            if (s->hist[i] == 0u) {
+                uint32_t run = 0;
+                while (i < s->hist_len && s->hist[i] == 0u) { i++; run++; }
+                sb_printf(&dec, "[<KV_MOUNT: %u tokens>]", run);
+                continue;
+            }
+            char tmp[256];
+            size_t n = pr_tok_decode(s->tok, &s->hist[i], 1u, false, tmp, sizeof(tmp));
+            if (n > 0) sb_putn(&dec, tmp, n);
+            i++;
+        }
+        if (s->has_pending_tok) {
+            char tmp[256];
+            size_t n = pr_tok_decode(s->tok, &s->pending_tok, 1u, false, tmp, sizeof(tmp));
+            if (n > 0) sb_putn(&dec, tmp, n);
+        }
+    }
+
+    StrBuf sb;
+    sb_init(&sb, dec.len + 160u);
+    sb_puts(&sb, "{\"ev\":\"history\"");
+    sb_append_req_id(&sb, cmd->req_id_raw);
+    sb_printf(&sb, ",\"pos\":%u,\"pending\":%s,\"tokens\":%u,\"text\":",
+              kv_pos, s->has_pending_tok ? "true" : "false", total);
+    sb_json_str(&sb, dec.data ? dec.data : "", dec.len);
+    sb_puts(&sb, "}\n");
+    client_send(s, c, sb.data, sb.len);
+    sb_free(&sb);
+    sb_free(&dec);
+}
+
 static void dispatch_line(PrServer *s, Client *c, const char *line, size_t len) {
     while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == ' ' || line[len - 1] == '\t')) len--;
     if (len == 0) return;
@@ -2041,6 +2081,8 @@ static void dispatch_line(PrServer *s, Client *c, const char *line, size_t len) 
 
     if (strcmp(cmd.op, "status") == 0) {
         send_status(s, c, cmd.req_id_raw);
+    } else if (strcmp(cmd.op, "history") == 0) {
+        handle_history(s, c, &cmd);
     } else if (strcmp(cmd.op, "reset") == 0) {
         pr_model_reset_state(s->m);
         s->hist_len = 0;
