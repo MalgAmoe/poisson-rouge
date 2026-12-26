@@ -119,6 +119,7 @@ bool pr_cache_acquire_prefill_layer(
 bool pr_cache_pin_if_resident(
     PrExpertCache *cache,
     uint32_t       expert_id,
+    bool           touch_lfu,
     uint64_t      *out_gpu_addr,
     PrMetalBuf   **out_chunk_buf,
     int32_t       *out_packed

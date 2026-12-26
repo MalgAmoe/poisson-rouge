@@ -18,6 +18,7 @@ typedef struct {
     PrShrinkMode       shrink_mode;
     bool               enable_pressure_hook;
     bool               allow_missing_experts; /* For lightweight smoke tests with fewer experts */
+    bool               disable_mtp;           /* Skip loading optional mtp_trunk.bin / mtp_experts.bin */
     const char        *profile_path;          /* Optional warm-start expert frequency profile */
     const char        *prefix_cache_dir;      /* Optional on-disk content-addressed prefix state cache */
 } PrModelConfig;

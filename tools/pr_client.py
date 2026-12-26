@@ -659,10 +659,16 @@ def run_chat(
         sys.stdout.write(reset_c + "\n")
         if done_ev:
             gc_s = f" | gc=-{done_ev['think_gc_evicted']}t" if done_ev.get("think_gc_evicted") else ""
+            sp = done_ev.get("spec_proposed", 0)
+            sa = done_ev.get("spec_accepted", 0)
+            spec_s = f" | spec={sa}/{sp}" if sp else ""
+            h = done_ev.get("hits", 0)
+            m_tot = h + done_ev.get("misses", 0)
+            hit_s = f" | hit={100.0 * h / m_tot:.0f}%" if m_tot else ""
             print(
                 f"{dim}[{done_ev.get('reason')} | {done_ev.get('generated', 0)}t "
-                f"@ {done_ev.get('tok_s', 0.0):.1f} tok/s | prefill {app['ms']:.0f}ms "
-                f"| pos={done_ev.get('pos', 0)}{gc_s} | {done_ev.get('phys_mib', 0):.0f} MiB]{reset_c}"
+                f"@ {done_ev.get('tok_s', 0.0):.1f} tok/s | prefill {app['ms']:.0f}ms"
+                f"{spec_s}{hit_s} | pos={done_ev.get('pos', 0)}{gc_s} | {done_ev.get('phys_mib', 0):.0f} MiB]{reset_c}"
             )
 
     return 0

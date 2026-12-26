@@ -263,3 +263,12 @@ Tested all 4 combinations of pre-/post-`final_norm` main hidden state `h` and `[
 | **`chat` (`T=1.0, min_p=0.005`, `150t`)** | `13.86 tok/s` (`1.00×`) | `17.00 tok/s` (`1.23×`, `50.0%`) | `15.75 tok/s` (`1.14×`, `44.5%`) | **`17.48 tok/s` (`1.26×`, `51.8%`)** | Lossless rejection |
 
 - **Result**: `hybrid ng4+mtp1` (`--spec-draft 4 --mtp-depth 1`, default whenever `mtp_trunk.bin` + `mtp_experts.bin` are present) wins **4 out of 4 workloads** with zero regressions, hitting **`19.6–20.3 tok/s` (`1.44–1.49×`)** on coding/editing and **`16.5–17.5 tok/s` (`1.22–1.26×`)** on prose and `T=1.0` chat with **`380/380` exact greedy parity**.
+
+### M9.1 — Multi-Turn `T=1.0` Chat Regression Diagnosis & `verify_batch` Cache/CB Fixes
+Live `--chat --spawn` (`T=1.0`, `gc_think=True`, `--max-chunks 56`) exposed a real multi-turn regression where `mtp_depth=1` dropped from `17.53 / 15.59 tok/s` (`mtp=0`) down to `16.56 / 13.80 tok/s` (`hit%` crashed `85.7% → 76.7%`). Fixed 5 root causes:
+1. **Clock-LFU starvation in `pr_cache_pin_if_resident`**: Added `touch_lfu` so speculative verify hits update `freq` + `last_tick` instead of decaying hot preloaded experts to `freq=0`.
+2. **Draft-only Tier-2 cache pollution**: `verify_batch` now admits only token-0 (`cur_tok`, guaranteed committed) misses into Tier 2 (`prefill_io_event[0]`) and streams draft-only (`t >= 1`) misses through Tier-3 ring half 1 (`prefill_io_event[1]`, `0` Tier-2 evictions).
+3. **29-CB Fusion + Elastic Growth for `verify_batch`**: Fused `embed + standalone + CB2(L) + CB1(L+1) + lm_head` into 29 CBs (eliminating 30 GPU-CPU sync stalls per `B=2..5` step) and hooked `maybe_grow_tier2_cache()` into `pr_model_verify_batch`.
+4. **Turn-boundary `mtp_pos` reset + `--mtp-depth 0` skip**: Reset `m->mtp_pos = 0` on prompt prefill / `kv_evict` so Turn 2+ doesn't attend to stale evicted `[THINK]` KV; skip loading `590 MiB` MTP sidecars when `--mtp-depth 0`.
+5. **Adaptive MTP backoff (`src/server.c`)**: If a 16-step MTP window drops below `58%` acceptance (high-entropy `T=1.0` stretches), pause MTP for 24 tokens so free `ngram-4` + `B=1` runs at full speed.
+- **Measured Recovery (2-turn `T=1.0` `--chat --spawn`)**: Turn 1 `16.56 → 17.05–18.82 tok/s` (`hit 79.2% → 83.5%`), Turn 2 `13.80 → 17.26 tok/s` (`+25%`, `hit 76.7% → 81.6%`, matching `mtp=0` `81.6%` and beating `mtp=0`'s `16.85 tok/s`); fresh C11 `hyb` `17.54 tok/s` vs `15.81` (`ng4`) / `14.34` (`base`).

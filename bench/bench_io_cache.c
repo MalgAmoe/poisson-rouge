@@ -781,7 +781,7 @@ static int run_e6_mtlio_race(PrMetalCtx *mctx, const char *path) {
     }
     int32_t pinned[PR_SLOTS_PER_CHUNK];
     for (uint32_t i = 0; i < PR_SLOTS_PER_CHUNK - 1u; i++) {
-        if (!pr_cache_pin_if_resident(rc, i, NULL, NULL, &pinned[i])) {
+        if (!pr_cache_pin_if_resident(rc, i, false, NULL, NULL, &pinned[i])) {
             pr_cache_destroy(rc);
             return 1;
         }
@@ -801,9 +801,9 @@ static int run_e6_mtlio_race(PrMetalCtx *mctx, const char *path) {
     int32_t out_pk[4] = {-1, -1, -1, -1};
     bool admit_ok = pr_cache_admit_and_load_batch(rc, req_ids, 4u, false, out_addrs, out_bufs, out_pk, NULL);
     int32_t pk0 = -1, pk79 = -1, pk80 = -1;
-    bool has0  = pr_cache_pin_if_resident(rc, 0u,  NULL, NULL, &pk0);
-    bool has79 = pr_cache_pin_if_resident(rc, 79u, NULL, NULL, &pk79);
-    bool has80 = pr_cache_pin_if_resident(rc, 80u, NULL, NULL, &pk80);
+    bool has0  = pr_cache_pin_if_resident(rc, 0u,  false, NULL, NULL, &pk0);
+    bool has79 = pr_cache_pin_if_resident(rc, 79u, false, NULL, NULL, &pk79);
+    bool has80 = pr_cache_pin_if_resident(rc, 80u, false, NULL, NULL, &pk80);
     if (has0)  pr_cache_unpin_packed(rc, pk0);
     if (has79) pr_cache_unpin_packed(rc, pk79);
     if (has80) pr_cache_unpin_packed(rc, pk80);

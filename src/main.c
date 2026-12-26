@@ -289,6 +289,7 @@ int main(int argc, char **argv) {
         .shrink_mode           = PR_SHRINK_HARD_RELEASE,
         .enable_pressure_hook  = true,
         .allow_missing_experts = false,
+        .disable_mtp           = (mtp_depth == 0),
         .profile_path          = profile_p,
         .prefix_cache_dir      = prefix_dir,
     };

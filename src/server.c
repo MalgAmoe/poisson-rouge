@@ -1461,6 +1461,9 @@ static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
     uint32_t generated     = 0;
     uint32_t spec_proposed = 0;
     uint32_t spec_accepted = 0;
+    uint32_t mtp_win_acc   = 0;
+    uint32_t mtp_win_tot   = 0;
+    uint32_t mtp_cooldown  = 0;
     const char *reason     = "length";
 
     /* Emit first token directly from current logits_buf */
@@ -1524,11 +1527,15 @@ static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
             dlen = find_ngram_draft(s->hist, s->hist_len + 1u, eos_id, vocab, draft, max_ng);
         }
         if (dlen == 0 && max_mtp > 0) {
-            double dms = 0.0;
-            dlen = pr_model_mtp_draft(s->m, cur_tok, max_mtp, eos_id, draft, &dms);
-            mtp_draft_ms  += dms;
-            decode_ms_sum += dms;
-            used_mtp = (dlen > 0);
+            if (mtp_cooldown > 0) {
+                mtp_cooldown--;
+            } else {
+                double dms = 0.0;
+                dlen = pr_model_mtp_draft(s->m, cur_tok, max_mtp, eos_id, draft, &dms);
+                mtp_draft_ms  += dms;
+                decode_ms_sum += dms;
+                used_mtp = (dlen > 0);
+            }
         }
 
         if (dlen > 0) {
@@ -1587,6 +1594,18 @@ static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
             }
             if (used_mtp) {
                 pr_model_mtp_after_verify(s->m, dlen, keep_n);
+                uint32_t step_acc = (keep_n > 1u) ? (keep_n - 1u) : 0u;
+                mtp_win_acc += step_acc;
+                mtp_win_tot += dlen;
+                /* Adaptive MTP backoff: if recent acceptance drops below 58% (e.g. high-entropy T=1.0
+                 * chat), pause MTP for 24 steps so free ngram-4 + B=1 decode runs at full speed. */
+                if (mtp_win_tot >= 16u) {
+                    if (mtp_win_acc * 100u < mtp_win_tot * 58u) {
+                        mtp_cooldown = 24u;
+                    }
+                    mtp_win_acc = 0u;
+                    mtp_win_tot = 0u;
+                }
             }
 
             if (stopped) break;

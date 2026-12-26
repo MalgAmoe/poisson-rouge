@@ -836,7 +836,7 @@ bool pr_cache_acquire_prefill_layer(
     return true;
 }
 
-bool pr_cache_pin_if_resident(PrExpertCache *c, uint32_t expert_id,
+bool pr_cache_pin_if_resident(PrExpertCache *c, uint32_t expert_id, bool touch_lfu,
                               uint64_t *out_gpu_addr, PrMetalBuf **out_chunk_buf,
                               int32_t *out_packed) {
     if (!c || expert_id >= PR_TOTAL_EXPERTS || c->cfg.backend != PR_BACKEND_PATH_A) return false;
@@ -851,6 +851,10 @@ bool pr_cache_pin_if_resident(PrExpertCache *c, uint32_t expert_id,
         if (ch->allocated && !ch->draining && !ch->is_volatile &&
             ch->slots[sid].expert_id == (int32_t)expert_id &&
             ch->slots[sid].state == SLOT_RESIDENT) {
+            if (touch_lfu) {
+                if (ch->slots[sid].freq < 255u) ch->slots[sid].freq++;
+                ch->slots[sid].last_tick = ++c->tick;
+            }
             ch->slots[sid].pin_count++;
             ch->pinned_refs++;
             if (out_gpu_addr)  *out_gpu_addr  = ch->gpu_base + (uint64_t)sid * PR_EXPERT_BYTES;

@@ -946,7 +946,9 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
         }
     }
 
-    (void)load_mtp_sidecars(m, cfg);
+    if (!cfg->disable_mtp) {
+        (void)load_mtp_sidecars(m, cfg);
+    }
 
     pr_model_reset_state(m);
     return m;
@@ -1296,6 +1298,32 @@ static void encode_sparse_mqa_mixer(PrModel *m, PrCmdBatch *b, const BlockWeight
     pr_enc_wide_write_bf16(b, m->streams_buf, m->sub_out_buf, m->trunk_buf, s->ret_logit, s->write_logit, &wargs);
 }
 
+static void maybe_grow_tier2_cache(PrModel *m) {
+    m->decode_step_count++;
+    /* Elastic Tier-2 auto-growth: gently expand +1 chunk (255 MiB) when OS pressure is Normal
+     * and headroom >= 2.5 GiB below recommendedMaxWorkingSetSize (30s cooldown after WARN). */
+    if ((m->decode_step_count & 63u) == 0u &&
+        pr_cache_live_chunks(m->cache) < m->cache_max_chunks) {
+        double tnow = now_ms();
+        if ((tnow - m->last_pressure_warn_ms) >= 30000.0 &&
+            (tnow - m->last_grow_ms) >= 5000.0 &&
+            pr_os_pressure_level() == PR_PRESSURE_NORMAL) {
+            PrProcMemStats pm = {0};
+            uint64_t margin = (uint64_t)2560 * 1024ULL * 1024ULL;
+            if (pr_proc_mem_stats(&pm) &&
+                (m->rec_max_working_set == 0 ||
+                 pm.phys_footprint + margin < m->rec_max_working_set)) {
+                if (pr_cache_try_grow_chunk(m->cache)) {
+                    m->last_grow_ms = tnow;
+                    uint32_t live = pr_cache_live_chunks(m->cache);
+                    fprintf(stderr, "[elastic_cache] grew Tier-2 cache -> %u/%u chunks (%.2f GiB, OS pressure=1)\n",
+                            live, m->cache_max_chunks, (double)live * 255.0 / 1024.0);
+                }
+            }
+        }
+    }
+}
+
 static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, bool compute_logits,
                                float *out_logits, PrStepTelemetry *out_tel) {
     if (!m || token_id >= m->hdr.vocab_size || m->pos >= m->max_seq_len) return false;
@@ -1494,29 +1522,7 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
     m->has_logits = compute_logits;
     if (!is_prefill) {
         pr_cache_on_token_done(m->cache);
-        m->decode_step_count++;
-        /* Elastic Tier-2 auto-growth: gently expand +1 chunk (255 MiB) when OS pressure is Normal
-         * and headroom >= 2.5 GiB below recommendedMaxWorkingSetSize (30s cooldown after WARN). */
-        if ((m->decode_step_count & 63u) == 0u &&
-            pr_cache_live_chunks(m->cache) < m->cache_max_chunks) {
-            double tnow = now_ms();
-            if ((tnow - m->last_pressure_warn_ms) >= 30000.0 &&
-                (tnow - m->last_grow_ms) >= 5000.0 &&
-                pr_os_pressure_level() == PR_PRESSURE_NORMAL) {
-                PrProcMemStats pm = {0};
-                uint64_t margin = (uint64_t)2560 * 1024ULL * 1024ULL;
-                if (pr_proc_mem_stats(&pm) &&
-                    (m->rec_max_working_set == 0 ||
-                     pm.phys_footprint + margin < m->rec_max_working_set)) {
-                    if (pr_cache_try_grow_chunk(m->cache)) {
-                        m->last_grow_ms = tnow;
-                        uint32_t live = pr_cache_live_chunks(m->cache);
-                        fprintf(stderr, "[elastic_cache] grew Tier-2 cache -> %u/%u chunks (%.2f GiB, OS pressure=1)\n",
-                                live, m->cache_max_chunks, (double)live * 255.0 / 1024.0);
-                    }
-                }
-            }
-        }
+        maybe_grow_tier2_cache(m);
     }
 
     if (compute_logits && out_logits) {
@@ -1942,7 +1948,18 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
     }
     tel.embed_pread_ms = now_ms() - t0;
 
-    {
+    const bool do_prof = ((B >= 64 && getenv("PR_PROFILE") != NULL) || getenv("PR_PROFILE_ALL") != NULL);
+    const bool fuse_cb = (verify_all_logits && !do_prof);
+    PrCmdBatch *open_b = NULL;
+    int32_t     prev_pins[PR_EXPERTS_PER_LAYER + PR_PREFILL_RING_HALF];
+    uint32_t    prev_pins_n = 0;
+
+    if (fuse_cb) {
+        open_b = pr_batch_begin(m->kctx);
+        if (!open_b) return false;
+        pr_enc_embed_streams_batch(open_b, pf->embed_rows, B, &wargs, pf->streams, 0);
+        pr_batch_barrier(open_b);
+    } else {
         PrCmdBatch *b = pr_batch_begin(m->kctx);
         if (!b) return false;
         pr_enc_embed_streams_batch(b, pf->embed_rows, B, &wargs, pf->streams, 0);
@@ -1952,7 +1969,6 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
     PrCacheStats st_before;
     pr_cache_get_stats(m->cache, &st_before);
 
-    const bool do_prof = ((B >= 64 && getenv("PR_PROFILE") != NULL) || getenv("PR_PROFILE_ALL") != NULL);
     PrPrefillProf pdet = {0};
     PrPrefillProf *pp = do_prof ? &pdet : NULL;
     double t_std_gdp = 0.0, t_std_dense = 0.0, t_pair_gdp = 0.0, t_pair_mqa = 0.0;
@@ -1965,14 +1981,24 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
 
         if (kind == PR_BLOCK_GDP_ONLY) {
             double tp0 = do_prof ? now_ms() : 0.0;
-            PrCmdBatch *b = pr_batch_begin(m->kctx);
-            if (!b) return false;
+            PrCmdBatch *b = open_b ? open_b : pr_batch_begin(m->kctx);
+            if (!b) {
+                for (uint32_t p = 0; p < prev_pins_n; p++) pr_cache_unpin_packed(m->cache, prev_pins[p]);
+                return false;
+            }
             for (uint32_t sub0 = 0; sub0 < B; sub0 += PR_PREFILL_SUB_MAX) {
                 uint32_t S = (B - sub0 < PR_PREFILL_SUB_MAX) ? (B - sub0) : PR_PREFILL_SUB_MAX;
-                if (!encode_gdp_mixer_batch(m, &b, bw, sub0, S, verify_all_logits, pp)) return false;
+                if (!encode_gdp_mixer_batch(m, &b, bw, sub0, S, verify_all_logits, pp)) {
+                    for (uint32_t p = 0; p < prev_pins_n; p++) pr_cache_unpin_packed(m->cache, prev_pins[p]);
+                    return false;
+                }
                 pr_batch_barrier(b);
             }
-            if (!pr_batch_commit(b, do_prof, NULL)) return false;
+            if (open_b) {
+                open_b = b;
+            } else {
+                if (!pr_batch_commit(b, do_prof, NULL)) return false;
+            }
             if (do_prof) t_std_gdp += (now_ms() - tp0);
             continue;
         }
@@ -1980,8 +2006,11 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
         if (kind == PR_BLOCK_DENSE_ONLY) {
             double tp0 = do_prof ? now_ms() : 0.0;
             const DenseOffsets *d = &bw->dense;
-            PrCmdBatch *b = pr_batch_begin(m->kctx);
-            if (!b) return false;
+            PrCmdBatch *b = open_b ? open_b : pr_batch_begin(m->kctx);
+            if (!b) {
+                for (uint32_t p = 0; p < prev_pins_n; p++) pr_cache_unpin_packed(m->cache, prev_pins[p]);
+                return false;
+            }
             for (uint32_t sub0 = 0; sub0 < B; sub0 += PR_PREFILL_SUB_MAX) {
                 uint32_t S = (B - sub0 < PR_PREFILL_SUB_MAX) ? (B - sub0) : PR_PREFILL_SUB_MAX;
                 uint64_t st_off = (uint64_t)sub0 * PR_WIDE_STREAMS * D * sizeof(float);
@@ -1998,7 +2027,11 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
                                              m->trunk_buf, d->ret_logit, d->write_logit, S, &wargs);
                 pr_batch_barrier(b);
             }
-            if (!pr_batch_commit(b, do_prof, NULL)) return false;
+            if (open_b) {
+                open_b = b;
+            } else {
+                if (!pr_batch_commit(b, do_prof, NULL)) return false;
+            }
             if (do_prof) t_std_dense += (now_ms() - tp0);
             continue;
         }
@@ -2006,11 +2039,16 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
         /* === Paired (Mixer + Shortcut MoE) Block with Grouped-Expert Streaming! === */
         const MoeOffsets *mo = &bw->moe;
 
-        /* Step A: Pre-mixer Shortcut Router + Latent Down-Projection for ALL B tokens */
+        /* Step A: Pre-mixer Shortcut Router + Latent Down-Projection for ALL B tokens.
+         * When fuse_cb is active, append directly onto open_b (completing CB2(L-1) + CB1(L) in ONE sync!). */
         double t_r0 = now_ms();
         {
-            PrCmdBatch *b = pr_batch_begin(m->kctx);
-            if (!b) return false;
+            PrCmdBatch *b = open_b ? open_b : pr_batch_begin(m->kctx);
+            open_b = NULL;
+            if (!b) {
+                for (uint32_t p = 0; p < prev_pins_n; p++) pr_cache_unpin_packed(m->cache, prev_pins[p]);
+                return false;
+            }
             for (uint32_t sub0 = 0; sub0 < B; sub0 += PR_PREFILL_SUB_MAX) {
                 uint32_t S = (B - sub0 < PR_PREFILL_SUB_MAX) ? (B - sub0) : PR_PREFILL_SUB_MAX;
                 uint64_t st_off  = (uint64_t)sub0 * PR_WIDE_STREAMS * D * sizeof(float);
@@ -2033,7 +2071,10 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
                                          S, &rargs, pf->router_ids, ids_off, pf->router_weights, w_off);
                 pr_batch_barrier(b);
             }
-            if (!pr_batch_commit(b, true, NULL)) return false;
+            bool ok_a = pr_batch_commit(b, true, NULL);
+            for (uint32_t p = 0; p < prev_pins_n; p++) pr_cache_unpin_packed(m->cache, prev_pins[p]);
+            prev_pins_n = 0;
+            if (!ok_a) return false;
         }
         tel.router_ms += (now_ms() - t_r0);
 
@@ -2044,11 +2085,15 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
         uint32_t exp_cnt[PR_EXPERTS_PER_LAYER] = {0};
         uint32_t exp_off[PR_EXPERTS_PER_LAYER] = {0};
         uint32_t exp_cur[PR_EXPERTS_PER_LAYER] = {0};
+        bool     tok0_uses[PR_EXPERTS_PER_LAYER] = {0};
 
         for (uint32_t t = 0; t < B; t++) {
             for (uint32_t k = 0; k < PR_ACTIVE_EXPERTS_PER_TOK; k++) {
                 uint32_t e = rids[t * PR_ACTIVE_EXPERTS_PER_TOK + k];
-                if (e < PR_EXPERTS_PER_LAYER) exp_cnt[e]++;
+                if (e < PR_EXPERTS_PER_LAYER) {
+                    exp_cnt[e]++;
+                    if (t == 0) tok0_uses[e] = true;
+                }
             }
         }
         uint32_t total_tasks = 0;
@@ -2070,7 +2115,7 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
             }
         }
 
-        /* Partition active experts into resident (Tier 2 RAM, 0 SSD I/O) vs missing (Tier 3 ring) */
+        /* Partition active experts into resident (Tier 2 RAM, 0 SSD I/O) vs missing */
         PrefillExpertRef res_list[PR_EXPERTS_PER_LAYER];
         PrefillExpertRef miss_list[PR_EXPERTS_PER_LAYER];
         uint32_t res_n = 0, miss_n = 0;
@@ -2085,7 +2130,7 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
             uint64_t gaddr = 0;
             PrMetalBuf *cbuf = NULL;
             int32_t packed = -1;
-            if (pr_cache_pin_if_resident(m->cache, gid, &gaddr, &cbuf, &packed)) {
+            if (pr_cache_pin_if_resident(m->cache, gid, verify_all_logits, &gaddr, &cbuf, &packed)) {
                 res_list[res_n++] = (PrefillExpertRef){ e, gid, gaddr, cbuf, packed };
             } else {
                 miss_list[miss_n++] = (PrefillExpertRef){ e, gid, 0, NULL, -1 };
@@ -2093,8 +2138,10 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
         }
 
         /* Step C: Pre-Mixer NVMe Prefetch —
-         *   - During speculative verification (verify_all_logits, miss_n <= 48), admit misses
-         *     directly into Tier 2 via Clock-LFU so cold speculative runs warm the decode cache.
+         *   - During speculative verification (verify_all_logits, miss_n <= 48), admit ONLY
+         *     token-0 (guaranteed committed) misses into Tier 2 via Clock-LFU (event 0), and
+         *     stream draft-only (t >= 1) misses into Tier-3 prefill ring half 1 (event 1) so
+         *     rejected speculative drafts NEVER evict hot experts from Tier 2!
          *   - During prompt prefill (or fallback if Tier 2 is saturated), stream into the
          *     double-half Tier 3 isolation ring (up to 96 experts, 0 Tier-2 evictions). */
         const bool fused_small = (!do_prof && B <= PR_PREFILL_SUB_MAX && miss_n <= PR_PREFILL_RING_HALF);
@@ -2104,16 +2151,45 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
         PrMetalBuf *admit_bufs[PR_PREFILL_RING_HALF];
         int32_t     admit_packed[PR_PREFILL_RING_HALF];
         uint32_t    admit_n = 0;
+        uint32_t    ring_miss_n = 0;
+        PrefillExpertRef admit_refs[PR_PREFILL_RING_HALF];
+        PrefillExpertRef ring_refs[PR_PREFILL_RING_HALF];
 
         if (verify_all_logits && fused_small && miss_n > 0) {
-            uint32_t gids[PR_PREFILL_RING_HALF];
-            for (uint32_t k = 0; k < miss_n; k++) gids[k] = miss_list[k].global_e;
-            if (pr_cache_admit_and_load_batch(m->cache, gids, miss_n, true,
-                                              ring_addrs[0], admit_bufs, admit_packed, &ring_sig[0])) {
-                admit_n = miss_n;
+            uint32_t t0_n = 0, dr_n = 0;
+            uint32_t t0_gids[PR_PREFILL_RING_HALF];
+            uint32_t dr_gids[PR_PREFILL_RING_HALF];
+            for (uint32_t k = 0; k < miss_n; k++) {
+                if (tok0_uses[miss_list[k].local_e]) {
+                    admit_refs[t0_n] = miss_list[k];
+                    t0_gids[t0_n++]  = miss_list[k].global_e;
+                } else {
+                    ring_refs[dr_n]  = miss_list[k];
+                    dr_gids[dr_n++]  = miss_list[k].global_e;
+                }
             }
-        }
-        if (admit_n == 0) {
+            if (t0_n > 0) {
+                if (pr_cache_admit_and_load_batch(m->cache, t0_gids, t0_n, true,
+                                                  ring_addrs[0], admit_bufs, admit_packed, &ring_sig[0])) {
+                    admit_n = t0_n;
+                } else {
+                    /* Tier 2 saturated: fall back all token-0 misses to Tier-3 ring */
+                    for (uint32_t k = 0; k < t0_n; k++) {
+                        ring_refs[dr_n] = admit_refs[k];
+                        dr_gids[dr_n++] = t0_gids[k];
+                    }
+                }
+            }
+            if (dr_n > 0) {
+                if (!pr_cache_load_prefill_ring_batch(m->cache, dr_gids, dr_n, 1u, true,
+                                                      ring_addrs[1], &ring_buf, &ring_sig[1])) {
+                    for (uint32_t r = 0; r < res_n; r++) pr_cache_unpin_packed(m->cache, res_list[r].packed);
+                    for (uint32_t k = 0; k < admit_n; k++) pr_cache_unpin_packed(m->cache, admit_packed[k]);
+                    return false;
+                }
+                ring_miss_n = dr_n;
+            }
+        } else if (miss_n > 0) {
             for (uint32_t h = 0; h < 2u; h++) {
                 uint32_t off0 = h * PR_PREFILL_RING_HALF;
                 if (off0 >= miss_n) break;
@@ -2199,40 +2275,78 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
 
             if (fused_small) {
                 /* Small-batch fused path (verify / small prefill): overlap Shared Expert with NVMe I/O,
-                 * then wait on ring_sig[0], run missing experts, routed_norm + up_proj + wide_write in ONE CB! */
+                 * then wait on active IO events, run missing experts, routed_norm + up_proj + wide_write in ONE CB! */
                 encode_moe_shared_batch(m, b, mo, 0, B, &wargs, pf->sub_out, 0);
 
                 if (miss_n > 0) {
                     if (ring_sig[0] > 0) {
                         pr_batch_wait_event(b, pr_cache_prefill_io_event(m->cache, 0u), ring_sig[0]);
                     }
-                    if (admit_n > 0) {
-                        PrMetalBuf *mseen[PR_MAX_CHUNKS];
-                        uint32_t mseen_n = 0;
-                        for (uint32_t k = 0; k < admit_n; k++) {
-                            bool dup = false;
-                            for (uint32_t s = 0; s < mseen_n; s++) {
-                                if (mseen[s] == admit_bufs[k]) { dup = true; break; }
-                            }
-                            if (!dup && mseen_n < PR_MAX_CHUNKS) {
-                                mseen[mseen_n++] = admit_bufs[k];
-                                pr_enc_use_resource_read(b, admit_bufs[k]);
+                    if (ring_sig[1] > 0) {
+                        pr_batch_wait_event(b, pr_cache_prefill_io_event(m->cache, 1u), ring_sig[1]);
+                    }
+                    if (verify_all_logits) {
+                        if (admit_n > 0) {
+                            PrMetalBuf *mseen[PR_MAX_CHUNKS];
+                            uint32_t mseen_n = 0;
+                            for (uint32_t k = 0; k < admit_n; k++) {
+                                bool dup = false;
+                                for (uint32_t s = 0; s < mseen_n; s++) {
+                                    if (mseen[s] == admit_bufs[k]) { dup = true; break; }
+                                }
+                                if (!dup && mseen_n < PR_MAX_CHUNKS) {
+                                    mseen[mseen_n++] = admit_bufs[k];
+                                    pr_enc_use_resource_read(b, admit_bufs[k]);
+                                }
                             }
                         }
+                        if (ring_miss_n > 0 && ring_buf) {
+                            pr_enc_use_resource_read(b, ring_buf);
+                        }
+                        uint64_t comb_addrs[PR_PREFILL_RING_HALF];
+                        uint32_t comb_offs[PR_PREFILL_RING_HALF];
+                        uint32_t comb_cnts[PR_PREFILL_RING_HALF];
+                        uint32_t cn = 0;
+                        for (uint32_t k = 0; k < admit_n; k++) {
+                            uint32_t le = admit_refs[k].local_e;
+                            comb_addrs[cn] = ring_addrs[0][k];
+                            comb_offs[cn]  = exp_off[le];
+                            comb_cnts[cn]  = exp_cnt[le];
+                            cn++;
+                        }
+                        for (uint32_t k = 0; k < ring_miss_n; k++) {
+                            uint32_t le = ring_refs[k].local_e;
+                            comb_addrs[cn] = ring_addrs[1][k];
+                            comb_offs[cn]  = exp_off[le];
+                            comb_cnts[cn]  = exp_cnt[le];
+                            cn++;
+                        }
+                        enc_grouped_moe_list(b, pf, comb_addrs, comb_offs, comb_cnts, cn);
                     } else {
                         pr_enc_use_resource_read(b, ring_buf);
+                        uint32_t m_offs[PR_PREFILL_RING_HALF];
+                        uint32_t m_cnts[PR_PREFILL_RING_HALF];
+                        for (uint32_t k = 0; k < miss_n; k++) {
+                            uint32_t le = miss_list[k].local_e;
+                            m_offs[k] = exp_off[le];
+                            m_cnts[k] = exp_cnt[le];
+                        }
+                        enc_grouped_moe_list(b, pf, ring_addrs[0], m_offs, m_cnts, miss_n);
                     }
-                    uint32_t m_offs[PR_PREFILL_RING_HALF];
-                    uint32_t m_cnts[PR_PREFILL_RING_HALF];
-                    for (uint32_t k = 0; k < miss_n; k++) {
-                        uint32_t le = miss_list[k].local_e;
-                        m_offs[k] = exp_off[le];
-                        m_cnts[k] = exp_cnt[le];
-                    }
-                    enc_grouped_moe_list(b, pf, ring_addrs[0], m_offs, m_cnts, miss_n);
                 }
 
                 encode_moe_up_write_batch(m, b, mo, 0, 0, B, &wargs, pf->sub_out, 0);
+                if (fuse_cb) {
+                    /* Leave CB2(L) open so standalone blocks + CB1(L+1) (or lm_head) fuse into ONE CB!
+                     * Keep pinned Tier-2 experts pinned until that fused CB completes on GPU. */
+                    pr_batch_barrier(b);
+                    open_b = b;
+                    prev_pins_n = 0;
+                    for (uint32_t r = 0; r < res_n; r++)   prev_pins[prev_pins_n++] = res_list[r].packed;
+                    for (uint32_t k = 0; k < admit_n; k++) prev_pins[prev_pins_n++] = admit_packed[k];
+                    tel.overlap_block_ms += (now_ms() - t_ov0);
+                    continue;
+                }
             }
 
             double res_gms = 0.0;
@@ -2415,8 +2529,12 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
     /* 3. Compute final logits: all B positions in ONE micro-batch GEMV (verify), or last token only (prefill) */
     double t_lm0 = now_ms();
     {
-        PrCmdBatch *b = pr_batch_begin(m->kctx);
-        if (!b) return false;
+        PrCmdBatch *b = open_b ? open_b : pr_batch_begin(m->kctx);
+        open_b = NULL;
+        if (!b) {
+            for (uint32_t p = 0; p < prev_pins_n; p++) pr_cache_unpin_packed(m->cache, prev_pins[p]);
+            return false;
+        }
         if (verify_all_logits) {
             PrMetalBuf *hv = m->has_mtp ? m->mtp_h_verify : pf->x_norm;
             pr_enc_wide_read_norm_bf16_batch(b, pf->streams, 0, m->trunk_buf,
@@ -2433,7 +2551,10 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
             PrBf16MatvecArgs mlm = { .M = m->hdr.vocab_size, .K = D, .mode = PR_MATVEC_PLAIN };
             enc_trunk_matvec(b, m->trunk_buf, m->mat_lm_head, hl, &mlm, m->logits_buf);
         }
-        if (!pr_batch_commit(b, true, NULL)) return false;
+        bool ok_lm = pr_batch_commit(b, true, NULL);
+        for (uint32_t p = 0; p < prev_pins_n; p++) pr_cache_unpin_packed(m->cache, prev_pins[p]);
+        prev_pins_n = 0;
+        if (!ok_lm) return false;
     }
     tel.lm_head_ms = now_ms() - t_lm0;
 
@@ -2511,6 +2632,7 @@ bool pr_model_prefill_ex(PrModel *m, const uint32_t *token_ids, uint32_t n_token
         }
     }
     if (out_done) *out_done = committed;
+    m->mtp_pos = 0; /* Fresh prompt turn: clear stale MTP-only KV from prior turns */
     if (out_logits) {
         memcpy(out_logits, pr_metal_buf_contents(m->logits_buf),
                (size_t)m->hdr.vocab_size * sizeof(float));
@@ -2938,6 +3060,7 @@ bool pr_model_kv_evict_range(PrModel *m, uint32_t start, uint32_t end) {
     }
     m->pos -= count;
     m->snap_pos = 0;
+    m->mtp_pos = 0;
     return true;
 }
 
@@ -3101,7 +3224,10 @@ bool pr_model_verify_batch(PrModel *m, const uint32_t *token_ids, uint32_t B,
                            PrStepTelemetry *out_tel) {
     if (!m || !token_ids || B == 0 || B > PR_VERIFY_MAX_BATCH) return false;
     bool ok = prefill_chunk_batched(m, token_ids, B, false, true, out_tel);
-    if (ok) pr_cache_on_token_done(m->cache);
+    if (ok) {
+        pr_cache_on_token_done(m->cache);
+        maybe_grow_tier2_cache(m);
+    }
     return ok;
 }
 
