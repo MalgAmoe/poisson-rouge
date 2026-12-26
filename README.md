@@ -44,6 +44,6 @@ uv run --no-project --with numpy --with mistral-common python3 tools/eval_precis
     --chunks 48 --max-chunks 56 --max-seq 32768 --spec-draft 4 \
     --serve-sock /tmp/poisson-rouge.sock
 
-# Query running daemon status (or connect via tools/pr_client.py / `nc -U /tmp/poisson-rouge.sock`)
-python3 tools/pr_client.py --sock /tmp/poisson-rouge.sock
+# Interactive multi-turn chat over the running daemon (or add --spawn to run standalone without a separate daemon)
+python3 tools/pr_client.py --chat
 ```

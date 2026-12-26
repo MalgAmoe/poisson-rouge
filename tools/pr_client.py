@@ -455,18 +455,284 @@ def run_server_test(
                 daemon.wait(timeout=5)
 
 
+def run_chat(
+    client: PoissonRougeClient,
+    *,
+    system: str | None = None,
+    temp: float = 1.0,
+    min_p: float = 0.005,
+    max_tokens: int = 2048,
+    think_budget: int | None = 256,
+    gc_think: bool = True,
+    show_think: bool = True,
+) -> int:
+    """Interactive multi-turn terminal chat over the native NDJSON protocol."""
+    try:
+        import readline  # noqa: F401
+    except ImportError:
+        pass
+
+    if not client.ready.get("has_tokenizer"):
+        print("[chat] Server has no --tekken tokenizer loaded; restart daemon with --tekken weights/hf/tekken.json", file=sys.stderr)
+        return 1
+
+    dim = "\033[2m"
+    cyan = "\033[36m"
+    reset_c = "\033[0m"
+    first_turn_sys = system
+
+    def print_help() -> None:
+        print(
+            "Commands: /help  /status  /reset  /budget <N|off>  /gc <on|off>  "
+            "/temp <T>  /max <N>  /think  /save <name>  /restore <name>  /quit"
+        )
+
+    st0 = client.status()
+    print(
+        f"Connected to Poisson Rouge (pos={st0['pos']}/{st0['max_seq']} | "
+        f"temp={temp} | budget={think_budget if think_budget is not None else 'off'} | "
+        f"gc_think={'on' if gc_think else 'off'}). Type /help for commands."
+    )
+
+    while True:
+        try:
+            line = input("\n> ").strip()
+        except EOFError:
+            print()
+            break
+        except KeyboardInterrupt:
+            print()
+            continue
+
+        if not line:
+            continue
+
+        if line.startswith("/"):
+            parts = line.split(None, 1)
+            cmd = parts[0].lower()
+            arg = parts[1].strip() if len(parts) > 1 else ""
+            if cmd in ("/quit", "/exit", "/q"):
+                break
+            elif cmd == "/help":
+                print_help()
+            elif cmd == "/status":
+                st = client.status()
+                print(
+                    f"[status] pos={st['pos']}/{st['max_seq']} | phys={st['phys_mib']:.0f} MiB "
+                    f"| pressure={st['pressure']} | cache_hits={st['hits']} misses={st['misses']}"
+                )
+            elif cmd == "/reset":
+                client.reset()
+                first_turn_sys = system
+                print("[reset] cleared conversation state (pos=0)")
+            elif cmd == "/budget":
+                if not arg:
+                    print(f"[budget] think_budget={think_budget if think_budget is not None else 'off'}")
+                elif arg.lower() in ("off", "none", "unlimited"):
+                    think_budget = None
+                    print("[budget] think_budget=off (unlimited)")
+                else:
+                    try:
+                        think_budget = max(0, int(arg))
+                        print(f"[budget] think_budget={think_budget}")
+                    except ValueError:
+                        print("[budget] expected integer N or 'off'")
+            elif cmd == "/gc":
+                if arg.lower() in ("on", "true", "1"):
+                    gc_think = True
+                elif arg.lower() in ("off", "false", "0"):
+                    gc_think = False
+                else:
+                    gc_think = not gc_think
+                print(f"[gc] gc_think={'on' if gc_think else 'off'}")
+            elif cmd == "/think":
+                show_think = not show_think
+                print(f"[think] display={'on' if show_think else 'hidden'}")
+            elif cmd == "/temp":
+                try:
+                    temp = float(arg)
+                    print(f"[temp] temperature={temp}")
+                except ValueError:
+                    print(f"[temp] current={temp} (usage: /temp 0.7)")
+            elif cmd == "/max":
+                try:
+                    max_tokens = max(1, int(arg))
+                    print(f"[max] max_tokens={max_tokens}")
+                except ValueError:
+                    print(f"[max] current={max_tokens} (usage: /max 2048)")
+            elif cmd == "/save":
+                if not arg:
+                    print("[save] usage: /save <name>")
+                else:
+                    try:
+                        r = client.checkpoint(name=arg)
+                        print(f"[save] '{arg}' at pos={r['pos']} ({r['ms']:.1f} ms)")
+                    except PoissonRougeError as exc:
+                        print(f"[err] {exc}")
+            elif cmd == "/restore":
+                if not arg:
+                    print("[restore] usage: /restore <name>")
+                else:
+                    try:
+                        r = client.restore(name=arg)
+                        print(f"[restore] '{arg}' -> pos={r['pos']} ({r['ms']:.1f} ms)")
+                    except PoissonRougeError as exc:
+                        print(f"[err] {exc}")
+            else:
+                print(f"Unknown command: {cmd} (type /help)")
+            continue
+
+        try:
+            app = client.append(user=line, system=first_turn_sys)
+            first_turn_sys = None
+        except PoissonRougeError as exc:
+            print(f"[err] {exc}")
+            continue
+
+        in_cls = "content"
+        printed_think_hdr = False
+        done_ev: dict[str, Any] = {}
+        try:
+            for ev in client.generate_stream(
+                max_tokens=max_tokens,
+                temp=temp,
+                min_p=min_p,
+                think_budget=think_budget,
+                gc_think=gc_think,
+            ):
+                if ev["ev"] == "tok":
+                    cls = ev.get("cls", "content")
+                    if ev.get("special"):
+                        if cls == "think" and ev.get("id") == client.ready.get("think_open"):
+                            if show_think:
+                                sys.stdout.write(f"{dim}[think] ")
+                                sys.stdout.flush()
+                                printed_think_hdr = True
+                            in_cls = "think"
+                        elif ev.get("id") == client.ready.get("think_close"):
+                            if show_think and printed_think_hdr:
+                                sys.stdout.write(f"{reset_c}\n")
+                                sys.stdout.flush()
+                            in_cls = "content"
+                        elif cls == "tool":
+                            sys.stdout.write(f"\n{cyan}[tool] ")
+                            sys.stdout.flush()
+                            in_cls = "tool"
+                        continue
+                    piece = ev.get("s", "")
+                    if not piece:
+                        continue
+                    if cls == "think":
+                        if show_think:
+                            sys.stdout.write(piece)
+                            sys.stdout.flush()
+                    elif cls == "tool":
+                        sys.stdout.write(piece)
+                        sys.stdout.flush()
+                    else:
+                        if in_cls != "content":
+                            sys.stdout.write(reset_c)
+                            in_cls = "content"
+                        sys.stdout.write(piece)
+                        sys.stdout.flush()
+                elif ev["ev"] == "done":
+                    done_ev = ev
+        except KeyboardInterrupt:
+            client.cancel()
+            sys.stdout.write(f"{reset_c}\n[cancelling...]")
+            sys.stdout.flush()
+            while True:
+                ev = client.read_event()
+                if ev.get("ev") == "done":
+                    done_ev = ev
+                    break
+        except PoissonRougeError as exc:
+            print(f"{reset_c}\n[err] {exc}")
+            continue
+
+        sys.stdout.write(reset_c + "\n")
+        if done_ev:
+            gc_s = f" | gc=-{done_ev['think_gc_evicted']}t" if done_ev.get("think_gc_evicted") else ""
+            print(
+                f"{dim}[{done_ev.get('reason')} | {done_ev.get('generated', 0)}t "
+                f"@ {done_ev.get('tok_s', 0.0):.1f} tok/s | prefill {app['ms']:.0f}ms "
+                f"| pos={done_ev.get('pos', 0)}{gc_s} | {done_ev.get('phys_mib', 0):.0f} MiB]{reset_c}"
+            )
+
+    return 0
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Poisson Rouge native NDJSON client & server test")
+    ap = argparse.ArgumentParser(description="Poisson Rouge native NDJSON client, chat REPL & server test")
+    ap.add_argument("--chat", action="store_true", help="Start interactive multi-turn chat REPL")
+    ap.add_argument("--spawn", action="store_true", help="With --chat, spawn local poisson_rouge over stdio")
     ap.add_argument("--test-server", action="store_true", help="Run end-to-end AF_UNIX + stdio server test")
     ap.add_argument("--binary", type=Path, default=Path("build/poisson_rouge"))
-    ap.add_argument("--model-dir", type=Path, default=Path("build/synth_model"))
+    ap.add_argument("--model-dir", type=Path, default=Path("weights/repacked-fp4-trunk"))
     ap.add_argument("--metallib", type=Path, default=Path("build/nemochonk_kernels.metallib"))
-    ap.add_argument("--tekken", type=Path, default=None)
-    ap.add_argument("--sock", type=Path, default=None, help="Query status on a running AF_UNIX daemon")
+    ap.add_argument("--tekken", type=Path, default=Path("weights/hf/tekken.json"))
+    ap.add_argument("--profile", type=Path, default=Path("weights/cache_profile.bin"))
+    ap.add_argument("--checkpoint-dir", type=Path, default=Path("weights/checkpoints"))
+    ap.add_argument("--chunks", type=int, default=48)
+    ap.add_argument("--max-chunks", type=int, default=56)
+    ap.add_argument("--max-seq", type=int, default=32768)
+    ap.add_argument("--spec-draft", type=int, default=4)
+    ap.add_argument("--sock", type=Path, default=None, help="AF_UNIX daemon socket path (default: /tmp/poisson-rouge.sock for --chat)")
+    ap.add_argument("--system", default=None, help="Optional initial system prompt for --chat")
+    ap.add_argument("--temp", type=float, default=1.0, help="Sampling temperature for --chat (0=greedy)")
+    ap.add_argument("--max-tokens", type=int, default=2048, help="Max tokens per turn for --chat")
+    ap.add_argument("--think-budget", type=int, default=256, help="Think token cap for --chat (-1=unlimited)")
+    ap.add_argument("--no-gc-think", action="store_true", help="Disable automatic post-turn [THINK] KV eviction in --chat")
     args = ap.parse_args()
 
     if args.test_server:
         return run_server_test(args.binary, args.model_dir, args.metallib, args.tekken)
+
+    if args.chat:
+        budget = None if args.think_budget < 0 else args.think_budget
+        if args.spawn:
+            c = PoissonRougeClient.spawn(
+                args.binary,
+                args.model_dir,
+                metallib=args.metallib,
+                tekken=args.tekken,
+                chunks=args.chunks,
+                max_chunks=args.max_chunks,
+                max_seq=args.max_seq,
+                spec_draft=args.spec_draft,
+                profile=args.profile,
+                checkpoint_dir=args.checkpoint_dir,
+            )
+            try:
+                return run_chat(
+                    c, system=args.system, temp=args.temp, max_tokens=args.max_tokens,
+                    think_budget=budget, gc_think=not args.no_gc_think,
+                )
+            finally:
+                c.close(quit_server=True)
+        else:
+            sock_p = args.sock or Path("/tmp/poisson-rouge.sock")
+            if not sock_p.exists():
+                print(
+                    f"Daemon socket {sock_p} not found.\n"
+                    f"Start the daemon in another terminal:\n"
+                    f"  ./build/poisson_rouge --model-dir weights/repacked-fp4-trunk --tekken weights/hf/tekken.json \\\n"
+                    f"      --profile weights/cache_profile.bin --checkpoint-dir weights/checkpoints \\\n"
+                    f"      --chunks 48 --max-chunks 56 --max-seq 32768 --spec-draft 4 \\\n"
+                    f"      --serve-sock {sock_p}\n"
+                    f"Or pass `--spawn` to launch an ephemeral engine directly:\n"
+                    f"  python3 tools/pr_client.py --chat --spawn",
+                    file=sys.stderr,
+                )
+                return 1
+            c = PoissonRougeClient.connect(sock_p)
+            try:
+                return run_chat(
+                    c, system=args.system, temp=args.temp, max_tokens=args.max_tokens,
+                    think_budget=budget, gc_think=not args.no_gc_think,
+                )
+            finally:
+                c.close()
 
     if args.sock is not None:
         c = PoissonRougeClient.connect(args.sock)
