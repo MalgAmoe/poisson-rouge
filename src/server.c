@@ -516,6 +516,8 @@ typedef struct {
     bool      has_prefix_len;
     uint32_t  spec_draft;
     bool      has_spec_draft;
+    uint32_t  think_budget;
+    bool      has_think_budget;
     uint32_t  start;
     bool      has_start;
     uint32_t  end;
@@ -532,6 +534,8 @@ typedef struct {
     bool      has_reset;
     bool      smart_prefix;
     bool      has_smart_prefix;
+    bool      gc_think;
+    bool      has_gc_think;
 } JsonCmd;
 
 static void jcmd_free(JsonCmd *c) {
@@ -618,6 +622,8 @@ static bool jcmd_parse(const char *line, size_t len, JsonCmd *c) {
             uint64_t v = 0; ok = j_parse_u64(&j, &v); c->prefix_len = (uint32_t)v; c->has_prefix_len = ok;
         } else if (strcmp(key, "spec_draft") == 0) {
             uint64_t v = 0; ok = j_parse_u64(&j, &v); c->spec_draft = (uint32_t)v; c->has_spec_draft = ok;
+        } else if (strcmp(key, "think_budget") == 0) {
+            uint64_t v = 0; ok = j_parse_u64(&j, &v); c->think_budget = (uint32_t)v; c->has_think_budget = ok;
         } else if (strcmp(key, "start") == 0) {
             uint64_t v = 0; ok = j_parse_u64(&j, &v); c->start = (uint32_t)v; c->has_start = ok;
         } else if (strcmp(key, "end") == 0) {
@@ -634,6 +640,8 @@ static bool jcmd_parse(const char *line, size_t len, JsonCmd *c) {
             ok = j_parse_bool(&j, &c->reset); c->has_reset = ok;
         } else if (strcmp(key, "smart_prefix") == 0) {
             ok = j_parse_bool(&j, &c->smart_prefix); c->has_smart_prefix = ok;
+        } else if (strcmp(key, "gc_think") == 0) {
+            ok = j_parse_bool(&j, &c->gc_think); c->has_gc_think = ok;
         } else {
             ok = j_skip_value(&j);
         }
@@ -1320,6 +1328,29 @@ static void handle_append(PrServer *s, Client *c, const JsonCmd *cmd) {
     sb_free(&sb);
 }
 
+typedef struct {
+    uint32_t gen_start_pos;
+    uint32_t think_toks;
+    uint32_t think_start_pos;
+    uint32_t think_end_pos;
+    bool     think_closed;
+} ThinkTrack;
+
+static void think_track_note(const PrServer *s, ThinkTrack *tt, uint32_t tid,
+                             TokenChan chan_after, uint32_t generated_count) {
+    uint32_t slot = tt->gen_start_pos + (generated_count - 1u);
+    if ((int32_t)tid == s->think_open_id) {
+        if (tt->think_start_pos == UINT32_MAX) tt->think_start_pos = slot;
+    } else if ((int32_t)tid == s->think_close_id) {
+        if (tt->think_start_pos != UINT32_MAX && tt->think_end_pos == UINT32_MAX) {
+            tt->think_end_pos = slot + 1u;
+        }
+        tt->think_closed = true;
+    } else if (chan_after == CHAN_THINK) {
+        tt->think_toks++;
+    }
+}
+
 static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
     uint32_t vocab    = pr_model_vocab_size(s->m);
     uint32_t max_seq  = pr_model_max_seq(s->m);
@@ -1405,6 +1436,14 @@ static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
     Utf8Stream u8;
     utf8_stream_init(&u8);
 
+    ThinkTrack tt = {
+        .gen_start_pos   = pr_model_pos(s->m),
+        .think_toks      = 0u,
+        .think_start_pos = UINT32_MAX,
+        .think_end_pos   = UINT32_MAX,
+        .think_closed    = false,
+    };
+
     double   ttft_ms       = 0.0;
     double   decode_ms_sum = 0.0;
     uint64_t hits          = 0;
@@ -1427,6 +1466,7 @@ static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
             s->pending_tok     = first_tok;
             s->has_pending_tok = true;
             generated          = 1u;
+            think_track_note(s, &tt, first_tok, chan, generated);
         }
     }
 
@@ -1434,12 +1474,29 @@ static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
         poll_during_op(s);
         if (s->op_cancelled) { reason = "cancelled"; break; }
 
+        /* Native think_budget enforcement: inject [/THINK] cleanly inside the decode loop */
+        if (cmd->has_think_budget && chan == CHAN_THINK && !tt.think_closed &&
+            tt.think_toks >= cmd->think_budget) {
+            if (!flush_pending_tok(s)) { reason = "context_limit"; break; }
+            uint32_t close_tid = (uint32_t)s->think_close_id;
+            emit_token_event(s, c, cmd->req_id_raw, close_tid, &chan, &u8);
+            s->pending_tok     = close_tid;
+            s->has_pending_tok = true;
+            generated++;
+            think_track_note(s, &tt, close_tid, chan, generated);
+            if (generated >= max_toks) break;
+        }
+
         uint32_t cur_pos = pr_model_pos(s->m);
         if (cur_pos >= max_seq) { reason = "context_limit"; break; }
 
         uint32_t cur_tok = s->pending_tok;
         uint32_t rem     = max_toks - generated;
         uint32_t max_d   = (spec_d > 0 && rem > 1u) ? ((rem - 1u < spec_d) ? (rem - 1u) : spec_d) : 0u;
+        if (cmd->has_think_budget && chan == CHAN_THINK && !tt.think_closed) {
+            uint32_t rem_th = (cmd->think_budget > tt.think_toks) ? (cmd->think_budget - tt.think_toks) : 0u;
+            if (max_d > rem_th) max_d = rem_th;
+        }
         if (max_d > PR_VERIFY_MAX_BATCH - 1u) max_d = PR_VERIFY_MAX_BATCH - 1u;
         if (cur_pos + 1u + max_d > max_seq) {
             max_d = (cur_pos + 1u < max_seq) ? (max_seq - cur_pos - 1u) : 0u;
@@ -1489,6 +1546,7 @@ static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
 
                 emit_token_event(s, c, cmd->req_id_raw, chosen, &chan, &u8);
                 generated++;
+                think_track_note(s, &tt, chosen, chan, generated);
 
                 if (!acc) {
                     /* Keep batch[0..i] (which are already in hist), discard batch[i+1..B-1].
@@ -1517,6 +1575,7 @@ static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
                     s->pending_tok     = bonus;
                     s->has_pending_tok = true;
                     generated++;
+                    think_track_note(s, &tt, bonus, chan, generated);
                 }
                 /* If generated == max_toks with all_acc, all generated tokens are already in m->pos! */
             }
@@ -1539,12 +1598,31 @@ static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
             s->pending_tok     = next_tok;
             s->has_pending_tok = true;
             generated++;
+            think_track_note(s, &tt, next_tok, chan, generated);
         }
     }
 
     if (s->op_cancelled) reason = "cancelled";
     s->seed = seed;
     s->active_client = NULL;
+
+    /* Optional automatic post-turn [THINK] KV garbage collection (0 re-prefill!) */
+    uint32_t think_gc_evicted = 0;
+    if (cmd->gc_think && tt.think_start_pos != UINT32_MAX && tt.think_end_pos != UINT32_MAX &&
+        tt.think_end_pos > tt.think_start_pos) {
+        if (pr_model_pos(s->m) < tt.think_end_pos && s->has_pending_tok) {
+            (void)flush_pending_tok(s);
+        }
+        if (tt.think_end_pos <= pr_model_pos(s->m) &&
+            pr_model_kv_evict_range(s->m, tt.think_start_pos, tt.think_end_pos)) {
+            think_gc_evicted = tt.think_end_pos - tt.think_start_pos;
+            if (tt.think_end_pos <= s->hist_len) {
+                memmove(s->hist + tt.think_start_pos, s->hist + tt.think_end_pos,
+                        (size_t)(s->hist_len - tt.think_end_pos) * sizeof(uint32_t));
+                s->hist_len -= think_gc_evicted;
+            }
+        }
+    }
 
     /* Flush any trailing partial UTF-8 bytes */
     if (s->tok && u8.len > 0) {
@@ -1576,6 +1654,7 @@ static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
     sb_append_req_id(&sb, cmd->req_id_raw);
     sb_printf(&sb,
               ",\"reason\":\"%s\",\"pos\":%u,\"generated\":%u,\"skipped\":%u,"
+              "\"think_toks\":%u,\"think_gc_evicted\":%u,"
               "\"ttft_ms\":%.2f,\"decode_ms\":%.2f,\"tok_s\":%.2f,"
               "\"hits\":%llu,\"misses\":%llu,\"spec_proposed\":%u,\"spec_accepted\":%u,"
               "\"phys_mib\":%.1f,\"pressure\":%d}\n",
@@ -1583,6 +1662,8 @@ static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
               pr_model_pos(s->m) + (s->has_pending_tok ? 1u : 0u),
               generated,
               prompt_skipped,
+              tt.think_toks,
+              think_gc_evicted,
               ttft_ms,
               decode_ms_sum,
               tok_s,

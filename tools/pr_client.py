@@ -181,6 +181,8 @@ class PoissonRougeClient:
         eos_id: int | None = None,
         stop_ids: list[int] | None = None,
         spec_draft: int | None = None,
+        think_budget: int | None = None,
+        gc_think: bool = False,
         seed: int | None = None,
         ids: list[int] | None = None,
         reset: bool = False,
@@ -198,6 +200,10 @@ class PoissonRougeClient:
             cmd["stop_ids"] = stop_ids
         if spec_draft is not None:
             cmd["spec_draft"] = spec_draft
+        if think_budget is not None:
+            cmd["think_budget"] = think_budget
+        if gc_think:
+            cmd["gc_think"] = True
         if seed is not None:
             cmd["seed"] = seed
         if ids is not None:

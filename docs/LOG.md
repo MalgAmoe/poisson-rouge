@@ -225,3 +225,14 @@ Pre-encoded two real repo-code files independently from a shared `L0` base (`pos
 | **M8b-6 Real C code comprehension (`src/vm_slab.c`)** | `1,593` | **`~8 ms`** | **EXACT** (`vm_allocate(..., VM_FLAGS_ANYWHERE)`, `MADV_FREE_REUSABLE`/`MADV_FREE_REUSE`, `F_NOCACHE` in exact function names!) |
 
 - **Key Finding & Practical Rule**: Mountable NoPE KV cartridges work dramatically well on real 95.2B weights (~650× faster context loading, full C code comprehension, survives mid-conversation GDP drift, instant hot-swap). When mounting multiple cartridges past `2,048` tokens with `[THINK]` enabled, include a tiny 1-line manifest in the prompt (e.g., `"Mounted files: alpha_spec.c, beta_spec.c"`) so GDP knows which cartridges exist and `[THINK]` queries them instead of assuming they are absent.
+
+### M8c / M8d / M8e — Bare-BOS Scaling (`9.2K >> 2048`), Manifest Fix & `[THINK]` Budget + GC (Real 95.2B)
+
+| Experiment | Setup | Measured Result |
+| --- | --- | --- |
+| **M8e — System-Prompt-Independent Cartridges (Bare `<s>`)** | Encoded `alpha_spec.c` (`1,550t`) from bare BOS `[1]` (zero system prompt), mounted in **`15.20 ms`** under an unrelated reviewer system prompt | **4/4 EXACT** (`VERMILION-3917-HERON`, `4096`, exact `vm_allocate(mach_task_self(), &addr, (vm_size_t)aligned, VM_FLAGS_ANYWHERE);`, `F_NOCACHE`) |
+| **M8c-1 — 1-Line Manifest Fix on M8b-3c** | Dual bare-BOS mount (`3,293t > 2048`, `16.61 ms`) + `"Mounted files: alpha_spec.c, beta_spec.c."` + `[THINK]` enabled | **4/4 EXACT** (completely fixed M8b-3c's `2/4` miss!) |
+| **M8c-2 — 4-File Cross-Repo Synthesis (`9,268t = 4.5× top_k`)** | Mounted 4 bare-BOS repo files (`Makefile` `1,950t`, `include/model.h` `1,945t`, `src/vm_slab.c` `2,265t`, `src/server.c` `3,056t`) in **`26.27 ms`** vs **`28,163 ms`** prefill (**`1,072×` faster**) + `[THINK]` enabled | **4/4 EXACT** (`xcrun clang` + `-std=c11`, `pr_model_kv_mount_slice`, `vm_allocate`, `PR_MAX_CLIENTS = 8`) |
+| **M8d — Live `[THINK]` Budget (`128t`) + Post-Turn `[THINK]` GC** | Turn 1 capped at `128` think tokens (`cancel` + append `[/THINK]` + resume), evicted `131` `[THINK]` KV slots in **`0.404 ms`** (`363 → 232`, `0` re-prefill), then ran Turn 2 follow-up edit (`think_budget=96`) | Turn 1 **`32.46 s`** (`321t` vs `47.7 s`/`725t` uncapped = **`1.47×` faster**), `clang -Wall -Wextra` **0 warnings**; Turn 2 **`23.61 s`**, **0 warnings**, exact `Fib(0..14)` + `Total primes: 6` |
+
+- **Architectural Payoff**: A `.prkv` repo cache encoded from bare `<s>` is **system-prompt-independent** (never needs re-indexing when prompts change), scales past `9K+` tokens (`4.5×` DSA `top_k`) at **`>1,000×` prefill speedup** when paired with a 1-line manifest, and pairs cleanly with live `[THINK]` budgeting + sub-millisecond post-turn `[THINK]` KV GC.
