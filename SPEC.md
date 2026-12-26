@@ -3,7 +3,7 @@
 A custom **C11 + ARC Objective-C + Metal 4.0** inference engine built specifically to run **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** (95.2B total / 6.7B active) up to **128K context (`131,072` tokens)** natively on a **32 GiB Apple M5 Mac** while staying polite to macOS multitasking.
 
 - Design rationales & reproduction fingerprints: [docs/DECISIONS.md](docs/DECISIONS.md)
-- Chronological M0–M7 experiment & benchmark journal: [docs/LOG.md](docs/LOG.md)
+- Chronological M0–M9 experiment & benchmark journal: [docs/LOG.md](docs/LOG.md)
 
 ---
 
@@ -23,7 +23,7 @@ Target machine: **Apple M5, 32.00 GiB Unified Memory (`153.6 GB/s`), macOS 26.2,
 
 ## 2. Target Model Geometry (`NemoChonk-Nano-95B-A7B-Preview`)
 
-Verified from upstream [docs/params.json](docs/params.json) and [docs/tensor_manifest.json](docs/tensor_manifest.json) (`60,861` tensors; `3.110 GiB` vision tower and `1.749 GiB` MTP head stripped):
+Verified from upstream [docs/params.json](docs/params.json) and [docs/tensor_manifest.json](docs/tensor_manifest.json) (`60,861` tensors; `3.110 GiB` vision tower stripped; `1.749 GiB` 1-layer MTP head optionally repacked via `make repack-mtp`):
 
 - **Core**: `dim = 3072`, `vocab_size = 262144` (untied), `hidden_dim = 12288`, `norm_eps = 1e-5`, `max_position_embeddings = 1048576`.
 - **44 Checkpoint Blocks (72 Sublayers)**: `M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-`
@@ -60,8 +60,8 @@ Verified from upstream [docs/params.json](docs/params.json) and [docs/tensor_man
 - **29-CB Fused Pipeline**: Keeps one `MTLCommandBuffer` open across `CB2(L) + standalone blocks + CB1(L+1)`. Each paired MoE block runs pre-mixer router + latent down-proj → CPU reads top-10 IDs & launches async `MTLIO` misses → GPU runs GDP/SparseMQA mixer + shared expert concurrently → `MTLSharedEvent` wait only on misses → native MXFP4 `w1`/`w2` → `up_proj` + WideResidual write.
 - **128K Decode Top-K**: Single-token 4-pass 8-bit radix histogram (`dsa_topk_select`, `1.05 KiB` TG RAM, `N ≤ 2048` identity early exit) runs in `0.336 ms` at `128K` (`4.84×` faster than binary search).
 
-### Prompt-Lookup Speculative Verification (`--spec-draft 4`, `B <= 5`)
-- Drafts up to 4 tokens on `4–5`-gram matches from prompt+output history; verifies all `B` tokens in a fused single-CB pass using exact-FP32 register-tiled micro-batch kernels (`bf16_microbatch`, `fp8_e4m3_microbatch`, `fp4_e2m1_microbatch`, `mxfp4_expert_w1/w2_microbatch`), small-batch `B < 16` indexer/SparseMQA/GDP kernels, direct Tier-2 miss admission (`pr_cache_admit_and_load_batch`), and O(1) GDP/conv rollback (`pr_model_rollback_verify`).
+### Hybrid Speculative Decoding (`--spec-draft 4 --mtp-depth 1`, `B <= 5`)
+- Tries free `4–5`-gram prompt-lookup drafting first (up to 4 tokens), and falls back to NemoChonk-Nano's native 1-layer MTP drafter (`mtp_trunk.bin` `80 MiB` MXFP8 + `mtp_experts.bin` `1.6 GiB` native MXFP4 with a 2-chunk `510 MiB` pressure-aware `PrExpertCache`, default `--mtp-depth 1` to minimize 512-expert verify fan-out) on novel tokens. Verifies all `B` tokens in a fused single-CB pass using exact-FP32 register-tiled micro-batch kernels (`bf16_microbatch`, `fp8_e4m3_microbatch`, `fp4_e2m1_microbatch`, `mxfp4_expert_w1/w2_microbatch`), small-batch `B < 16` indexer/SparseMQA/GDP kernels, direct Tier-2 miss admission (`pr_cache_admit_and_load_batch`), and O(1) GDP/conv rollback (`pr_model_rollback_verify`).
 
 ### Batched 128K Prefill (`B_outer <= 6144`, `S_sub <= 256`)
 - **Trunk & Grouped MoE GEMMs**: Metal 4 `mpp::tensor_ops::matmul2d` (`64×64×32` BF16/FP8/FP4 trunk, `32×64×32` grouped MXFP4 experts) with packed `atomic<float>` `W2` waves and `2×48`-slot double-buffered prefill ring.
@@ -82,7 +82,7 @@ Verified from upstream [docs/params.json](docs/params.json) and [docs/tensor_man
 | **Pinned Trunk / Total Footprint (128K)** | **`2.85 GiB`** / **`15.5–16.6 GiB`** | `OS pressure = 1` (Normal) throughout 128K run |
 | **Prefill Throughput (6K / 32K / 128K)** | **`396.6` / `370.9` / `344.7 tok/s`** | `127,953` tokens in `371.19 s`; 128K needle retrieval PASS |
 | **128K `.prstate` v3 (`1.25 GiB`)** | Save `242 ms` / Restore **`207.5 ms`** | Warm 128K follow-up TTFT = **`1.07 s`** (exact greedy match) |
-| **Fresh Decode Throughput** | **`12.3–16.4 tok/s`** (`1.70×` vs BF16) | Code/tool fresh gen; bursts up to `~29 tok/s` when n-gram spec hits |
+| **Fresh Decode Throughput (`hybrid ng4+mtp1`)** | **`16.5–20.3 tok/s`** (`1.22–1.49×` vs `13.6 tok/s` off) | `20.3 tok/s` fresh C11 (`1.49×`), `19.6 tok/s` edit (`1.44×`), `16.5 tok/s` `T=0.7` prose (`1.22×`), `17.5 tok/s` `T=1.0` chat (`1.26×`); exact greedy parity |
 | **Quality vs Official BF16 (`eval_precision.py`)** | **`7/7` short & `60/60` long Top-1** | `avg_KL = 0.0148`, `max_KL = 0.0918`, `dPPL = +2.26%`, JSON tool + compiled C11 SPSC PASS (near-lossless within tolerance) |
 
 ---

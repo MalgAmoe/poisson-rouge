@@ -13,6 +13,7 @@ typedef struct {
     const char        *checkpoint_dir;  /* Optional base dir for named checkpoints ("name" field) */
     uint64_t           seed;
     uint32_t           spec_draft;
+    uint32_t           mtp_depth;       /* 0=off, 1..3=native MTP speculative draft depth */
 } PrServerConfig;
 
 /* Run the native NDJSON stateful inference server (Unix domain socket or stdio).

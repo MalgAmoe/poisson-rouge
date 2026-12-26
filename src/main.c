@@ -34,6 +34,7 @@ static void usage(const char *prog) {
             "  --prefix-cache-dir D Persistent on-disk prefix state cache directory (.prstate)\n"
             "  --checkpoint-dir D   Directory for named state checkpoints (.prckpt)\n"
             "  --spec-draft N       Prompt-lookup speculative draft length 0..4 (default: 4, 0=off)\n"
+            "  --mtp-depth N        Native MTP speculative draft depth 0..3 (default: 1 if mtp_trunk.bin present)\n"
             "  --verify-features    Run prefill-isolation + prefix-cache + spec-decode + warm-start self-test\n"
             "  --serve-sock PATH    Run persistent native NDJSON daemon on a Unix domain socket\n"
             "  --serve-stdio        Run native NDJSON server on stdin/stdout\n"
@@ -238,6 +239,7 @@ int main(int argc, char **argv) {
     uint32_t    max_chunks = 0;
     uint32_t    max_seq   = 0;
     uint32_t    spec_draft = 4;
+    uint32_t    mtp_depth  = 1;
     float       temp      = 1.0f;
     float       min_p     = 0.005f;
     uint64_t    seed      = 42;
@@ -252,6 +254,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--max-chunks") == 0 && i + 1 < argc) max_chunks = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--max-seq") == 0 && i + 1 < argc) max_seq = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--spec-draft") == 0 && i + 1 < argc) spec_draft = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--mtp-depth") == 0 && i + 1 < argc) mtp_depth = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) temp = strtof(argv[++i], NULL);
         else if (strcmp(argv[i], "--min-p") == 0 && i + 1 < argc) min_p = strtof(argv[++i], NULL);
         else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) seed = strtoull(argv[++i], NULL, 10);
@@ -322,6 +325,7 @@ int main(int argc, char **argv) {
             .checkpoint_dir = ckpt_dir ? ckpt_dir : prefix_dir,
             .seed           = seed,
             .spec_draft     = spec_draft,
+            .mtp_depth      = mtp_depth,
         };
         int rc = pr_server_run(&scfg);
         if (profile_p) pr_model_save_profile(m, profile_p);

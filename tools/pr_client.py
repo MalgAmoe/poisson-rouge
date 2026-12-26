@@ -79,6 +79,7 @@ class PoissonRougeClient:
         max_chunks: int | None = None,
         max_seq: int = 4096,
         spec_draft: int = 4,
+        mtp_depth: int | None = None,
         profile: str | Path | None = None,
         prefix_cache_dir: str | Path | None = None,
         checkpoint_dir: str | Path | None = None,
@@ -92,6 +93,8 @@ class PoissonRougeClient:
             "--spec-draft", str(spec_draft),
             "--serve-stdio",
         ]
+        if mtp_depth is not None:
+            cmd.extend(["--mtp-depth", str(mtp_depth)])
         if metallib is not None:
             cmd.extend(["--metallib", str(metallib)])
         if tekken is not None:
@@ -181,6 +184,7 @@ class PoissonRougeClient:
         eos_id: int | None = None,
         stop_ids: list[int] | None = None,
         spec_draft: int | None = None,
+        mtp_depth: int | None = None,
         think_budget: int | None = None,
         gc_think: bool = False,
         seed: int | None = None,
@@ -200,6 +204,8 @@ class PoissonRougeClient:
             cmd["stop_ids"] = stop_ids
         if spec_draft is not None:
             cmd["spec_draft"] = spec_draft
+        if mtp_depth is not None:
+            cmd["mtp_depth"] = mtp_depth
         if think_budget is not None:
             cmd["think_budget"] = think_budget
         if gc_think:
@@ -677,6 +683,7 @@ def main() -> int:
     ap.add_argument("--max-chunks", type=int, default=56)
     ap.add_argument("--max-seq", type=int, default=32768)
     ap.add_argument("--spec-draft", type=int, default=4)
+    ap.add_argument("--mtp-depth", type=int, default=1)
     ap.add_argument("--sock", type=Path, default=None, help="AF_UNIX daemon socket path (default: /tmp/poisson-rouge.sock for --chat)")
     ap.add_argument("--system", default=None, help="Optional initial system prompt for --chat")
     ap.add_argument("--temp", type=float, default=1.0, help="Sampling temperature for --chat (0=greedy)")
@@ -700,6 +707,7 @@ def main() -> int:
                 max_chunks=args.max_chunks,
                 max_seq=args.max_seq,
                 spec_draft=args.spec_draft,
+                mtp_depth=args.mtp_depth,
                 profile=args.profile,
                 checkpoint_dir=args.checkpoint_dir,
             )

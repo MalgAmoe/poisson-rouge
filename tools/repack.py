@@ -136,6 +136,17 @@ def parse_expert_key(name: str) -> tuple[int, int, str] | None:
     return None
 
 
+def parse_mtp_expert_key(name: str) -> tuple[int, str] | None:
+    """Parse `mtp_layers.0.experts.<E>.<subkey>` -> (E, subkey), or None."""
+    parts = name.split(".")
+    if len(parts) == 6 and parts[0] == "mtp_layers" and parts[1] == "0" and parts[2] == "experts":
+        expert_id = int(parts[3])
+        subkey = f"{parts[4]}.{parts[5]}"
+        if subkey in PR_EXPERT_OFFSETS:
+            return expert_id, subkey
+    return None
+
+
 def copy_range(src_fd: int, src_off: int, dst_fd: int, dst_off: int, nbytes: int) -> None:
     chunk = 8 * 1024 * 1024  # 8 MiB streaming copy buffer
     done = 0
@@ -697,6 +708,159 @@ def repack_checkpoint(
     }
 
 
+def is_mtp_mxfp8_candidate(name: str, dtype: str, shape: list[int]) -> bool:
+    if dtype != "BF16" or len(shape) != 2 or shape[1] % 32 != 0:
+        return False
+    # Keep router gate and DSA indexer keys/weights in BF16 (matching main trunk policy)
+    if name.endswith((".gate.weight", ".indexer.wk.weight", ".indexer.weights_proj.weight")):
+        return False
+    return True
+
+
+def repack_mtp(src_dir: Path, out_dir: Path, mtp_dtype: str = "mxfp8") -> dict[str, int]:
+    """Pack NemoChonk's 1-layer depth-3 MTP head into optional sidecar files:
+      - mtp_trunk.bin   (PrTrunkHeader + PrTensorEntry[] + 64B-aligned payloads, ~80 MiB MXFP8 / ~148 MiB BF16)
+      - mtp_experts.bin (512 native MXFP4 experts x 3,342,336 B = 1.594 GiB, zero padding)
+    """
+    params = json.loads((src_dir / "params.json").read_text(encoding="utf-8"))
+    dim = int(params["dim"])
+    vocab_size = int(params["vocab_size"])
+    moe = params["moe"]
+    num_experts = int(moe["num_experts"])
+    top_k = int(moe["num_experts_per_tok"])
+    latent_dim = int(moe["expert_latent_dim"])
+    expert_hidden = int(moe["expert_hidden_dim"])
+    expert_stride = PR_EXPERT_BYTES
+    use_mxfp8 = mtp_dtype == "mxfp8"
+
+    shards = sorted(src_dir.glob("*.safetensors"))
+    if not shards:
+        raise FileNotFoundError(f"No .safetensors shards found in {src_dir}")
+
+    trunk_plan: list[tuple[str, str, list[int], Path, int, int]] = []
+    expert_plan: list[tuple[int, str, Path, int, int]] = []
+
+    for shard in shards:
+        hdr, data_base = read_safetensors_header(shard)
+        for name, info in hdr.items():
+            if not name.startswith("mtp_") or name.endswith(".qscale_weight"):
+                continue
+            s_off, e_off = info["data_offsets"]  # type: ignore[misc]
+            nbytes = int(e_off) - int(s_off)
+            abs_off = data_base + int(s_off)
+            dtype = str(info["dtype"])
+            shape = [int(x) for x in info["shape"]]  # type: ignore[union-attr]
+
+            exp = parse_mtp_expert_key(name)
+            if exp is not None:
+                eid, subkey = exp
+                expert_plan.append((eid, subkey, shard, abs_off, nbytes))
+                continue
+            trunk_plan.append((name, dtype, shape, shard, abs_off, nbytes))
+
+    trunk_plan.sort(key=lambda t: t[0])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    mtp_trunk_path = out_dir / "mtp_trunk.bin"
+    mtp_experts_path = out_dir / "mtp_experts.bin"
+
+    n_trunk = len(trunk_plan)
+    table_bytes = struct.calcsize(TRUNK_HEADER_FMT) + n_trunk * struct.calcsize(TENSOR_ENTRY_FMT)
+    payload_offset = align_up(table_bytes, PR_PAGE_16K)
+
+    cur_rel = 0
+    entries_bytes = bytearray()
+    write_jobs: list[tuple[Path, int, int, int, str, list[int]]] = []
+    for name, dtype, shape, shard, abs_off, nbytes in trunk_plan:
+        cur_rel = align_up(cur_rel, 64)
+        enc_name = name.encode("utf-8")
+        if len(enc_name) >= PR_TRUNK_NAME_MAX:
+            raise ValueError(f"MTP tensor name exceeds {PR_TRUNK_NAME_MAX - 1} bytes: {name}")
+        padded_shape = (shape + [0, 0, 0, 0])[:4]
+        qmode = "mxfp8" if (use_mxfp8 and is_mtp_mxfp8_candidate(name, dtype, shape)) else "raw"
+        out_dtype = "F8_E4M3" if qmode == "mxfp8" else dtype
+        out_nbytes = (shape[0] * shape[1] + shape[0] * (shape[1] // 32)) if qmode == "mxfp8" else nbytes
+        entries_bytes += struct.pack(
+            TENSOR_ENTRY_FMT,
+            enc_name,
+            DTYPE_MAP[out_dtype],
+            len(shape),
+            padded_shape[0],
+            padded_shape[1],
+            padded_shape[2],
+            padded_shape[3],
+            cur_rel,
+            out_nbytes,
+        )
+        write_jobs.append((shard, abs_off, payload_offset + cur_rel, nbytes, qmode, shape))
+        cur_rel += out_nbytes
+
+    total_payload = align_up(cur_rel, PR_PAGE_16K)
+    trunk_hdr = struct.pack(
+        TRUNK_HEADER_FMT,
+        PR_TRUNK_MAGIC,
+        PR_FORMAT_VERSION,
+        n_trunk,
+        dim,
+        vocab_size,
+        1,
+        1,
+        1,
+        num_experts,
+        top_k,
+        latent_dim,
+        expert_hidden,
+        expert_stride,
+        1 if use_mxfp8 else 0,
+        payload_offset,
+        total_payload,
+        b"*E",
+    )
+
+    open_shards: dict[Path, int] = {}
+    try:
+        for s in shards:
+            open_shards[s] = os.open(s, os.O_RDONLY)
+
+        tfd = os.open(mtp_trunk_path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o644)
+        try:
+            os.pwrite(tfd, trunk_hdr, 0)
+            os.pwrite(tfd, bytes(entries_bytes), len(trunk_hdr))
+            os.ftruncate(tfd, payload_offset + total_payload)
+            for shard, src_off, dst_off, nbytes, qmode, shape in write_jobs:
+                if qmode == "mxfp8":
+                    raw_bf16 = os.pread(open_shards[shard], nbytes, src_off)
+                    qbytes = quantize_bf16_to_mxfp8(raw_bf16, shape[0], shape[1])
+                    os.pwrite(tfd, qbytes, dst_off)
+                else:
+                    copy_range(open_shards[shard], src_off, tfd, dst_off, nbytes)
+        finally:
+            os.close(tfd)
+
+        experts_written = 0
+        if expert_plan:
+            max_slot = max(eid for eid, *_ in expert_plan)
+            efd = os.open(mtp_experts_path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o644)
+            try:
+                os.ftruncate(efd, (max_slot + 1) * expert_stride)
+                for eid, subkey, shard, abs_off, nbytes in expert_plan:
+                    sub_off, expected_sz = PR_EXPERT_OFFSETS[subkey]
+                    if nbytes != expected_sz:
+                        raise ValueError(f"MTP expert {eid} {subkey} size {nbytes} != {expected_sz}")
+                    copy_range(open_shards[shard], abs_off, efd, eid * expert_stride + sub_off, nbytes)
+                    experts_written += 1
+            finally:
+                os.close(efd)
+    finally:
+        for fd in open_shards.values():
+            os.close(fd)
+
+    return {
+        "mtp_trunk_tensors": n_trunk,
+        "mtp_trunk_payload_bytes": total_payload,
+        "mtp_expert_subtensors": experts_written,
+    }
+
+
 def run_self_test() -> int:
     """Create a tiny synthetic HF shard, repack it, and verify exact binary round-trip."""
     params_src = Path(__file__).resolve().parent.parent / "docs" / "params.json"
@@ -824,7 +988,45 @@ def run_self_test() -> int:
         q4_h = quantize_bf16_to_fp4(bf16_sample, 4, 64, mode="fp4_f16")
         assert len(q4_m) == 4 * 32 + 4 * 2 and len(q4_o) == 4 * 32 + 4 * 2 and len(q4_h) == 4 * 32 + 4 * 4
 
-        print("[PASS] repack.py self-test: PrTrunkHeader (152B), PrTensorEntry (120B), PrEmbedHeader (32B), experts.bin (3,342,336B exact), BF16 + MXFP8 + ties-to-even FP4 OK")
+        # Verify optional MTP sidecar repacking (mtp_trunk.bin MXFP8 + mtp_experts.bin native MXFP4)
+        mtp_tensors: dict[str, tuple[str, list[int], bytes]] = {
+            "mtp_norm_h.weight": ("BF16", [16], b"\x33\x44" * 16),
+            "mtp_linear.weight": ("BF16", [4, 64], bf16_sample),
+            "mtp_layers.0.gate.weight": ("BF16", [4, 64], bf16_sample),
+            "mtp_layers.0.experts.0.w1.weight": ("U8", [4096, 384], b"\xC1" * PR_EXPERT_W1_BYTES),
+            "mtp_layers.0.experts.0.w1.weight_scale": ("U8", [4096, 24], b"\x7D" * PR_EXPERT_W1_SCALE_BYTES),
+            "mtp_layers.0.experts.0.w2.weight": ("U8", [768, 2048], b"\xD2" * PR_EXPERT_W2_BYTES),
+            "mtp_layers.0.experts.0.w2.weight_scale": ("U8", [768, 128], b"\x7E" * PR_EXPERT_W2_SCALE_BYTES),
+        }
+        src_mtp = Path(tmp) / "hf_mtp"
+        out_mtp = Path(tmp) / "out_mtp"
+        src_mtp.mkdir()
+        (src_mtp / "params.json").write_text(json.dumps(params), encoding="utf-8")
+        mhdr_d: dict[str, dict[str, object]] = {}
+        mblob = bytearray()
+        for k, (dt, sh, data) in mtp_tensors.items():
+            o0 = len(mblob)
+            mblob += data
+            mhdr_d[k] = {"dtype": dt, "shape": sh, "data_offsets": [o0, len(mblob)]}
+        mhdr_b = json.dumps(mhdr_d).encode("utf-8")
+        with (src_mtp / "consolidated-00001-of-00001.safetensors").open("wb") as f:
+            f.write(struct.pack("<Q", len(mhdr_b)))
+            f.write(mhdr_b)
+            f.write(mblob)
+        mstats = repack_mtp(src_mtp, out_mtp, mtp_dtype="mxfp8")
+        assert mstats["mtp_trunk_tensors"] == 3 and mstats["mtp_expert_subtensors"] == 4, mstats
+        mt_bytes = (out_mtp / "mtp_trunk.bin").read_bytes()
+        me_bytes = (out_mtp / "mtp_experts.bin").read_bytes()
+        assert len(me_bytes) == PR_EXPERT_BYTES and me_bytes[:PR_EXPERT_W1_BYTES] == b"\xC1" * PR_EXPERT_W1_BYTES
+        # Sorted entries: mtp_layers.0.gate.weight (BF16), mtp_linear.weight (F8_E4M3), mtp_norm_h.weight (BF16)
+        hdr_sz = struct.calcsize(TRUNK_HEADER_FMT)
+        ent_sz = struct.calcsize(TENSOR_ENTRY_FMT)
+        me0 = struct.unpack_from(TENSOR_ENTRY_FMT, mt_bytes, hdr_sz)
+        me1 = struct.unpack_from(TENSOR_ENTRY_FMT, mt_bytes, hdr_sz + ent_sz)
+        assert me0[0].rstrip(b"\x00") == b"mtp_layers.0.gate.weight" and me0[1] == DTYPE_MAP["BF16"]
+        assert me1[0].rstrip(b"\x00") == b"mtp_linear.weight" and me1[1] == DTYPE_MAP["F8_E4M3"]
+
+        print("[PASS] repack.py self-test: PrTrunkHeader (152B), PrTensorEntry (120B), PrEmbedHeader (32B), experts.bin + MTP sidecars, BF16 + MXFP8 + ties-to-even FP4 OK")
     return 0
 
 
@@ -842,6 +1044,8 @@ def main() -> int:
                     help="4-bit scale format for --fp4-families: mxfp4 (UE8M0 RTN), mxfp4_mse (UE8M0 MSE), fp4_f16 (FP16 MSE)")
     ap.add_argument("--trunk-only", action="store_true",
                     help="Write only trunk.bin (skip tok_embeddings.bin and experts.bin)")
+    ap.add_argument("--mtp-only", action="store_true",
+                    help="Pack only optional MTP sidecars (mtp_trunk.bin + mtp_experts.bin)")
     ap.add_argument("--keep-qscale", action="store_true", help="Keep F32 qscale_weight sidecars in trunk.bin")
     ap.add_argument("--self-test", action="store_true", help="Run synthetic round-trip self-test")
     args = ap.parse_args()
@@ -850,6 +1054,11 @@ def main() -> int:
         return run_self_test()
     if not args.src or not args.out:
         ap.error("--src and --out are required unless --self-test is set")
+
+    if args.mtp_only:
+        stats = repack_mtp(args.src, args.out, mtp_dtype=args.trunk_dtype)
+        print(json.dumps(stats, indent=2))
+        return 0
 
     fp4_fams = {s.strip() for s in args.fp4_families.split(",") if s.strip()}
     stats = repack_checkpoint(

@@ -236,3 +236,30 @@ Pre-encoded two real repo-code files independently from a shared `L0` base (`pos
 | **M8d — Live `[THINK]` Budget (`128t`) + Post-Turn `[THINK]` GC** | Turn 1 capped at `128` think tokens (`cancel` + append `[/THINK]` + resume), evicted `131` `[THINK]` KV slots in **`0.404 ms`** (`363 → 232`, `0` re-prefill), then ran Turn 2 follow-up edit (`think_budget=96`) | Turn 1 **`32.46 s`** (`321t` vs `47.7 s`/`725t` uncapped = **`1.47×` faster**), `clang -Wall -Wextra` **0 warnings**; Turn 2 **`23.61 s`**, **0 warnings**, exact `Fib(0..14)` + `Total primes: 6` |
 
 - **Architectural Payoff**: A `.prkv` repo cache encoded from bare `<s>` is **system-prompt-independent** (never needs re-indexing when prompts change), scales past `9K+` tokens (`4.5×` DSA `top_k`) at **`>1,000×` prefill speedup** when paired with a 1-line manifest, and pairs cleanly with live `[THINK]` budgeting + sub-millisecond post-turn `[THINK]` KV GC.
+
+---
+
+## M9 — Native 1-Layer MTP Speculative Decoding (`mtp_trunk.bin` + `mtp_experts.bin`, Real 95.2B)
+
+Wired NemoChonk-Nano's official 1-layer Multi-Token Prediction (MTP) head (`mtp_layers.0`: NoPE SparseMQA + 512-expert Shortcut Latent MoE, plain residual) into the engine as optional sidecars (`make repack-mtp` → `mtp_trunk.bin` `80 MiB` MXFP8 + `mtp_experts.bin` `1.6 GiB` native MXFP4) with **zero new Metal shaders** and **zero `cache.c` changes**. Dedicated 2-chunk (`510 MiB` = `160/512` hot MTP experts) `PrExpertCache` hooked into `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` + 1-layer FP16 `mtp_kv` (`40 MiB` at `32K`).
+
+### Fusion Formula Empirical Verification (Real 95.2B, Depth=1)
+Tested all 4 combinations of pre-/post-`final_norm` main hidden state `h` and `[e, h]` vs `[h, e]` concatenation into `mtp_linear [3072, 6144]`:
+- **`[RMSNorm(embed(tok), mtp_norm_e), RMSNorm(h_post_norm, mtp_norm_h)]`** → **`69.2%` acceptance** (exact formula; all other 3 variants yielded `0.0%–4.8%`).
+- Recursive depth chaining (`d >= 1`): passing raw `mtp_x_buf` vs post-`mtp_norm` `x_norm_buf` produced identical acceptance (`52.0%` vs `51.7%` at depth=2; `41.6%` vs `43.3%` at depth=3).
+
+### Depth Sweep on 512-Expert MoE (`repacked-fp4-trunk`, `--chunks 48 --max-seq 32768`)
+- **Fresh C11 code (`T=0.0`, `180t`, all `180/180` exact greedy parity)**: `baseline 13.93 tok/s (1.00×)` → **`MTP depth=1: 17.39 tok/s (1.25×, acc=70.5%)`**, `depth=2: 17.27 tok/s (1.24×, 52.0%)`, `depth=3: 14.38 tok/s (1.03×, 41.6%)`.
+- **Fresh prose (`T=0.7`, `150t`)**: `baseline 13.91 tok/s (1.00×)` → **`MTP depth=1: 16.46 tok/s (1.18×, acc=56.8%)`**, `depth=2: 16.04 tok/s (1.15×, 46.4%)`, `depth=3: 11.77 tok/s (0.85×, 24.8%)`.
+- **Why `depth=1` wins on a 512-expert MoE**: Each extra draft token expands `B` in `pr_model_verify_batch`, fanning out linearly across unique routed experts (~17 at `B=2`, ~25 at `B=3`, ~33 at `B=4`) and SSD misses, plus `~11 ms` per MTP draft step. `B=2` (`depth=1`) captures the bulk of the speedup with minimal MoE fan-out.
+
+### Final 4-Workload A/B Benchmark (`hybrid ng4+mtp1` = Free 4–5-Gram First, Else MTP Depth=1)
+
+| Workload | Baseline (`off`) | `ngram-4` only | `MTP depth=1` only | **`hybrid ng4+mtp1` (Default)** | Exact Parity |
+| --- | --- | --- | --- | --- | --- |
+| **`fresh_c11` (`T=0.0`, `180t`)** | `13.63 tok/s` (`1.00×`) | `18.52 tok/s` (`1.36×`, `81.2%`) | `18.46 tok/s` (`1.35×`, `72.8%`) | **`20.30 tok/s` (`1.49×`, `72.6%`)** | **`180/180`** |
+| **`make_edit` (`T=0.0`, `200t`)** | `13.63 tok/s` (`1.00×`) | `17.60 tok/s` (`1.29×`, `44.2%`) | `18.79 tok/s` (`1.38×`, `78.4%`) | **`19.61 tok/s` (`1.44×`, `66.4%`)** | **`200/200`** |
+| **`prose` (`T=0.7`, `150t`)** | `13.50 tok/s` (`1.00×`) | `15.36 tok/s` (`1.14×`, `50.0%`) | `16.38 tok/s` (`1.21×`, `56.4%`) | **`16.49 tok/s` (`1.22×`, `53.2%`)** | Lossless rejection |
+| **`chat` (`T=1.0, min_p=0.005`, `150t`)** | `13.86 tok/s` (`1.00×`) | `17.00 tok/s` (`1.23×`, `50.0%`) | `15.75 tok/s` (`1.14×`, `44.5%`) | **`17.48 tok/s` (`1.26×`, `51.8%`)** | Lossless rejection |
+
+- **Result**: `hybrid ng4+mtp1` (`--spec-draft 4 --mtp-depth 1`, default whenever `mtp_trunk.bin` + `mtp_experts.bin` are present) wins **4 out of 4 workloads** with zero regressions, hitting **`19.6–20.3 tok/s` (`1.44–1.49×`)** on coding/editing and **`16.5–17.5 tok/s` (`1.22–1.26×`)** on prose and `T=1.0` chat with **`380/380` exact greedy parity**.

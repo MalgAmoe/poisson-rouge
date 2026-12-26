@@ -39,7 +39,7 @@ HEADERS   := include/shared_types.h include/model_format.h include/metal_backend
              include/metal_backend_internal.h include/metal_kernels.h include/vm_slab.h \
              include/cache.h include/tokenizer.h include/model.h include/server.h
 
-.PHONY: all clean asan tsan check test-kernels test-tokenizer test-python test-server smoke-44 smoke-44-mxfp8 fetch-weights repack repack-mxfp8 repack-fp4-trunk
+.PHONY: all clean asan tsan check test-kernels test-tokenizer test-python test-server smoke-44 smoke-44-mxfp8 fetch-weights repack repack-mxfp8 repack-fp4-trunk repack-mtp
 
 all: $(M1_BIN) $(M1_SHADER) $(M2_BIN) $(M2_SHADER) $(M3_BIN) $(TOK_BIN)
 
@@ -112,6 +112,10 @@ repack-mxfp8:
 repack-fp4-trunk:
 	uv run --no-project --with numpy python3 tools/repack.py --src weights/hf --out weights/repacked-fp4-trunk \
 		--trunk-dtype mxfp8 --lm-head-dtype mxfp8 --fp4-families ffn,gdp --fp4-mode fp4_f16
+
+repack-mtp:
+	uv run --no-project --with numpy python3 tools/repack.py --src weights/hf --out weights/repacked-fp4-trunk \
+		--trunk-dtype mxfp8 --mtp-only
 
 check: all test-kernels smoke-44 smoke-44-mxfp8 test-server test-python test-tokenizer
 	@echo "ALL CHECKS PASSED"

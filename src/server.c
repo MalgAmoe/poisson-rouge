@@ -516,6 +516,8 @@ typedef struct {
     bool      has_prefix_len;
     uint32_t  spec_draft;
     bool      has_spec_draft;
+    uint32_t  mtp_depth;
+    bool      has_mtp_depth;
     uint32_t  think_budget;
     bool      has_think_budget;
     uint32_t  start;
@@ -622,6 +624,8 @@ static bool jcmd_parse(const char *line, size_t len, JsonCmd *c) {
             uint64_t v = 0; ok = j_parse_u64(&j, &v); c->prefix_len = (uint32_t)v; c->has_prefix_len = ok;
         } else if (strcmp(key, "spec_draft") == 0) {
             uint64_t v = 0; ok = j_parse_u64(&j, &v); c->spec_draft = (uint32_t)v; c->has_spec_draft = ok;
+        } else if (strcmp(key, "mtp_depth") == 0) {
+            uint64_t v = 0; ok = j_parse_u64(&j, &v); c->mtp_depth = (uint32_t)v; c->has_mtp_depth = ok;
         } else if (strcmp(key, "think_budget") == 0) {
             uint64_t v = 0; ok = j_parse_u64(&j, &v); c->think_budget = (uint32_t)v; c->has_think_budget = ok;
         } else if (strcmp(key, "start") == 0) {
@@ -697,6 +701,7 @@ typedef struct {
 
     uint64_t           seed;
     uint32_t           default_spec_draft;
+    uint32_t           default_mtp_depth;
 
     uint32_t           eos_id;
     int32_t            think_open_id;
@@ -772,12 +777,13 @@ static void send_ready(PrServer *s, Client *c) {
     sb_init(&sb, 256);
     sb_printf(&sb,
               "{\"ev\":\"ready\",\"proto\":1,\"vocab\":%u,\"pos\":%u,\"max_seq\":%u,"
-              "\"has_tokenizer\":%s,\"eos_id\":%u,\"think_open\":%d,\"think_close\":%d,"
-              "\"tool_calls\":%d}\n",
+              "\"has_tokenizer\":%s,\"has_mtp\":%s,\"eos_id\":%u,\"think_open\":%d,"
+              "\"think_close\":%d,\"tool_calls\":%d}\n",
               pr_model_vocab_size(s->m),
               pr_model_pos(s->m) + (s->has_pending_tok ? 1u : 0u),
               pr_model_max_seq(s->m),
               s->tok ? "true" : "false",
+              pr_model_has_mtp(s->m) ? "true" : "false",
               s->eos_id,
               s->think_open_id,
               s->think_close_id,
@@ -1359,6 +1365,9 @@ static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
     float    min_p    = cmd->has_min_p ? (float)cmd->min_p : 0.005f;
     uint32_t eos_id   = cmd->has_eos_id ? cmd->eos_id : s->eos_id;
     uint32_t spec_d   = cmd->has_spec_draft ? cmd->spec_draft : s->default_spec_draft;
+    uint32_t mtp_d    = cmd->has_mtp_depth ? cmd->mtp_depth : s->default_mtp_depth;
+    if (!pr_model_has_mtp(s->m)) mtp_d = 0u;
+    if (mtp_d > PR_MTP_MAX_DEPTH) mtp_d = PR_MTP_MAX_DEPTH;
     uint64_t seed     = cmd->has_seed ? cmd->seed : s->seed;
 
     double t_req0 = now_ms();
@@ -1446,6 +1455,7 @@ static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
 
     double   ttft_ms       = 0.0;
     double   decode_ms_sum = 0.0;
+    double   mtp_draft_ms  = 0.0;
     uint64_t hits          = 0;
     uint64_t misses        = 0;
     uint32_t generated     = 0;
@@ -1492,22 +1502,33 @@ static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
 
         uint32_t cur_tok = s->pending_tok;
         uint32_t rem     = max_toks - generated;
-        uint32_t max_d   = (spec_d > 0 && rem > 1u) ? ((rem - 1u < spec_d) ? (rem - 1u) : spec_d) : 0u;
+        uint32_t max_ng  = (spec_d > 0 && rem > 1u) ? ((rem - 1u < spec_d) ? (rem - 1u) : spec_d) : 0u;
+        uint32_t max_mtp = (mtp_d > 0 && rem > 1u)  ? ((rem - 1u < mtp_d)  ? (rem - 1u) : mtp_d)  : 0u;
         if (cmd->has_think_budget && chan == CHAN_THINK && !tt.think_closed) {
             uint32_t rem_th = (cmd->think_budget > tt.think_toks) ? (cmd->think_budget - tt.think_toks) : 0u;
-            if (max_d > rem_th) max_d = rem_th;
+            if (max_ng  > rem_th) max_ng  = rem_th;
+            if (max_mtp > rem_th) max_mtp = rem_th;
         }
-        if (max_d > PR_VERIFY_MAX_BATCH - 1u) max_d = PR_VERIFY_MAX_BATCH - 1u;
-        if (cur_pos + 1u + max_d > max_seq) {
-            max_d = (cur_pos + 1u < max_seq) ? (max_seq - cur_pos - 1u) : 0u;
-        }
+        if (max_ng  > PR_VERIFY_MAX_BATCH - 1u) max_ng  = PR_VERIFY_MAX_BATCH - 1u;
+        if (max_mtp > PR_VERIFY_MAX_BATCH - 1u) max_mtp = PR_VERIFY_MAX_BATCH - 1u;
+        uint32_t avail_seq = (cur_pos + 1u < max_seq) ? (max_seq - cur_pos - 1u) : 0u;
+        if (max_ng  > avail_seq) max_ng  = avail_seq;
+        if (max_mtp > avail_seq) max_mtp = avail_seq;
 
-        /* Build lookup slice: hist[0..hist_len-1] + cur_tok */
+        /* Draft candidate tokens: try free prompt-lookup n-gram first, else native MTP head! */
         uint32_t draft[PR_VERIFY_MAX_BATCH];
         uint32_t dlen = 0;
-        if (max_d > 0 && hist_ensure(s, s->hist_len + 1u)) {
+        bool used_mtp = false;
+        if (max_ng > 0 && hist_ensure(s, s->hist_len + 1u)) {
             s->hist[s->hist_len] = cur_tok;
-            dlen = find_ngram_draft(s->hist, s->hist_len + 1u, eos_id, vocab, draft, max_d);
+            dlen = find_ngram_draft(s->hist, s->hist_len + 1u, eos_id, vocab, draft, max_ng);
+        }
+        if (dlen == 0 && max_mtp > 0) {
+            double dms = 0.0;
+            dlen = pr_model_mtp_draft(s->m, cur_tok, max_mtp, eos_id, draft, &dms);
+            mtp_draft_ms  += dms;
+            decode_ms_sum += dms;
+            used_mtp = (dlen > 0);
         }
 
         if (dlen > 0) {
@@ -1529,6 +1550,7 @@ static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
 
             bool all_acc = true;
             bool stopped = false;
+            uint32_t keep_n = B;
             for (uint32_t i = 0; i < dlen; i++) {
                 uint32_t chosen = 0;
                 bool acc = pr_sample_verify_step(
@@ -1537,7 +1559,8 @@ static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
                 if (acc) spec_accepted++;
 
                 if (is_stop_tok(chosen, eos_id, cmd)) {
-                    pr_model_rollback_verify(s->m, B, i + 1u);
+                    keep_n = i + 1u;
+                    pr_model_rollback_verify(s->m, B, keep_n);
                     reason  = (chosen == eos_id) ? "eos" : "stop";
                     stopped = true;
                     all_acc = false;
@@ -1551,7 +1574,8 @@ static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
                 if (!acc) {
                     /* Keep batch[0..i] (which are already in hist), discard batch[i+1..B-1].
                      * `chosen` becomes pending_tok (not yet fed into m->pos). */
-                    pr_model_rollback_verify(s->m, B, i + 1u);
+                    keep_n = i + 1u;
+                    pr_model_rollback_verify(s->m, B, keep_n);
                     s->pending_tok     = chosen;
                     s->has_pending_tok = true;
                     all_acc = false;
@@ -1560,6 +1584,9 @@ static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
 
                 /* Accepted draft[i] WAS fed as batch[i + 1] */
                 (void)hist_push(s, chosen);
+            }
+            if (used_mtp) {
+                pr_model_mtp_after_verify(s->m, dlen, keep_n);
             }
 
             if (stopped) break;
@@ -1655,7 +1682,7 @@ static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
     sb_printf(&sb,
               ",\"reason\":\"%s\",\"pos\":%u,\"generated\":%u,\"skipped\":%u,"
               "\"think_toks\":%u,\"think_gc_evicted\":%u,"
-              "\"ttft_ms\":%.2f,\"decode_ms\":%.2f,\"tok_s\":%.2f,"
+              "\"ttft_ms\":%.2f,\"decode_ms\":%.2f,\"mtp_draft_ms\":%.2f,\"tok_s\":%.2f,"
               "\"hits\":%llu,\"misses\":%llu,\"spec_proposed\":%u,\"spec_accepted\":%u,"
               "\"phys_mib\":%.1f,\"pressure\":%d}\n",
               reason,
@@ -1666,6 +1693,7 @@ static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
               think_gc_evicted,
               ttft_ms,
               decode_ms_sum,
+              mtp_draft_ms,
               tok_s,
               (unsigned long long)hits,
               (unsigned long long)misses,
@@ -2082,6 +2110,7 @@ int pr_server_run(const PrServerConfig *cfg) {
     s.is_stdio           = (cfg->sock_path == NULL || cfg->sock_path[0] == '\0');
     s.seed               = cfg->seed;
     s.default_spec_draft = cfg->spec_draft;
+    s.default_mtp_depth  = cfg->mtp_depth;
     s.eos_id             = s.tok ? pr_tok_eos_id(s.tok) : 2u;
     s.think_open_id      = s.tok ? pr_tok_special_id(s.tok, "[THINK]")      : 34;
     s.think_close_id     = s.tok ? pr_tok_special_id(s.tok, "[/THINK]")     : 35;

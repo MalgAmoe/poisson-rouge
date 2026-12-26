@@ -10,7 +10,7 @@
 
 - [SPEC.md](SPEC.md) — Current-state architecture specification (hardware baseline, exact model geometry, 4-tier memory & binary formats, Metal 4.0 pipeline, and 128K performance baseline).
 - [docs/DECISIONS.md](docs/DECISIONS.md) — Measured architecture decisions, tradeoffs, and reproduction fingerprints.
-- [docs/LOG.md](docs/LOG.md) — Full chronological M0–M7 experiment & benchmark journal.
+- [docs/LOG.md](docs/LOG.md) — Full chronological M0–M9 experiment & benchmark journal.
 - [docs/HARNESS_AND_MEMORY_IDEAS.md](docs/HARNESS_AND_MEMORY_IDEAS.md) — Native harness, observability, and layered working-memory design notes.
 - [docs/params.json](docs/params.json) & [docs/tensor_manifest.json](docs/tensor_manifest.json) — Upstream config and full 60,861-tensor manifest fetched via HTTP Range requests.
 
@@ -26,6 +26,7 @@ make fetch-weights
 make repack              # Lossless BF16 trunk (7.85 GiB) + native MXFP4 experts (44.625 GiB)
 make repack-mxfp8        # Optional: Mixed BF16/MXFP8 trunk (4.77 GiB)
 make repack-fp4-trunk    # Daily driver: Surgical FP4-F16 trunk (2.85 GiB, +48 cached chunks, 128K ready)
+make repack-mtp          # Optional native MTP sidecars (80 MiB trunk + 1.6 GiB experts -> +22-49% decode speedup)
 
 # Exact full-vocabulary NLL/KL + fresh-process speed & C11/tool-call gate
 uv run --no-project --with numpy --with mistral-common python3 tools/eval_precision.py \
@@ -38,10 +39,10 @@ uv run --no-project --with numpy --with mistral-common python3 tools/eval_precis
     --profile weights/cache_profile.bin --chunks 48 --max-seq 131072 \
     --prompt "Explain Mach VM zero-copy buffers."
 
-# Start persistent native NDJSON Unix-socket daemon (32K default working window; weights stay warm across harness restarts)
+# Start persistent native NDJSON Unix-socket daemon (32K default working window; hybrid ngram-4 + MTP-1 active automatically)
 ./build/poisson_rouge --model-dir weights/repacked-fp4-trunk --tekken weights/hf/tekken.json \
     --profile weights/cache_profile.bin --checkpoint-dir weights/checkpoints \
-    --chunks 48 --max-chunks 56 --max-seq 32768 --spec-draft 4 \
+    --chunks 48 --max-chunks 56 --max-seq 32768 --spec-draft 4 --mtp-depth 1 \
     --serve-sock /tmp/poisson-rouge.sock
 
 # Interactive multi-turn chat over the running daemon (or add --spawn to run standalone without a separate daemon)

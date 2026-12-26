@@ -125,6 +125,16 @@ bool         pr_model_verify_batch(PrModel *m, const uint32_t *token_ids, uint32
 const float *pr_model_verify_logits_ptr(const PrModel *m, uint32_t idx);
 void         pr_model_rollback_verify(PrModel *m, uint32_t batch_len, uint32_t keep_n);
 
+/* Native 1-layer depth-3 Multi-Token Prediction (MTP) speculative drafter:
+ *   Loaded automatically when optional `mtp_trunk.bin` + `mtp_experts.bin` exist in model_dir.
+ *   Reuses existing SparseMQA + Shortcut-MoE Metal 4 kernels and main model's lm_head. */
+#define PR_MTP_MAX_DEPTH 3u
+
+bool     pr_model_has_mtp(const PrModel *m);
+uint32_t pr_model_mtp_draft(PrModel *m, uint32_t cur_tok, uint32_t depth, uint32_t eos_id,
+                            uint32_t *out_draft, double *out_draft_ms);
+void     pr_model_mtp_after_verify(PrModel *m, uint32_t dlen, uint32_t keep_n);
+
 /* Recommended NemoChonk sampler: temperature=1.0, top_p=1.0, min_p=0.005 (temp<=0 => greedy) */
 uint32_t pr_sample_min_p(
     const float *logits,

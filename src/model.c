@@ -177,6 +177,26 @@ typedef struct {
 } PrPrefixFileHdr;
 
 typedef struct {
+    uint64_t norm_h;
+    uint64_t norm_e;
+    uint64_t norm_out;
+    PrMatRef linear;
+    uint64_t attn_norm;
+    PrMatRef wq, wk, wv, wo;
+    uint64_t idx_q_norm_w, idx_q_norm_b;
+    PrMatRef idx_wq_b, idx_wk, idx_w_proj;
+    uint64_t idx_k_norm_w, idx_k_norm_b;
+    uint64_t sc_pre_norm;
+    PrMatRef gate;
+    uint64_t router_biases;
+    PrMatRef down_proj;
+    uint64_t routed_norm;
+    PrMatRef up_proj;
+    uint64_t ffn_norm;
+    PrMatRef shared_w1, shared_w2;
+} MtpWeights;
+
+typedef struct {
     char      path[768];
     uint32_t  n_tokens;
     uint64_t  hash_lo;
@@ -279,6 +299,24 @@ struct PrModel {
     PrMetalBuf       *verify_q_conv_hist; /* [32, PR_VERIFY_MAX_BATCH, 3, 3072] FP32 Shared */
     PrMetalBuf       *verify_k_conv_hist; /* [32, PR_VERIFY_MAX_BATCH, 3, 9216] FP32 Shared */
     PrMetalBuf       *verify_v_conv_hist; /* [32, PR_VERIFY_MAX_BATCH, 3, 4608] FP32 Shared */
+
+    /* Optional native 1-layer depth-3 MTP speculative drafter (mtp_trunk.bin + mtp_experts.bin) */
+    bool              has_mtp;
+    PrVmSlab          mtp_slab;
+    PrMetalBuf       *mtp_trunk_buf;      /* ~80 MiB MXFP8 MTP non-expert weights */
+    PrExpertCache    *mtp_cache;          /* 2 chunks (510 MiB = 160/512 hot MTP experts) */
+    MtpWeights        mtp_w;
+    PrMetalBuf       *mtp_kv_k_idx;       /* [max_seq, 128] FP16 Shared */
+    PrMetalBuf       *mtp_kv_k;           /* [max_seq, 256] FP16 Shared */
+    PrMetalBuf       *mtp_kv_v;           /* [max_seq, 256] FP16 Shared */
+    uint32_t          mtp_pos;
+    uint32_t          mtp_pos_before_draft;
+    PrMetalBuf       *mtp_e_buf;          /* [dim] FP32 Shared (converted embed) */
+    PrMetalBuf       *mtp_h_last;         /* [dim] FP32 Shared (main model hidden state) */
+    PrMetalBuf       *mtp_h_verify;       /* [PR_VERIFY_MAX_BATCH, dim] FP32 Shared */
+    PrMetalBuf       *mtp_eh_buf;         /* [2*dim] FP32 Private/Shared concat [norm(e), norm(h)] */
+    PrMetalBuf       *mtp_x_buf;          /* [dim] FP32 Private (MTP layer residual stream) */
+    PrMetalBuf       *mtp_logits_buf;     /* [vocab] FP32 Shared */
 };
 
 /* Binary search sorted PrTensorEntry directory */
@@ -343,6 +381,140 @@ static void pressure_cb(PrPressureLevel level, void *user_ctx) {
                     (int)level, before, after, (double)after * 255.0 / 1024.0);
         }
     }
+    if (m && m->mtp_cache) {
+        pr_cache_handle_pressure(m->mtp_cache, level);
+    }
+}
+
+static void destroy_mtp_sidecars(PrModel *m) {
+    if (!m) return;
+    pr_metal_buf_destroy(m->mtp_logits_buf); m->mtp_logits_buf = NULL;
+    pr_metal_buf_destroy(m->mtp_x_buf);      m->mtp_x_buf      = NULL;
+    pr_metal_buf_destroy(m->mtp_eh_buf);     m->mtp_eh_buf     = NULL;
+    pr_metal_buf_destroy(m->mtp_h_verify);   m->mtp_h_verify   = NULL;
+    pr_metal_buf_destroy(m->mtp_h_last);     m->mtp_h_last     = NULL;
+    pr_metal_buf_destroy(m->mtp_e_buf);      m->mtp_e_buf      = NULL;
+    pr_metal_buf_destroy(m->mtp_kv_v);       m->mtp_kv_v       = NULL;
+    pr_metal_buf_destroy(m->mtp_kv_k);       m->mtp_kv_k       = NULL;
+    pr_metal_buf_destroy(m->mtp_kv_k_idx);   m->mtp_kv_k_idx   = NULL;
+    pr_cache_destroy(m->mtp_cache);          m->mtp_cache      = NULL;
+    pr_metal_buf_destroy(m->mtp_trunk_buf);  m->mtp_trunk_buf  = NULL;
+    pr_vm_slab_free(&m->mtp_slab);
+    m->has_mtp = false;
+}
+
+static bool load_mtp_sidecars(PrModel *m, const PrModelConfig *cfg) {
+    char mtp_trunk_path[512], mtp_exp_path[512];
+    snprintf(mtp_trunk_path, sizeof(mtp_trunk_path), "%s/mtp_trunk.bin",   cfg->model_dir);
+    snprintf(mtp_exp_path,   sizeof(mtp_exp_path),   "%s/mtp_experts.bin", cfg->model_dir);
+
+    struct stat st_t, st_e;
+    if (stat(mtp_trunk_path, &st_t) != 0 || stat(mtp_exp_path, &st_e) != 0) {
+        return false; /* Optional sidecars absent */
+    }
+    if (st_e.st_size < (off_t)PR_EXPERT_BYTES) return false;
+
+    FILE *tf = fopen(mtp_trunk_path, "rb");
+    if (!tf) return false;
+
+    PrTrunkHeader mhdr;
+    if (fread(&mhdr, sizeof(mhdr), 1, tf) != 1 || mhdr.magic != PR_TRUNK_MAGIC ||
+        mhdr.version != PR_FORMAT_VERSION || mhdr.dim != m->hdr.dim ||
+        mhdr.n_tensors == 0 || mhdr.payload_bytes == 0) {
+        fclose(tf);
+        return false;
+    }
+
+    PrTensorEntry *entries = malloc((size_t)mhdr.n_tensors * sizeof(PrTensorEntry));
+    if (!entries || fread(entries, sizeof(PrTensorEntry), mhdr.n_tensors, tf) != mhdr.n_tensors) {
+        free(entries);
+        fclose(tf);
+        return false;
+    }
+
+    MtpWeights *w = &m->mtp_w;
+    bool ok =
+        req_off(entries, mhdr.n_tensors, "mtp_norm_h.weight",                            &w->norm_h) &&
+        req_off(entries, mhdr.n_tensors, "mtp_norm_e.weight",                            &w->norm_e) &&
+        req_off(entries, mhdr.n_tensors, "mtp_norm.weight",                              &w->norm_out) &&
+        req_mat(entries, mhdr.n_tensors, "mtp_linear.weight",                            &w->linear) &&
+        req_off(entries, mhdr.n_tensors, "mtp_layers.0.attention_norm.weight",           &w->attn_norm) &&
+        req_mat(entries, mhdr.n_tensors, "mtp_layers.0.attention.wq.weight",             &w->wq) &&
+        req_mat(entries, mhdr.n_tensors, "mtp_layers.0.attention.wk.weight",             &w->wk) &&
+        req_mat(entries, mhdr.n_tensors, "mtp_layers.0.attention.wv.weight",             &w->wv) &&
+        req_mat(entries, mhdr.n_tensors, "mtp_layers.0.attention.wo.weight",             &w->wo) &&
+        req_off(entries, mhdr.n_tensors, "mtp_layers.0.attention.indexer.q_input_norm.weight", &w->idx_q_norm_w) &&
+        req_off(entries, mhdr.n_tensors, "mtp_layers.0.attention.indexer.q_input_norm.bias",   &w->idx_q_norm_b) &&
+        req_mat(entries, mhdr.n_tensors, "mtp_layers.0.attention.indexer.wq_b.weight",         &w->idx_wq_b) &&
+        req_mat(entries, mhdr.n_tensors, "mtp_layers.0.attention.indexer.wk.weight",           &w->idx_wk) &&
+        req_mat(entries, mhdr.n_tensors, "mtp_layers.0.attention.indexer.weights_proj.weight", &w->idx_w_proj) &&
+        req_off(entries, mhdr.n_tensors, "mtp_layers.0.attention.indexer.k_norm.weight",       &w->idx_k_norm_w) &&
+        req_off(entries, mhdr.n_tensors, "mtp_layers.0.attention.indexer.k_norm.bias",         &w->idx_k_norm_b) &&
+        req_off(entries, mhdr.n_tensors, "mtp_layers.0.shortcut_moe_pre_norm.weight",          &w->sc_pre_norm) &&
+        req_mat(entries, mhdr.n_tensors, "mtp_layers.0.gate.weight",                           &w->gate) &&
+        req_off(entries, mhdr.n_tensors, "mtp_layers.0.router_biases",                         &w->router_biases) &&
+        req_mat(entries, mhdr.n_tensors, "mtp_layers.0.routed_expert_down_proj.weight",        &w->down_proj) &&
+        req_off(entries, mhdr.n_tensors, "mtp_layers.0.routed_expert_norm.weight",             &w->routed_norm) &&
+        req_mat(entries, mhdr.n_tensors, "mtp_layers.0.routed_expert_up_proj.weight",          &w->up_proj) &&
+        req_off(entries, mhdr.n_tensors, "mtp_layers.0.ffn_norm.weight",                       &w->ffn_norm) &&
+        req_mat(entries, mhdr.n_tensors, "mtp_layers.0.shared_experts.w1.weight",              &w->shared_w1) &&
+        req_mat(entries, mhdr.n_tensors, "mtp_layers.0.shared_experts.w2.weight",              &w->shared_w2);
+    free(entries);
+    if (!ok) { fclose(tf); return false; }
+
+    size_t slab_bytes = (size_t)mhdr.payload_bytes;
+    if (!pr_vm_slab_alloc(&m->mtp_slab, mhdr.payload_bytes, PR_VM_ALLOC_VM_ALLOCATE)) { fclose(tf); return false; }
+    if (fseeko(tf, (off_t)mhdr.payload_offset, SEEK_SET) != 0 ||
+        fread(m->mtp_slab.ptr, 1, slab_bytes, tf) != slab_bytes) {
+        fclose(tf);
+        pr_vm_slab_free(&m->mtp_slab);
+        return false;
+    }
+    fclose(tf);
+
+    m->mtp_trunk_buf = pr_metal_wrap_nocopy_buffer(m->mctx, m->mtp_slab.ptr, m->mtp_slab.length);
+    if (!m->mtp_trunk_buf) { destroy_mtp_sidecars(m); return false; }
+
+    PrCacheConfig mccfg = {
+        .backend              = PR_BACKEND_PATH_A,
+        .evict_policy         = PR_EVICT_CLOCK_LFU,
+        .shrink_mode          = PR_SHRINK_HARD_RELEASE,
+        .sparse_page_size     = PR_SPARSE_16K,
+        .initial_chunks       = 2, /* 510 MiB = 160/512 hot MTP experts (31.3%) */
+        .max_chunks           = 3,
+        .min_chunks           = 1,
+        .age_interval_tokens  = 256,
+        .use_mtlio_for_path_a = true,
+        .pread_threads        = 4,
+        .io_scratch_cap_bytes = 32ULL << 20,
+        .io_priority          = PR_IO_PRIO_NORMAL,
+        .experts_path         = mtp_exp_path,
+    };
+    m->mtp_cache = pr_cache_create(m->mctx, &mccfg);
+    if (!m->mtp_cache) { destroy_mtp_sidecars(m); return false; }
+
+    const uint32_t D = m->hdr.dim;
+    m->mtp_kv_k_idx   = pr_metal_alloc_buffer(m->mctx, (uint64_t)m->max_seq_len * PR_DSA_IDX_DIM  * sizeof(uint16_t), false);
+    m->mtp_kv_k       = pr_metal_alloc_buffer(m->mctx, (uint64_t)m->max_seq_len * PR_MQA_HEAD_DIM * sizeof(uint16_t), false);
+    m->mtp_kv_v       = pr_metal_alloc_buffer(m->mctx, (uint64_t)m->max_seq_len * PR_MQA_HEAD_DIM * sizeof(uint16_t), false);
+    m->mtp_e_buf      = pr_metal_alloc_buffer(m->mctx, (uint64_t)D * sizeof(float), false);
+    m->mtp_h_last     = pr_metal_alloc_buffer(m->mctx, (uint64_t)D * sizeof(float), false);
+    m->mtp_h_verify   = pr_metal_alloc_buffer(m->mctx, (uint64_t)PR_VERIFY_MAX_BATCH * D * sizeof(float), false);
+    m->mtp_eh_buf     = pr_metal_alloc_buffer(m->mctx, (uint64_t)2u * D * sizeof(float), false);
+    m->mtp_x_buf      = pr_metal_alloc_buffer(m->mctx, (uint64_t)D * sizeof(float), true);
+    m->mtp_logits_buf = pr_metal_alloc_buffer(m->mctx, (uint64_t)m->hdr.vocab_size * sizeof(float), false);
+
+    if (!m->mtp_kv_k_idx || !m->mtp_kv_k || !m->mtp_kv_v || !m->mtp_e_buf ||
+        !m->mtp_h_last || !m->mtp_h_verify || !m->mtp_eh_buf || !m->mtp_x_buf || !m->mtp_logits_buf) {
+        destroy_mtp_sidecars(m);
+        return false;
+    }
+
+    m->has_mtp        = true;
+    m->mtp_pos        = 0;
+    fprintf(stderr, "[mtp] loaded mtp_trunk.bin (%.1f MiB) + mtp_experts.bin (2 cache chunks = 510 MiB)\n",
+            (double)slab_bytes / (1024.0 * 1024.0));
+    return true;
 }
 
 static bool parse_blocks_from_pattern(const char *pat, BlockWeights *blocks, uint32_t *out_n,
@@ -774,6 +946,8 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
         }
     }
 
+    (void)load_mtp_sidecars(m, cfg);
+
     pr_model_reset_state(m);
     return m;
 }
@@ -783,6 +957,7 @@ void pr_model_reset_state(PrModel *m) {
     m->pos = 0;
     m->has_logits = false;
     m->snap_pos = 0;
+    m->mtp_pos = 0;
     if (m->gdp_states) {
         memset(pr_metal_buf_contents(m->gdp_states), 0, (size_t)pr_metal_buf_allocated_size(m->gdp_states));
     }
@@ -936,6 +1111,7 @@ static bool ensure_prefill_scratch(PrModel *m, uint32_t need_outer) {
 void pr_model_destroy(PrModel *m) {
     if (!m) return;
     if (m->mctx) pr_metal_pressure_stop(m->mctx);
+    destroy_mtp_sidecars(m);
     pr_metal_buf_destroy(m->verify_v_conv_hist);
     pr_metal_buf_destroy(m->verify_k_conv_hist);
     pr_metal_buf_destroy(m->verify_q_conv_hist);
@@ -1298,11 +1474,12 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
 
     /* 3. Final WideResidual readout + RMSNorm + lm_head fused directly onto the final block's batch! */
     if (compute_logits) {
+        PrMetalBuf *h_out = m->has_mtp ? m->mtp_h_last : m->x_norm_buf;
         pr_enc_wide_read_norm_bf16(b, m->streams_buf, m->trunk_buf, m->off_final_read_logit,
-                                   m->off_final_norm, &wargs, m->x_norm_buf);
+                                   m->off_final_norm, &wargs, h_out);
         pr_batch_barrier(b);
         PrBf16MatvecArgs mlm = { .M = m->hdr.vocab_size, .K = D, .mode = PR_MATVEC_PLAIN };
-        enc_trunk_matvec(b, m->trunk_buf, m->mat_lm_head, m->x_norm_buf, &mlm, m->logits_buf);
+        enc_trunk_matvec(b, m->trunk_buf, m->mat_lm_head, h_out, &mlm, m->logits_buf);
     }
 
     bool final_ok = pr_batch_commit(b, true, NULL);
@@ -2241,18 +2418,20 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
         PrCmdBatch *b = pr_batch_begin(m->kctx);
         if (!b) return false;
         if (verify_all_logits) {
+            PrMetalBuf *hv = m->has_mtp ? m->mtp_h_verify : pf->x_norm;
             pr_enc_wide_read_norm_bf16_batch(b, pf->streams, 0, m->trunk_buf,
-                                             m->off_final_read_logit, m->off_final_norm, B, &wargs, pf->x_norm, 0);
+                                             m->off_final_read_logit, m->off_final_norm, B, &wargs, hv, 0);
             pr_batch_barrier(b);
             PrMatmulBatchArgs mlm = { .M = m->hdr.vocab_size, .K = D, .B = B, .mode = PR_MATVEC_PLAIN };
-            enc_trunk_matmul_batch(b, m->trunk_buf, m->mat_lm_head, pf->x_norm, 0, &mlm, m->verify_logits, 0);
+            enc_trunk_matmul_batch(b, m->trunk_buf, m->mat_lm_head, hv, 0, &mlm, m->verify_logits, 0);
         } else if (compute_last_logits) {
             uint64_t last_st_off = (uint64_t)(B - 1u) * PR_WIDE_STREAMS * D * sizeof(float);
+            PrMetalBuf *hl = m->has_mtp ? m->mtp_h_last : m->x_norm_buf;
             pr_enc_wide_read_norm_bf16_batch(b, pf->streams, last_st_off, m->trunk_buf,
-                                             m->off_final_read_logit, m->off_final_norm, 1, &wargs, m->x_norm_buf, 0);
+                                             m->off_final_read_logit, m->off_final_norm, 1, &wargs, hl, 0);
             pr_batch_barrier(b);
             PrBf16MatvecArgs mlm = { .M = m->hdr.vocab_size, .K = D, .mode = PR_MATVEC_PLAIN };
-            enc_trunk_matvec(b, m->trunk_buf, m->mat_lm_head, m->x_norm_buf, &mlm, m->logits_buf);
+            enc_trunk_matvec(b, m->trunk_buf, m->mat_lm_head, hl, &mlm, m->logits_buf);
         }
         if (!pr_batch_commit(b, true, NULL)) return false;
     }
@@ -2263,6 +2442,11 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
         memcpy(pr_metal_buf_contents(m->logits_buf),
                (const float *)pr_metal_buf_contents(m->verify_logits) + (size_t)(B - 1u) * m->hdr.vocab_size,
                (size_t)m->hdr.vocab_size * sizeof(float));
+        if (m->has_mtp) {
+            memcpy(pr_metal_buf_contents(m->mtp_h_last),
+                   (const float *)pr_metal_buf_contents(m->mtp_h_verify) + (size_t)(B - 1u) * D,
+                   (size_t)D * sizeof(float));
+        }
         m->has_logits = true;
     } else {
         m->has_logits = compute_last_logits;
@@ -2716,6 +2900,7 @@ bool pr_model_checkpoint_load(PrModel *m, const char *path,
     m->pos        = fh.n_tokens;
     m->has_logits = (fh.has_logits != 0u);
     m->snap_pos   = 0;
+    m->mtp_pos    = 0;
     if (out_n_tokens) *out_n_tokens = fh.n_tokens;
     return true;
 }
@@ -2956,8 +3141,219 @@ void pr_model_rollback_verify(PrModel *m, uint32_t batch_len, uint32_t keep_n) {
         memcpy(pr_metal_buf_contents(m->logits_buf),
                (const float *)pr_metal_buf_contents(m->verify_logits) + (size_t)t * m->hdr.vocab_size,
                (size_t)m->hdr.vocab_size * sizeof(float));
+        if (m->has_mtp && m->mtp_h_verify && m->mtp_h_last) {
+            memcpy(pr_metal_buf_contents(m->mtp_h_last),
+                   (const float *)pr_metal_buf_contents(m->mtp_h_verify) + (size_t)t * m->hdr.dim,
+                   (size_t)m->hdr.dim * sizeof(float));
+        }
         m->has_logits = true;
     }
+}
+
+bool pr_model_has_mtp(const PrModel *m) {
+    return m && m->has_mtp;
+}
+
+static inline float bf16_to_f32_scalar(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16u;
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+/* Run 1 MTP layer step: fuses (h_in, embed(tok)) -> mtp_layers.0 (SparseMQA + Shortcut MoE) ->
+ * writes updated h_out into m->mtp_x_buf and logits into m->mtp_logits_buf. */
+static bool mtp_step_one(PrModel *m, PrMetalBuf *h_in, uint32_t tok_id, uint32_t *out_next_tok) {
+    if (!m->has_mtp || tok_id >= m->hdr.vocab_size || m->mtp_pos >= m->max_seq_len) return false;
+    const uint32_t D = m->hdr.dim;
+    const MtpWeights *w = &m->mtp_w;
+
+    /* 1. Read token embedding from tok_embeddings.bin (6 KiB pread) & convert BF16 -> FP32 */
+    uint64_t row_off = m->embed_hdr.data_offset + (uint64_t)tok_id * m->embed_hdr.row_bytes;
+    uint16_t *emb_bf16 = (uint16_t *)pr_metal_buf_contents(m->embed_row_buf);
+    if (pread(m->embed_fd, emb_bf16, m->embed_hdr.row_bytes, (off_t)row_off) != (ssize_t)m->embed_hdr.row_bytes) {
+        return false;
+    }
+    float *emb_f32 = (float *)pr_metal_buf_contents(m->mtp_e_buf);
+    for (uint32_t i = 0; i < D; i++) emb_f32[i] = bf16_to_f32_scalar(emb_bf16[i]);
+
+    /* 2. CB1: RMSNorm(e) + RMSNorm(h) -> concat [e_norm, h_norm] -> mtp_linear -> shortcut MoE router */
+    PrCmdBatch *b = pr_batch_begin(m->kctx);
+    if (!b) return false;
+
+    PrNormArgs rn_d = { .dim = D, .eps = 1e-5f };
+    pr_enc_rmsnorm_bf16_batch(b, m->mtp_e_buf, 0, m->mtp_trunk_buf, w->norm_e, 1, &rn_d, m->mtp_eh_buf, 0u);
+    pr_enc_rmsnorm_bf16_batch(b, h_in,         0, m->mtp_trunk_buf, w->norm_h, 1, &rn_d, m->mtp_eh_buf, (uint64_t)D * sizeof(float));
+    pr_batch_barrier(b);
+
+    PrBf16MatvecArgs mlin = { .M = D, .K = 2u * D, .mode = PR_MATVEC_PLAIN };
+    enc_trunk_matvec(b, m->mtp_trunk_buf, w->linear, m->mtp_eh_buf, &mlin, m->mtp_x_buf);
+    pr_batch_barrier(b);
+
+    /* Pre-mixer Shortcut MoE router + latent down-proj on m->mtp_x_buf */
+    pr_enc_rmsnorm_bf16(b, m->mtp_x_buf, m->mtp_trunk_buf, w->sc_pre_norm, &rn_d, m->sc_norm_buf);
+    pr_batch_barrier(b);
+    PrBf16MatvecArgs mg = { .M = PR_EXPERTS_PER_LAYER, .K = D, .mode = PR_MATVEC_PLAIN };
+    enc_trunk_matvec(b, m->mtp_trunk_buf, w->gate, m->sc_norm_buf, &mg, m->router_logits);
+    PrBf16MatvecArgs md = { .M = PR_EXPERT_LATENT_DIM, .K = D, .mode = PR_MATVEC_PLAIN };
+    enc_trunk_matvec(b, m->mtp_trunk_buf, w->down_proj, m->sc_norm_buf, &md, m->latent_in_buf);
+    pr_batch_barrier(b);
+    PrRouterArgs rargs = { .num_experts = PR_EXPERTS_PER_LAYER, .top_k = PR_ACTIVE_EXPERTS_PER_TOK, .routed_scale = 3.16f };
+    pr_enc_router_topk(b, m->router_logits, m->mtp_trunk_buf, w->router_biases, &rargs, m->router_ids, m->router_weights);
+    if (!pr_batch_commit(b, true, NULL)) return false;
+
+    /* 3. CPU acquires top-10 MTP experts (0..511) & launches async MTLIO misses */
+    const uint32_t *rids = (const uint32_t *)pr_metal_buf_contents(m->router_ids);
+    const float    *rwts = (const float *)pr_metal_buf_contents(m->router_weights);
+    uint32_t local_ids[PR_ACTIVE_EXPERTS_PER_TOK];
+    for (uint32_t k = 0; k < PR_ACTIVE_EXPERTS_PER_TOK; k++) {
+        local_ids[k] = (rids[k] < PR_EXPERTS_PER_LAYER) ? rids[k] : 0u;
+    }
+    PrLayerAcquire acq = {0};
+    if (!pr_cache_acquire_layer(m->mtp_cache, local_ids, PR_ACTIVE_EXPERTS_PER_TOK, true, &acq)) {
+        return false;
+    }
+
+    /* 4. CB2: SparseMQA Attention + Shared Expert (overlapped with MTLIO) -> wait -> Routed MoE -> lm_head */
+    b = pr_batch_begin(m->kctx);
+    if (!b) { pr_cache_release_layer(m->mtp_cache, &acq); return false; }
+
+    pr_enc_rmsnorm_bf16(b, m->mtp_x_buf, m->mtp_trunk_buf, w->attn_norm, &rn_d, m->x_norm_buf);
+    pr_batch_barrier(b);
+
+    PrBf16MatvecArgs mq  = { .M = 4096, .K = D, .mode = PR_MATVEC_PLAIN };
+    PrBf16MatvecArgs mkv = { .M = 256,  .K = D, .mode = PR_MATVEC_PLAIN };
+    PrBf16MatvecArgs mik = { .M = 128,  .K = D, .mode = PR_MATVEC_PLAIN };
+    PrBf16MatvecArgs miw = { .M = 4,    .K = D, .mode = PR_MATVEC_PLAIN };
+    PrNormArgs ln_q      = { .dim = D, .eps = 1e-6f };
+
+    enc_trunk_matvec(b, m->mtp_trunk_buf, w->wq, m->x_norm_buf, &mq,  m->mqa_q);
+    enc_trunk_matvec(b, m->mtp_trunk_buf, w->wk, m->x_norm_buf, &mkv, m->mqa_k);
+    enc_trunk_matvec(b, m->mtp_trunk_buf, w->wv, m->x_norm_buf, &mkv, m->mqa_v);
+    pr_enc_layernorm_bf16(b, m->x_norm_buf, m->mtp_trunk_buf, w->idx_q_norm_w, w->idx_q_norm_b, &ln_q, m->idx_qn);
+    enc_trunk_matvec(b, m->mtp_trunk_buf, w->idx_wk,     m->x_norm_buf, &mik, m->idx_k_raw);
+    enc_trunk_matvec(b, m->mtp_trunk_buf, w->idx_w_proj, m->x_norm_buf, &miw, m->idx_w);
+    pr_batch_barrier(b);
+
+    PrBf16MatvecArgs miq = { .M = 512, .K = D, .mode = PR_MATVEC_PLAIN };
+    PrNormArgs ln_k      = { .dim = 128, .eps = 1e-6f };
+    enc_trunk_matvec(b, m->mtp_trunk_buf, w->idx_wq_b, m->idx_qn, &miq, m->idx_q);
+    pr_enc_layernorm_bf16(b, m->idx_k_raw, m->mtp_trunk_buf, w->idx_k_norm_w, w->idx_k_norm_b, &ln_k, m->idx_k);
+    pr_batch_barrier(b);
+
+    PrKvAppendArgs kva = { .pos = m->mtp_pos, .idx_dim = 128, .kv_dim = 256 };
+    pr_enc_kv_append(b, m->idx_k, m->mqa_k, m->mqa_v, &kva, m->mtp_kv_k_idx, m->mtp_kv_k, m->mtp_kv_v);
+    pr_batch_barrier(b);
+
+    uint32_t seq_len = m->mtp_pos + 1u;
+    uint32_t n_sel   = (seq_len < PR_DSA_TOPK) ? seq_len : PR_DSA_TOPK;
+    PrDsaIndexerArgs iargs = { .seq_len = seq_len, .idx_heads = 4, .idx_dim = 128, .top_k = PR_DSA_TOPK };
+    PrTopkArgs       targs = { .seq_len = seq_len, .top_k = PR_DSA_TOPK };
+    PrSparseMqaArgs  margs = { .n_selected = n_sel, .q_heads = 16, .head_dim = 256, .inv_sqrt_d = 1.0f / 16.0f };
+
+    pr_enc_dsa_indexer(b, m->idx_q, m->idx_w, m->mtp_kv_k_idx, &iargs, m->dsa_scores);
+    pr_batch_barrier(b);
+    pr_enc_dsa_topk(b, m->dsa_scores, &targs, m->dsa_sel_idx);
+    pr_batch_barrier(b);
+    pr_enc_sparse_mqa(b, m->mqa_q, m->mtp_kv_k, m->mtp_kv_v, m->dsa_sel_idx, &margs, m->mqa_o);
+    pr_batch_barrier(b);
+
+    /* Residual 1: mtp_x_buf += wo(mqa_o) */
+    PrBf16MatvecArgs mo = { .M = D, .K = 4096, .mode = PR_MATVEC_ACCUM };
+    enc_trunk_matvec(b, m->mtp_trunk_buf, w->wo, m->mqa_o, &mo, m->mtp_x_buf);
+    pr_batch_barrier(b);
+
+    /* Shared Expert on post-attention mtp_x_buf -> accumulate directly into mtp_x_buf */
+    pr_enc_rmsnorm_bf16(b, m->mtp_x_buf, m->mtp_trunk_buf, w->ffn_norm, &rn_d, m->x_norm_buf);
+    pr_batch_barrier(b);
+    PrBf16MatvecArgs ms1 = { .M = PR_SHARED_HIDDEN_DIM, .K = D, .mode = PR_MATVEC_CLAMPED_RELU2, .clamp_scale = 16.0f };
+    enc_trunk_matvec(b, m->mtp_trunk_buf, w->shared_w1, m->x_norm_buf, &ms1, m->ffn_hid_buf);
+    pr_batch_barrier(b);
+    PrBf16MatvecArgs ms2 = { .M = D, .K = PR_SHARED_HIDDEN_DIM, .mode = PR_MATVEC_ACCUM };
+    enc_trunk_matvec(b, m->mtp_trunk_buf, w->shared_w2, m->ffn_hid_buf, &ms2, m->mtp_x_buf);
+
+    /* Wait for MTP expert MTLIO misses (if any) right before routed experts */
+    if (acq.io_signal_val > 0) {
+        pr_batch_wait_event(b, pr_cache_io_event(m->mtp_cache), acq.io_signal_val);
+    } else {
+        pr_batch_barrier(b);
+    }
+
+    PrLatentMoeArgs lmargs = {0};
+    lmargs.num_experts = acq.count;
+    lmargs.latent_dim  = PR_EXPERT_LATENT_DIM;
+    lmargs.hidden_dim  = PR_EXPERT_HIDDEN_DIM;
+    lmargs.clamp_scale = 16.0f;
+    for (uint32_t k = 0; k < acq.count; k++) {
+        lmargs.gpu_addrs[k]      = acq.gpu_addrs[k];
+        lmargs.router_weights[k] = rwts[k];
+    }
+    pr_enc_latent_moe(b, m->latent_in_buf, m->moe_hid_buf, m->latent_out_buf,
+                      &lmargs, acq.chunks, acq.unique_chunk_count);
+    pr_batch_barrier(b);
+
+    PrNormArgs rn_l = { .dim = PR_EXPERT_LATENT_DIM, .eps = 1e-5f };
+    pr_enc_rmsnorm_bf16(b, m->latent_out_buf, m->mtp_trunk_buf, w->routed_norm, &rn_l, m->latent_norm_buf);
+    pr_batch_barrier(b);
+
+    /* Residual 2: mtp_x_buf += routed_up_proj(latent_norm_buf) */
+    PrBf16MatvecArgs mup = { .M = D, .K = PR_EXPERT_LATENT_DIM, .mode = PR_MATVEC_ACCUM };
+    enc_trunk_matvec(b, m->mtp_trunk_buf, w->up_proj, m->latent_norm_buf, &mup, m->mtp_x_buf);
+    pr_batch_barrier(b);
+
+    /* Final MTP RMSNorm + reuse main model's lm_head! */
+    pr_enc_rmsnorm_bf16(b, m->mtp_x_buf, m->mtp_trunk_buf, w->norm_out, &rn_d, m->x_norm_buf);
+    pr_batch_barrier(b);
+    PrBf16MatvecArgs mlm = { .M = m->hdr.vocab_size, .K = D, .mode = PR_MATVEC_PLAIN };
+    enc_trunk_matvec(b, m->trunk_buf, m->mat_lm_head, m->x_norm_buf, &mlm, m->mtp_logits_buf);
+
+    bool ok = pr_batch_commit(b, true, NULL);
+    pr_cache_release_layer(m->mtp_cache, &acq);
+    if (!ok) return false;
+
+    m->mtp_pos++;
+    pr_cache_on_token_done(m->mtp_cache);
+
+    const float *logits = (const float *)pr_metal_buf_contents(m->mtp_logits_buf);
+    uint32_t best = 0;
+    float best_v = logits[0];
+    for (uint32_t v = 1; v < m->hdr.vocab_size; v++) {
+        if (logits[v] > best_v) { best_v = logits[v]; best = v; }
+    }
+    *out_next_tok = best;
+    return true;
+}
+
+uint32_t pr_model_mtp_draft(PrModel *m, uint32_t cur_tok, uint32_t depth, uint32_t eos_id,
+                            uint32_t *out_draft, double *out_draft_ms) {
+    if (out_draft_ms) *out_draft_ms = 0.0;
+    if (!m || !m->has_mtp || !out_draft || depth == 0) return 0;
+    if (depth > PR_MTP_MAX_DEPTH) depth = PR_MTP_MAX_DEPTH;
+    if (m->mtp_pos + depth > m->max_seq_len) {
+        depth = (m->mtp_pos < m->max_seq_len) ? (m->max_seq_len - m->mtp_pos) : 0u;
+    }
+    if (depth == 0) return 0;
+
+    double t0 = now_ms();
+    m->mtp_pos_before_draft = m->mtp_pos;
+    uint32_t tok = cur_tok;
+    uint32_t produced = 0;
+    for (uint32_t d = 0; d < depth; d++) {
+        PrMetalBuf *h_in = (d == 0) ? m->mtp_h_last : m->mtp_x_buf;
+        uint32_t next_tok = 0;
+        if (!mtp_step_one(m, h_in, tok, &next_tok)) break;
+        if (next_tok == eos_id || next_tok >= m->hdr.vocab_size) break;
+        out_draft[produced++] = next_tok;
+        tok = next_tok;
+    }
+    if (out_draft_ms) *out_draft_ms = now_ms() - t0;
+    return produced;
+}
+
+void pr_model_mtp_after_verify(PrModel *m, uint32_t dlen, uint32_t keep_n) {
+    if (!m || !m->has_mtp) return;
+    uint32_t keep_mtp = (keep_n < dlen) ? keep_n : dlen;
+    m->mtp_pos = m->mtp_pos_before_draft + keep_mtp;
 }
 
 bool pr_sample_verify_step(const float *logits, uint32_t vocab_size, uint32_t draft_tok,
