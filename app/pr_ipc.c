@@ -627,6 +627,9 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
         if (json_get_u32(line, "max_seq", &mseq) && mseq > 0) ipc->max_seq = mseq;
         if (json_get_double(line, "phys_mib", &phys)) ipc->phys_mib = (float)phys;
         if (json_get_double(line, "pressure", &press)) ipc->os_pressure = (int)press;
+        if (strcmp(ev.data, "ready") == 0) {
+            ipc->has_vision = (strstr(line, "\"has_vision\":true") != NULL);
+        }
         if (ipc->state == PR_CONN_SPAWNING || ipc->state == PR_CONN_OFFLINE) {
             ipc->state = PR_CONN_READY;
         }
@@ -766,13 +769,53 @@ static void *ipc_reader_main(void *arg) {
 typedef struct {
     PrIpc *ipc;
     char  *user_msg;
+    char  *image_path;
+    int    image_page;
     bool   is_compact;
 } AgentJob;
+
+static bool rpc_append_image(PrIpc *ipc, const char *path, int page, uint32_t max_dim) {
+    if (!path || !path[0]) return false;
+    pthread_mutex_lock(&ipc->mu);
+    ipc->state = PR_CONN_PREFILLING;
+    const char *bn = strrchr(path, '/');
+    snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Encoding vision: %s...", bn ? bn + 1 : path);
+    pthread_mutex_unlock(&ipc->mu);
+    pr_plat_wakeup(ipc->plat);
+
+    PrStr cmd = {0};
+    pr_str_append(&cmd, "{\"op\":\"append_image\",\"path\":", 28);
+    json_append_escaped(&cmd, path, strlen(path));
+    char tail[96];
+    snprintf(tail, sizeof(tail), ",\"page\":%d,\"max_dim\":%u}\n", page > 0 ? page : 1, max_dim ? max_dim : 896u);
+    pr_str_append(&cmd, tail, strlen(tail));
+
+    PrStr resp = {0};
+    bool ok = ipc_rpc_call(ipc, cmd.data, cmd.len, "ok", "append_image", &resp);
+    pr_str_free(&cmd);
+    if (ok && resp.data) {
+        uint32_t added = 0, iw = 0, ih = 0;
+        double ems = 0.0;
+        json_get_u32(resp.data, "added", &added);
+        json_get_u32(resp.data, "img_w", &iw);
+        json_get_u32(resp.data, "img_h", &ih);
+        json_get_double(resp.data, "encode_ms", &ems);
+        pthread_mutex_lock(&ipc->mu);
+        snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+                 "Vision %ux%u (%u toks, %.1fs)", iw, ih, added, ems * 0.001);
+        pthread_mutex_unlock(&ipc->mu);
+        pr_plat_wakeup(ipc->plat);
+    }
+    pr_str_free(&resp);
+    return ok;
+}
 
 static void *agent_worker_main(void *arg) {
     AgentJob *job = (AgentJob *)arg;
     PrIpc *ipc = job->ipc;
     char *user_msg = job->user_msg;
+    char *image_path = job->image_path;
+    int image_page = job->image_page;
     bool is_compact = job->is_compact;
     free(job);
 
@@ -866,6 +909,7 @@ static void *agent_worker_main(void *arg) {
         pthread_mutex_unlock(&ipc->mu);
         pr_plat_wakeup(ipc->plat);
         free(user_msg);
+        free(image_path);
         return NULL;
     }
 
@@ -890,24 +934,65 @@ static void *agent_worker_main(void *arg) {
     pr_buf_puts(&full_user, user_msg);
     free(user_msg);
 
-    TokVec uids = {0};
-    if (!first_after_base) {
-        tokvec_push(&uids, TOK_EOS);
-        if (eff[0]) {
-            char ms[64];
-            int ml = snprintf(ms, sizeof(ms), "{\"reasoning_effort\": \"%s\"}", eff);
-            tokvec_push(&uids, TOK_MODEL_SETTINGS);
-            (void)rpc_tokenize(ipc, ms, (size_t)ml, &uids);
-            tokvec_push(&uids, TOK_MODEL_SETTINGS_END);
+    bool ok = false;
+    if (image_path && image_path[0]) {
+        /* Multimodal turn: [prefix + INST] -> append_image([IMG]..[IMG_END]) -> [\n + text + /INST] */
+        TokVec pre_ids = {0};
+        if (!first_after_base) {
+            tokvec_push(&pre_ids, TOK_EOS);
+            if (eff[0]) {
+                char ms[64];
+                int ml = snprintf(ms, sizeof(ms), "{\"reasoning_effort\": \"%s\"}", eff);
+                tokvec_push(&pre_ids, TOK_MODEL_SETTINGS);
+                (void)rpc_tokenize(ipc, ms, (size_t)ml, &pre_ids);
+                tokvec_push(&pre_ids, TOK_MODEL_SETTINGS_END);
+            }
         }
-    }
-    tokvec_push(&uids, TOK_INST);
-    (void)rpc_tokenize(ipc, full_user.data, full_user.len, &uids);
-    tokvec_push(&uids, TOK_INST_END);
-    pr_buf_free(&full_user);
+        tokvec_push(&pre_ids, TOK_INST);
+        ok = rpc_append_ids(ipc, pre_ids.data, pre_ids.len, false);
+        tokvec_free(&pre_ids);
 
-    bool ok = rpc_append_ids(ipc, uids.data, uids.len, false);
-    tokvec_free(&uids);
+        if (ok) {
+            bool img_ok = rpc_append_image(ipc, image_path, image_page, 896u);
+            if (!img_ok) {
+                /* Graceful fallback note if vision.bin isn't present on engine */
+                pr_buf_printf(&full_user, "\n[Image attachment failed to encode: %s]", image_path);
+            }
+        }
+        free(image_path);
+        image_path = NULL;
+
+        if (ok) {
+            TokVec post_ids = {0};
+            (void)rpc_tokenize(ipc, "\n", 1, &post_ids);
+            (void)rpc_tokenize(ipc, full_user.data, full_user.len, &post_ids);
+            tokvec_push(&post_ids, TOK_INST_END);
+            ok = rpc_append_ids(ipc, post_ids.data, post_ids.len, false);
+            tokvec_free(&post_ids);
+        }
+        pr_buf_free(&full_user);
+    } else {
+        free(image_path);
+        image_path = NULL;
+        TokVec uids = {0};
+        if (!first_after_base) {
+            tokvec_push(&uids, TOK_EOS);
+            if (eff[0]) {
+                char ms[64];
+                int ml = snprintf(ms, sizeof(ms), "{\"reasoning_effort\": \"%s\"}", eff);
+                tokvec_push(&uids, TOK_MODEL_SETTINGS);
+                (void)rpc_tokenize(ipc, ms, (size_t)ml, &uids);
+                tokvec_push(&uids, TOK_MODEL_SETTINGS_END);
+            }
+        }
+        tokvec_push(&uids, TOK_INST);
+        (void)rpc_tokenize(ipc, full_user.data, full_user.len, &uids);
+        tokvec_push(&uids, TOK_INST_END);
+        pr_buf_free(&full_user);
+
+        ok = rpc_append_ids(ipc, uids.data, uids.len, false);
+        tokvec_free(&uids);
+    }
     if (!ok) goto finish;
 
     uint32_t tool_trace_start = ipc->pos;
@@ -1041,6 +1126,17 @@ static void *agent_worker_main(void *arg) {
 
             tokvec_push(&res_ids, TOK_TOOL_RES);
             (void)rpc_tokenize(ipc, body.data, body.len, &res_ids);
+            if (tres.attach_image_path[0]) {
+                /* Flush accumulated tokens, inject native Pixtral visual tokens, then close [/TOOL_RESULTS] */
+                if (res_ids.len > 0) {
+                    (void)rpc_append_ids(ipc, res_ids.data, res_ids.len, false);
+                    res_ids.len = 0;
+                }
+                if (!rpc_append_image(ipc, tres.attach_image_path, tres.attach_image_page, 896u)) {
+                    const char *vfail = "\n[Error: vision encoder unavailable on engine (run make repack-vision)]";
+                    (void)rpc_tokenize(ipc, vfail, strlen(vfail), &res_ids);
+                }
+            }
             tokvec_push(&res_ids, TOK_TOOL_RES_END);
             pr_buf_free(&body);
             pr_tool_result_free(&tres);
@@ -1054,17 +1150,20 @@ static void *agent_worker_main(void *arg) {
         }
 
         /* Respect MAX_SAFE_PREFILL headroom */
-        if (ipc->pos + res_ids.len > PR_MAX_SAFE_PREFILL) {
-            size_t allow = (PR_MAX_SAFE_PREFILL > ipc->pos + 16u) ? (PR_MAX_SAFE_PREFILL - ipc->pos - 16u) : 0;
-            if (allow < res_ids.len) {
-                res_ids.len = allow;
-                tokvec_push(&res_ids, TOK_TOOL_RES_END);
+        if (res_ids.len > 0) {
+            if (ipc->pos + res_ids.len > PR_MAX_SAFE_PREFILL) {
+                size_t allow = (PR_MAX_SAFE_PREFILL > ipc->pos + 16u) ? (PR_MAX_SAFE_PREFILL - ipc->pos - 16u) : 0;
+                if (allow < res_ids.len) {
+                    res_ids.len = allow;
+                    tokvec_push(&res_ids, TOK_TOOL_RES_END);
+                }
             }
+            bool app_ok = rpc_append_ids(ipc, res_ids.data, res_ids.len, false);
+            tokvec_free(&res_ids);
+            if (!app_ok) break;
+        } else {
+            tokvec_free(&res_ids);
         }
-
-        bool app_ok = rpc_append_ids(ipc, res_ids.data, res_ids.len, false);
-        tokvec_free(&res_ids);
-        if (!app_ok) break;
         last_step_end = ipc->pos;
     }
 
@@ -1342,7 +1441,7 @@ void pr_ipc_disconnect(PrIpc *ipc, bool kill_spawned) {
     }
 }
 
-void pr_ipc_send_user_message(PrIpc *ipc, const char *text) {
+void pr_ipc_send_user_message_ex(PrIpc *ipc, const char *text, const char *image_path, int image_page) {
     if (!text || !text[0]) return;
     /* Handle `/compact` slash command natively */
     if (strcmp(text, "/compact") == 0) {
@@ -1367,6 +1466,14 @@ void pr_ipc_send_user_message(PrIpc *ipc, const char *text) {
     memset(ut, 0, sizeof(*ut));
     ut->role = PR_TURN_USER;
     ut->kv_start = ipc->pos;
+    if (image_path && image_path[0]) {
+        const char *bn = strrchr(image_path, '/');
+        bn = bn ? (bn + 1) : image_path;
+        char hdr[320];
+        if (image_page > 0) snprintf(hdr, sizeof(hdr), "[IMG: %s (p.%d)]\n", bn, image_page);
+        else                snprintf(hdr, sizeof(hdr), "[IMG: %s]\n", bn);
+        pr_str_append(&ut->text, hdr, strlen(hdr));
+    }
     pr_str_append(&ut->text, text, strlen(text));
 
     PrTurn *at = &ipc->turns[ipc->n_turns++];
@@ -1384,11 +1491,17 @@ void pr_ipc_send_user_message(PrIpc *ipc, const char *text) {
     if (!job) return;
     job->ipc = ipc;
     job->user_msg = strdup(text);
+    job->image_path = (image_path && image_path[0]) ? strdup(image_path) : NULL;
+    job->image_page = image_page;
     job->is_compact = false;
 
     pthread_t th;
     pthread_create(&th, NULL, agent_worker_main, job);
     pthread_detach(th);
+}
+
+void pr_ipc_send_user_message(PrIpc *ipc, const char *text) {
+    pr_ipc_send_user_message_ex(ipc, text, NULL, 0);
 }
 
 void pr_ipc_compact(PrIpc *ipc) {

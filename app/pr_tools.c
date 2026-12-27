@@ -597,6 +597,13 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
         "{\"type\":\"function\",\"function\":{\"name\":\"more\","
         "\"description\":\"Continue reading the next 150 lines of the file most recently opened with read_file.\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{}}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"view_image\","
+        "\"description\":\"Visually inspect a workspace image (PNG/JPEG/WebP/HEIC/GIF/TIFF) or a rendered PDF page using native Pixtral vision. Great for screenshots, UI layouts, charts, diagrams, and scanned PDFs.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"path\":{\"type\":\"string\",\"description\":\"Relative path to the image or PDF file in the workspace\"},"
+        "\"page\":{\"type\":\"integer\",\"description\":\"1-indexed PDF page number (default 1, ignored for non-PDF images)\"}},"
+        "\"required\":[\"path\"]}}},"
     );
 
     if (!t->read_only_mode) {
@@ -1863,6 +1870,65 @@ static void exec_visit_page(PrTools *t, const char *args_json, PrToolResult *res
     pr_buf_free(&url);
 }
 
+static bool is_supported_visual_ext(const char *path) {
+    const char *dot = strrchr(path, '.');
+    if (!dot) return false;
+    return strcasecmp(dot, ".png") == 0 || strcasecmp(dot, ".jpg") == 0 ||
+           strcasecmp(dot, ".jpeg") == 0 || strcasecmp(dot, ".webp") == 0 ||
+           strcasecmp(dot, ".gif") == 0 || strcasecmp(dot, ".bmp") == 0 ||
+           strcasecmp(dot, ".tif") == 0 || strcasecmp(dot, ".tiff") == 0 ||
+           strcasecmp(dot, ".heic") == 0 || strcasecmp(dot, ".pdf") == 0;
+}
+
+static void exec_view_image(PrTools *t, const char *args_json, PrToolResult *res) {
+    PrBuf path_arg = {0};
+    int page = 1;
+    pr_json_get_str(args_json, "path", &path_arg);
+    pr_json_get_int(args_json, "page", &page);
+    if (page < 1) page = 1;
+
+    const char *rel = path_arg.data ? path_arg.data : "";
+    char abs_p[1024], norm_rel[512];
+    if (!rel[0] || !resolve_scoped_path(t, rel, false, abs_p, norm_rel)) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "view_image(%s) -> not found", rel);
+        pr_buf_printf(&res->output, "Error: image/PDF '%s' not found or outside workspace.", rel);
+        pr_buf_free(&path_arg);
+        return;
+    }
+
+    struct stat st;
+    if (stat(abs_p, &st) != 0 || !S_ISREG(st.st_mode)) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "view_image(%s) -> not a file", norm_rel);
+        pr_buf_printf(&res->output, "Error: '%s' is not a regular file.", norm_rel);
+        pr_buf_free(&path_arg);
+        return;
+    }
+
+    if (!is_supported_visual_ext(abs_p)) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "view_image(%s) -> unsupported format", norm_rel);
+        pr_buf_printf(&res->output, "Error: '%s' is not a supported image (PNG/JPEG/WebP/HEIC/GIF/TIFF) or PDF file.", norm_rel);
+        pr_buf_free(&path_arg);
+        return;
+    }
+
+    bool is_pdf = (strlen(abs_p) >= 4 && strcasecmp(abs_p + strlen(abs_p) - 4, ".pdf") == 0);
+    res->ok = true;
+    snprintf(res->jump_path, sizeof(res->jump_path), "%s", norm_rel);
+    snprintf(res->attach_image_path, sizeof(res->attach_image_path), "%s", abs_p);
+    res->attach_image_page = is_pdf ? page : 0;
+    if (is_pdf) {
+        snprintf(res->summary, sizeof(res->summary), "%s (page %d)", norm_rel, page);
+        pr_buf_printf(&res->output, "Visual image attached for %s (PDF page %d):", norm_rel, page);
+    } else {
+        snprintf(res->summary, sizeof(res->summary), "%s", norm_rel);
+        pr_buf_printf(&res->output, "Visual image attached for %s:", norm_rel);
+    }
+    pr_buf_free(&path_arg);
+}
+
 /* ---------- Main Dispatch ---------- */
 
 void pr_tools_execute(PrTools *t, const PrToolCall *call, PrToolResult *out) {
@@ -1874,6 +1940,7 @@ void pr_tools_execute(PrTools *t, const PrToolCall *call, PrToolResult *out) {
     else if (strcmp(call->name, "grep") == 0)          exec_grep(t, args, out);
     else if (strcmp(call->name, "read_file") == 0)     exec_read_file(t, args, out);
     else if (strcmp(call->name, "more") == 0)          exec_more(t, out);
+    else if (strcmp(call->name, "view_image") == 0)    exec_view_image(t, args, out);
     else if (strcmp(call->name, "edit_file") == 0)     exec_edit_file(t, args, out);
     else if (strcmp(call->name, "write_file") == 0)    exec_write_file(t, args, out);
     else if (strcmp(call->name, "bash") == 0)          exec_bash(t, args, out);

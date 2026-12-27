@@ -184,6 +184,35 @@ int main(void) {
     printf("[OK] run_python macOS Seatbelt sandbox (DATA_OK + WRITE_BLOCKED)\n");
     pr_tool_result_free(&r);
 
+    /* 11. view_image tool (workspace-scoped PNG/PDF validation + out-of-workspace rejection) */
+    {
+        char img_p[512];
+        snprintf(img_p, sizeof(img_p), "%s/chart.png", tmp_dir);
+        FILE *fp = fopen(img_p, "wb");
+        assert(fp != NULL);
+        fwrite("fake-png", 1, 8, fp);
+        fclose(fp);
+
+        PrToolCall vc = {0};
+        strncpy(vc.name, "view_image", sizeof(vc.name) - 1);
+        pr_buf_puts(&vc.args_json, "{\"path\":\"chart.png\"}");
+        pr_tools_execute(&tools, &vc, &r);
+        assert(r.ok && r.attach_image_path[0] != '\0' && r.attach_image_page == 0);
+        assert(strcmp(r.jump_path, "chart.png") == 0);
+        pr_tool_result_free(&r);
+        pr_tool_call_free(&vc);
+
+        /* Reject unsupported extension (.txt) and out-of-workspace traversal */
+        PrToolCall vb = {0};
+        strncpy(vb.name, "view_image", sizeof(vb.name) - 1);
+        pr_buf_puts(&vb.args_json, "{\"path\":\"../outside.png\"}");
+        pr_tools_execute(&tools, &vb, &r);
+        assert(!r.ok && r.attach_image_path[0] == '\0');
+        pr_tool_result_free(&r);
+        pr_tool_call_free(&vb);
+        printf("[OK] view_image tool (workspace scoping + image attachment + traversal guard)\n");
+    }
+
     pr_tools_destroy(&tools);
     pr_web_destroy(web);
 

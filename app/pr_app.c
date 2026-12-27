@@ -942,8 +942,11 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
     if (send_clicked && is_busy) {
         pr_ipc_cancel(&app->ipc);
     } else if ((submitted || send_clicked) && !is_busy && app->composer.len > 0) {
-        pr_ipc_send_user_message(&app->ipc, app->composer.buf);
+        pr_ipc_send_user_message_ex(&app->ipc, app->composer.buf,
+                                     app->attached_image_path, app->attached_image_page);
         pr_text_edit_clear(&app->composer);
+        app->attached_image_path[0] = '\0';
+        app->attached_image_page = 0;
     }
 }
 
@@ -1282,6 +1285,7 @@ static void draw_view_telemetry(PrApp *app, PrRect r, PrRect clip) {
     int press = app->ipc.os_pressure;
     uint32_t sp_a = app->ipc.last_spec_acc, sp_p = app->ipc.last_spec_prop;
     uint32_t ch = app->ipc.cache_chunks, ch_max = app->ipc.cache_max_chunks;
+    bool has_vis = app->ipc.has_vision;
     float sp_tok[PR_SPARK_LEN], sp_hit[PR_SPARK_LEN];
     int sp_n = app->ipc.spark_count;
     memcpy(sp_tok, app->ipc.spark_tok_s, sizeof(sp_tok));
@@ -1309,27 +1313,30 @@ static void draw_view_telemetry(PrApp *app, PrRect r, PrRect clip) {
     /* 3. Compact metric rows (adaptive for narrow panels so labels never collide with values) */
     bool compact = (w < 265.0f);
     float row_h = 22.0f;
-    const char *labels[4] = {
+    const char *labels[5] = {
         compact ? "Prefill"  : "Prefill Rate",
         compact ? "MTP Spec" : "MTP + Ngram Spec",
         compact ? "Cache"    : "Tier-2 Cache",
         compact ? "RAM"      : "RAM / OS Pressure",
+        compact ? "Vision"   : "Pixtral Vision",
     };
-    char vals[4][64];
+    char vals[5][64];
     snprintf(vals[0], sizeof(vals[0]), "%.0f tok/s", pre_ts);
     snprintf(vals[1], sizeof(vals[1]), "%u/%u (%.0f%%)", sp_a, sp_p, sp_p ? (100.0f * sp_a / sp_p) : 0.0f);
     snprintf(vals[2], sizeof(vals[2]), "%u/%u chunks", ch, ch_max);
     if (compact) snprintf(vals[3], sizeof(vals[3]), "%.1f GiB (p=%d)", phys / 1024.0f, press);
     else         snprintf(vals[3], sizeof(vals[3]), "%.0f MiB (p=%d)", phys, press);
+    snprintf(vals[4], sizeof(vals[4]), "%s", has_vis ? "Ready (on-demand)" : "Offline");
 
-    PrColor vcols[4] = {
+    PrColor vcols[5] = {
         ui->theme.blue,
         ui->theme.purple,
         ui->theme.text,
         (press <= 1) ? ui->theme.green : ((press == 2) ? ui->theme.amber : ui->theme.red),
+        has_vis ? ui->theme.green : ui->theme.text_dim,
     };
 
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         PrRect rr = pr_rect(r.x0 + pad, y, r.x1 - pad, y + row_h);
         if (i % 2 == 0) pr_plat_push_rect(ui->plat, rr, pr_rgba(0xFFFFFF, 0.025f), clip, 3.0f, 0.0f, 0.5f);
         float vw = pr_plat_measure_text(ui->plat, PR_FONT_MONO_BOLD, 11.0f, vals[i], strlen(vals[i]));

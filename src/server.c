@@ -9,6 +9,7 @@
  */
 
 #include "server.h"
+#include "vision.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -525,6 +526,10 @@ typedef struct {
     bool      has_start;
     uint32_t  end;
     bool      has_end;
+    uint32_t  page;
+    bool      has_page;
+    uint32_t  max_dim;
+    bool      has_max_dim;
     uint64_t  seed;
     bool      has_seed;
     double    temp;
@@ -638,6 +643,10 @@ static bool jcmd_parse(const char *line, size_t len, JsonCmd *c) {
             uint64_t v = 0; ok = j_parse_u64(&j, &v); c->start = (uint32_t)v; c->has_start = ok;
         } else if (strcmp(key, "end") == 0) {
             uint64_t v = 0; ok = j_parse_u64(&j, &v); c->end = (uint32_t)v; c->has_end = ok;
+        } else if (strcmp(key, "page") == 0) {
+            uint64_t v = 0; ok = j_parse_u64(&j, &v); c->page = (uint32_t)v; c->has_page = ok;
+        } else if (strcmp(key, "max_dim") == 0) {
+            uint64_t v = 0; ok = j_parse_u64(&j, &v); c->max_dim = (uint32_t)v; c->has_max_dim = ok;
         } else if (strcmp(key, "seed") == 0) {
             uint64_t v = 0; ok = j_parse_u64(&j, &v); c->seed = v; c->has_seed = ok;
         } else if (strcmp(key, "temp") == 0 || strcmp(key, "temperature") == 0) {
@@ -688,6 +697,7 @@ typedef struct {
     const PrTokenizer *tok;
     char               sock_path[512];
     char               ckpt_dir[512];
+    char               vision_bin[512];
     int                listen_fd;
     bool               is_stdio;
     bool               shutdown_req;
@@ -787,15 +797,17 @@ static void send_err(PrServer *s, Client *c, const char *req_id_raw, const char 
 static void send_ready(PrServer *s, Client *c) {
     StrBuf sb;
     sb_init(&sb, 256);
+    bool has_vision = (s->vision_bin[0] != '\0' && access(s->vision_bin, R_OK) == 0);
     sb_printf(&sb,
               "{\"ev\":\"ready\",\"proto\":1,\"vocab\":%u,\"pos\":%u,\"max_seq\":%u,"
-              "\"has_tokenizer\":%s,\"has_mtp\":%s,\"eos_id\":%u,\"think_open\":%d,"
+              "\"has_tokenizer\":%s,\"has_mtp\":%s,\"has_vision\":%s,\"eos_id\":%u,\"think_open\":%d,"
               "\"think_close\":%d,\"tool_calls\":%d}\n",
               pr_model_vocab_size(s->m),
               pr_model_pos(s->m) + (s->has_pending_tok ? 1u : 0u),
               pr_model_max_seq(s->m),
               s->tok ? "true" : "false",
               pr_model_has_mtp(s->m) ? "true" : "false",
+              has_vision ? "true" : "false",
               s->eos_id,
               s->think_open_id,
               s->think_close_id,
@@ -1365,6 +1377,87 @@ static void handle_append(PrServer *s, Client *c, const JsonCmd *cmd) {
               elapsed,
               (unsigned long long)tel.expert_hits,
               (unsigned long long)tel.expert_misses);
+    client_send(s, c, sb.data, sb.len);
+    sb_free(&sb);
+}
+
+static void handle_append_image(PrServer *s, Client *c, const JsonCmd *cmd) {
+    if (!cmd->path || cmd->path[0] == '\0') {
+        send_err(s, c, cmd->req_id_raw, "append_image_requires_path");
+        return;
+    }
+    if (s->vision_bin[0] == '\0' || access(s->vision_bin, R_OK) != 0) {
+        send_err(s, c, cmd->req_id_raw, "vision_bin_missing (run: make repack-vision)");
+        return;
+    }
+
+    int page = cmd->has_page ? (int)cmd->page : 1;
+    uint32_t max_dim = cmd->has_max_dim ? cmd->max_dim : 896u;
+    PrVisionResult vres = {0};
+    char verr[256] = {0};
+    if (!pr_vision_encode_image(s->vision_bin, cmd->path, page, max_dim, &vres, verr, sizeof(verr))) {
+        send_err(s, c, cmd->req_id_raw, verr[0] ? verr : "vision_encode_failed");
+        return;
+    }
+
+    uint32_t total_feed = vres.n_tokens + (s->has_pending_tok ? 1u : 0u);
+    if (pr_model_pos(s->m) + total_feed > pr_model_max_seq(s->m)) {
+        pr_vision_result_free(&vres);
+        send_err(s, c, cmd->req_id_raw, "context_overflow");
+        return;
+    }
+
+    uint32_t *feed = vres.tokens;
+    bool free_feed = false;
+    if (s->has_pending_tok) {
+        feed = malloc((size_t)total_feed * sizeof(uint32_t));
+        if (!feed) {
+            pr_vision_result_free(&vres);
+            send_err(s, c, cmd->req_id_raw, "oom");
+            return;
+        }
+        feed[0] = s->pending_tok;
+        memcpy(feed + 1, vres.tokens, (size_t)vres.n_tokens * sizeof(uint32_t));
+        free_feed = true;
+    }
+
+    s->op_cancelled  = false;
+    s->active_client = c;
+    PrefillCbCtx pctx = { .s = s, .client = c, .req_id_raw = cmd->req_id_raw };
+    PrStepTelemetry tel = {0};
+    uint32_t done = 0;
+    double t0 = now_ms();
+    bool ok = pr_model_prefill_with_images(s->m, feed, total_feed,
+                                           vres.embeddings, vres.n_merged,
+                                           NULL, &tel, on_prefill_progress, &pctx, &done);
+    double prefill_ms = now_ms() - t0;
+    s->active_client = NULL;
+
+    if (done > 0) {
+        if (s->has_pending_tok) s->has_pending_tok = false;
+        if (hist_ensure(s, s->hist_len + done)) {
+            memcpy(s->hist + s->hist_len, feed, (size_t)done * sizeof(uint32_t));
+            s->hist_len += done;
+        }
+    }
+    if (free_feed) free(feed);
+
+    if (!ok && !s->op_cancelled) {
+        pr_vision_result_free(&vres);
+        send_err(s, c, cmd->req_id_raw, "prefill_image_failed");
+        return;
+    }
+
+    StrBuf sb;
+    sb_init(&sb, 256);
+    sb_puts(&sb, "{\"ev\":\"ok\",\"op\":\"append_image\"");
+    sb_append_req_id(&sb, cmd->req_id_raw);
+    sb_printf(&sb,
+              ",\"added\":%u,\"n_merged\":%u,\"grid_w\":%u,\"grid_h\":%u,"
+              "\"img_w\":%u,\"img_h\":%u,\"encode_ms\":%.1f,\"prefill_ms\":%.1f,\"pos\":%u}\n",
+              done, vres.n_merged, vres.grid_w, vres.grid_h,
+              vres.img_w, vres.img_h, vres.encode_ms, prefill_ms, pr_model_pos(s->m));
+    pr_vision_result_free(&vres);
     client_send(s, c, sb.data, sb.len);
     sb_free(&sb);
 }
@@ -2194,6 +2287,8 @@ static void dispatch_line(PrServer *s, Client *c, const char *line, size_t len) 
         sb_free(&sb);
     } else if (strcmp(cmd.op, "append") == 0) {
         handle_append(s, c, &cmd);
+    } else if (strcmp(cmd.op, "append_image") == 0) {
+        handle_append_image(s, c, &cmd);
     } else if (strcmp(cmd.op, "generate") == 0) {
         handle_generate(s, c, &cmd);
     } else if (strcmp(cmd.op, "checkpoint") == 0) {
@@ -2256,6 +2351,9 @@ int pr_server_run(const PrServerConfig *cfg) {
     s.seed               = cfg->seed;
     s.default_spec_draft = cfg->spec_draft;
     s.default_mtp_depth  = cfg->mtp_depth;
+    if (cfg->model_dir && cfg->model_dir[0] != '\0') {
+        snprintf(s.vision_bin, sizeof(s.vision_bin), "%s/vision.bin", cfg->model_dir);
+    }
     s.eos_id             = s.tok ? pr_tok_eos_id(s.tok) : 2u;
     s.think_open_id      = s.tok ? pr_tok_special_id(s.tok, "[THINK]")      : 34;
     s.think_close_id     = s.tok ? pr_tok_special_id(s.tok, "[/THINK]")     : 35;

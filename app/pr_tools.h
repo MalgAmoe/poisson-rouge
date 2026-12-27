@@ -66,10 +66,12 @@ typedef struct {
     bool   ok;
     bool   is_diff;
     double elapsed_ms;
-    char   summary[256];   /* 1-line UI summary, e.g. "app/pr_ui.c (L10-L85)" */
-    char   jump_path[512]; /* optional workspace-relative file for click-to-open */
+    char   summary[256];          /* 1-line UI summary, e.g. "app/pr_ui.c (L10-L85)" */
+    char   jump_path[512];        /* optional workspace-relative file for click-to-open */
     int    jump_line;
-    PrBuf  output;         /* bounded tool result fed back to model */
+    char   attach_image_path[1024]; /* optional abs path for native Pixtral vision injection */
+    int    attach_image_page;       /* 1-based PDF page (0 for normal image) */
+    PrBuf  output;                /* bounded tool result fed back to model */
 } PrToolResult;
 
 void pr_tool_result_free(PrToolResult *r);

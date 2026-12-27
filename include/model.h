@@ -79,6 +79,22 @@ bool pr_model_prefill_ex(
     uint32_t           *out_done /* Optional; tokens committed before completion or cancel */
 );
 
+/* Multimodal prefill: identical to pr_model_prefill_ex, except each occurrence of
+ * token ID 10 ([IMG]) consumes the next [dim] FP32 embedding from img_embs instead
+ * of reading tok_embeddings[10] from disk. */
+bool pr_model_prefill_with_images(
+    PrModel            *m,
+    const uint32_t     *token_ids,
+    uint32_t            n_tokens,
+    const float        *img_embs,
+    uint32_t            n_img_embs,
+    float              *out_logits,
+    PrStepTelemetry    *out_tel,
+    PrPrefillProgressFn progress_fn,
+    void               *progress_ctx,
+    uint32_t           *out_done
+);
+
 /* Warm-start frequency profile helpers */
 bool     pr_model_save_profile(const PrModel *m, const char *path);
 uint32_t pr_model_preloaded_experts(const PrModel *m);

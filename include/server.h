@@ -9,6 +9,7 @@
 typedef struct {
     PrModel           *model;
     const PrTokenizer *tokenizer;       /* Optional; enables text append & UTF-8 token decoding */
+    const char        *model_dir;       /* Optional; locates vision.bin for native Pixtral vision */
     const char        *sock_path;       /* Non-NULL: AF_UNIX daemon; NULL: NDJSON on stdin/stdout */
     const char        *checkpoint_dir;  /* Optional base dir for named checkpoints ("name" field) */
     uint64_t           seed;

@@ -1920,7 +1920,16 @@ static void encode_moe_up_write_batch(PrModel *m, PrCmdBatch *b, const MoeOffset
     pr_batch_barrier(b);
 }
 
+static inline uint16_t f32_to_bf16_rne(float v) {
+    uint32_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    uint32_t lsb = (bits >> 16) & 1u;
+    bits += 0x7FFFu + lsb;
+    return (uint16_t)(bits >> 16);
+}
+
 static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_t B,
+                                  const float *img_embs, uint32_t n_img_embs, uint32_t *io_img_cursor,
                                   bool compute_last_logits, bool verify_all_logits,
                                   PrStepTelemetry *out_tel) {
     if (!m || !token_ids || B == 0 || B > PR_PREFILL_OUTER_CAP || m->pos + B > m->max_seq_len) {
@@ -1936,14 +1945,23 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
     const uint32_t chunk_start_pos = m->pos;
     PrWideResArgs wargs = { .dim = D, .num_streams = PR_WIDE_STREAMS, .max_forget = 0.1f, .norm_eps = 1e-5f };
 
-    /* 1. Read B embedding rows (6 KiB each) and broadcast into pf->streams [B, 3, D] */
+    /* 1. Read B embedding rows (6 KiB each) or inject FP32->BF16 vision embeddings at [IMG] (tid == 10) */
     double t0 = now_ms();
     uint8_t *emb_dst = (uint8_t *)pr_metal_buf_contents(pf->embed_rows);
     for (uint32_t t = 0; t < B; t++) {
         if (token_ids[t] >= m->hdr.vocab_size) return false;
-        off_t off = (off_t)m->embed_hdr.data_offset + (off_t)token_ids[t] * (off_t)m->embed_hdr.row_bytes;
-        if (!pread_exact(m->embed_fd, emb_dst + (size_t)t * m->embed_hdr.row_bytes, m->embed_hdr.row_bytes, off)) {
-            return false;
+        if (img_embs && io_img_cursor && token_ids[t] == 10u && *io_img_cursor < n_img_embs) {
+            const float *src = img_embs + (size_t)(*io_img_cursor) * D;
+            uint16_t *dst = (uint16_t *)(emb_dst + (size_t)t * m->embed_hdr.row_bytes);
+            for (uint32_t d = 0; d < D; d++) {
+                dst[d] = f32_to_bf16_rne(src[d]);
+            }
+            (*io_img_cursor)++;
+        } else {
+            off_t off = (off_t)m->embed_hdr.data_offset + (off_t)token_ids[t] * (off_t)m->embed_hdr.row_bytes;
+            if (!pread_exact(m->embed_fd, emb_dst + (size_t)t * m->embed_hdr.row_bytes, m->embed_hdr.row_bytes, off)) {
+                return false;
+            }
         }
     }
     tel.embed_pread_ms = now_ms() - t0;
@@ -2585,13 +2603,14 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
     return true;
 }
 
-bool pr_model_prefill_ex(PrModel *m, const uint32_t *token_ids, uint32_t n_tokens,
-                         float *out_logits, PrStepTelemetry *out_tel,
-                         PrPrefillProgressFn progress_fn, void *progress_ctx,
-                         uint32_t *out_done) {
+bool pr_model_prefill_with_images(PrModel *m, const uint32_t *token_ids, uint32_t n_tokens,
+                                  const float *img_embs, uint32_t n_img_embs,
+                                  float *out_logits, PrStepTelemetry *out_tel,
+                                  PrPrefillProgressFn progress_fn, void *progress_ctx,
+                                  uint32_t *out_done) {
     if (out_done) *out_done = 0;
     if (!m || !token_ids || n_tokens == 0) return false;
-    if (n_tokens == 1) {
+    if (n_tokens == 1 && (!img_embs || token_ids[0] != 10u)) {
         bool ok = forward_token_impl(m, token_ids[0], true, true, out_logits, out_tel);
         if (ok && out_done) *out_done = 1;
         return ok;
@@ -2600,11 +2619,12 @@ bool pr_model_prefill_ex(PrModel *m, const uint32_t *token_ids, uint32_t n_token
     PrStepTelemetry acc = {0};
     double t_start = now_ms();
     uint32_t committed = 0;
+    uint32_t img_cursor = 0;
     for (uint32_t off = 0; off < n_tokens; off += PR_PREFILL_OUTER_CAP) {
         uint32_t B = (n_tokens - off < PR_PREFILL_OUTER_CAP) ? (n_tokens - off) : PR_PREFILL_OUTER_CAP;
         bool is_last = (off + B == n_tokens);
         PrStepTelemetry ctel = {0};
-        if (!prefill_chunk_batched(m, token_ids + off, B, is_last, false, &ctel)) {
+        if (!prefill_chunk_batched(m, token_ids + off, B, img_embs, n_img_embs, &img_cursor, is_last, false, &ctel)) {
             if (out_done) *out_done = committed;
             if (out_tel) *out_tel = acc;
             return false;
@@ -2639,6 +2659,14 @@ bool pr_model_prefill_ex(PrModel *m, const uint32_t *token_ids, uint32_t n_token
     }
     if (out_tel) *out_tel = acc;
     return true;
+}
+
+bool pr_model_prefill_ex(PrModel *m, const uint32_t *token_ids, uint32_t n_tokens,
+                         float *out_logits, PrStepTelemetry *out_tel,
+                         PrPrefillProgressFn progress_fn, void *progress_ctx,
+                         uint32_t *out_done) {
+    return pr_model_prefill_with_images(m, token_ids, n_tokens, NULL, 0,
+                                        out_logits, out_tel, progress_fn, progress_ctx, out_done);
 }
 
 bool pr_model_prefill(PrModel *m, const uint32_t *token_ids, uint32_t n_tokens,
@@ -3223,7 +3251,7 @@ uint32_t pr_sample_min_p(const float *logits, uint32_t vocab_size, float tempera
 bool pr_model_verify_batch(PrModel *m, const uint32_t *token_ids, uint32_t B,
                            PrStepTelemetry *out_tel) {
     if (!m || !token_ids || B == 0 || B > PR_VERIFY_MAX_BATCH) return false;
-    bool ok = prefill_chunk_batched(m, token_ids, B, false, true, out_tel);
+    bool ok = prefill_chunk_batched(m, token_ids, B, NULL, 0, NULL, false, true, out_tel);
     if (ok) {
         pr_cache_on_token_done(m->cache);
         maybe_grow_tier2_cache(m);

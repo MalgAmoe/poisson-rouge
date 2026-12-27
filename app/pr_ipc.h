@@ -142,6 +142,7 @@ typedef struct {
     float           last_prefill_tok_s;
     uint32_t        last_spec_acc;
     uint32_t        last_spec_prop;
+    bool            has_vision;
     bool            gc_think;
     uint32_t        think_budget;
     uint32_t        max_tokens;
@@ -179,6 +180,7 @@ void pr_ipc_disconnect(PrIpc *ipc, bool kill_spawned);
 
 /* High-level async operations (thread-safe; UI wakes on incoming events) */
 void pr_ipc_send_user_message(PrIpc *ipc, const char *text);
+void pr_ipc_send_user_message_ex(PrIpc *ipc, const char *text, const char *image_path, int image_page);
 void pr_ipc_compact(PrIpc *ipc);
 void pr_ipc_cancel(PrIpc *ipc);
 void pr_ipc_reset(PrIpc *ipc);

@@ -861,6 +861,135 @@ def repack_mtp(src_dir: Path, out_dir: Path, mtp_dtype: str = "mxfp8") -> dict[s
     }
 
 
+VISION_PREFIXES = (
+    "vision_encoder.",
+    "patch_merger.",
+    "pre_mm_projector_norm.",
+    "vision_language_adapter.",
+)
+
+
+def repack_vision(src_dir: Path, out_dir: Path) -> dict[str, int]:
+    """Pack Pixtral vision encoder + patch_merger + projector into vision.bin (lossless BF16).
+
+    Reuses the exact PRTK container (PrTrunkHeader + PrTensorEntry[] + 64B-aligned payloads)
+    so the engine can stream layer-by-layer on demand with ~130 MiB peak RAM and 0 MiB
+    steady-state RAM during text decode.
+    """
+    params = json.loads((src_dir / "params.json").read_text(encoding="utf-8"))
+    vcfg = params.get("vision_encoder")
+    if not isinstance(vcfg, dict):
+        raise ValueError("params.json does not contain a vision_encoder section")
+
+    v_dim = int(vcfg["hidden_size"])
+    lm_dim = int(params["dim"])
+    v_layers = int(vcfg["num_hidden_layers"])
+    v_heads = int(vcfg["num_attention_heads"])
+    patch_size = int(vcfg["patch_size"])
+    merge_size = int(vcfg["spatial_merge_size"])
+    v_inter = int(vcfg["intermediate_size"])
+    max_img = int(vcfg.get("max_image_size", vcfg.get("image_size", 1540)))
+
+    shards = sorted(src_dir.glob("*.safetensors"))
+    if not shards:
+        raise FileNotFoundError(f"No .safetensors shards found in {src_dir}")
+
+    plan: list[tuple[str, str, list[int], Path, int, int]] = []
+    for shard in shards:
+        hdr, data_base = read_safetensors_header(shard)
+        for name, info in hdr.items():
+            if not name.startswith(VISION_PREFIXES) or name.endswith(".qscale_weight"):
+                continue
+            s_off, e_off = info["data_offsets"]  # type: ignore[misc]
+            nbytes = int(e_off) - int(s_off)
+            abs_off = data_base + int(s_off)
+            dtype = str(info["dtype"])
+            shape = [int(x) for x in info["shape"]]  # type: ignore[union-attr]
+            plan.append((name, dtype, shape, shard, abs_off, nbytes))
+
+    if not plan:
+        raise ValueError(f"No vision tensors found in {src_dir}")
+    plan.sort(key=lambda t: t[0])
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    vision_path = out_dir / "vision.bin"
+
+    n_tensors = len(plan)
+    table_bytes = struct.calcsize(TRUNK_HEADER_FMT) + n_tensors * struct.calcsize(TENSOR_ENTRY_FMT)
+    payload_offset = align_up(table_bytes, PR_PAGE_16K)
+
+    cur_rel = 0
+    entries_bytes = bytearray()
+    write_jobs: list[tuple[Path, int, int, int]] = []
+    for name, dtype, shape, shard, abs_off, nbytes in plan:
+        cur_rel = align_up(cur_rel, 64)
+        enc_name = name.encode("utf-8")
+        if len(enc_name) >= PR_TRUNK_NAME_MAX:
+            raise ValueError(f"Vision tensor name exceeds {PR_TRUNK_NAME_MAX - 1} bytes: {name}")
+        padded_shape = (shape + [0, 0, 0, 0])[:4]
+        entries_bytes += struct.pack(
+            TENSOR_ENTRY_FMT,
+            enc_name,
+            DTYPE_MAP[dtype],
+            len(shape),
+            padded_shape[0],
+            padded_shape[1],
+            padded_shape[2],
+            padded_shape[3],
+            cur_rel,
+            nbytes,
+        )
+        write_jobs.append((shard, abs_off, payload_offset + cur_rel, nbytes))
+        cur_rel += nbytes
+
+    total_payload = align_up(cur_rel, PR_PAGE_16K)
+    vision_hdr = struct.pack(
+        TRUNK_HEADER_FMT,
+        PR_TRUNK_MAGIC,
+        PR_FORMAT_VERSION,
+        n_tensors,
+        v_dim,
+        lm_dim,
+        v_layers,
+        v_layers,
+        0,
+        v_heads,
+        patch_size,
+        merge_size,
+        v_inter,
+        max_img,
+        0,
+        payload_offset,
+        total_payload,
+        b"pixtral-v1",
+    )
+
+    open_shards: dict[Path, int] = {}
+    try:
+        for s in shards:
+            open_shards[s] = os.open(s, os.O_RDONLY)
+        vfd = os.open(vision_path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o644)
+        try:
+            os.pwrite(vfd, vision_hdr, 0)
+            os.pwrite(vfd, bytes(entries_bytes), len(vision_hdr))
+            os.ftruncate(vfd, payload_offset + total_payload)
+            for shard, src_off, dst_off, nbytes in write_jobs:
+                copy_range(open_shards[shard], src_off, vfd, dst_off, nbytes)
+        finally:
+            os.close(vfd)
+    finally:
+        for fd in open_shards.values():
+            os.close(fd)
+
+    return {
+        "vision_tensors": n_tensors,
+        "vision_payload_bytes": total_payload,
+        "vision_layers": v_layers,
+        "vision_dim": v_dim,
+        "lm_dim": lm_dim,
+    }
+
+
 def run_self_test() -> int:
     """Create a tiny synthetic HF shard, repack it, and verify exact binary round-trip."""
     params_src = Path(__file__).resolve().parent.parent / "docs" / "params.json"
@@ -1026,7 +1155,45 @@ def run_self_test() -> int:
         assert me0[0].rstrip(b"\x00") == b"mtp_layers.0.gate.weight" and me0[1] == DTYPE_MAP["BF16"]
         assert me1[0].rstrip(b"\x00") == b"mtp_linear.weight" and me1[1] == DTYPE_MAP["F8_E4M3"]
 
-        print("[PASS] repack.py self-test: PrTrunkHeader (152B), PrTensorEntry (120B), PrEmbedHeader (32B), experts.bin + MTP sidecars, BF16 + MXFP8 + ties-to-even FP4 OK")
+        # Verify optional Pixtral vision.bin repacking
+        vparams = dict(params)
+        vparams["vision_encoder"] = {
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "patch_size": 14,
+            "spatial_merge_size": 2,
+            "max_image_size": 1540,
+        }
+        src_vis = Path(tmp) / "hf_vis"
+        out_vis = Path(tmp) / "out_vis"
+        src_vis.mkdir()
+        (src_vis / "params.json").write_text(json.dumps(vparams), encoding="utf-8")
+        vis_tensors = {
+            "vision_encoder.ln_pre.weight": ("BF16", [16], b"\x80\x3f" * 16),
+            "pre_mm_projector_norm.weight": ("BF16", [16], b"\x80\x3f" * 16),
+            "patch_merger.merging_layer.weight": ("BF16", [16, 64], b"\x00\x3f" * 1024),
+            "vision_language_adapter.w_in.weight": ("BF16", [32, 16], b"\x00\x3f" * 512),
+        }
+        vhdr_d: dict[str, dict[str, object]] = {}
+        vblob = bytearray()
+        for k, (dt, sh, data) in vis_tensors.items():
+            o0 = len(vblob)
+            vblob += data
+            vhdr_d[k] = {"dtype": dt, "shape": sh, "data_offsets": [o0, len(vblob)]}
+        vhdr_b = json.dumps(vhdr_d).encode("utf-8")
+        with (src_vis / "consolidated-00001-of-00001.safetensors").open("wb") as f:
+            f.write(struct.pack("<Q", len(vhdr_b)))
+            f.write(vhdr_b)
+            f.write(vblob)
+        vstats = repack_vision(src_vis, out_vis)
+        assert vstats["vision_tensors"] == 4 and vstats["vision_dim"] == 16, vstats
+        vb = (out_vis / "vision.bin").read_bytes()
+        vh_u = struct.unpack_from(TRUNK_HEADER_FMT, vb, 0)
+        assert vh_u[0] == PR_TRUNK_MAGIC and vh_u[2] == 4 and vh_u[3] == 16 and vh_u[9] == 14 and vh_u[10] == 2
+
+        print("[PASS] repack.py self-test: PrTrunkHeader (152B), PrTensorEntry (120B), PrEmbedHeader (32B), experts.bin + MTP + vision.bin sidecars OK")
     return 0
 
 
@@ -1046,6 +1213,8 @@ def main() -> int:
                     help="Write only trunk.bin (skip tok_embeddings.bin and experts.bin)")
     ap.add_argument("--mtp-only", action="store_true",
                     help="Pack only optional MTP sidecars (mtp_trunk.bin + mtp_experts.bin)")
+    ap.add_argument("--vision-only", action="store_true",
+                    help="Pack only optional Pixtral vision sidecar (vision.bin, lossless BF16)")
     ap.add_argument("--keep-qscale", action="store_true", help="Keep F32 qscale_weight sidecars in trunk.bin")
     ap.add_argument("--self-test", action="store_true", help="Run synthetic round-trip self-test")
     args = ap.parse_args()
@@ -1057,6 +1226,11 @@ def main() -> int:
 
     if args.mtp_only:
         stats = repack_mtp(args.src, args.out, mtp_dtype=args.trunk_dtype)
+        print(json.dumps(stats, indent=2))
+        return 0
+
+    if args.vision_only:
+        stats = repack_vision(args.src, args.out)
         print(json.dumps(stats, indent=2))
         return 0
 

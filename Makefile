@@ -27,9 +27,10 @@ M2_SHADER := $(BUILD)/nemochonk_kernels.metallib
 
 # M3: Full 44-Block Inference Engine
 M3_C_SRCS := src/vm_slab.c src/cache.c src/tokenizer.c src/model.c src/server.c src/main.c
-M3_M_SRCS := src/metal_backend.m src/metal_kernels.m
+M3_M_SRCS := src/metal_backend.m src/metal_kernels.m src/vision.m
 M3_OBJS   := $(patsubst %.c,$(BUILD)/%.o,$(M3_C_SRCS)) $(patsubst %.m,$(BUILD)/%.o,$(M3_M_SRCS))
 M3_BIN    := $(BUILD)/poisson_rouge
+M3_LDFLAGS := $(LDFLAGS) -framework ImageIO -framework CoreGraphics
 
 # Tokenizer test binary
 TOK_OBJS  := $(BUILD)/src/tokenizer.o $(BUILD)/src/metal_backend.o $(BUILD)/bench/test_tokenizer.o
@@ -48,10 +49,10 @@ APP_LDFLAGS := -framework Cocoa -framework Metal -framework QuartzCore -framewor
 
 HEADERS   := include/shared_types.h include/model_format.h include/metal_backend.h \
              include/metal_backend_internal.h include/metal_kernels.h include/vm_slab.h \
-             include/cache.h include/tokenizer.h include/model.h include/server.h \
+             include/cache.h include/tokenizer.h include/model.h include/server.h include/vision.h \
              app/pr_ui_types.h app/pr_platform.h app/pr_ui.h app/pr_tools.h app/pr_web.h app/pr_ipc.h app/pr_app.h
 
-.PHONY: all app inspect-ui clean asan tsan check test-kernels test-tokenizer test-python test-server test-app-tools test-app-e2e smoke-44 smoke-44-mxfp8 fetch-weights repack repack-mxfp8 repack-fp4-trunk repack-mtp
+.PHONY: all app inspect-ui clean asan tsan check test-kernels test-tokenizer test-python test-server test-vision test-app-tools test-app-e2e smoke-44 smoke-44-mxfp8 fetch-weights repack repack-mxfp8 repack-fp4-trunk repack-mtp repack-vision
 
 all: $(M1_BIN) $(M1_SHADER) $(M2_BIN) $(M2_SHADER) $(M3_BIN) $(TOK_BIN)
 
@@ -87,7 +88,14 @@ $(M2_BIN): $(M2_OBJS)
 
 $(M3_BIN): $(M3_OBJS)
 	@mkdir -p $(dir $@)
-	$(CC) $(M3_OBJS) $(LDFLAGS) -o $@
+	$(CC) $(M3_OBJS) $(M3_LDFLAGS) -o $@
+
+$(BUILD)/test_vision: $(BUILD)/src/vision.o $(BUILD)/bench/test_vision.o
+	@mkdir -p $(dir $@)
+	$(CC) $(BUILD)/src/vision.o $(BUILD)/bench/test_vision.o $(M3_LDFLAGS) -o $@
+
+test-vision: $(BUILD)/test_vision
+	python3 tools/test_vision_parity.py $(BUILD)/test_vision
 
 $(TOK_BIN): $(TOK_OBJS)
 	@mkdir -p $(dir $@)
@@ -109,8 +117,10 @@ test-tokenizer: $(TOK_BIN)
 test-python:
 	python3 tools/repack.py --self-test
 
-test-app-tools: $(BUILD)/app/pr_tools.o $(BUILD)/app/pr_web.o $(BUILD)/bench/test_app_tools.o
-	$(CC) $(BUILD)/app/pr_tools.o $(BUILD)/app/pr_web.o $(BUILD)/bench/test_app_tools.o -o $(BUILD)/test_app_tools
+$(BUILD)/test_app_tools: $(BUILD)/app/pr_tools.o $(BUILD)/app/pr_web.o $(BUILD)/bench/test_app_tools.o
+	$(CC) $(BUILD)/app/pr_tools.o $(BUILD)/app/pr_web.o $(BUILD)/bench/test_app_tools.o -o $@
+
+test-app-tools: $(BUILD)/test_app_tools
 	$(call RUN_BIN,$(BUILD)/test_app_tools)
 
 $(BUILD)/test_app_e2e: $(BUILD)/app/pr_ipc.o $(BUILD)/app/pr_tools.o $(BUILD)/app/pr_web.o $(BUILD)/bench/test_app_e2e.o
@@ -154,6 +164,9 @@ repack-fp4-trunk:
 repack-mtp:
 	uv run --no-project --with numpy python3 tools/repack.py --src weights/hf --out weights/repacked-fp4-trunk \
 		--trunk-dtype mxfp8 --mtp-only
+
+repack-vision:
+	python3 tools/repack.py --src weights/hf --out weights/repacked-fp4-trunk --vision-only
 
 check: all test-kernels smoke-44 smoke-44-mxfp8 test-server test-python test-tokenizer
 	@echo "ALL CHECKS PASSED"

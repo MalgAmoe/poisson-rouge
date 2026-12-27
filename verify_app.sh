@@ -5,10 +5,10 @@ cd "$(dirname "$0")"
 
 OUT_DIR="${PR_INSPECT_DIR:-/tmp/pr_inspect_ui}"
 
-echo "=== 1. Build native app + engine + inspector (0 warnings) ==="
-make app build/inspect_ui build/test_app_tools build/test_app_e2e
+echo "=== 1. Build native app + engine + inspector + vision test (0 warnings) ==="
+make app build/inspect_ui build/test_app_tools build/test_app_e2e build/test_vision
 
-echo "=== 2. C11 Tool, Parser, Notes, Seatbelt & Browser-Gate Unit Tests ==="
+echo "=== 2. C11 Tool, Parser, Notes, Seatbelt, Vision-Tool & Browser-Gate Unit Tests ==="
 ./build/test_app_tools
 
 echo "=== 3. Native NDJSON Server Suite ==="
@@ -26,5 +26,8 @@ echo "=== 5. Headless Offscreen Metal UI Scenarios (PNG + JSON + Geometry Assert
     fi
     exit "$rc"
 }
+
+echo "=== 6. Native Pixtral Vision Metal vs Python Numerical Parity (+ 30-layer real weights) ==="
+python3 tools/test_vision_parity.py build/test_vision
 
 echo "=== ALL VERIFICATION CHECKS PASSED (snapshots in $OUT_DIR) ==="

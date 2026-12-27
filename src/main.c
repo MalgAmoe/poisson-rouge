@@ -325,6 +325,7 @@ int main(int argc, char **argv) {
         PrServerConfig scfg = {
             .model          = m,
             .tokenizer      = tokzr,
+            .model_dir      = model_dir,
             .sock_path      = serve_sock,
             .checkpoint_dir = ckpt_dir ? ckpt_dir : prefix_dir,
             .seed           = seed,

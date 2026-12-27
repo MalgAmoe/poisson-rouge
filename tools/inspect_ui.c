@@ -109,6 +109,7 @@ static void populate_telemetry(PrIpc *ipc) {
     ipc->last_prefill_tok_s = 392.0f;
     ipc->last_spec_acc = 28;
     ipc->last_spec_prop = 36;
+    ipc->has_vision = true;
     snprintf(ipc->status_msg, sizeof(ipc->status_msg),
              "Ready | 16.4 tok/s | hit 96%% | pos 7420/32768");
 
