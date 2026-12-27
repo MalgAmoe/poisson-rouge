@@ -120,32 +120,25 @@ static void app_refresh_dir(PrApp *app) {
 
 static void app_refresh_notes(PrApp *app) {
     app->n_notes = 0;
-    /* Scan /tmp/pr_research/<hash>/notes/ if present */
-    DIR *top = opendir("/tmp/pr_research");
-    if (!top) return;
-    struct dirent *sub = NULL;
-    while ((sub = readdir(top)) != NULL && app->n_notes < 64) {
-        if (sub->d_name[0] == '.') continue;
-        char ndir[640];
-        snprintf(ndir, sizeof(ndir), "/tmp/pr_research/%s/notes", sub->d_name);
-        DIR *nd = opendir(ndir);
-        if (!nd) continue;
-        strncpy(app->notes_dir, ndir, sizeof(app->notes_dir) - 1);
-        struct dirent *nf = NULL;
-        while ((nf = readdir(nd)) != NULL && app->n_notes < 64) {
-            if (nf->d_name[0] == '.') continue;
-            char fp[800];
-            snprintf(fp, sizeof(fp), "%s/%s", ndir, nf->d_name);
-            struct stat st;
-            if (stat(fp, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-            DirEntry *e = &app->notes[app->n_notes++];
-            strncpy(e->name, nf->d_name, sizeof(e->name) - 1);
-            e->is_dir = false;
-            e->size = (size_t)st.st_size;
-        }
-        closedir(nd);
+    /* Scan current workspace's exact /tmp/pr_research/<sha256_12>/notes/ */
+    const char *ndir = app->ipc.tools.notes_dir;
+    if (!ndir[0]) return;
+    strncpy(app->notes_dir, ndir, sizeof(app->notes_dir) - 1);
+    DIR *nd = opendir(ndir);
+    if (!nd) return;
+    struct dirent *nf = NULL;
+    while ((nf = readdir(nd)) != NULL && app->n_notes < 64) {
+        if (nf->d_name[0] == '.') continue;
+        char fp[800];
+        snprintf(fp, sizeof(fp), "%s/%s", ndir, nf->d_name);
+        struct stat st;
+        if (stat(fp, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        DirEntry *e = &app->notes[app->n_notes++];
+        strncpy(e->name, nf->d_name, sizeof(e->name) - 1);
+        e->is_dir = false;
+        e->size = (size_t)st.st_size;
     }
-    closedir(top);
+    closedir(nd);
 }
 
 static void app_open_file_in_viewer(PrApp *app, const char *abs_path, const char *display_title) {
@@ -192,7 +185,9 @@ static void draw_view_files(PrApp *app, PrRect r, PrRect clip) {
         if (pr_plat_pick_folder(picked, sizeof(picked))) {
             strncpy(app->workspace_root, picked, sizeof(app->workspace_root) - 1);
             app->cur_rel_dir[0] = '\0';
+            pr_ipc_set_workspace(&app->ipc, app->workspace_root);
             app_refresh_dir(app);
+            app_refresh_notes(app);
         }
     }
     if (pr_ui_button(ui, pr_ui_hash("btn_refresh_dir"), pr_rect(hdr.x0 + 112.0f, hdr.y0, hdr.x0 + 178.0f, hdr.y1), clip, "Refresh", false)) {
@@ -324,16 +319,89 @@ static void draw_view_notes(PrApp *app, PrRect r, PrRect clip) {
     pr_ui_scroll_end(ui, &sc, (y + sc.scroll_y) - list_r.y0 + 12.0f);
 }
 
+/* Draw colored diff/preview lines inside an expanded RAD tool card */
+static float draw_tool_preview_lines(PrUi *ui, PrVec2 origin, float max_w, PrRect clip,
+                                     const char *text, size_t len, bool is_diff) {
+    if (!text || len == 0) return 0.0f;
+    PrFontMetrics fm = pr_plat_font_metrics(ui->plat, PR_FONT_MONO, 11.0f);
+    float y = origin.y;
+    const char *p = text;
+    const char *end = text + len;
+    int lines = 0;
+    while (p < end && lines < 36) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        PrColor col = ui->theme.text_muted;
+        if (is_diff && ll > 0) {
+            if (p[0] == '+' && (ll < 3 || p[1] != '+'))      col = ui->theme.green;
+            else if (p[0] == '-' && (ll < 3 || p[1] != '-')) col = ui->theme.red;
+            else if (p[0] == '@')                            col = ui->theme.blue;
+            else if (p[0] == '-' || p[0] == '+')             col = ui->theme.amber;
+        }
+        float lh = pr_ui_draw_wrapped(ui, PR_FONT_MONO, 11.0f, (PrVec2){origin.x, y}, max_w, col, clip, p, ll);
+        y += (lh > fm.line_height ? lh : fm.line_height);
+        lines++;
+        if (!nl) break;
+        p = nl + 1;
+    }
+    if (p < end) {
+        pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.5f, (PrVec2){origin.x, y}, ui->theme.text_dim, clip, "... (more lines)", 16);
+        y += fm.line_height;
+    }
+    return y - origin.y;
+}
+
+static float measure_tool_preview_lines(PrUi *ui, float max_w, const char *text, size_t len) {
+    if (!text || len == 0) return 0.0f;
+    PrFontMetrics fm = pr_plat_font_metrics(ui->plat, PR_FONT_MONO, 11.0f);
+    float h = 0.0f;
+    const char *p = text;
+    const char *end = text + len;
+    int lines = 0;
+    while (p < end && lines < 36) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        float lh = pr_ui_measure_wrapped(ui, PR_FONT_MONO, 11.0f, max_w, p, ll);
+        h += (lh > fm.line_height ? lh : fm.line_height);
+        lines++;
+        if (!nl) break;
+        p = nl + 1;
+    }
+    if (p < end) h += fm.line_height;
+    return h;
+}
+
 static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
     PrUi *ui = &app->ui;
     float composer_h = 84.0f;
-    PrRect log_r = pr_rect(r.x0, r.y0, r.x1, r.y1 - composer_h - 1.0f);
+
+    /* Check if a browser approval banner is pending */
+    pthread_mutex_lock(&app->ipc.mu);
+    bool appr_pending = app->ipc.approval.pending;
+    char appr_act[32], appr_tgt[512];
+    strncpy(appr_act, app->ipc.approval.action, sizeof(appr_act));
+    strncpy(appr_tgt, app->ipc.approval.target, sizeof(appr_tgt));
+    bool is_busy = app->ipc.agent_busy ||
+                   app->ipc.state == PR_CONN_STREAMING ||
+                   app->ipc.state == PR_CONN_PREFILLING ||
+                   app->ipc.state == PR_CONN_TOOL_EXEC;
+    bool notes_dirty = app->ipc.tools.notes_dirty;
+    if (notes_dirty) app->ipc.tools.notes_dirty = false;
+    pthread_mutex_unlock(&app->ipc.mu);
+
+    if (notes_dirty) app_refresh_notes(app);
+
+    float appr_h = appr_pending ? 58.0f : 0.0f;
+    PrRect log_r = pr_rect(r.x0, r.y0, r.x1, r.y1 - composer_h - appr_h - 1.0f);
+    PrRect appr_r = pr_rect(r.x0, r.y1 - composer_h - appr_h, r.x1, r.y1 - composer_h);
     PrRect comp_bar = pr_rect(r.x0, r.y1 - composer_h, r.x1, r.y1);
+
+    /* Pending file jump (deferred until mutex released) */
+    char jump_abs[1280] = {0}, jump_ttl[512] = {0};
 
     /* Scrollable message stream */
     pthread_mutex_lock(&app->ipc.mu);
-    bool is_streaming = (app->ipc.state == PR_CONN_STREAMING || app->ipc.state == PR_CONN_PREFILLING);
-    PrScrollCtx sc = pr_ui_scroll_begin(ui, pr_ui_hash("scroll_chat"), log_r, clip, is_streaming);
+    PrScrollCtx sc = pr_ui_scroll_begin(ui, pr_ui_hash("scroll_chat"), log_r, clip, is_busy);
 
     float pad = 14.0f;
     float max_w = pr_rect_w(log_r) - 2.0f * pad - 12.0f;
@@ -343,12 +411,12 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
         const char *welcome =
             "POISSON ROUGE — Native Metal RAD-Style Local Workbench\n\n"
             "  • Engine: 95.2B NemoChonk-Nano (40 GDN + 8 SparseMQA, hybrid ngram+MTP)\n"
-            "  • Press Cmd+K for Command Palette  |  Esc to cancel generation\n"
-            "  • Click [Spawn 95B] or [Connect] in the top bar, then type below.\n"
-            "  • Drag any panel divider to resize; click files on the left to inspect.";
-        pr_ui_draw_wrapped(ui, PR_FONT_MONO, 12.5f, (PrVec2){log_r.x0 + pad, y + 6.0f}, max_w,
+            "  • Tools:  list_dir, grep, read_file + more(), edit_file ([upto]), bash, run_python,\n"
+            "            persistent notes, and isolated Chromium browser (google_search / visit_page)\n"
+            "  • Keys:   Cmd+K Command Palette  |  Cmd+O Open Folder  |  Esc Cancel  |  /compact";
+        pr_ui_draw_wrapped(ui, PR_FONT_MONO, 12.0f, (PrVec2){log_r.x0 + pad, y + 6.0f}, max_w,
                            ui->theme.text_muted, sc.clip, welcome, strlen(welcome));
-        y += 140.0f;
+        y += 148.0f;
     }
 
     for (int i = 0; i < app->ipc.n_turns; i++) {
@@ -364,8 +432,20 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
                                    max_w - 20.0f, ui->theme.text, sc.clip, t->text.data, t->text.len);
             }
             y += pr_rect_h(card) + 10.0f;
+        } else if (t->role == PR_TURN_SYSTEM_NOTE) {
+            float th = pr_ui_measure_wrapped(ui, PR_FONT_MONO, 12.0f, max_w - 20.0f, t->text.data, t->text.len);
+            PrRect card = pr_rect(log_r.x0 + pad, y, log_r.x1 - pad - 8.0f, y + th + 26.0f);
+            if (card.y1 >= sc.clip.y0 && card.y0 <= sc.clip.y1) {
+                pr_plat_push_rect(ui->plat, card, pr_rgb(0x13201D), sc.clip, 5.0f, 0.0f, 0.5f);
+                pr_plat_push_rect(ui->plat, pr_rect(card.x0, card.y0, card.x0 + 3.0f, card.y1), ui->theme.green, sc.clip, 1.0f, 0.0f, 0.5f);
+                pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 10.0f, (PrVec2){card.x0 + 10.0f, card.y0 + 5.0f},
+                                  ui->theme.green, sc.clip, "COMPACTED HANDOFF", 17);
+                pr_ui_draw_wrapped(ui, PR_FONT_MONO, 12.0f, (PrVec2){card.x0 + 10.0f, card.y0 + 20.0f},
+                                   max_w - 20.0f, ui->theme.text, sc.clip, t->text.data, t->text.len);
+            }
+            y += pr_rect_h(card) + 12.0f;
         } else {
-            /* Optional [THINK] block */
+            /* 1. Optional [THINK] block */
             if (app->show_think && t->think.len > 0) {
                 float th = pr_ui_measure_wrapped(ui, PR_FONT_MONO, 11.5f, max_w - 20.0f, t->think.data, t->think.len);
                 PrRect tc = pr_rect(log_r.x0 + pad, y, log_r.x1 - pad - 8.0f, y + th + 26.0f);
@@ -381,23 +461,121 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
                 }
                 y += pr_rect_h(tc) + 8.0f;
             }
-            /* Assistant answer */
+
+            /* 2. Completed & Running Tool Execution Cards */
+            for (int ti = 0; ti < t->n_tool_execs; ti++) {
+                PrToolExec *te = &t->tool_execs[ti];
+                float prev_h = (te->expanded && te->preview.len > 0)
+                                   ? (measure_tool_preview_lines(ui, max_w - 24.0f, te->preview.data, te->preview.len) + 12.0f)
+                                   : 0.0f;
+                float card_h = 26.0f + prev_h;
+                PrRect tc = pr_rect(log_r.x0 + pad, y, log_r.x1 - pad - 8.0f, y + card_h);
+                if (tc.y1 >= sc.clip.y0 && tc.y0 <= sc.clip.y1) {
+                    PrColor stripe = (te->status == PR_TOOL_DONE) ? ui->theme.green
+                                   : (te->status == PR_TOOL_ERROR ? ui->theme.red : ui->theme.purple);
+                    pr_plat_push_rect(ui->plat, tc, pr_rgb(0x161B23), sc.clip, 4.0f, 0.0f, 0.5f);
+                    pr_plat_push_rect(ui->plat, pr_rect(tc.x0, tc.y0, tc.x0 + 3.0f, tc.y1), stripe, sc.clip, 1.0f, 0.0f, 0.5f);
+                    pr_plat_push_rect(ui->plat, tc, ui->theme.border, sc.clip, 4.0f, 1.0f, 0.5f);
+
+                    /* Header click toggles expand/collapse */
+                    PrRect hdr_hit = pr_rect(tc.x0, tc.y0, tc.x1 - (te->jump_path[0] ? 58.0f : 0.0f), tc.y0 + 26.0f);
+                    uint64_t hk = pr_ui_hash("tcard") ^ ((uint64_t)(i * 100 + ti + 1) * 0x9E3779B97F4A7C15ULL);
+                    if (pr_rect_contains(pr_rect_intersect(hdr_hit, sc.clip), ui->mouse)) {
+                        pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
+                        if (ui->mouse_pressed) ui->active_key = hk;
+                        if (ui->mouse_released && ui->active_key == hk) te->expanded = !te->expanded;
+                    }
+
+                    /* Tool name pill + summary + ms */
+                    char badge[80];
+                    snprintf(badge, sizeof(badge), "%s %s", te->expanded ? "v" : ">", te->name);
+                    pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 11.0f, (PrVec2){tc.x0 + 9.0f, tc.y0 + 6.0f},
+                                      stripe, sc.clip, badge, strlen(badge));
+                    float bw = pr_plat_measure_text(ui->plat, PR_FONT_MONO_BOLD, 11.0f, badge, strlen(badge));
+
+                    char dur[32] = "";
+                    if (te->status != PR_TOOL_RUNNING) snprintf(dur, sizeof(dur), "%.0fms", te->elapsed_ms);
+                    else snprintf(dur, sizeof(dur), "...");
+                    float dw = pr_plat_measure_text(ui->plat, PR_FONT_MONO, 10.0f, dur, strlen(dur));
+                    float right_edge = tc.x1 - (te->jump_path[0] ? 60.0f : 10.0f);
+
+                    PrRect sclip = pr_rect_intersect(pr_rect(tc.x0 + 16.0f + bw, tc.y0, right_edge - dw - 8.0f, tc.y0 + 26.0f), sc.clip);
+                    pr_plat_draw_text(ui->plat, PR_FONT_MONO, 11.0f, (PrVec2){tc.x0 + 16.0f + bw, tc.y0 + 6.0f},
+                                      ui->theme.text, sclip, te->summary, strlen(te->summary));
+                    pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.0f, (PrVec2){right_edge - dw, tc.y0 + 7.0f},
+                                      ui->theme.text_dim, sc.clip, dur, strlen(dur));
+
+                    if (te->jump_path[0]) {
+                        PrRect jr = pr_rect(tc.x1 - 52.0f, tc.y0 + 3.0f, tc.x1 - 6.0f, tc.y0 + 22.0f);
+                        uint64_t jk = hk ^ 0x55AA55AAULL;
+                        if (pr_ui_button(ui, jk, jr, sc.clip, "Open", false)) {
+                            snprintf(jump_abs, sizeof(jump_abs), "%s/%s", app->workspace_root, te->jump_path);
+                            snprintf(jump_ttl, sizeof(jump_ttl), "%s", te->jump_path);
+                        }
+                    }
+
+                    if (te->expanded && te->preview.len > 0) {
+                        pr_plat_push_rect(ui->plat, pr_rect(tc.x0 + 4.0f, tc.y0 + 26.0f, tc.x1 - 4.0f, tc.y0 + 27.0f),
+                                          ui->theme.border, sc.clip, 0.0f, 0.0f, 0.5f);
+                        draw_tool_preview_lines(ui, (PrVec2){tc.x0 + 10.0f, tc.y0 + 31.0f},
+                                                max_w - 24.0f, sc.clip, te->preview.data, te->preview.len, te->is_diff);
+                    }
+                }
+                y += card_h + 6.0f;
+            }
+
+            /* 3. ds4-style Live Streaming Tool Call Visualizer (while [TOOL_CALLS] streams!) */
+            if (t->streaming_tools.len > 0) {
+                PrToolCall scalls[4];
+                int nsc = pr_parse_tool_calls(t->streaming_tools.data, scalls, 4);
+                for (int si = 0; si < nsc; si++) {
+                    const char *args_s = scalls[si].args_json.data ? scalls[si].args_json.data : "";
+                    size_t show_len = scalls[si].args_json.len;
+                    if (show_len > 420) show_len = 420;
+                    float ah = show_len > 0 ? pr_ui_measure_wrapped(ui, PR_FONT_MONO, 11.0f, max_w - 24.0f, args_s, show_len) : 0.0f;
+                    PrRect lc = pr_rect(log_r.x0 + pad, y, log_r.x1 - pad - 8.0f, y + 26.0f + ah + (ah > 0 ? 10.0f : 0.0f));
+                    if (lc.y1 >= sc.clip.y0 && lc.y0 <= sc.clip.y1) {
+                        pr_plat_push_rect(ui->plat, lc, pr_rgb(0x1B1722), sc.clip, 4.0f, 0.0f, 0.5f);
+                        pr_plat_push_rect(ui->plat, pr_rect(lc.x0, lc.y0, lc.x0 + 3.0f, lc.y1), ui->theme.purple, sc.clip, 1.0f, 0.0f, 0.5f);
+                        char lhdr[128];
+                        snprintf(lhdr, sizeof(lhdr), "STREAMING TOOL: %s%s", scalls[si].name, scalls[si].complete ? "" : " ...");
+                        pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 11.0f, (PrVec2){lc.x0 + 10.0f, lc.y0 + 6.0f},
+                                          ui->theme.purple, sc.clip, lhdr, strlen(lhdr));
+                        if (show_len > 0) {
+                            pr_ui_draw_wrapped(ui, PR_FONT_MONO, 11.0f, (PrVec2){lc.x0 + 10.0f, lc.y0 + 24.0f},
+                                               max_w - 24.0f, ui->theme.text_muted, sc.clip, args_s, show_len);
+                        }
+                    }
+                    y += pr_rect_h(lc) + 6.0f;
+                    pr_tool_call_free(&scalls[si]);
+                }
+            }
+
+            /* 4. Assistant answer */
             if (t->text.len > 0) {
                 float ah = pr_ui_draw_wrapped(ui, PR_FONT_MONO, 13.0f, (PrVec2){log_r.x0 + pad + 4.0f, y},
                                               max_w - 8.0f, ui->theme.text, sc.clip, t->text.data, t->text.len);
                 y += ah + 6.0f;
-            } else if (is_streaming && i == app->ipc.n_turns - 1) {
-                const char *st_s = (app->ipc.state == PR_CONN_PREFILLING) ? "Prefilling..." : "Thinking...";
+            } else if (is_busy && i == app->ipc.n_turns - 1 && t->streaming_tools.len == 0) {
+                const char *st_s = (app->ipc.state == PR_CONN_PREFILLING) ? "Prefilling..."
+                                 : (app->ipc.state == PR_CONN_TOOL_EXEC ? "Executing tools..." : "Thinking...");
                 pr_plat_draw_text(ui->plat, PR_FONT_MONO, 12.0f, (PrVec2){log_r.x0 + pad + 4.0f, y},
                                   ui->theme.accent, sc.clip, st_s, strlen(st_s));
                 y += 22.0f;
             }
-            /* Turn footer telemetry */
+
+            /* 5. Turn footer telemetry */
             if (t->tok_s > 0.0f) {
-                char ft[160];
-                snprintf(ft, sizeof(ft), "%ut @ %.1f tok/s | prefill %.0fms | spec %u/%u | hit %.0f%% | kv [%u..%u]",
-                         t->generated, t->tok_s, t->prefill_ms, t->spec_acc, t->spec_prop,
-                         t->hit_pct, t->kv_start, t->kv_end);
+                char ft[192];
+                if (t->tool_gc_evicted > 0) {
+                    snprintf(ft, sizeof(ft), "%ut @ %.1f tok/s | prefill %.0fms | spec %u/%u | hit %.0f%% | tool_gc -%ut | kv [%u..%u]",
+                             t->generated, t->tok_s, t->prefill_ms, t->spec_acc, t->spec_prop,
+                             t->hit_pct, t->tool_gc_evicted, t->kv_start, t->kv_end);
+                } else {
+                    snprintf(ft, sizeof(ft), "%ut @ %.1f tok/s | prefill %.0fms | spec %u/%u | hit %.0f%% | kv [%u..%u]",
+                             t->generated, t->tok_s, t->prefill_ms, t->spec_acc, t->spec_prop,
+                             t->hit_pct, t->kv_start, t->kv_end);
+                }
                 pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.5f, (PrVec2){log_r.x0 + pad + 4.0f, y},
                                   ui->theme.text_dim, sc.clip, ft, strlen(ft));
                 y += 20.0f;
@@ -409,6 +587,33 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
 
     pr_ui_scroll_end(ui, &sc, (y + sc.scroll_y) - log_r.y0 + 18.0f);
 
+    if (jump_abs[0]) app_open_file_in_viewer(app, jump_abs, jump_ttl);
+
+    /* Inline Browser Approval Bar (when google_search / visit_page awaits user consent) */
+    if (appr_pending) {
+        pr_plat_push_rect(ui->plat, appr_r, pr_rgb(0x231719), clip, 0.0f, 0.0f, 0.5f);
+        pr_plat_push_rect(ui->plat, pr_rect(appr_r.x0, appr_r.y0, appr_r.x1, appr_r.y0 + 2.0f), ui->theme.accent, clip, 0.0f, 0.0f, 0.5f);
+        char msg[600];
+        snprintf(msg, sizeof(msg), "BROWSER APPROVAL (%s): %s", appr_act, appr_tgt);
+        PrRect mclip = pr_rect_intersect(pr_rect(appr_r.x0 + 12.0f, appr_r.y0 + 6.0f, appr_r.x1 - 12.0f, appr_r.y0 + 26.0f), clip);
+        pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 11.5f, (PrVec2){appr_r.x0 + 12.0f, appr_r.y0 + 8.0f},
+                          ui->theme.accent, mclip, msg, strlen(msg));
+
+        float bx = appr_r.x0 + 12.0f;
+        float by = appr_r.y0 + 28.0f;
+        if (pr_ui_button(ui, pr_ui_hash("web_allow_once"), pr_rect(bx, by, bx + 92.0f, by + 22.0f), clip, "Allow Once", true)) {
+            pr_ipc_resolve_approval(&app->ipc, PR_WEB_ALLOW_ONCE);
+        }
+        bx += 98.0f;
+        if (pr_ui_button(ui, pr_ui_hash("web_allow_sess"), pr_rect(bx, by, bx + 114.0f, by + 22.0f), clip, "Allow Session", false)) {
+            pr_ipc_resolve_approval(&app->ipc, PR_WEB_ALLOW_SESSION);
+        }
+        bx += 120.0f;
+        if (pr_ui_button(ui, pr_ui_hash("web_deny"), pr_rect(bx, by, bx + 68.0f, by + 22.0f), clip, "Deny", false)) {
+            pr_ipc_resolve_approval(&app->ipc, PR_WEB_DENY);
+        }
+    }
+
     /* Bottom Prompt Composer */
     pr_plat_push_rect(ui->plat, comp_bar, ui->theme.bg_header, clip, 0.0f, 0.0f, 0.5f);
     pr_plat_push_rect(ui->plat, pr_rect(comp_bar.x0, comp_bar.y0, comp_bar.x1, comp_bar.y0 + 1.0f), ui->theme.border, clip, 0.0f, 0.0f, 0.5f);
@@ -418,12 +623,12 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
     PrRect send_r = pr_rect(comp_bar.x1 - btn_w - 10.0f, comp_bar.y0 + 10.0f, comp_bar.x1 - 10.0f, comp_bar.y0 + 42.0f);
 
     bool submitted = pr_ui_text_edit(ui, pr_ui_hash("composer_edit"), ed_r, clip, &app->composer,
-                                     "Ask Nano... (Enter to send, Shift+Enter newline, Cmd+K palette)", true);
-    bool send_clicked = pr_ui_button(ui, pr_ui_hash("btn_send"), send_r, clip, is_streaming ? "Stop" : "Send", true);
+                                     "Ask Nano... (Enter to send, /compact, Shift+Enter newline, Cmd+K menu)", true);
+    bool send_clicked = pr_ui_button(ui, pr_ui_hash("btn_send"), send_r, clip, is_busy ? "Stop" : "Send", true);
 
-    if (send_clicked && is_streaming) {
+    if (send_clicked && is_busy) {
         pr_ipc_cancel(&app->ipc);
-    } else if ((submitted || send_clicked) && !is_streaming && app->composer.len > 0) {
+    } else if ((submitted || send_clicked) && !is_busy && app->composer.len > 0) {
         pr_ipc_send_user_message(&app->ipc, app->composer.buf);
         pr_text_edit_clear(&app->composer);
     }
@@ -519,6 +724,7 @@ static void draw_view_kv_inspector(PrApp *app, PrRect r, PrRect clip) {
     uint32_t sys_t = app->ipc.sys_tokens;
     uint32_t th_act = app->ipc.active_think_tokens;
     uint32_t th_gc = app->ipc.total_think_gc;
+    uint32_t tool_gc = app->ipc.total_tool_gc;
     bool gc_on = app->ipc.gc_think;
     pthread_mutex_unlock(&app->ipc.mu);
 
@@ -541,20 +747,23 @@ static void draw_view_kv_inspector(PrApp *app, PrRect r, PrRect clip) {
     pr_plat_push_rect(ui->plat, bar, ui->theme.border, clip, 3.0f, 1.0f, 0.5f);
     y += 22.0f;
 
-    char leg[128];
-    snprintf(leg, sizeof(leg), "SYS:%u  TURNS:%.0f  THINK:%u  GC:-%u", sys_t, conv_t, th_act, th_gc);
+    char leg[160];
+    snprintf(leg, sizeof(leg), "SYS:%u  TURNS:%.0f  GC: th-%u tl-%u", sys_t, conv_t, th_gc, tool_gc);
     pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.5f, (PrVec2){r.x0 + pad, y}, ui->theme.text_muted, clip, leg, strlen(leg));
     y += 22.0f;
 
     /* Action buttons row */
-    float bw = (w - 12.0f) / 3.0f;
-    if (pr_ui_button(ui, pr_ui_hash("kv_dump"), pr_rect(r.x0 + pad, y, r.x0 + pad + bw, y + 24.0f), clip, "Dump KV", false)) {
+    float bw = (w - 18.0f) / 4.0f;
+    if (pr_ui_button(ui, pr_ui_hash("kv_dump"), pr_rect(r.x0 + pad, y, r.x0 + pad + bw, y + 24.0f), clip, "Dump", false)) {
         pr_ipc_request_history(&app->ipc);
     }
-    if (pr_ui_button(ui, pr_ui_hash("kv_ckpt"), pr_rect(r.x0 + pad + bw + 6.0f, y, r.x0 + pad + 2.0f * bw + 6.0f, y + 24.0f), clip, "Checkpoint", false)) {
+    if (pr_ui_button(ui, pr_ui_hash("kv_compact"), pr_rect(r.x0 + pad + (bw + 6.0f), y, r.x0 + pad + 2.0f * bw + 6.0f, y + 24.0f), clip, "Compact", false)) {
+        pr_ipc_compact(&app->ipc);
+    }
+    if (pr_ui_button(ui, pr_ui_hash("kv_ckpt"), pr_rect(r.x0 + pad + 2.0f * (bw + 6.0f), y, r.x0 + pad + 3.0f * bw + 12.0f, y + 24.0f), clip, "Ckpt", false)) {
         pr_ipc_checkpoint(&app->ipc, "/tmp/pr_app_session.prckpt");
     }
-    if (pr_ui_button(ui, pr_ui_hash("kv_reset"), pr_rect(r.x0 + pad + 2.0f * (bw + 6.0f), y, r.x1 - pad, y + 24.0f), clip, "Reset", false)) {
+    if (pr_ui_button(ui, pr_ui_hash("kv_reset"), pr_rect(r.x0 + pad + 3.0f * (bw + 6.0f), y, r.x1 - pad, y + 24.0f), clip, "Reset", false)) {
         pr_ipc_reset(&app->ipc);
     }
     y += 30.0f;
@@ -645,6 +854,9 @@ static void draw_top_bar(PrApp *app, PrRect r, PrRect clip) {
     strncpy(eff, app->ipc.effort, sizeof(eff));
     char smsg[256];
     strncpy(smsg, app->ipc.status_msg, sizeof(smsg));
+    bool ro_mode = app->ipc.tools.read_only_mode;
+    bool tools_on = app->ipc.tools_enabled;
+    int bg_jobs = pr_tools_active_jobs(&app->ipc.tools);
     pthread_mutex_unlock(&app->ipc.mu);
 
     const char *pill_txt = "OFFLINE";
@@ -653,6 +865,7 @@ static void draw_top_bar(PrApp *app, PrRect r, PrRect clip) {
     if (st == PR_CONN_SPAWNING)   { pill_txt = "LOADING";   pbg = pr_rgba(0xE5C07B, 0.22f); pfg = ui->theme.amber; }
     if (st == PR_CONN_PREFILLING) { pill_txt = "PREFILL";   pbg = pr_rgba(0x58A6FF, 0.22f); pfg = ui->theme.blue; }
     if (st == PR_CONN_STREAMING)  { pill_txt = "STREAMING"; pbg = pr_rgba(0xE06C50, 0.25f); pfg = ui->theme.accent; }
+    if (st == PR_CONN_TOOL_EXEC)  { pill_txt = "TOOLS";     pbg = pr_rgba(0xC678DD, 0.25f); pfg = ui->theme.purple; }
     pr_ui_pill(ui, 0, pr_rect(x, cy, x + 78.0f, cy + 20.0f), clip, pill_txt, pbg, pfg);
     x += 86.0f;
 
@@ -666,23 +879,30 @@ static void draw_top_bar(PrApp *app, PrRect r, PrRect clip) {
                                      app->kernels_metallib, app->tekken_path, app->profile_path);
         }
         x += 94.0f;
-    } else if (st == PR_CONN_STREAMING || st == PR_CONN_PREFILLING) {
+    } else if (st == PR_CONN_STREAMING || st == PR_CONN_PREFILLING || st == PR_CONN_TOOL_EXEC) {
         if (pr_ui_button(ui, pr_ui_hash("top_cancel"), pr_rect(x, cy - 1.0f, x + 84.0f, cy + 21.0f), clip, "Stop (Esc)", true)) {
             pr_ipc_cancel(&app->ipc);
         }
         x += 92.0f;
     }
 
+    if (bg_jobs > 0) {
+        char jb[24];
+        snprintf(jb, sizeof(jb), "%d bg", bg_jobs);
+        pr_ui_pill(ui, 0, pr_rect(x, cy, x + 46.0f, cy + 20.0f), clip, jb, pr_rgba(0x58A6FF, 0.20f), ui->theme.blue);
+        x += 52.0f;
+    }
+
     /* Status message */
-    float right_reserve = 280.0f;
+    float right_reserve = 470.0f;
     if (r.x1 - right_reserve > x + 40.0f) {
         PrRect sclip = pr_rect_intersect(pr_rect(x, r.y0, r.x1 - right_reserve, r.y1), clip);
         pr_plat_draw_text(ui->plat, PR_FONT_MONO, 11.0f, (PrVec2){x, cy + 3.0f}, ui->theme.text_muted, sclip, smsg, strlen(smsg));
     }
 
-    /* Right side: Effort selector + Cmd+K palette button */
+    /* Right side: Mode + Tools + Effort selector + Cmd+K palette button */
     float rx = r.x1 - 12.0f;
-    if (pr_ui_button(ui, pr_ui_hash("top_palette"), pr_rect(rx - 96.0f, cy - 1.0f, rx, cy + 21.0f), clip, "Cmd+K Menu", false)) {
+    if (pr_ui_button(ui, pr_ui_hash("top_palette"), pr_rect(rx - 90.0f, cy - 1.0f, rx, cy + 21.0f), clip, "Cmd+K Menu", false)) {
         app->palette_open = !app->palette_open;
         if (app->palette_open) {
             pr_text_edit_clear(&app->palette_input);
@@ -690,17 +910,29 @@ static void draw_top_bar(PrApp *app, PrRect r, PrRect clip) {
             ui->focus_key = pr_ui_hash("palette_edit");
         }
     }
-    rx -= 106.0f;
+    rx -= 98.0f;
 
     const char *effs[3] = { "max", "high", "low" };
     for (int i = 0; i < 3; i++) {
-        float bw = 44.0f;
+        float bw = 42.0f;
         bool act = (strcmp(eff, effs[i]) == 0);
         uint64_t ek = pr_ui_hash("eff_btn") ^ (uint64_t)(i + 1) * 1315423911ULL;
         if (pr_ui_button(ui, ek, pr_rect(rx - bw, cy - 1.0f, rx, cy + 21.0f), clip, effs[i], act)) {
             pr_ipc_set_effort(&app->ipc, effs[i]);
         }
         rx -= (bw + 4.0f);
+    }
+    rx -= 6.0f;
+
+    if (pr_ui_button(ui, pr_ui_hash("top_tools_btn"), pr_rect(rx - 76.0f, cy - 1.0f, rx, cy + 21.0f), clip,
+                     tools_on ? "Tools: ON" : "Tools: OFF", tools_on)) {
+        pr_ipc_set_tools_enabled(&app->ipc, !tools_on);
+    }
+    rx -= 82.0f;
+
+    if (pr_ui_button(ui, pr_ui_hash("top_ro_btn"), pr_rect(rx - 86.0f, cy - 1.0f, rx, cy + 21.0f), clip,
+                     ro_mode ? "Read-Only" : "Read-Write", ro_mode)) {
+        pr_ipc_set_read_only(&app->ipc, !ro_mode);
     }
 }
 
@@ -709,8 +941,8 @@ static void draw_command_palette(PrApp *app) {
     PrRect vp = ui->viewport;
     pr_plat_push_rect(ui->plat, vp, pr_rgba(0x000000, 0.55f), vp, 0.0f, 0.0f, 0.5f);
 
-    float pw = 480.0f, ph = 330.0f;
-    PrRect box = pr_rect(0.5f * (vp.x1 - pw), 96.0f, 0.5f * (vp.x1 + pw), 96.0f + ph);
+    float pw = 500.0f, ph = 420.0f;
+    PrRect box = pr_rect(0.5f * (vp.x1 - pw), 86.0f, 0.5f * (vp.x1 + pw), 86.0f + ph);
     pr_plat_push_rect(ui->plat, box, ui->theme.bg_panel, vp, 8.0f, 0.0f, 0.5f);
     pr_plat_push_rect(ui->plat, box, ui->theme.accent, vp, 8.0f, 1.0f, 0.5f);
 
@@ -718,6 +950,9 @@ static void draw_command_palette(PrApp *app) {
         "Open Workspace Folder...  (Cmd+O)",
         "Spawn 95.2B Local Engine",
         "Connect to Existing Daemon",
+        "Compact Conversation  (/compact)",
+        "Toggle Read-Only Sandbox Mode",
+        "Toggle Companion Tools ON / OFF",
         "Dump Live KV History",
         "Reset KV Context",
         "Save Session Checkpoint (/tmp/pr_app_session.prckpt)",
@@ -791,19 +1026,24 @@ static void draw_command_palette(PrApp *app) {
                 if (pr_plat_pick_folder(picked, sizeof(picked))) {
                     strncpy(app->workspace_root, picked, sizeof(app->workspace_root) - 1);
                     app->cur_rel_dir[0] = '\0';
+                    pr_ipc_set_workspace(&app->ipc, app->workspace_root);
                     app_refresh_dir(app);
+                    app_refresh_notes(app);
                 }
                 break;
             }
             case 1: pr_ipc_spawn_and_connect(&app->ipc, app->engine_bin, app->model_dir, app->kernels_metallib, app->tekken_path, app->profile_path); break;
             case 2: pr_ipc_connect(&app->ipc); break;
-            case 3: pr_ipc_request_history(&app->ipc); break;
-            case 4: pr_ipc_reset(&app->ipc); break;
-            case 5: pr_ipc_checkpoint(&app->ipc, "/tmp/pr_app_session.prckpt"); break;
-            case 6: pr_ipc_set_effort(&app->ipc, "low"); break;
-            case 7: pr_ipc_set_effort(&app->ipc, "high"); break;
-            case 8: pr_ipc_set_effort(&app->ipc, "max"); break;
-            case 9: app->show_think = !app->show_think; break;
+            case 3: pr_ipc_compact(&app->ipc); break;
+            case 4: pr_ipc_set_read_only(&app->ipc, !app->ipc.tools.read_only_mode); break;
+            case 5: pr_ipc_set_tools_enabled(&app->ipc, !app->ipc.tools_enabled); break;
+            case 6: pr_ipc_request_history(&app->ipc); break;
+            case 7: pr_ipc_reset(&app->ipc); break;
+            case 8: pr_ipc_checkpoint(&app->ipc, "/tmp/pr_app_session.prckpt"); break;
+            case 9: pr_ipc_set_effort(&app->ipc, "low"); break;
+            case 10: pr_ipc_set_effort(&app->ipc, "high"); break;
+            case 11: pr_ipc_set_effort(&app->ipc, "max"); break;
+            case 12: app->show_think = !app->show_think; break;
             default: break;
         }
     }
@@ -833,7 +1073,9 @@ static void on_frame(PrPlatform *plat, void *userdata, float dt) {
                 if (pr_plat_pick_folder(picked, sizeof(picked))) {
                     strncpy(app->workspace_root, picked, sizeof(app->workspace_root) - 1);
                     app->cur_rel_dir[0] = '\0';
+                    pr_ipc_set_workspace(&app->ipc, app->workspace_root);
                     app_refresh_dir(app);
+                    app_refresh_notes(app);
                 }
             } else if (e->key == PR_KEY_ESCAPE) {
                 if (app->palette_open) {
@@ -878,6 +1120,8 @@ int main(int argc, char **argv) {
 
     const char *sock_path = "/tmp/poisson-rouge.sock";
     bool auto_spawn = false;
+    bool start_read_only = false;
+    bool start_no_tools = false;
     strncpy(app->engine_bin, "build/poisson_rouge", sizeof(app->engine_bin) - 1);
     strncpy(app->model_dir, "weights/repacked-fp4-trunk", sizeof(app->model_dir) - 1);
     strncpy(app->kernels_metallib, "build/nemochonk_kernels.metallib", sizeof(app->kernels_metallib) - 1);
@@ -894,6 +1138,10 @@ int main(int argc, char **argv) {
             sock_path = argv[++i];
         } else if (strcmp(argv[i], "--spawn") == 0) {
             auto_spawn = true;
+        } else if (strcmp(argv[i], "--read-only") == 0) {
+            start_read_only = true;
+        } else if (strcmp(argv[i], "--no-tools") == 0) {
+            start_no_tools = true;
         } else if (strcmp(argv[i], "--smoke-exit") == 0) {
             app->smoke_exit = true;
         }
@@ -917,7 +1165,9 @@ int main(int argc, char **argv) {
     pr_text_edit_init(&app->composer, 4096);
     pr_text_edit_init(&app->palette_input, 256);
 
-    pr_ipc_init(&app->ipc, app->plat, sock_path);
+    pr_ipc_init(&app->ipc, app->plat, sock_path, app->workspace_root);
+    if (start_read_only) pr_ipc_set_read_only(&app->ipc, true);
+    if (start_no_tools)  pr_ipc_set_tools_enabled(&app->ipc, false);
     if (auto_spawn) {
         pr_ipc_spawn_and_connect(&app->ipc, app->engine_bin, app->model_dir,
                                  app->kernels_metallib, app->tekken_path, app->profile_path);

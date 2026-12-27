@@ -36,7 +36,7 @@ TOK_OBJS  := $(BUILD)/src/tokenizer.o $(BUILD)/src/metal_backend.o $(BUILD)/benc
 TOK_BIN   := $(BUILD)/test_tokenizer
 
 # Native macOS RAD-style Desktop App (C11 + ObjC ARC + Metal + CoreText)
-APP_C_SRCS := app/pr_ui.c app/pr_ipc.c app/pr_app_main.c
+APP_C_SRCS := app/pr_ui.c app/pr_tools.c app/pr_web.c app/pr_ipc.c app/pr_app_main.c
 APP_M_SRCS := app/pr_platform_mac.m
 APP_OBJS   := $(patsubst %.c,$(BUILD)/%.o,$(APP_C_SRCS)) $(patsubst %.m,$(BUILD)/%.o,$(APP_M_SRCS))
 APP_BIN    := $(BUILD)/poisson_rouge_app
@@ -46,9 +46,9 @@ APP_LDFLAGS := -framework Cocoa -framework Metal -framework QuartzCore -framewor
 HEADERS   := include/shared_types.h include/model_format.h include/metal_backend.h \
              include/metal_backend_internal.h include/metal_kernels.h include/vm_slab.h \
              include/cache.h include/tokenizer.h include/model.h include/server.h \
-             app/pr_ui_types.h app/pr_platform.h app/pr_ui.h app/pr_ipc.h
+             app/pr_ui_types.h app/pr_platform.h app/pr_ui.h app/pr_tools.h app/pr_web.h app/pr_ipc.h
 
-.PHONY: all app clean asan tsan check test-kernels test-tokenizer test-python test-server smoke-44 smoke-44-mxfp8 fetch-weights repack repack-mxfp8 repack-fp4-trunk repack-mtp
+.PHONY: all app clean asan tsan check test-kernels test-tokenizer test-python test-server test-app-tools smoke-44 smoke-44-mxfp8 fetch-weights repack repack-mxfp8 repack-fp4-trunk repack-mtp
 
 all: $(M1_BIN) $(M1_SHADER) $(M2_BIN) $(M2_SHADER) $(M3_BIN) $(TOK_BIN)
 
@@ -98,6 +98,10 @@ test-tokenizer: $(TOK_BIN)
 
 test-python:
 	python3 tools/repack.py --self-test
+
+test-app-tools: $(BUILD)/app/pr_tools.o $(BUILD)/app/pr_web.o $(BUILD)/bench/test_app_tools.o
+	$(CC) $(BUILD)/app/pr_tools.o $(BUILD)/app/pr_web.o $(BUILD)/bench/test_app_tools.o -o $(BUILD)/test_app_tools
+	$(call RUN_BIN,$(BUILD)/test_app_tools)
 
 test-server: $(M3_BIN) $(M2_SHADER)
 	python3 tools/make_synth_model.py $(BUILD)/synth_server 8192 96

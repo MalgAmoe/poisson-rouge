@@ -1,0 +1,1895 @@
+#define _DARWIN_C_SOURCE 1
+
+#include "pr_tools.h"
+#include "pr_web.h"
+
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <mach/mach_time.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+/* ---------- Timing ---------- */
+
+static double tools_now_ms(void) {
+    static mach_timebase_info_data_t tb = {0, 0};
+    if (tb.denom == 0) mach_timebase_info(&tb);
+    return (double)mach_absolute_time() * (double)tb.numer / ((double)tb.denom * 1e6);
+}
+
+/* ---------- Self-Contained C11 SHA-256 (zero external libs) ---------- */
+
+static inline uint32_t rotr32(uint32_t x, unsigned n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+void pr_sha256_hex(const void *data, size_t len, char out_hex[65]) {
+    static const uint32_t K[64] = {
+        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+    };
+    uint32_t H[8] = {
+        0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
+        0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
+    };
+    const uint8_t *msg = (const uint8_t *)data;
+    uint64_t bit_len = (uint64_t)len * 8u;
+    size_t padded_len = ((len + 9u + 63u) / 64u) * 64u;
+    uint8_t *buf = calloc(padded_len, 1);
+    if (!buf) {
+        memset(out_hex, '0', 64);
+        out_hex[64] = '\0';
+        return;
+    }
+    if (len > 0) memcpy(buf, msg, len);
+    buf[len] = 0x80u;
+    for (int i = 0; i < 8; i++) {
+        buf[padded_len - 1u - (size_t)i] = (uint8_t)(bit_len >> (i * 8));
+    }
+
+    for (size_t off = 0; off < padded_len; off += 64u) {
+        uint32_t w[64];
+        for (int i = 0; i < 16; i++) {
+            size_t j = off + (size_t)i * 4u;
+            w[i] = ((uint32_t)buf[j] << 24) | ((uint32_t)buf[j + 1] << 16) |
+                   ((uint32_t)buf[j + 2] << 8) | (uint32_t)buf[j + 3];
+        }
+        for (int i = 16; i < 64; i++) {
+            uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = H[0], b = H[1], c = H[2], d = H[3];
+        uint32_t e = H[4], f = H[5], g = H[6], h = H[7];
+        for (int i = 0; i < 64; i++) {
+            uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t t1 = h + S1 + ch + K[i] + w[i];
+            uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = S0 + maj;
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        H[0] += a; H[1] += b; H[2] += c; H[3] += d;
+        H[4] += e; H[5] += f; H[6] += g; H[7] += h;
+    }
+    free(buf);
+    static const char HEX[] = "0123456789abcdef";
+    for (int i = 0; i < 8; i++) {
+        for (int b = 7; b >= 0; b--) {
+            out_hex[i * 8 + (7 - b)] = HEX[(H[i] >> (b * 4)) & 0xFu];
+        }
+    }
+    out_hex[64] = '\0';
+}
+
+/* ---------- Growable Buffer ---------- */
+
+void pr_buf_append(PrBuf *b, const char *s, size_t n) {
+    if (!b || !s || n == 0) return;
+    if (b->len + n + 1 > b->cap) {
+        size_t ncap = b->cap ? b->cap * 2 : 512;
+        while (ncap < b->len + n + 1) ncap *= 2;
+        char *nb = realloc(b->data, ncap);
+        if (!nb) return;
+        b->data = nb;
+        b->cap = ncap;
+    }
+    memcpy(b->data + b->len, s, n);
+    b->len += n;
+    b->data[b->len] = '\0';
+}
+
+void pr_buf_puts(PrBuf *b, const char *s) {
+    if (s) pr_buf_append(b, s, strlen(s));
+}
+
+void pr_buf_printf(PrBuf *b, const char *fmt, ...) {
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (n <= 0) { va_end(ap2); return; }
+    char *tmp = malloc((size_t)n + 1);
+    if (tmp) {
+        vsnprintf(tmp, (size_t)n + 1, fmt, ap2);
+        pr_buf_append(b, tmp, (size_t)n);
+        free(tmp);
+    }
+    va_end(ap2);
+}
+
+void pr_buf_json_str(PrBuf *b, const char *s, size_t n) {
+    pr_buf_append(b, "\"", 1);
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        char esc[8];
+        if (c == '"')       pr_buf_append(b, "\\\"", 2);
+        else if (c == '\\') pr_buf_append(b, "\\\\", 2);
+        else if (c == '\n') pr_buf_append(b, "\\n", 2);
+        else if (c == '\r') pr_buf_append(b, "\\r", 2);
+        else if (c == '\t') pr_buf_append(b, "\\t", 2);
+        else if (c == '\b') pr_buf_append(b, "\\b", 2);
+        else if (c == '\f') pr_buf_append(b, "\\f", 2);
+        else if (c < 0x20u) {
+            snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
+            pr_buf_append(b, esc, 6);
+        } else {
+            pr_buf_append(b, (const char *)&c, 1);
+        }
+    }
+    pr_buf_append(b, "\"", 1);
+}
+
+void pr_buf_clear(PrBuf *b) {
+    if (!b) return;
+    b->len = 0;
+    if (b->data) b->data[0] = '\0';
+}
+
+void pr_buf_free(PrBuf *b) {
+    if (!b) return;
+    free(b->data);
+    b->data = NULL;
+    b->len = 0;
+    b->cap = 0;
+}
+
+void pr_trim_line_boundary(PrBuf *b, size_t max_chars) {
+    if (!b || !b->data || b->len <= max_chars) return;
+    size_t cut = max_chars;
+    size_t nl = cut;
+    while (nl > max_chars / 2 && b->data[nl] != '\n') nl--;
+    if (b->data[nl] == '\n') cut = nl;
+    size_t dropped = b->len - cut;
+    b->len = cut;
+    b->data[b->len] = '\0';
+    pr_buf_printf(b, "\n... [truncated %zu chars; narrow range or path to see more]", dropped);
+}
+
+/* ---------- Minimal JSON Argument Parser ---------- */
+
+const char *pr_json_find_key(const char *json, const char *key) {
+    if (!json || !key) return NULL;
+    char pat[128];
+    int plen = snprintf(pat, sizeof(pat), "\"%s\"", key);
+    if (plen <= 0 || (size_t)plen >= sizeof(pat)) return NULL;
+
+    const char *p = json;
+    int depth = 0;
+    bool in_str = false;
+    while (*p) {
+        if (*p == '"') {
+            if (!in_str) {
+                if (depth == 1 && strncmp(p, pat, (size_t)plen) == 0) {
+                    const char *v = p + plen;
+                    while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') v++;
+                    if (*v == ':') {
+                        v++;
+                        while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') v++;
+                        return v;
+                    }
+                }
+                in_str = true;
+            } else {
+                in_str = false;
+            }
+            p++;
+            continue;
+        }
+        if (in_str) {
+            if (*p == '\\' && p[1]) p += 2;
+            else p++;
+            continue;
+        }
+        if (*p == '{' || *p == '[') depth++;
+        else if (*p == '}' || *p == ']') depth--;
+        p++;
+    }
+    return NULL;
+}
+
+bool pr_json_get_str(const char *json, const char *key, PrBuf *out) {
+    const char *v = pr_json_find_key(json, key);
+    if (!v || *v != '"') return false;
+    v++;
+    pr_buf_clear(out);
+    while (*v && *v != '"') {
+        if (*v == '\\' && v[1]) {
+            v++;
+            char ch = *v++;
+            if (ch == 'n')      pr_buf_append(out, "\n", 1);
+            else if (ch == 'r') pr_buf_append(out, "\r", 1);
+            else if (ch == 't') pr_buf_append(out, "\t", 1);
+            else if (ch == 'b') pr_buf_append(out, "\b", 1);
+            else if (ch == 'f') pr_buf_append(out, "\f", 1);
+            else if (ch == '"') pr_buf_append(out, "\"", 1);
+            else if (ch == '\\') pr_buf_append(out, "\\", 1);
+            else if (ch == '/') pr_buf_append(out, "/", 1);
+            else if (ch == 'u' && v[0] && v[1] && v[2] && v[3]) {
+                char hex[5] = {v[0], v[1], v[2], v[3], 0};
+                unsigned code = (unsigned)strtoul(hex, NULL, 16);
+                v += 4;
+                char u8[4];
+                if (code < 0x80u) {
+                    u8[0] = (char)code;
+                    pr_buf_append(out, u8, 1);
+                } else if (code < 0x800u) {
+                    u8[0] = (char)(0xC0u | (code >> 6));
+                    u8[1] = (char)(0x80u | (code & 0x3Fu));
+                    pr_buf_append(out, u8, 2);
+                } else {
+                    u8[0] = (char)(0xE0u | (code >> 12));
+                    u8[1] = (char)(0x80u | ((code >> 6) & 0x3Fu));
+                    u8[2] = (char)(0x80u | (code & 0x3Fu));
+                    pr_buf_append(out, u8, 3);
+                }
+            } else {
+                pr_buf_append(out, &ch, 1);
+            }
+        } else {
+            const char *run = v;
+            while (*v && *v != '"' && *v != '\\') v++;
+            pr_buf_append(out, run, (size_t)(v - run));
+        }
+    }
+    return true;
+}
+
+bool pr_json_get_int(const char *json, const char *key, int *out) {
+    const char *v = pr_json_find_key(json, key);
+    if (!v) return false;
+    char *end = NULL;
+    long n = strtol(v, &end, 10);
+    if (end == v) return false;
+    *out = (int)n;
+    return true;
+}
+
+bool pr_json_get_bool(const char *json, const char *key, bool *out) {
+    const char *v = pr_json_find_key(json, key);
+    if (!v) return false;
+    if (strncmp(v, "true", 4) == 0)  { *out = true; return true; }
+    if (strncmp(v, "false", 5) == 0) { *out = false; return true; }
+    return false;
+}
+
+/* ---------- Mistral v15 [TOOL_CALLS] Parser ---------- */
+
+void pr_tool_call_free(PrToolCall *tc) {
+    if (!tc) return;
+    pr_buf_free(&tc->args_json);
+    memset(tc, 0, sizeof(*tc));
+}
+
+void pr_tool_result_free(PrToolResult *r) {
+    if (!r) return;
+    pr_buf_free(&r->output);
+    memset(r, 0, sizeof(*r));
+}
+
+static void trim_ws_copy(const char *s, size_t n, char *dst, size_t cap) {
+    while (n > 0 && isspace((unsigned char)*s)) { s++; n--; }
+    while (n > 0 && isspace((unsigned char)s[n - 1])) n--;
+    if (n >= cap) n = cap - 1;
+    memcpy(dst, s, n);
+    dst[n] = '\0';
+}
+
+/* Extract balanced `{...}` JSON object starting at `p` (or partial if still streaming). */
+static bool extract_json_obj(const char *s, const char *end, PrBuf *out, bool *is_complete) {
+    const char *p = s;
+    while (p < end && *p != '{') p++;
+    if (p >= end) {
+        *is_complete = false;
+        return false;
+    }
+    const char *start = p;
+    int depth = 0;
+    bool in_str = false;
+    while (p < end) {
+        char c = *p;
+        if (in_str) {
+            if (c == '\\' && p + 1 < end) p += 2;
+            else {
+                if (c == '"') in_str = false;
+                p++;
+            }
+            continue;
+        }
+        if (c == '"') in_str = true;
+        else if (c == '{') depth++;
+        else if (c == '}') {
+            depth--;
+            if (depth == 0) {
+                pr_buf_clear(out);
+                pr_buf_append(out, start, (size_t)(p - start + 1));
+                *is_complete = true;
+                return true;
+            }
+        }
+        p++;
+    }
+    /* Still streaming partial JSON */
+    pr_buf_clear(out);
+    pr_buf_append(out, start, (size_t)(end - start));
+    *is_complete = false;
+    return true;
+}
+
+int pr_parse_tool_calls(const char *raw, PrToolCall *out, int max_calls) {
+    if (!raw || !out || max_calls <= 0) return 0;
+    const char *marker = "[TOOL_CALLS]";
+    const size_t mlen = strlen(marker);
+    int count = 0;
+
+    const char *p = strstr(raw, marker);
+    while (p && count < max_calls) {
+        const char *chunk = p + mlen;
+        const char *next = strstr(chunk, marker);
+        const char *end = next ? next : (chunk + strlen(chunk));
+
+        PrToolCall *tc = &out[count];
+        memset(tc, 0, sizeof(*tc));
+
+        const char *args_tag = strstr(chunk, "[ARGS]");
+        if (args_tag && args_tag < end) {
+            const char *cid_tag = strstr(chunk, "[CALL_ID]");
+            if (cid_tag && cid_tag < args_tag) {
+                trim_ws_copy(chunk, (size_t)(cid_tag - chunk), tc->name, sizeof(tc->name));
+                trim_ws_copy(cid_tag + 9, (size_t)(args_tag - (cid_tag + 9)), tc->call_id, sizeof(tc->call_id));
+            } else {
+                trim_ws_copy(chunk, (size_t)(args_tag - chunk), tc->name, sizeof(tc->name));
+            }
+            const char *a_start = args_tag + 6;
+            bool ok_complete = false;
+            if (!extract_json_obj(a_start, end, &tc->args_json, &ok_complete)) {
+                pr_buf_puts(&tc->args_json, "{}");
+            }
+            tc->complete = ok_complete;
+        } else {
+            /* Streaming tool name before [ARGS] arrived */
+            const char *cid_tag = strstr(chunk, "[CALL_ID]");
+            const char *name_end = (cid_tag && cid_tag < end) ? cid_tag : end;
+            trim_ws_copy(chunk, (size_t)(name_end - chunk), tc->name, sizeof(tc->name));
+            tc->complete = false;
+        }
+
+        if (tc->name[0]) count++;
+        p = next;
+    }
+    return count;
+}
+
+/* ---------- Filesystem & Path Helpers ---------- */
+
+static bool mkdir_p(const char *path) {
+    if (!path || !path[0]) return false;
+    char tmp[1024];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = '\0';
+        if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return false;
+        *p = '/';
+    }
+    return mkdir(tmp, 0755) == 0 || errno == EEXIST;
+}
+
+/* Safely resolve `rel` strictly inside `t->workspace_real`.
+ * If `allow_missing` is true, resolves the parent directory so new files can be created. */
+static bool resolve_scoped_path(const PrTools *t, const char *rel, bool allow_missing,
+                                char out_abs[1024], char out_rel[512]) {
+    if (!t || !t->workspace_real[0]) return false;
+    if (!rel) rel = "";
+    while (*rel == '/' || (*rel == '.' && rel[1] == '/')) {
+        if (*rel == '/') rel++;
+        else rel += 2;
+    }
+
+    char joined[1024];
+    if (rel[0]) snprintf(joined, sizeof(joined), "%s/%s", t->workspace_real, rel);
+    else snprintf(joined, sizeof(joined), "%s", t->workspace_real);
+
+    char resolved[PATH_MAX];
+    if (realpath(joined, resolved) != NULL) {
+        size_t rlen = strlen(t->workspace_real);
+        if (strncmp(resolved, t->workspace_real, rlen) != 0 ||
+            (resolved[rlen] != '\0' && resolved[rlen] != '/')) {
+            return false; /* Escaped workspace */
+        }
+        snprintf(out_abs, 1024, "%s", resolved);
+        if (out_rel) {
+            const char *sub = resolved + rlen;
+            if (*sub == '/') sub++;
+            snprintf(out_rel, 512, "%s", sub);
+        }
+        return true;
+    }
+
+    if (!allow_missing) return false;
+
+    /* Reject any `..` traversal segments for non-existent paths */
+    const char *p = rel;
+    while (*p) {
+        if (p[0] == '.' && p[1] == '.' && (p[2] == '/' || p[2] == '\0')) return false;
+        const char *sl = strchr(p, '/');
+        if (!sl) break;
+        p = sl + 1;
+    }
+    snprintf(out_abs, 1024, "%s/%s", t->workspace_real, rel);
+    if (out_rel) snprintf(out_rel, 512, "%s", rel);
+    return true;
+}
+
+static void format_size(off_t sz, char out[32]) {
+    if (sz < 1024) snprintf(out, 32, "%lld B", (long long)sz);
+    else if (sz < 1024 * 1024) snprintf(out, 32, "%.1f KB", (double)sz / 1024.0);
+    else snprintf(out, 32, "%.1f MB", (double)sz / (1024.0 * 1024.0));
+}
+
+static bool is_binary_sample(const char *data, size_t n) {
+    size_t check = n < 4096 ? n : 4096;
+    for (size_t i = 0; i < check; i++) {
+        if (data[i] == '\0') return true;
+    }
+    return false;
+}
+
+static char *read_entire_file(const char *path, size_t max_bytes, size_t *out_len) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    if (sz < 0) { fclose(fp); return NULL; }
+    fseek(fp, 0, SEEK_SET);
+    size_t n = (size_t)sz;
+    if (max_bytes > 0 && n > max_bytes) n = max_bytes;
+    char *buf = malloc(n + 1);
+    if (!buf) { fclose(fp); return NULL; }
+    size_t got = fread(buf, 1, n, fp);
+    fclose(fp);
+    buf[got] = '\0';
+    if (out_len) *out_len = got;
+    return buf;
+}
+
+/* ---------- Lifecycle ---------- */
+
+void pr_tools_set_workspace(PrTools *t, const char *workspace_root) {
+    if (!t || !workspace_root || !workspace_root[0]) return;
+    snprintf(t->workspace_root, sizeof(t->workspace_root), "%s", workspace_root);
+    char real_buf[PATH_MAX];
+    if (realpath(workspace_root, real_buf) != NULL) {
+        snprintf(t->workspace_real, sizeof(t->workspace_real), "%s", real_buf);
+    } else {
+        snprintf(t->workspace_real, sizeof(t->workspace_real), "%s", workspace_root);
+    }
+
+    char hex[65];
+    pr_sha256_hex(t->workspace_real, strlen(t->workspace_real), hex);
+    memcpy(t->folder_hash, hex, 12);
+    t->folder_hash[12] = '\0';
+
+    snprintf(t->research_dir, sizeof(t->research_dir), "/tmp/pr_research/%s", t->folder_hash);
+    snprintf(t->notes_dir, sizeof(t->notes_dir), "%s/notes", t->research_dir);
+    snprintf(t->kv_dir, sizeof(t->kv_dir), "%s/kv", t->research_dir);
+    snprintf(t->scratch_dir, sizeof(t->scratch_dir), "%s/scratch", t->research_dir);
+
+    mkdir_p(t->notes_dir);
+    mkdir_p(t->kv_dir);
+    mkdir_p(t->scratch_dir);
+
+    t->last_read_rel[0] = '\0';
+    t->last_read_next_line = 1;
+    t->last_read_total_lines = 0;
+}
+
+void pr_tools_init(PrTools *t, const char *workspace_root, bool read_only_mode) {
+    memset(t, 0, sizeof(*t));
+    t->read_only_mode = read_only_mode;
+    t->enable_web = true;
+    t->next_job_id = 1;
+    pr_tools_set_workspace(t, workspace_root ? workspace_root : ".");
+}
+
+void pr_tools_destroy(PrTools *t) {
+    if (!t) return;
+    for (int i = 0; i < PR_MAX_BG_JOBS; i++) {
+        if (t->jobs[i].active && !t->jobs[i].exited && t->jobs[i].pid > 0) {
+            kill(-t->jobs[i].pid, SIGTERM);
+            kill(t->jobs[i].pid, SIGTERM);
+            waitpid(t->jobs[i].pid, NULL, WNOHANG);
+        }
+    }
+}
+
+static void poll_bg_jobs(PrTools *t) {
+    for (int i = 0; i < PR_MAX_BG_JOBS; i++) {
+        PrBgJob *j = &t->jobs[i];
+        if (!j->active || j->exited || j->pid <= 0) continue;
+        int st = 0;
+        pid_t r = waitpid(j->pid, &st, WNOHANG);
+        if (r == j->pid) {
+            j->exited = true;
+            if (WIFEXITED(st)) j->exit_code = WEXITSTATUS(st);
+            else if (WIFSIGNALED(st)) j->exit_code = 128 + WTERMSIG(st);
+            else j->exit_code = -1;
+        }
+    }
+}
+
+int pr_tools_active_jobs(PrTools *t) {
+    if (!t) return 0;
+    poll_bg_jobs(t);
+    int n = 0;
+    for (int i = 0; i < PR_MAX_BG_JOBS; i++) {
+        if (t->jobs[i].active && !t->jobs[i].exited) n++;
+    }
+    return n;
+}
+
+/* ---------- Schema & System Prompt Builders ---------- */
+
+void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
+    pr_buf_clear(out);
+    pr_buf_puts(out, "[");
+    pr_buf_puts(out,
+        "{\"type\":\"function\",\"function\":{\"name\":\"list_dir\","
+        "\"description\":\"List immediate subdirectories and files (with sizes) in a directory inside the workspace.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative directory path (empty for root)\"}}}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"grep\","
+        "\"description\":\"Search text files across the workspace (or a subdirectory/file) returning file:line matches.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"pattern\":{\"type\":\"string\",\"description\":\"Text or regex pattern to search for\"},"
+        "\"path\":{\"type\":\"string\",\"description\":\"Optional relative subdirectory or file\"},"
+        "\"ignore_case\":{\"type\":\"boolean\",\"description\":\"Case-insensitive match (default true)\"}},"
+        "\"required\":[\"pattern\"]}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"read_file\","
+        "\"description\":\"Read a bounded line range (up to 180 lines) from a workspace file (supports text, code, markdown, CSV, JSON, PDF). Call more() afterwards to continue reading.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"path\":{\"type\":\"string\",\"description\":\"Relative path to the file\"},"
+        "\"start_line\":{\"type\":\"integer\",\"description\":\"1-indexed start line (default 1)\"},"
+        "\"end_line\":{\"type\":\"integer\",\"description\":\"1-indexed inclusive end line (default start+149)\"}},"
+        "\"required\":[\"path\"]}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"more\","
+        "\"description\":\"Continue reading the next 150 lines of the file most recently opened with read_file.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{}}}},"
+    );
+
+    if (!t->read_only_mode) {
+        pr_buf_puts(out,
+            "{\"type\":\"function\",\"function\":{\"name\":\"edit_file\","
+            "\"description\":\"Replace an exact unique substring in a workspace file. For long blocks, put [upto] on its own line between a unique start anchor and unique end anchor in old.\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{"
+            "\"path\":{\"type\":\"string\",\"description\":\"Relative path to the file\"},"
+            "\"old\":{\"type\":\"string\",\"description\":\"Exact unique text to replace (may contain [upto] span anchor)\"},"
+            "\"new\":{\"type\":\"string\",\"description\":\"Replacement text\"}},"
+            "\"required\":[\"path\",\"old\",\"new\"]}}},"
+
+            "{\"type\":\"function\",\"function\":{\"name\":\"write_file\","
+            "\"description\":\"Create or overwrite a workspace file with the given content.\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{"
+            "\"path\":{\"type\":\"string\",\"description\":\"Relative path to create or overwrite\"},"
+            "\"content\":{\"type\":\"string\",\"description\":\"Full file content\"}},"
+            "\"required\":[\"path\",\"content\"]}}},"
+        );
+    }
+
+    pr_buf_puts(out,
+        "{\"type\":\"function\",\"function\":{\"name\":\"bash\","
+        "\"description\":\"Run a shell command in the workspace. Set background=true for long-running servers/watchers; inspect or stop them with bash_status/bash_stop.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"command\":{\"type\":\"string\",\"description\":\"Shell command to execute\"},"
+        "\"background\":{\"type\":\"boolean\",\"description\":\"Run detached in background (default false)\"},"
+        "\"timeout_s\":{\"type\":\"integer\",\"description\":\"Foreground timeout in seconds (default 20, max 60)\"}},"
+        "\"required\":[\"command\"]}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"bash_status\","
+        "\"description\":\"Check running/exited status and recent output of background bash jobs (omit job_id to list all).\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"job_id\":{\"type\":\"integer\",\"description\":\"Optional specific job id\"}}}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"bash_stop\","
+        "\"description\":\"Stop a background bash job by job_id.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"job_id\":{\"type\":\"integer\",\"description\":\"Job id to stop\"}},\"required\":[\"job_id\"]}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"run_python\","
+        "\"description\":\"Run a Python 3 snippet in a read-only macOS kernel sandbox (no network; DATA_DIR=workspace, SCRATCH_DIR=writable scratch). Ideal for bulk analysis, hashing, CSV/XLSX/JSON parsing.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"code\":{\"type\":\"string\",\"description\":\"Python 3 source code\"},"
+        "\"timeout_s\":{\"type\":\"integer\",\"description\":\"Timeout in seconds (default 20, max 45)\"}},"
+        "\"required\":[\"code\"]}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"save_note\","
+        "\"description\":\"Save or update a persistent markdown note for this workspace (carries over across sessions).\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"name\":{\"type\":\"string\",\"description\":\"Short slug name (e.g. overview, architecture, findings)\"},"
+        "\"title\":{\"type\":\"string\",\"description\":\"Human-readable title\"},"
+        "\"content\":{\"type\":\"string\",\"description\":\"Concise markdown content with file paths/evidence\"}},"
+        "\"required\":[\"name\",\"title\",\"content\"]}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"list_notes\","
+        "\"description\":\"List persistent notes saved for this workspace.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{}}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"read_note\","
+        "\"description\":\"Read a persistent note by name.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Note slug name\"}},\"required\":[\"name\"]}}}"
+    );
+
+    if (t->enable_web) {
+        pr_buf_puts(out,
+            ",{\"type\":\"function\",\"function\":{\"name\":\"google_search\","
+            "\"description\":\"Search the web using an isolated local browser (requires user approval). Returns top visible links and text snapshot.\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search query\"}},\"required\":[\"query\"]}}},"
+
+            "{\"type\":\"function\",\"function\":{\"name\":\"visit_page\","
+            "\"description\":\"Open a URL in the isolated local browser (requires user approval) and extract readable markdown content and links.\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"HTTP(S) URL to visit\"}},\"required\":[\"url\"]}}}"
+        );
+    }
+
+    pr_buf_puts(out, "]");
+}
+
+static int cmp_str_ptr(const void *a, const void *b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    /* Put overview.md / index.md first */
+    bool pa = (strcmp(sa, "overview.md") == 0 || strcmp(sa, "index.md") == 0);
+    bool pb = (strcmp(sb, "overview.md") == 0 || strcmp(sb, "index.md") == 0);
+    if (pa != pb) return pa ? -1 : 1;
+    return strcmp(sa, sb);
+}
+
+void pr_tools_build_system_prompt(const PrTools *t, PrBuf *out) {
+    pr_buf_clear(out);
+    const char *base = strrchr(t->workspace_real, '/');
+    base = base ? (base + 1) : t->workspace_real;
+
+    pr_buf_printf(out,
+        "You are Poisson Rouge, a concise, technically rigorous local coding & research companion running on Apple Silicon.\n"
+        "Workspace: '%s' (%s mode).\n"
+        "- Explore files directly with your tools. Never invent facts, symbols, numbers, or paths.\n"
+        "- Always cite exact relative paths (and line numbers like path:line when referring to code or documents).\n"
+        "- Use read_file + more() to inspect files cleanly; use run_python for bulk analysis, duplicate hashing, CSV/XLSX/JSON/PDF parsing.\n",
+        base,
+        t->read_only_mode ? "READ-ONLY SANDBOX" : "READ-WRITE"
+    );
+    if (!t->read_only_mode) {
+        pr_buf_puts(out,
+            "- For code edits, prefer edit_file with exact unique old->new (or [upto] between unique start/end lines for larger spans), and verify builds/tests with bash.\n"
+        );
+    }
+    pr_buf_puts(out,
+        "- You have persistent notes (save_note, list_notes, read_note) that carry over across runs. "
+        "Any notes loaded below are already in context — build on them instead of re-reading the same files unnecessarily.\n"
+        "- When making parallel tool calls, prefer 2-4 focused calls per step so results stay untruncated.\n"
+    );
+
+    /* Load saved notes from notes_dir (up to ~16KB total into base prompt, cached via .prckpt!) */
+    DIR *d = opendir(t->notes_dir);
+    if (!d) return;
+
+    char *names[64];
+    int n_notes = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && n_notes < 64) {
+        size_t l = strlen(de->d_name);
+        if (l > 3 && strcmp(de->d_name + l - 3, ".md") == 0) {
+            names[n_notes++] = strdup(de->d_name);
+        }
+    }
+    closedir(d);
+
+    if (n_notes > 0) {
+        qsort(names, (size_t)n_notes, sizeof(char *), cmp_str_ptr);
+        pr_buf_puts(out, "\nSaved notes for this workspace:\n");
+        size_t budget = 16000;
+        size_t used = 0;
+        bool loaded[64] = {0};
+
+        PrBuf body_buf = {0};
+        for (int i = 0; i < n_notes; i++) {
+            char p[1024];
+            snprintf(p, sizeof(p), "%s/%s", t->notes_dir, names[i]);
+            size_t flen = 0;
+            char *txt = read_entire_file(p, 12000, &flen);
+            char slug[128];
+            size_t sl = strlen(names[i]) - 3;
+            if (sl >= sizeof(slug)) sl = sizeof(slug) - 1;
+            memcpy(slug, names[i], sl);
+            slug[sl] = '\0';
+
+            if (txt && used + flen <= budget) {
+                loaded[i] = true;
+                used += flen;
+                pr_buf_printf(&body_buf, "\n=== SAVED NOTE: %s ===\n%s\n=== END NOTE: %s ===\n",
+                              slug, txt, slug);
+            }
+            pr_buf_printf(out, "  - %s %s\n", slug, loaded[i] ? "[loaded below]" : "[use read_note]");
+            free(txt);
+        }
+        if (body_buf.len > 0) {
+            pr_buf_puts(out, "\nLoaded saved notes:");
+            pr_buf_append(out, body_buf.data, body_buf.len);
+        }
+        pr_buf_free(&body_buf);
+    }
+    for (int i = 0; i < n_notes; i++) free(names[i]);
+}
+
+/* ---------- Individual Tool Implementations ---------- */
+
+typedef struct {
+    char  name[256];
+    bool  is_dir;
+    off_t size;
+} ListEntry;
+
+static int cmp_list_entry(const void *a, const void *b) {
+    const ListEntry *ea = (const ListEntry *)a;
+    const ListEntry *eb = (const ListEntry *)b;
+    if (ea->is_dir != eb->is_dir) return ea->is_dir ? -1 : 1;
+    return strcasecmp(ea->name, eb->name);
+}
+
+static void exec_list_dir(PrTools *t, const char *args_json, PrToolResult *res) {
+    PrBuf path_arg = {0};
+    pr_json_get_str(args_json, "path", &path_arg);
+    const char *rel = path_arg.data ? path_arg.data : "";
+
+    char abs_p[1024], norm_rel[512];
+    if (!resolve_scoped_path(t, rel, false, abs_p, norm_rel)) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "list_dir(%s) -> not found", rel);
+        pr_buf_printf(&res->output, "Error: directory '%s' not found or outside workspace.", rel);
+        pr_buf_free(&path_arg);
+        return;
+    }
+
+    DIR *d = opendir(abs_p);
+    if (!d) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "list_dir(%s) -> error", norm_rel);
+        pr_buf_printf(&res->output, "Error: cannot open directory '%s': %s", norm_rel, strerror(errno));
+        pr_buf_free(&path_arg);
+        return;
+    }
+
+    ListEntry *items = NULL;
+    size_t n = 0, cap = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        if (n >= cap) {
+            cap = cap ? cap * 2 : 64;
+            ListEntry *ni = realloc(items, cap * sizeof(ListEntry));
+            if (!ni) break;
+            items = ni;
+        }
+        ListEntry *e = &items[n];
+        memset(e, 0, sizeof(*e));
+        snprintf(e->name, sizeof(e->name), "%s", de->d_name);
+        char fp[1400];
+        snprintf(fp, sizeof(fp), "%s/%s", abs_p, de->d_name);
+        struct stat st;
+        if (lstat(fp, &st) == 0) {
+            e->is_dir = S_ISDIR(st.st_mode);
+            e->size = st.st_size;
+        }
+        n++;
+    }
+    closedir(d);
+
+    if (n > 1) qsort(items, n, sizeof(ListEntry), cmp_list_entry);
+
+    res->ok = true;
+    snprintf(res->summary, sizeof(res->summary), "%s/ (%zu items)", norm_rel[0] ? norm_rel : ".", n);
+    pr_buf_printf(&res->output, "Directory %s/ (%zu entries):\n", norm_rel[0] ? norm_rel : ".", n);
+    for (size_t i = 0; i < n; i++) {
+        if (items[i].is_dir) {
+            pr_buf_printf(&res->output, "  [DIR]  %s/\n", items[i].name);
+        } else {
+            char sz[32];
+            format_size(items[i].size, sz);
+            pr_buf_printf(&res->output, "  [FILE] %s (%s)\n", items[i].name, sz);
+        }
+    }
+    free(items);
+    pr_buf_free(&path_arg);
+    pr_trim_line_boundary(&res->output, PR_MAX_TOOL_CHARS);
+}
+
+/* Native recursive grep fallback + subprocess helper */
+static bool run_capture_argv(const char *const *argv, const char *cwd, int timeout_s,
+                             bool (*is_cancelled)(void *), void *cancel_ud,
+                             PrBuf *out, int *out_exit) {
+    int pfd[2];
+    if (pipe(pfd) != 0) return false;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]); close(pfd[1]);
+        return false;
+    }
+    if (pid == 0) {
+        setpgid(0, 0);
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) { dup2(devnull, STDIN_FILENO); close(devnull); }
+        dup2(pfd[1], STDOUT_FILENO);
+        dup2(pfd[1], STDERR_FILENO);
+        close(pfd[0]);
+        close(pfd[1]);
+        if (cwd && cwd[0]) (void)chdir(cwd);
+        execvp(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+
+    close(pfd[1]);
+    int fl = fcntl(pfd[0], F_GETFL, 0);
+    fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
+
+    double deadline = tools_now_ms() + (double)timeout_s * 1000.0;
+    bool timed_out = false;
+    bool cancelled = false;
+    bool exited = false;
+    int status = 0;
+    char tmp[4096];
+
+    for (;;) {
+        ssize_t n = read(pfd[0], tmp, sizeof(tmp));
+        if (n > 0) {
+            if (out->len < 131072) pr_buf_append(out, tmp, (size_t)n);
+            continue;
+        }
+        if (n == 0) {
+            if (waitpid(pid, &status, 0) == pid) exited = true;
+            break;
+        }
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) break;
+
+        if (!exited) {
+            pid_t w = waitpid(pid, &status, WNOHANG);
+            if (w == pid) exited = true;
+        }
+        if (is_cancelled && is_cancelled(cancel_ud)) {
+            cancelled = true;
+            kill(-pid, SIGKILL);
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+            break;
+        }
+        if (tools_now_ms() > deadline) {
+            timed_out = true;
+            kill(-pid, SIGKILL);
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+            break;
+        }
+        usleep(10000);
+    }
+    close(pfd[0]);
+
+    if (cancelled) {
+        pr_buf_puts(out, "\n[cancelled]");
+        if (out_exit) *out_exit = -2;
+        return false;
+    }
+    if (timed_out) {
+        pr_buf_printf(out, "\n[timeout after %ds]", timeout_s);
+        if (out_exit) *out_exit = -1;
+        return false;
+    }
+    if (out_exit) {
+        if (WIFEXITED(status)) *out_exit = WEXITSTATUS(status);
+        else if (WIFSIGNALED(status)) *out_exit = 128 + WTERMSIG(status);
+        else *out_exit = 0;
+    }
+    return true;
+}
+
+static bool str_contains_ci(const char *hay, const char *ned) {
+    size_t nl = strlen(ned);
+    if (nl == 0) return true;
+    for (const char *h = hay; *h; h++) {
+        size_t i = 0;
+        while (i < nl && h[i] && tolower((unsigned char)h[i]) == tolower((unsigned char)ned[i])) i++;
+        if (i == nl) return true;
+    }
+    return false;
+}
+
+static void grep_walk(const char *base_real, const char *cur_abs, const char *pattern,
+                      bool ignore_case, PrBuf *out, int *matches, int max_matches) {
+    if (*matches >= max_matches) return;
+    struct stat st;
+    if (lstat(cur_abs, &st) != 0) return;
+    if (S_ISLNK(st.st_mode)) return;
+
+    if (S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(cur_abs);
+        if (!d) return;
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL && *matches < max_matches) {
+            if (de->d_name[0] == '.' && (strcmp(de->d_name, ".") == 0 ||
+                strcmp(de->d_name, "..") == 0 || strcmp(de->d_name, ".git") == 0)) continue;
+            if (strcmp(de->d_name, "build") == 0 || strcmp(de->d_name, "node_modules") == 0) continue;
+            char child[1400];
+            snprintf(child, sizeof(child), "%s/%s", cur_abs, de->d_name);
+            grep_walk(base_real, child, pattern, ignore_case, out, matches, max_matches);
+        }
+        closedir(d);
+        return;
+    }
+
+    if (!S_ISREG(st.st_mode) || st.st_size == 0 || st.st_size > 4 * 1024 * 1024) return;
+    size_t flen = 0;
+    char *data = read_entire_file(cur_abs, 2 * 1024 * 1024, &flen);
+    if (!data) return;
+    if (is_binary_sample(data, flen)) { free(data); return; }
+
+    size_t blen = strlen(base_real);
+    const char *rel = cur_abs;
+    if (strncmp(cur_abs, base_real, blen) == 0) {
+        rel = cur_abs + blen;
+        if (*rel == '/') rel++;
+    }
+
+    int line_no = 1;
+    char *p = data;
+    while (*p && *matches < max_matches) {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+        bool hit = ignore_case ? str_contains_ci(p, pattern) : (strstr(p, pattern) != NULL);
+        if (hit) {
+            size_t ll = strlen(p);
+            if (ll > 220) ll = 220;
+            pr_buf_printf(out, "%s:%d: %.*s\n", rel, line_no, (int)ll, p);
+            (*matches)++;
+        }
+        if (!nl) break;
+        p = nl + 1;
+        line_no++;
+    }
+    free(data);
+}
+
+static void exec_grep(PrTools *t, const char *args_json, PrToolResult *res) {
+    PrBuf pat = {0}, path_arg = {0};
+    bool ignore_case = true;
+    pr_json_get_str(args_json, "pattern", &pat);
+    pr_json_get_str(args_json, "path", &path_arg);
+    pr_json_get_bool(args_json, "ignore_case", &ignore_case);
+
+    if (!pat.data || !pat.data[0]) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "grep -> missing pattern");
+        pr_buf_puts(&res->output, "Error: grep requires a non-empty 'pattern'.");
+        goto done;
+    }
+
+    char abs_p[1024], norm_rel[512];
+    const char *rel = path_arg.data ? path_arg.data : "";
+    if (!resolve_scoped_path(t, rel, false, abs_p, norm_rel)) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "grep(%s) -> bad path", pat.data);
+        pr_buf_printf(&res->output, "Error: path '%s' not found inside workspace.", rel);
+        goto done;
+    }
+
+    /* Try ripgrep first if installed, else native C recursive walker */
+    const char *rg_bin = NULL;
+    if (access("/opt/homebrew/bin/rg", X_OK) == 0) rg_bin = "/opt/homebrew/bin/rg";
+    else if (access("/usr/local/bin/rg", X_OK) == 0) rg_bin = "/usr/local/bin/rg";
+
+    if (rg_bin) {
+        const char *argv[12];
+        int ac = 0;
+        argv[ac++] = rg_bin;
+        argv[ac++] = "--no-heading";
+        argv[ac++] = "--line-number";
+        argv[ac++] = "--color=never";
+        argv[ac++] = "--max-count=120";
+        if (ignore_case) argv[ac++] = "-i";
+        argv[ac++] = "--";
+        argv[ac++] = pat.data;
+        argv[ac++] = norm_rel[0] ? norm_rel : ".";
+        argv[ac] = NULL;
+
+        int ec = 0;
+        run_capture_argv(argv, t->workspace_real, 12, t->is_cancelled, t->cancel_ud, &res->output, &ec);
+        res->ok = true;
+        if (res->output.len == 0) pr_buf_printf(&res->output, "No matches for '%s'.", pat.data);
+    } else {
+        int matches = 0;
+        grep_walk(t->workspace_real, abs_p, pat.data, ignore_case, &res->output, &matches, 120);
+        res->ok = true;
+        if (matches == 0) pr_buf_printf(&res->output, "No matches for '%s'.", pat.data);
+    }
+
+    snprintf(res->summary, sizeof(res->summary), "grep \"%s\"%s%s",
+             pat.data, norm_rel[0] ? " in " : "", norm_rel);
+    /* Extract first file:line for jump-to-viewer */
+    if (res->output.data) {
+        const char *c1 = strchr(res->output.data, ':');
+        if (c1 && (size_t)(c1 - res->output.data) < sizeof(res->jump_path)) {
+            int ln = atoi(c1 + 1);
+            if (ln > 0) {
+                memcpy(res->jump_path, res->output.data, (size_t)(c1 - res->output.data));
+                res->jump_path[c1 - res->output.data] = '\0';
+                res->jump_line = ln;
+            }
+        }
+    }
+    pr_trim_line_boundary(&res->output, PR_MAX_TOOL_CHARS);
+
+done:
+    pr_buf_free(&pat);
+    pr_buf_free(&path_arg);
+}
+
+static void read_file_range(PrTools *t, const char *rel, int start_line, int end_line, PrToolResult *res) {
+    char abs_p[1024], norm_rel[512];
+    if (!resolve_scoped_path(t, rel, false, abs_p, norm_rel)) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "read(%s) -> not found", rel);
+        pr_buf_printf(&res->output, "Error: file '%s' not found inside workspace.", rel);
+        return;
+    }
+
+    if (start_line < 1) start_line = 1;
+    if (end_line < start_line) end_line = start_line + 149;
+    if (end_line - start_line + 1 > 180) end_line = start_line + 179;
+
+    char *content = NULL;
+    size_t clen = 0;
+
+    /* On-demand PDF extraction via pdftotext if available */
+    size_t pl = strlen(abs_p);
+    bool is_pdf = (pl > 4 && strcasecmp(abs_p + pl - 4, ".pdf") == 0);
+    if (is_pdf) {
+        const char *pdf_bin = NULL;
+        if (access("/opt/homebrew/bin/pdftotext", X_OK) == 0) pdf_bin = "/opt/homebrew/bin/pdftotext";
+        else if (access("/usr/local/bin/pdftotext", X_OK) == 0) pdf_bin = "/usr/local/bin/pdftotext";
+        if (pdf_bin) {
+            PrBuf pbuf = {0};
+            const char *argv[] = { pdf_bin, abs_p, "-", NULL };
+            int ec = 0;
+            run_capture_argv(argv, t->workspace_real, 12, t->is_cancelled, t->cancel_ud, &pbuf, &ec);
+            if (ec == 0 && pbuf.data) {
+                content = pbuf.data;
+                clen = pbuf.len;
+            } else {
+                pr_buf_free(&pbuf);
+            }
+        }
+    }
+
+    if (!content) {
+        content = read_entire_file(abs_p, 8 * 1024 * 1024, &clen);
+        if (!content) {
+            res->ok = false;
+            snprintf(res->summary, sizeof(res->summary), "read(%s) -> error", norm_rel);
+            pr_buf_printf(&res->output, "Error: cannot read '%s': %s", norm_rel, strerror(errno));
+            return;
+        }
+        if (is_binary_sample(content, clen)) {
+            free(content);
+            res->ok = false;
+            snprintf(res->summary, sizeof(res->summary), "read(%s) -> binary", norm_rel);
+            pr_buf_printf(&res->output, "'%s' is a binary file (%zu bytes). Use run_python to inspect it.", norm_rel, clen);
+            return;
+        }
+    }
+
+    /* Split lines */
+    int total_lines = 1;
+    for (size_t i = 0; i < clen; i++) if (content[i] == '\n') total_lines++;
+
+    if (start_line > total_lines) {
+        free(content);
+        res->ok = true;
+        snprintf(res->summary, sizeof(res->summary), "%s (EOF @ L%d)", norm_rel, total_lines);
+        pr_buf_printf(&res->output, "%s has %d lines (requested start_line=%d: already at EOF).",
+                      norm_rel, total_lines, start_line);
+        return;
+    }
+    if (end_line > total_lines) end_line = total_lines;
+
+    pr_buf_printf(&res->output, "File: %s (lines %d-%d of %d)\n", norm_rel, start_line, end_line, total_lines);
+    int cur_line = 1;
+    const char *p = content;
+    while (*p && cur_line <= end_line) {
+        const char *nl = strchr(p, '\n');
+        size_t ll = nl ? (size_t)(nl - p) : strlen(p);
+        if (cur_line >= start_line) {
+            pr_buf_printf(&res->output, "%5d | %.*s\n", cur_line, (int)ll, p);
+        }
+        if (!nl) break;
+        p = nl + 1;
+        cur_line++;
+    }
+    free(content);
+
+    /* Save `more()` cursor */
+    snprintf(t->last_read_rel, sizeof(t->last_read_rel), "%s", norm_rel);
+    t->last_read_next_line = end_line + 1;
+    t->last_read_total_lines = total_lines;
+
+    if (end_line < total_lines) {
+        pr_buf_printf(&res->output, "[%d more lines remaining — call more() to continue]\n",
+                      total_lines - end_line);
+    }
+
+    res->ok = true;
+    snprintf(res->summary, sizeof(res->summary), "%s (L%d-%d/%d)", norm_rel, start_line, end_line, total_lines);
+    snprintf(res->jump_path, sizeof(res->jump_path), "%s", norm_rel);
+    res->jump_line = start_line;
+    pr_trim_line_boundary(&res->output, PR_MAX_TOOL_CHARS);
+}
+
+static void exec_read_file(PrTools *t, const char *args_json, PrToolResult *res) {
+    PrBuf path_arg = {0};
+    int sline = 1, eline = 0;
+    pr_json_get_str(args_json, "path", &path_arg);
+    pr_json_get_int(args_json, "start_line", &sline);
+    pr_json_get_int(args_json, "end_line", &eline);
+    if (!path_arg.data || !path_arg.data[0]) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "read_file -> missing path");
+        pr_buf_puts(&res->output, "Error: read_file requires 'path'.");
+        pr_buf_free(&path_arg);
+        return;
+    }
+    read_file_range(t, path_arg.data, sline, eline, res);
+    pr_buf_free(&path_arg);
+}
+
+static void exec_more(PrTools *t, PrToolResult *res) {
+    if (!t->last_read_rel[0]) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "more() -> no active file");
+        pr_buf_puts(&res->output, "Error: no previous read_file call to continue from.");
+        return;
+    }
+    read_file_range(t, t->last_read_rel, t->last_read_next_line, t->last_read_next_line + 149, res);
+}
+
+static bool write_atomic_file(const char *abs_path, const char *data, size_t len) {
+    /* Ensure parent directory exists */
+    char parent[1024];
+    snprintf(parent, sizeof(parent), "%s", abs_path);
+    char *sl = strrchr(parent, '/');
+    if (sl && sl != parent) {
+        *sl = '\0';
+        mkdir_p(parent);
+    }
+
+    char tmp[1100];
+    snprintf(tmp, sizeof(tmp), "%s.prtmp.%d", abs_path, (int)getpid());
+    FILE *fp = fopen(tmp, "wb");
+    if (!fp) return false;
+    bool ok = (len == 0) || (fwrite(data, 1, len, fp) == len);
+    if (fclose(fp) != 0) ok = false;
+    if (!ok) { unlink(tmp); return false; }
+    if (rename(tmp, abs_path) != 0) { unlink(tmp); return false; }
+    return true;
+}
+
+static void build_simple_diff(const char *rel, int start_line, const char *old_s, const char *new_s, PrBuf *out) {
+    pr_buf_printf(out, "--- a/%s\n+++ b/%s\n@@ line %d @@\n", rel, rel, start_line);
+    const char *p = old_s;
+    int shown = 0;
+    while (*p && shown < 40) {
+        const char *nl = strchr(p, '\n');
+        size_t l = nl ? (size_t)(nl - p) : strlen(p);
+        pr_buf_printf(out, "- %.*s\n", (int)l, p);
+        shown++;
+        if (!nl) break;
+        p = nl + 1;
+    }
+    if (*p) pr_buf_puts(out, "- ... (more removed lines)\n");
+
+    p = new_s;
+    shown = 0;
+    while (*p && shown < 40) {
+        const char *nl = strchr(p, '\n');
+        size_t l = nl ? (size_t)(nl - p) : strlen(p);
+        pr_buf_printf(out, "+ %.*s\n", (int)l, p);
+        shown++;
+        if (!nl) break;
+        p = nl + 1;
+    }
+    if (*p) pr_buf_puts(out, "+ ... (more added lines)\n");
+}
+
+static void exec_edit_file(PrTools *t, const char *args_json, PrToolResult *res) {
+    if (t->read_only_mode) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "edit_file -> blocked (read-only)");
+        pr_buf_puts(&res->output, "Error: workspace is in READ-ONLY mode. Toggle to Read-Write in the top bar to allow edits.");
+        return;
+    }
+    PrBuf path_arg = {0}, old_arg = {0}, new_arg = {0};
+    pr_json_get_str(args_json, "path", &path_arg);
+    pr_json_get_str(args_json, "old", &old_arg);
+    bool has_new = pr_json_get_str(args_json, "new", &new_arg);
+
+    if (!path_arg.data || !path_arg.data[0] || !old_arg.data || !old_arg.data[0] || !has_new) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "edit_file -> invalid args");
+        pr_buf_puts(&res->output, "Error: edit_file requires 'path', non-empty 'old', and 'new'.");
+        goto done;
+    }
+
+    char abs_p[1024], norm_rel[512];
+    if (!resolve_scoped_path(t, path_arg.data, false, abs_p, norm_rel)) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "edit(%s) -> not found", path_arg.data);
+        pr_buf_printf(&res->output, "Error: file '%s' not found inside workspace.", path_arg.data);
+        goto done;
+    }
+
+    size_t flen = 0;
+    char *content = read_entire_file(abs_p, 8 * 1024 * 1024, &flen);
+    if (!content) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "edit(%s) -> read error", norm_rel);
+        pr_buf_printf(&res->output, "Error: could not read '%s'.", norm_rel);
+        goto done;
+    }
+
+    /* Support ds4-style `[upto]` span anchor: head + "\n[upto]\n" + tail */
+    const char *match_start = NULL;
+    size_t match_len = 0;
+    const char *upto = strstr(old_arg.data, "\n[upto]\n");
+    if (!upto) upto = strstr(old_arg.data, "[upto]");
+
+    if (upto) {
+        size_t head_len = (size_t)(upto - old_arg.data);
+        const char *tail = (strncmp(upto, "\n[upto]\n", 8) == 0) ? (upto + 8) : (upto + 6);
+        while (head_len > 0 && old_arg.data[head_len - 1] == '\r') head_len--;
+        size_t tail_len = strlen(tail);
+
+        if (head_len == 0 || tail_len == 0) {
+            free(content);
+            res->ok = false;
+            snprintf(res->summary, sizeof(res->summary), "edit(%s) -> bad [upto]", norm_rel);
+            pr_buf_puts(&res->output, "Error: [upto] requires non-empty anchor text both before and after [upto].");
+            goto done;
+        }
+        char *head_s = malloc(head_len + 1);
+        memcpy(head_s, old_arg.data, head_len);
+        head_s[head_len] = '\0';
+
+        const char *h1 = strstr(content, head_s);
+        const char *h2 = h1 ? strstr(h1 + 1, head_s) : NULL;
+        free(head_s);
+
+        if (!h1) {
+            free(content);
+            res->ok = false;
+            snprintf(res->summary, sizeof(res->summary), "edit(%s) -> head not found", norm_rel);
+            pr_buf_puts(&res->output, "Error: [upto] start anchor not found in file.");
+            goto done;
+        }
+        if (h2) {
+            free(content);
+            res->ok = false;
+            snprintf(res->summary, sizeof(res->summary), "edit(%s) -> ambiguous head", norm_rel);
+            pr_buf_puts(&res->output, "Error: [upto] start anchor matched multiple locations; include more context.");
+            goto done;
+        }
+        const char *t1 = strstr(h1 + head_len, tail);
+        const char *t2 = t1 ? strstr(t1 + 1, tail) : NULL;
+        if (!t1) {
+            free(content);
+            res->ok = false;
+            snprintf(res->summary, sizeof(res->summary), "edit(%s) -> tail not found", norm_rel);
+            pr_buf_puts(&res->output, "Error: [upto] end anchor not found after start anchor.");
+            goto done;
+        }
+        if (t2) {
+            free(content);
+            res->ok = false;
+            snprintf(res->summary, sizeof(res->summary), "edit(%s) -> ambiguous tail", norm_rel);
+            pr_buf_puts(&res->output, "Error: [upto] end anchor matched multiple times after start anchor; include more context.");
+            goto done;
+        }
+        match_start = h1;
+        match_len = (size_t)((t1 + tail_len) - h1);
+    } else {
+        const char *m1 = strstr(content, old_arg.data);
+        const char *m2 = m1 ? strstr(m1 + 1, old_arg.data) : NULL;
+        if (!m1) {
+            free(content);
+            res->ok = false;
+            snprintf(res->summary, sizeof(res->summary), "edit(%s) -> no match", norm_rel);
+            pr_buf_puts(&res->output, "Error: exact 'old' text not found in file. Re-read the target lines first.");
+            goto done;
+        }
+        if (m2) {
+            free(content);
+            res->ok = false;
+            snprintf(res->summary, sizeof(res->summary), "edit(%s) -> ambiguous", norm_rel);
+            pr_buf_puts(&res->output, "Error: 'old' matched multiple occurrences; include more surrounding lines to make it unique.");
+            goto done;
+        }
+        match_start = m1;
+        match_len = old_arg.len;
+    }
+
+    size_t prefix_len = (size_t)(match_start - content);
+    int start_line = 1;
+    for (size_t i = 0; i < prefix_len; i++) if (content[i] == '\n') start_line++;
+
+    char *old_span = malloc(match_len + 1);
+    memcpy(old_span, match_start, match_len);
+    old_span[match_len] = '\0';
+
+    const char *new_s = new_arg.data ? new_arg.data : "";
+    PrBuf updated = {0};
+    pr_buf_append(&updated, content, prefix_len);
+    pr_buf_append(&updated, new_s, new_arg.len);
+    pr_buf_append(&updated, match_start + match_len, flen - prefix_len - match_len);
+
+    bool wrote = write_atomic_file(abs_p, updated.data ? updated.data : "", updated.len);
+    pr_buf_free(&updated);
+    free(content);
+
+    if (!wrote) {
+        free(old_span);
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "edit(%s) -> write failed", norm_rel);
+        pr_buf_printf(&res->output, "Error: failed to write '%s': %s", norm_rel, strerror(errno));
+        goto done;
+    }
+
+    res->ok = true;
+    res->is_diff = true;
+    snprintf(res->summary, sizeof(res->summary), "edited %s:%d", norm_rel, start_line);
+    snprintf(res->jump_path, sizeof(res->jump_path), "%s", norm_rel);
+    res->jump_line = start_line;
+    build_simple_diff(norm_rel, start_line, old_span, new_s, &res->output);
+    free(old_span);
+    pr_trim_line_boundary(&res->output, PR_MAX_TOOL_CHARS);
+
+done:
+    pr_buf_free(&path_arg);
+    pr_buf_free(&old_arg);
+    pr_buf_free(&new_arg);
+}
+
+static void exec_write_file(PrTools *t, const char *args_json, PrToolResult *res) {
+    if (t->read_only_mode) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "write_file -> blocked (read-only)");
+        pr_buf_puts(&res->output, "Error: workspace is in READ-ONLY mode.");
+        return;
+    }
+    PrBuf path_arg = {0}, content_arg = {0};
+    pr_json_get_str(args_json, "path", &path_arg);
+    bool has_c = pr_json_get_str(args_json, "content", &content_arg);
+    if (!path_arg.data || !path_arg.data[0] || !has_c) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "write_file -> invalid args");
+        pr_buf_puts(&res->output, "Error: write_file requires 'path' and 'content'.");
+        goto done;
+    }
+
+    char abs_p[1024], norm_rel[512];
+    if (!resolve_scoped_path(t, path_arg.data, true, abs_p, norm_rel)) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "write(%s) -> invalid path", path_arg.data);
+        pr_buf_printf(&res->output, "Error: path '%s' is outside the workspace.", path_arg.data);
+        goto done;
+    }
+
+    if (!write_atomic_file(abs_p, content_arg.data ? content_arg.data : "", content_arg.len)) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "write(%s) -> failed", norm_rel);
+        pr_buf_printf(&res->output, "Error: could not write '%s': %s", norm_rel, strerror(errno));
+        goto done;
+    }
+
+    res->ok = true;
+    snprintf(res->summary, sizeof(res->summary), "wrote %s (%zu B)", norm_rel, content_arg.len);
+    snprintf(res->jump_path, sizeof(res->jump_path), "%s", norm_rel);
+    res->jump_line = 1;
+    pr_buf_printf(&res->output, "Wrote %zu bytes to %s.", content_arg.len, norm_rel);
+
+done:
+    pr_buf_free(&path_arg);
+    pr_buf_free(&content_arg);
+}
+
+static void build_seatbelt_profile(const PrTools *t, PrBuf *prof) {
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) home = "/Users";
+    pr_buf_clear(prof);
+    pr_buf_puts(prof, "(version 1)\n(allow default)\n(deny network*)\n(deny file-write*)\n");
+    pr_buf_printf(prof, "(allow file-write* (subpath \"%s\") (literal \"/dev/null\"))\n", t->scratch_dir);
+    pr_buf_printf(prof, "(deny file-read-data (subpath \"%s\"))\n", home);
+    pr_buf_printf(prof, "(allow file-read-data (subpath \"%s\"))\n", t->workspace_real);
+}
+
+static void exec_bash(PrTools *t, const char *args_json, PrToolResult *res) {
+    PrBuf cmd = {0};
+    bool background = false;
+    int timeout_s = 20;
+    pr_json_get_str(args_json, "command", &cmd);
+    pr_json_get_bool(args_json, "background", &background);
+    pr_json_get_int(args_json, "timeout_s", &timeout_s);
+
+    if (!cmd.data || !cmd.data[0]) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "bash -> empty command");
+        pr_buf_puts(&res->output, "Error: bash requires 'command'.");
+        pr_buf_free(&cmd);
+        return;
+    }
+    if (timeout_s < 2) timeout_s = 2;
+    if (timeout_s > 60) timeout_s = 60;
+
+    if (background) {
+        poll_bg_jobs(t);
+        int slot = -1;
+        for (int i = 0; i < PR_MAX_BG_JOBS; i++) {
+            if (!t->jobs[i].active) { slot = i; break; }
+        }
+        if (slot < 0) {
+            for (int i = 0; i < PR_MAX_BG_JOBS; i++) {
+                if (t->jobs[i].exited) { slot = i; break; }
+            }
+        }
+        if (slot < 0) {
+            res->ok = false;
+            snprintf(res->summary, sizeof(res->summary), "bash(bg) -> job table full");
+            pr_buf_puts(&res->output, "Error: max background jobs reached; stop one with bash_stop.");
+            pr_buf_free(&cmd);
+            return;
+        }
+        PrBgJob *j = &t->jobs[slot];
+        memset(j, 0, sizeof(*j));
+        j->id = t->next_job_id++;
+        snprintf(j->cmd, sizeof(j->cmd), "%s", cmd.data);
+        snprintf(j->log_path, sizeof(j->log_path), "%s/bg_job_%d.log", t->scratch_dir, j->id);
+
+        PrBuf prof = {0};
+        if (t->read_only_mode) build_seatbelt_profile(t, &prof);
+
+        pid_t pid = fork();
+        if (pid == 0) {
+            setpgid(0, 0);
+            int fd = open(j->log_path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+            if (fd >= 0) {
+                dup2(fd, STDOUT_FILENO);
+                dup2(fd, STDERR_FILENO);
+                close(fd);
+            }
+            int dn = open("/dev/null", O_RDONLY);
+            if (dn >= 0) { dup2(dn, STDIN_FILENO); close(dn); }
+            (void)chdir(t->workspace_real);
+            if (t->read_only_mode && access("/usr/bin/sandbox-exec", X_OK) == 0) {
+                execl("/usr/bin/sandbox-exec", "sandbox-exec", "-p", prof.data, "/bin/sh", "-c", cmd.data, (char *)NULL);
+            } else {
+                execl("/bin/sh", "sh", "-c", cmd.data, (char *)NULL);
+            }
+            _exit(127);
+        }
+        pr_buf_free(&prof);
+        if (pid < 0) {
+            res->ok = false;
+            pr_buf_puts(&res->output, "Error: fork failed.");
+            pr_buf_free(&cmd);
+            return;
+        }
+        j->pid = pid;
+        j->active = true;
+        j->exited = false;
+        res->ok = true;
+        snprintf(res->summary, sizeof(res->summary), "bg job #%d (pid %d)", j->id, (int)pid);
+        pr_buf_printf(&res->output, "Started background job #%d (pid %d): %s\nUse bash_status(job_id=%d) to inspect output.",
+                      j->id, (int)pid, j->cmd, j->id);
+        pr_buf_free(&cmd);
+        return;
+    }
+
+    PrBuf prof = {0};
+    int ec = 0;
+    if (t->read_only_mode && access("/usr/bin/sandbox-exec", X_OK) == 0) {
+        build_seatbelt_profile(t, &prof);
+        const char *argv[] = { "/usr/bin/sandbox-exec", "-p", prof.data, "/bin/sh", "-c", cmd.data, NULL };
+        run_capture_argv(argv, t->workspace_real, timeout_s, t->is_cancelled, t->cancel_ud, &res->output, &ec);
+    } else {
+        const char *argv[] = { "/bin/sh", "-c", cmd.data, NULL };
+        run_capture_argv(argv, t->workspace_real, timeout_s, t->is_cancelled, t->cancel_ud, &res->output, &ec);
+    }
+    pr_buf_free(&prof);
+
+    res->ok = (ec == 0);
+    char short_cmd[80];
+    snprintf(short_cmd, sizeof(short_cmd), "%s", cmd.data);
+    for (char *p = short_cmd; *p; p++) if (*p == '\n' || *p == '\r') *p = ' ';
+    snprintf(res->summary, sizeof(res->summary), "$ %s (exit %d)", short_cmd, ec);
+    if (ec != 0) pr_buf_printf(&res->output, "\n[exit code %d]", ec);
+    if (res->output.len == 0) pr_buf_puts(&res->output, "(no output)");
+    pr_trim_line_boundary(&res->output, PR_MAX_TOOL_CHARS);
+    pr_buf_free(&cmd);
+}
+
+static void exec_bash_status(PrTools *t, const char *args_json, PrToolResult *res) {
+    poll_bg_jobs(t);
+    int jid = 0;
+    bool has_id = pr_json_get_int(args_json, "job_id", &jid);
+    res->ok = true;
+
+    int shown = 0;
+    for (int i = 0; i < PR_MAX_BG_JOBS; i++) {
+        PrBgJob *j = &t->jobs[i];
+        if (!j->active) continue;
+        if (has_id && j->id != jid) continue;
+        shown++;
+        pr_buf_printf(&res->output, "Job #%d [%s", j->id, j->exited ? "EXITED" : "RUNNING");
+        if (j->exited) pr_buf_printf(&res->output, " code=%d", j->exit_code);
+        pr_buf_printf(&res->output, "] pid=%d cmd=%s\n", (int)j->pid, j->cmd);
+
+        size_t llen = 0;
+        char *log = read_entire_file(j->log_path, 65536, &llen);
+        if (log && llen > 0) {
+            const char *tail = (llen > 2000) ? (log + llen - 2000) : log;
+            pr_buf_printf(&res->output, "--- output ---\n%s\n", tail);
+        }
+        free(log);
+    }
+    if (shown == 0) pr_buf_puts(&res->output, "No matching background jobs.");
+    snprintf(res->summary, sizeof(res->summary), "bash_status (%d jobs)", shown);
+    pr_trim_line_boundary(&res->output, PR_MAX_TOOL_CHARS);
+}
+
+static void exec_bash_stop(PrTools *t, const char *args_json, PrToolResult *res) {
+    poll_bg_jobs(t);
+    int jid = 0;
+    if (!pr_json_get_int(args_json, "job_id", &jid)) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "bash_stop -> missing job_id");
+        pr_buf_puts(&res->output, "Error: bash_stop requires integer 'job_id'.");
+        return;
+    }
+    for (int i = 0; i < PR_MAX_BG_JOBS; i++) {
+        PrBgJob *j = &t->jobs[i];
+        if (j->active && j->id == jid) {
+            if (!j->exited && j->pid > 0) {
+                kill(-j->pid, SIGTERM);
+                kill(j->pid, SIGTERM);
+                usleep(50000);
+                int st = 0;
+                if (waitpid(j->pid, &st, WNOHANG) == 0) {
+                    kill(-j->pid, SIGKILL);
+                    kill(j->pid, SIGKILL);
+                    waitpid(j->pid, &st, 0);
+                }
+                j->exited = true;
+                j->exit_code = -15;
+            }
+            res->ok = true;
+            snprintf(res->summary, sizeof(res->summary), "stopped job #%d", jid);
+            pr_buf_printf(&res->output, "Stopped background job #%d.", jid);
+            return;
+        }
+    }
+    res->ok = false;
+    snprintf(res->summary, sizeof(res->summary), "bash_stop(#%d) -> not found", jid);
+    pr_buf_printf(&res->output, "Error: background job #%d not found.", jid);
+}
+
+static void exec_run_python(PrTools *t, const char *args_json, PrToolResult *res) {
+    PrBuf code = {0};
+    int timeout_s = 20;
+    pr_json_get_str(args_json, "code", &code);
+    pr_json_get_int(args_json, "timeout_s", &timeout_s);
+    if (!code.data || !code.data[0]) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "run_python -> empty code");
+        pr_buf_puts(&res->output, "Error: run_python requires 'code'.");
+        pr_buf_free(&code);
+        return;
+    }
+    if (timeout_s < 2) timeout_s = 2;
+    if (timeout_s > 45) timeout_s = 45;
+
+    PrBuf prof = {0};
+    build_seatbelt_profile(t, &prof);
+
+    /* Export DATA_DIR / SCRATCH_DIR / NOTES_DIR / TMPDIR via env wrapper */
+    char env_data[1200], env_scratch[600], env_notes[600], env_tmp[600];
+    snprintf(env_data, sizeof(env_data), "DATA_DIR=%s", t->workspace_real);
+    snprintf(env_scratch, sizeof(env_scratch), "SCRATCH_DIR=%s", t->scratch_dir);
+    snprintf(env_notes, sizeof(env_notes), "NOTES_DIR=%s", t->notes_dir);
+    snprintf(env_tmp, sizeof(env_tmp), "TMPDIR=%s", t->scratch_dir);
+
+    int ec = 0;
+    if (access("/usr/bin/sandbox-exec", X_OK) == 0) {
+        const char *argv[] = {
+            "/usr/bin/env", env_data, env_scratch, env_notes, env_tmp,
+            "PYTHONDONTWRITEBYTECODE=1",
+            "/usr/bin/sandbox-exec", "-p", prof.data,
+            "/usr/bin/python3", "-c", code.data, NULL
+        };
+        run_capture_argv(argv, t->workspace_real, timeout_s, t->is_cancelled, t->cancel_ud, &res->output, &ec);
+    } else {
+        const char *argv[] = {
+            "/usr/bin/env", env_data, env_scratch, env_notes, env_tmp,
+            "PYTHONDONTWRITEBYTECODE=1",
+            "/usr/bin/python3", "-c", code.data, NULL
+        };
+        run_capture_argv(argv, t->workspace_real, timeout_s, t->is_cancelled, t->cancel_ud, &res->output, &ec);
+    }
+    pr_buf_free(&prof);
+
+    res->ok = (ec == 0);
+    snprintf(res->summary, sizeof(res->summary), "run_python (sandboxed, exit %d)", ec);
+    if (ec != 0) pr_buf_printf(&res->output, "\n[exit code %d]", ec);
+    if (res->output.len == 0) pr_buf_puts(&res->output, "(no output)");
+    pr_trim_line_boundary(&res->output, PR_MAX_TOOL_CHARS);
+    pr_buf_free(&code);
+}
+
+/* ---------- Persistent Notes Tools ---------- */
+
+static void sanitize_slug(const char *in, char out[96]) {
+    size_t w = 0;
+    for (const char *p = in; p && *p && w < 90; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (isalnum(c) || c == '_' || c == '-') out[w++] = (char)tolower(c);
+        else if (w > 0 && out[w - 1] != '-') out[w++] = '-';
+    }
+    while (w > 0 && out[w - 1] == '-') w--;
+    if (w == 0) { strcpy(out, "note"); return; }
+    out[w] = '\0';
+}
+
+static void exec_save_note(PrTools *t, const char *args_json, PrToolResult *res) {
+    PrBuf name = {0}, title = {0}, content = {0};
+    pr_json_get_str(args_json, "name", &name);
+    pr_json_get_str(args_json, "title", &title);
+    pr_json_get_str(args_json, "content", &content);
+
+    if (!name.data || !name.data[0] || !content.data || !content.data[0]) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "save_note -> missing name/content");
+        pr_buf_puts(&res->output, "Error: save_note requires non-empty 'name' and 'content'.");
+        goto done;
+    }
+
+    char slug[96];
+    sanitize_slug(name.data, slug);
+    char md_path[640];
+    snprintf(md_path, sizeof(md_path), "%s/%s.md", t->notes_dir, slug);
+
+    PrBuf md = {0};
+    pr_buf_printf(&md, "# %s\n\n%s\n",
+                  (title.data && title.data[0]) ? title.data : slug,
+                  content.data);
+    bool wrote = write_atomic_file(md_path, md.data, md.len);
+    pr_buf_free(&md);
+
+    if (!wrote) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "save_note(%s) -> write error", slug);
+        pr_buf_printf(&res->output, "Error: could not write note '%s'.", slug);
+        goto done;
+    }
+
+    t->notes_dirty = true;
+    res->ok = true;
+    snprintf(res->summary, sizeof(res->summary), "saved note '%s.md' (%zu B)", slug, content.len);
+    pr_buf_printf(&res->output, "Saved persistent note '%s' to %s (%zu chars).", slug, md_path, content.len);
+
+done:
+    pr_buf_free(&name);
+    pr_buf_free(&title);
+    pr_buf_free(&content);
+}
+
+static void exec_list_notes(PrTools *t, PrToolResult *res) {
+    DIR *d = opendir(t->notes_dir);
+    if (!d) {
+        res->ok = true;
+        snprintf(res->summary, sizeof(res->summary), "list_notes (0)");
+        pr_buf_puts(&res->output, "No saved notes yet for this workspace.");
+        return;
+    }
+    int n = 0;
+    pr_buf_printf(&res->output, "Saved notes in %s:\n", t->notes_dir);
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        size_t l = strlen(de->d_name);
+        if (l > 3 && strcmp(de->d_name + l - 3, ".md") == 0) {
+            char p[640];
+            snprintf(p, sizeof(p), "%s/%s", t->notes_dir, de->d_name);
+            struct stat st;
+            char sz[32] = "";
+            if (stat(p, &st) == 0) format_size(st.st_size, sz);
+            pr_buf_printf(&res->output, "  - %.*s (%s)\n", (int)(l - 3), de->d_name, sz);
+            n++;
+        }
+    }
+    closedir(d);
+    if (n == 0) pr_buf_puts(&res->output, "  (none yet — use save_note to persist findings across runs)\n");
+    res->ok = true;
+    snprintf(res->summary, sizeof(res->summary), "list_notes (%d)", n);
+}
+
+static void exec_read_note(PrTools *t, const char *args_json, PrToolResult *res) {
+    PrBuf name = {0};
+    pr_json_get_str(args_json, "name", &name);
+    if (!name.data || !name.data[0]) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "read_note -> missing name");
+        pr_buf_puts(&res->output, "Error: read_note requires 'name'.");
+        pr_buf_free(&name);
+        return;
+    }
+    char slug[96];
+    sanitize_slug(name.data, slug);
+    char p[640];
+    snprintf(p, sizeof(p), "%s/%s.md", t->notes_dir, slug);
+    size_t flen = 0;
+    char *txt = read_entire_file(p, 65536, &flen);
+    if (!txt) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "read_note(%s) -> not found", slug);
+        pr_buf_printf(&res->output, "Error: note '%s' not found. Call list_notes() to see available notes.", slug);
+        pr_buf_free(&name);
+        return;
+    }
+    res->ok = true;
+    snprintf(res->summary, sizeof(res->summary), "read note '%s.md'", slug);
+    pr_buf_append(&res->output, txt, flen);
+    free(txt);
+    pr_trim_line_boundary(&res->output, PR_MAX_TOOL_CHARS);
+    pr_buf_free(&name);
+}
+
+/* ---------- Web Browser Tools (via pr_web.h) ---------- */
+
+static void exec_google_search(PrTools *t, const char *args_json, PrToolResult *res) {
+    PrBuf q = {0};
+    pr_json_get_str(args_json, "query", &q);
+    if (!q.data || !q.data[0]) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "google_search -> empty query");
+        pr_buf_puts(&res->output, "Error: google_search requires 'query'.");
+        pr_buf_free(&q);
+        return;
+    }
+    if (!t->web) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "google_search -> browser unavailable");
+        pr_buf_puts(&res->output, "Error: local browser subsystem is not initialized.");
+        pr_buf_free(&q);
+        return;
+    }
+    char err[256] = {0};
+    char *out = pr_web_google_search(t->web, q.data, err, sizeof(err));
+    if (!out) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "search(\"%s\") -> %s", q.data, err[0] ? err : "failed");
+        pr_buf_printf(&res->output, "Error: google_search failed: %s", err[0] ? err : "unknown error");
+    } else {
+        res->ok = true;
+        snprintf(res->summary, sizeof(res->summary), "search \"%s\"", q.data);
+        pr_buf_puts(&res->output, out);
+        free(out);
+        pr_trim_line_boundary(&res->output, PR_MAX_TOOL_CHARS);
+    }
+    pr_buf_free(&q);
+}
+
+static void exec_visit_page(PrTools *t, const char *args_json, PrToolResult *res) {
+    PrBuf url = {0};
+    pr_json_get_str(args_json, "url", &url);
+    if (!url.data || !url.data[0]) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "visit_page -> empty url");
+        pr_buf_puts(&res->output, "Error: visit_page requires 'url'.");
+        pr_buf_free(&url);
+        return;
+    }
+    if (!t->web) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "visit_page -> browser unavailable");
+        pr_buf_puts(&res->output, "Error: local browser subsystem is not initialized.");
+        pr_buf_free(&url);
+        return;
+    }
+    char err[256] = {0};
+    char *out = pr_web_visit_page(t->web, url.data, err, sizeof(err));
+    if (!out) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "visit(%s) -> %s", url.data, err[0] ? err : "failed");
+        pr_buf_printf(&res->output, "Error: visit_page failed: %s", err[0] ? err : "unknown error");
+    } else {
+        res->ok = true;
+        snprintf(res->summary, sizeof(res->summary), "visited %s", url.data);
+        pr_buf_puts(&res->output, out);
+        free(out);
+        pr_trim_line_boundary(&res->output, PR_MAX_TOOL_CHARS);
+    }
+    pr_buf_free(&url);
+}
+
+/* ---------- Main Dispatch ---------- */
+
+void pr_tools_execute(PrTools *t, const PrToolCall *call, PrToolResult *out) {
+    memset(out, 0, sizeof(*out));
+    double t0 = tools_now_ms();
+    const char *args = (call->args_json.data && call->args_json.data[0]) ? call->args_json.data : "{}";
+
+    if (strcmp(call->name, "list_dir") == 0)           exec_list_dir(t, args, out);
+    else if (strcmp(call->name, "grep") == 0)          exec_grep(t, args, out);
+    else if (strcmp(call->name, "read_file") == 0)     exec_read_file(t, args, out);
+    else if (strcmp(call->name, "more") == 0)          exec_more(t, out);
+    else if (strcmp(call->name, "edit_file") == 0)     exec_edit_file(t, args, out);
+    else if (strcmp(call->name, "write_file") == 0)    exec_write_file(t, args, out);
+    else if (strcmp(call->name, "bash") == 0)          exec_bash(t, args, out);
+    else if (strcmp(call->name, "bash_status") == 0)   exec_bash_status(t, args, out);
+    else if (strcmp(call->name, "bash_stop") == 0)     exec_bash_stop(t, args, out);
+    else if (strcmp(call->name, "run_python") == 0)    exec_run_python(t, args, out);
+    else if (strcmp(call->name, "save_note") == 0)     exec_save_note(t, args, out);
+    else if (strcmp(call->name, "list_notes") == 0)    exec_list_notes(t, out);
+    else if (strcmp(call->name, "read_note") == 0)     exec_read_note(t, args, out);
+    else if (strcmp(call->name, "google_search") == 0) exec_google_search(t, args, out);
+    else if (strcmp(call->name, "visit_page") == 0)    exec_visit_page(t, args, out);
+    else {
+        out->ok = false;
+        snprintf(out->summary, sizeof(out->summary), "unknown tool '%s'", call->name);
+        pr_buf_printf(&out->output, "Error: unknown tool '%s'.", call->name);
+    }
+
+    out->elapsed_ms = tools_now_ms() - t0;
+}

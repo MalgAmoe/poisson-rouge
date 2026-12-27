@@ -1,5 +1,8 @@
+#define _DARWIN_C_SOURCE 1
+
 #include "pr_ipc.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -10,6 +13,24 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+/* Native Mistral v15 Tekken special token IDs */
+#define TOK_BOS                1u
+#define TOK_EOS                2u
+#define TOK_INST               3u
+#define TOK_INST_END           4u
+#define TOK_TOOLS              5u
+#define TOK_TOOLS_END          6u
+#define TOK_TOOL_RES           7u
+#define TOK_TOOL_RES_END       8u
+#define TOK_SYS                17u
+#define TOK_SYS_END            18u
+#define TOK_MODEL_SETTINGS     36u
+#define TOK_MODEL_SETTINGS_END 37u
+
+#define PR_WARN_CTX_POS        20000u
+#define PR_MAX_SAFE_PREFILL    26500u
+#define PR_MAX_AGENT_STEPS     25
 
 /* ---------- Growable String ---------- */
 
@@ -40,7 +61,32 @@ void pr_str_free(PrStr *s) {
     s->cap = 0;
 }
 
-/* ---------- Minimal JSON String Escaping & Field Extraction ---------- */
+static void turn_free(PrTurn *t) {
+    pr_str_free(&t->text);
+    pr_str_free(&t->think);
+    pr_str_free(&t->streaming_tools);
+    for (int i = 0; i < t->n_tool_execs; i++) {
+        pr_str_free(&t->tool_execs[i].preview);
+    }
+    free(t->tool_execs);
+    memset(t, 0, sizeof(*t));
+}
+
+static PrToolExec *turn_add_tool_exec(PrTurn *t) {
+    if (t->n_tool_execs >= PR_MAX_TURN_TOOLS) return NULL;
+    if (t->n_tool_execs >= t->cap_tool_execs) {
+        int ncap = t->cap_tool_execs ? t->cap_tool_execs * 2 : 8;
+        PrToolExec *ne = realloc(t->tool_execs, (size_t)ncap * sizeof(PrToolExec));
+        if (!ne) return NULL;
+        t->tool_execs = ne;
+        t->cap_tool_execs = ncap;
+    }
+    PrToolExec *e = &t->tool_execs[t->n_tool_execs++];
+    memset(e, 0, sizeof(*e));
+    return e;
+}
+
+/* ---------- Minimal JSON Helpers for NDJSON ---------- */
 
 static void json_append_escaped(PrStr *out, const char *s, size_t len) {
     pr_str_append(out, "\"", 1);
@@ -62,7 +108,6 @@ static void json_append_escaped(PrStr *out, const char *s, size_t len) {
     pr_str_append(out, "\"", 1);
 }
 
-/* Find `"key":` in flat NDJSON event line */
 static const char *json_find_key(const char *json, const char *key) {
     char pat[64];
     int plen = snprintf(pat, sizeof(pat), "\"%s\":", key);
@@ -115,9 +160,8 @@ static bool json_get_str(const char *json, const char *key, PrStr *out) {
             else if (ch == '"') pr_str_append(out, "\"", 1);
             else if (ch == '\\') pr_str_append(out, "\\", 1);
             else if (ch == 'u' && v[0] && v[1] && v[2] && v[3]) {
-                unsigned code = 0;
                 char hex[5] = {v[0], v[1], v[2], v[3], 0};
-                code = (unsigned)strtoul(hex, NULL, 16);
+                unsigned code = (unsigned)strtoul(hex, NULL, 16);
                 v += 4;
                 char u8[4];
                 if (code < 0x80u) {
@@ -168,6 +212,299 @@ static void push_spark(float arr[PR_SPARK_LEN], int *count, float v) {
     }
 }
 
+/* ---------- Token ID Dynamic Array ---------- */
+
+typedef struct {
+    uint32_t *data;
+    size_t    len;
+    size_t    cap;
+} TokVec;
+
+static void tokvec_push(TokVec *v, uint32_t id) {
+    if (v->len + 1 > v->cap) {
+        size_t ncap = v->cap ? v->cap * 2 : 256;
+        uint32_t *nd = realloc(v->data, ncap * sizeof(uint32_t));
+        if (!nd) return;
+        v->data = nd;
+        v->cap = ncap;
+    }
+    v->data[v->len++] = id;
+}
+
+static void tokvec_free(TokVec *v) {
+    free(v->data);
+    v->data = NULL;
+    v->len = v->cap = 0;
+}
+
+/* ---------- Browser Approval & Cancel Callbacks ---------- */
+
+static bool ipc_is_cancelled_cb(void *ud) {
+    PrIpc *ipc = (PrIpc *)ud;
+    pthread_mutex_lock(&ipc->mu);
+    bool c = ipc->cancel_requested || (ipc->sock_fd < 0);
+    pthread_mutex_unlock(&ipc->mu);
+    return c;
+}
+
+static PrWebDecision ipc_web_approve_cb(void *ud, const char *action, const char *target) {
+    PrIpc *ipc = (PrIpc *)ud;
+    pthread_mutex_lock(&ipc->mu);
+    ipc->approval.pending = true;
+    ipc->approval.decided = false;
+    ipc->approval.decision = PR_WEB_DENY;
+    snprintf(ipc->approval.action, sizeof(ipc->approval.action), "%s", action ? action : "web");
+    snprintf(ipc->approval.target, sizeof(ipc->approval.target), "%s", target ? target : "");
+    snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Waiting for browser approval (%s)...", ipc->approval.action);
+    pthread_mutex_unlock(&ipc->mu);
+    pr_plat_wakeup(ipc->plat);
+
+    pthread_mutex_lock(&ipc->mu);
+    while (!ipc->approval.decided && !ipc->cancel_requested && ipc->sock_fd >= 0) {
+        pthread_cond_wait(&ipc->approval_cv, &ipc->mu);
+    }
+    PrWebDecision dec = ipc->cancel_requested ? PR_WEB_DENY : ipc->approval.decision;
+    ipc->approval.pending = false;
+    pthread_mutex_unlock(&ipc->mu);
+    pr_plat_wakeup(ipc->plat);
+    return dec;
+}
+
+void pr_ipc_resolve_approval(PrIpc *ipc, PrWebDecision decision) {
+    pthread_mutex_lock(&ipc->mu);
+    ipc->approval.decision = decision;
+    ipc->approval.decided = true;
+    ipc->approval.pending = false;
+    pthread_cond_broadcast(&ipc->approval_cv);
+    pthread_mutex_unlock(&ipc->mu);
+    pr_plat_wakeup(ipc->plat);
+}
+
+/* ---------- Synchronous RPC Helper (called ONLY from Agent Worker Thread) ---------- */
+
+static bool ipc_rpc_call(PrIpc *ipc, const char *cmd_line, size_t cmd_len,
+                         const char *expect_ev, PrStr *out_line) {
+    pthread_mutex_lock(&ipc->mu);
+    if (ipc->sock_fd < 0) {
+        pthread_mutex_unlock(&ipc->mu);
+        return false;
+    }
+    ipc->rpc_waiting = true;
+    ipc->rpc_done = false;
+    ipc->rpc_ok = false;
+    snprintf(ipc->rpc_expect_ev, sizeof(ipc->rpc_expect_ev), "%s", expect_ev);
+    pr_str_clear(&ipc->rpc_last_line);
+
+    bool sent = send_raw_line(ipc, cmd_line, cmd_len);
+    if (!sent) {
+        ipc->rpc_waiting = false;
+        pthread_mutex_unlock(&ipc->mu);
+        return false;
+    }
+
+    while (!ipc->rpc_done && ipc->sock_fd >= 0) {
+        pthread_cond_wait(&ipc->rpc_cv, &ipc->mu);
+    }
+    bool ok = ipc->rpc_done && ipc->rpc_ok;
+    if (out_line && ipc->rpc_last_line.data) {
+        pr_str_clear(out_line);
+        pr_str_append(out_line, ipc->rpc_last_line.data, ipc->rpc_last_line.len);
+    }
+    ipc->rpc_waiting = false;
+    pthread_mutex_unlock(&ipc->mu);
+    return ok;
+}
+
+static bool rpc_tokenize(PrIpc *ipc, const char *text, size_t text_len, TokVec *out_ids) {
+    if (!text || text_len == 0) return true;
+    PrStr cmd = {0};
+    pr_str_append(&cmd, "{\"op\":\"tokenize\",\"text\":", 24);
+    json_append_escaped(&cmd, text, text_len);
+    pr_str_append(&cmd, "}\n", 2);
+
+    PrStr resp = {0};
+    bool ok = ipc_rpc_call(ipc, cmd.data, cmd.len, "ok", &resp);
+    pr_str_free(&cmd);
+    if (!ok || !resp.data) { pr_str_free(&resp); return false; }
+
+    const char *arr = json_find_key(resp.data, "ids");
+    if (!arr || *arr != '[') { pr_str_free(&resp); return false; }
+    arr++;
+    while (*arr && *arr != ']') {
+        while (*arr == ' ' || *arr == ',') arr++;
+        if (*arr == ']' || !*arr) break;
+        char *end = NULL;
+        unsigned long v = strtoul(arr, &end, 10);
+        if (end == arr) break;
+        tokvec_push(out_ids, (uint32_t)v);
+        arr = end;
+    }
+    pr_str_free(&resp);
+    return true;
+}
+
+static bool rpc_append_ids(PrIpc *ipc, const uint32_t *ids, size_t n_ids, bool reset) {
+    PrStr cmd = {0};
+    pr_str_append(&cmd, "{\"op\":\"append\"", 14);
+    if (reset) pr_str_append(&cmd, ",\"reset\":true", 13);
+    pr_str_append(&cmd, ",\"ids\":[", 8);
+    char nb[16];
+    for (size_t i = 0; i < n_ids; i++) {
+        if (i > 0) pr_str_append(&cmd, ",", 1);
+        int l = snprintf(nb, sizeof(nb), "%u", ids[i]);
+        pr_str_append(&cmd, nb, (size_t)l);
+    }
+    pr_str_append(&cmd, "]}\n", 3);
+
+    pthread_mutex_lock(&ipc->mu);
+    ipc->state = PR_CONN_PREFILLING;
+    pthread_mutex_unlock(&ipc->mu);
+    pr_plat_wakeup(ipc->plat);
+
+    PrStr resp = {0};
+    bool ok = ipc_rpc_call(ipc, cmd.data, cmd.len, "ok", &resp);
+    pr_str_free(&cmd);
+    pr_str_free(&resp);
+    return ok;
+}
+
+static bool rpc_generate(PrIpc *ipc, uint32_t max_toks, uint32_t think_budget, float temp, bool gc_think) {
+    char cmd[256];
+    int n = snprintf(cmd, sizeof(cmd),
+                     "{\"op\":\"generate\",\"max_tokens\":%u,\"temp\":%.3f,\"think_budget\":%u,\"gc_think\":%s}\n",
+                     max_toks, (double)temp, think_budget, gc_think ? "true" : "false");
+    PrStr resp = {0};
+    bool ok = ipc_rpc_call(ipc, cmd, (size_t)n, "done", &resp);
+    pr_str_free(&resp);
+    return ok;
+}
+
+static bool rpc_kv_evict(PrIpc *ipc, uint32_t start, uint32_t end, uint32_t *out_evicted) {
+    if (end <= start) return true;
+    char cmd[128];
+    int n = snprintf(cmd, sizeof(cmd), "{\"op\":\"kv_evict\",\"start\":%u,\"end\":%u}\n", start, end);
+    PrStr resp = {0};
+    bool ok = ipc_rpc_call(ipc, cmd, (size_t)n, "ok", &resp);
+    if (ok && out_evicted && resp.data) {
+        uint32_t ev = 0;
+        if (json_get_u32(resp.data, "evicted", &ev)) *out_evicted = ev;
+    }
+    pr_str_free(&resp);
+    return ok;
+}
+
+static bool rpc_checkpoint(PrIpc *ipc, const char *path) {
+    PrStr cmd = {0};
+    pr_str_append(&cmd, "{\"op\":\"checkpoint\",\"path\":", 26);
+    json_append_escaped(&cmd, path, strlen(path));
+    pr_str_append(&cmd, "}\n", 2);
+    PrStr resp = {0};
+    bool ok = ipc_rpc_call(ipc, cmd.data, cmd.len, "ok", &resp);
+    pr_str_free(&cmd);
+    pr_str_free(&resp);
+    return ok;
+}
+
+static bool rpc_restore(PrIpc *ipc, const char *path) {
+    PrStr cmd = {0};
+    pr_str_append(&cmd, "{\"op\":\"restore\",\"path\":", 23);
+    json_append_escaped(&cmd, path, strlen(path));
+    pr_str_append(&cmd, "}\n", 2);
+    PrStr resp = {0};
+    bool ok = ipc_rpc_call(ipc, cmd.data, cmd.len, "ok", &resp);
+    pr_str_free(&cmd);
+    pr_str_free(&resp);
+    return ok;
+}
+
+/* ---------- Base Context Init with Full GDN+MQA `.prckpt` Caching ---------- */
+
+static bool ensure_base_context(PrIpc *ipc, bool force_reset) {
+    pthread_mutex_lock(&ipc->mu);
+    bool need = force_reset || !ipc->base_initialized || ipc->pos == 0;
+    char eff[16];
+    strncpy(eff, ipc->effort, sizeof(eff));
+    bool use_tools = ipc->tools_enabled;
+    pthread_mutex_unlock(&ipc->mu);
+
+    if (!need) return true;
+
+    PrBuf sys_p = {0}, tools_j = {0};
+    pr_tools_build_system_prompt(&ipc->tools, &sys_p);
+    if (use_tools) pr_tools_build_schema_json(&ipc->tools, &tools_j);
+
+    /* Hash (system_prompt + effort + tools_json) for exact .prckpt cache key */
+    PrBuf key_in = {0};
+    pr_buf_append(&key_in, sys_p.data ? sys_p.data : "", sys_p.len);
+    pr_buf_puts(&key_in, "\n");
+    pr_buf_puts(&key_in, eff);
+    pr_buf_puts(&key_in, "\n");
+    pr_buf_append(&key_in, tools_j.data ? tools_j.data : "", tools_j.len);
+    char hex[65];
+    pr_sha256_hex(key_in.data ? key_in.data : "", key_in.len, hex);
+    pr_buf_free(&key_in);
+
+    char ckpt_path[640];
+    snprintf(ckpt_path, sizeof(ckpt_path), "%s/base_state.%.16s.prckpt", ipc->tools.kv_dir, hex);
+
+    /* Fast path: restore full 40-GDN + 8-SparseMQA state in ~25 ms! */
+    if (access(ckpt_path, R_OK) == 0) {
+        if (rpc_restore(ipc, ckpt_path)) {
+            pthread_mutex_lock(&ipc->mu);
+            ipc->base_initialized = true;
+            ipc->sys_tokens = ipc->pos;
+            snprintf(ipc->base_ckpt_path, sizeof(ipc->base_ckpt_path), "%s", ckpt_path);
+            snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+                     "Restored cached base state (%u tok, GDN+MQA)", ipc->pos);
+            pthread_mutex_unlock(&ipc->mu);
+            pr_plat_wakeup(ipc->plat);
+            pr_buf_free(&sys_p);
+            pr_buf_free(&tools_j);
+            return true;
+        }
+    }
+
+    /* Full native prefill once: [BOS][SYS]...[SYS_END][MODEL_SETTINGS]...[TOOLS]... */
+    TokVec ids = {0};
+    tokvec_push(&ids, TOK_BOS);
+    tokvec_push(&ids, TOK_SYS);
+    if (!rpc_tokenize(ipc, sys_p.data, sys_p.len, &ids)) {
+        tokvec_free(&ids); pr_buf_free(&sys_p); pr_buf_free(&tools_j);
+        return false;
+    }
+    tokvec_push(&ids, TOK_SYS_END);
+
+    if (eff[0]) {
+        char ms[64];
+        int ml = snprintf(ms, sizeof(ms), "{\"reasoning_effort\": \"%s\"}", eff);
+        tokvec_push(&ids, TOK_MODEL_SETTINGS);
+        (void)rpc_tokenize(ipc, ms, (size_t)ml, &ids);
+        tokvec_push(&ids, TOK_MODEL_SETTINGS_END);
+    }
+
+    if (use_tools && tools_j.len > 0) {
+        tokvec_push(&ids, TOK_TOOLS);
+        (void)rpc_tokenize(ipc, tools_j.data, tools_j.len, &ids);
+        tokvec_push(&ids, TOK_TOOLS_END);
+    }
+
+    pr_buf_free(&sys_p);
+    pr_buf_free(&tools_j);
+
+    bool ok = rpc_append_ids(ipc, ids.data, ids.len, true);
+    tokvec_free(&ids);
+    if (!ok) return false;
+
+    (void)rpc_checkpoint(ipc, ckpt_path);
+
+    pthread_mutex_lock(&ipc->mu);
+    ipc->base_initialized = true;
+    ipc->sys_tokens = ipc->pos;
+    snprintf(ipc->base_ckpt_path, sizeof(ipc->base_ckpt_path), "%s", ckpt_path);
+    pthread_mutex_unlock(&ipc->mu);
+    return true;
+}
+
 /* ---------- Event Handling (called on reader thread under mutex) ---------- */
 
 static void handle_ndjson_line(PrIpc *ipc, const char *line) {
@@ -193,13 +530,13 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
                 t->think_toks++;
                 if (!is_special && s.data) pr_str_append(&t->think, s.data, s.len);
             } else if (cls.data && strcmp(cls.data, "tool") == 0) {
-                if (s.data) pr_str_append(&t->tools, s.data, s.len);
+                if (s.data) pr_str_append(&t->streaming_tools, s.data, s.len);
             } else {
                 if (!is_special && s.data) pr_str_append(&t->text, s.data, s.len);
             }
         }
     } else if (strcmp(ev.data, "done") == 0) {
-        ipc->state = PR_CONN_READY;
+        if (!ipc->agent_busy) ipc->state = PR_CONN_READY;
         uint32_t pos = 0, gen = 0, th_toks = 0, th_gc = 0, hits = 0, misses = 0, sp_acc = 0, sp_prop = 0;
         double tok_s = 0.0, phys = 0.0, press = 0.0;
         if (json_get_u32(line, "pos", &pos)) ipc->pos = pos;
@@ -237,15 +574,23 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
             t->kv_end = ipc->pos;
             t->tok_s = (float)tok_s;
             t->hit_pct = hit_pct;
-            t->generated = gen;
-            t->think_toks = th_toks;
-            t->spec_acc = sp_acc;
-            t->spec_prop = sp_prop;
+            t->generated += gen;
+            t->think_toks += th_toks;
+            t->spec_acc += sp_acc;
+            t->spec_prop += sp_prop;
         }
         snprintf(ipc->status_msg, sizeof(ipc->status_msg),
                  "Ready | %.1f tok/s | hit %.0f%% | pos %u/%u",
                  tok_s, hit_pct, ipc->pos, ipc->max_seq);
-    } else if (strcmp(ev.data, "status") == 0) {
+
+        if (ipc->rpc_waiting && strcmp(ipc->rpc_expect_ev, "done") == 0) {
+            pr_str_clear(&ipc->rpc_last_line);
+            pr_str_append(&ipc->rpc_last_line, line, strlen(line));
+            ipc->rpc_done = true;
+            ipc->rpc_ok = true;
+            pthread_cond_broadcast(&ipc->rpc_cv);
+        }
+    } else if (strcmp(ev.data, "status") == 0 || strcmp(ev.data, "ready") == 0) {
         uint32_t pos = 0, mseq = 0;
         double phys = 0.0, press = 0.0;
         if (json_get_u32(line, "pos", &pos)) ipc->pos = pos;
@@ -257,6 +602,13 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
         }
         snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Connected (%u/%u tokens, %.0f MiB)",
                  ipc->pos, ipc->max_seq, ipc->phys_mib);
+    } else if (strcmp(ev.data, "history") == 0) {
+        PrStr txt = {0};
+        if (json_get_str(line, "text", &txt) && txt.data) {
+            pr_str_clear(&ipc->kv_history_dump);
+            pr_str_append(&ipc->kv_history_dump, txt.data, txt.len);
+        }
+        pr_str_free(&txt);
     } else if (strcmp(ev.data, "ok") == 0) {
         json_get_str(line, "op", &op);
         uint32_t pos = 0;
@@ -270,38 +622,49 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
                 ipc->last_prefill_tok_s = (float)((double)added / (ms * 0.001));
                 if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
                     ipc->turns[ipc->n_turns - 1].prefill_ms = (float)ms;
-                    ipc->turns[ipc->n_turns - 1].kv_start = ipc->pos;
+                    if (ipc->turns[ipc->n_turns - 1].kv_start == 0) {
+                        ipc->turns[ipc->n_turns - 1].kv_start = ipc->pos;
+                    }
                 }
-            }
-            if (ipc->sys_tokens == 0 && ipc->pos > 0) {
-                ipc->sys_tokens = (added < ipc->pos) ? (ipc->pos - added) : 0;
             }
         } else if (op.data && strcmp(op.data, "reset") == 0) {
             ipc->pos = 0;
             ipc->sys_tokens = 0;
+            ipc->base_initialized = false;
             ipc->active_think_tokens = 0;
             ipc->total_think_gc = 0;
+            ipc->total_tool_gc = 0;
             snprintf(ipc->status_msg, sizeof(ipc->status_msg), "KV context reset (pos=0)");
-        } else if (op.data && strcmp(op.data, "history") == 0) {
-            PrStr txt = {0};
-            if (json_get_str(line, "text", &txt) && txt.data) {
-                pr_str_clear(&ipc->kv_history_dump);
-                pr_str_append(&ipc->kv_history_dump, txt.data, txt.len);
-            }
-            pr_str_free(&txt);
         } else if (op.data && strcmp(op.data, "checkpoint") == 0) {
             snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Saved checkpoint at pos=%u", ipc->pos);
+        } else if (op.data && strcmp(op.data, "restore") == 0) {
+            snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Restored checkpoint at pos=%u", ipc->pos);
         }
-    } else if (strcmp(ev.data, "prefill") == 0) {
+
+        if (ipc->rpc_waiting && strcmp(ipc->rpc_expect_ev, "ok") == 0) {
+            pr_str_clear(&ipc->rpc_last_line);
+            pr_str_append(&ipc->rpc_last_line, line, strlen(line));
+            ipc->rpc_done = true;
+            ipc->rpc_ok = true;
+            pthread_cond_broadcast(&ipc->rpc_cv);
+        }
+    } else if (strcmp(ev.data, "prefill_progress") == 0 || strcmp(ev.data, "prefill") == 0) {
         ipc->state = PR_CONN_PREFILLING;
         uint32_t done_t = 0, tot_t = 0;
         json_get_u32(line, "done", &done_t);
         json_get_u32(line, "total", &tot_t);
         snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Prefilling %u / %u tokens...", done_t, tot_t);
     } else if (strcmp(ev.data, "err") == 0) {
-        ipc->state = PR_CONN_READY;
+        if (!ipc->agent_busy) ipc->state = PR_CONN_READY;
         json_get_str(line, "msg", &msg);
         snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Engine error: %s", msg.data ? msg.data : "unknown");
+        if (ipc->rpc_waiting) {
+            pr_str_clear(&ipc->rpc_last_line);
+            pr_str_append(&ipc->rpc_last_line, line, strlen(line));
+            ipc->rpc_done = true;
+            ipc->rpc_ok = false;
+            pthread_cond_broadcast(&ipc->rpc_cv);
+        }
     }
 
     pthread_mutex_unlock(&ipc->mu);
@@ -357,7 +720,350 @@ static void *ipc_reader_main(void *arg) {
     }
     ipc->reader_running = false;
     ipc->state = PR_CONN_OFFLINE;
+    ipc->rpc_done = true;
+    ipc->rpc_ok = false;
+    pthread_cond_broadcast(&ipc->rpc_cv);
+    pthread_cond_broadcast(&ipc->approval_cv);
     snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Disconnected");
+    pthread_mutex_unlock(&ipc->mu);
+    pr_plat_wakeup(ipc->plat);
+    return NULL;
+}
+
+/* ---------- Agent Worker Thread (Native Tool Loop + Batched Prefill + tool_gc) ---------- */
+
+typedef struct {
+    PrIpc *ipc;
+    char  *user_msg;
+    bool   is_compact;
+} AgentJob;
+
+static void *agent_worker_main(void *arg) {
+    AgentJob *job = (AgentJob *)arg;
+    PrIpc *ipc = job->ipc;
+    char *user_msg = job->user_msg;
+    bool is_compact = job->is_compact;
+    free(job);
+
+    if (is_compact) {
+        /* ds4-style 3-line-first structured handoff compaction */
+        const char *compact_prompt =
+            "Create a concise compaction handoff for continuing this session from a fresh context.\n"
+            "Start with 3 crisp lines:\n"
+            "1. Objective & current status\n"
+            "2. Verified findings / modified files (exact paths)\n"
+            "3. Exact next step & open questions\n"
+            "Then include any brief critical details needed to resume without re-reading everything.";
+
+        pthread_mutex_lock(&ipc->mu);
+        PrTurn *st_t = (ipc->n_turns < PR_MAX_TURNS) ? &ipc->turns[ipc->n_turns++] : NULL;
+        if (st_t) {
+            memset(st_t, 0, sizeof(*st_t));
+            st_t->role = PR_TURN_ASSISTANT;
+        }
+        ipc->state = PR_CONN_PREFILLING;
+        snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Compacting conversation...");
+        pthread_mutex_unlock(&ipc->mu);
+        pr_plat_wakeup(ipc->plat);
+
+        TokVec ids = {0};
+        tokvec_push(&ids, TOK_EOS);
+        tokvec_push(&ids, TOK_INST);
+        (void)rpc_tokenize(ipc, compact_prompt, strlen(compact_prompt), &ids);
+        tokvec_push(&ids, TOK_INST_END);
+        bool ok = rpc_append_ids(ipc, ids.data, ids.len, false);
+        tokvec_free(&ids);
+
+        if (ok) ok = rpc_generate(ipc, 1024, 256, 0.2f, true);
+
+        PrStr summary = {0};
+        pthread_mutex_lock(&ipc->mu);
+        if (ok && ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].text.data) {
+            pr_str_append(&summary, ipc->turns[ipc->n_turns - 1].text.data,
+                          ipc->turns[ipc->n_turns - 1].text.len);
+        }
+        pthread_mutex_unlock(&ipc->mu);
+
+        if (ok && summary.len > 0) {
+            /* Reset KV back to cached base_state .prckpt (background bash jobs survive!) */
+            (void)ensure_base_context(ipc, true);
+
+            /* Append compact handoff context cleanly */
+            PrBuf handoff = {0};
+            pr_buf_printf(&handoff,
+                          "[Compacted prior session handoff]\n%s\n\n"
+                          "(Active background bash jobs remain running; continue from here.)",
+                          summary.data);
+            TokVec hids = {0};
+            tokvec_push(&hids, TOK_INST);
+            (void)rpc_tokenize(ipc, handoff.data, handoff.len, &hids);
+            tokvec_push(&hids, TOK_INST_END);
+            (void)rpc_tokenize(ipc, "Understood. Ready to continue from the compacted handoff.", 57, &hids);
+            tokvec_push(&hids, TOK_EOS);
+            (void)rpc_append_ids(ipc, hids.data, hids.len, false);
+            tokvec_free(&hids);
+            pr_buf_free(&handoff);
+
+            pthread_mutex_lock(&ipc->mu);
+            /* Replace conversation turns with a clean system compaction card */
+            for (int i = 0; i < ipc->n_turns; i++) turn_free(&ipc->turns[i]);
+            ipc->n_turns = 0;
+            PrTurn *nt = &ipc->turns[ipc->n_turns++];
+            memset(nt, 0, sizeof(*nt));
+            nt->role = PR_TURN_SYSTEM_NOTE;
+            pr_str_append(&nt->text, "Session compacted into structured handoff (background jobs preserved):\n\n", 72);
+            pr_str_append(&nt->text, summary.data, summary.len);
+            ipc->last_tool_receipt[0] = '\0';
+            snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+                     "Compacted! KV now %u / %u tokens", ipc->pos, ipc->max_seq);
+            pthread_mutex_unlock(&ipc->mu);
+        }
+        pr_str_free(&summary);
+        pthread_mutex_lock(&ipc->mu);
+        ipc->agent_busy = false;
+        if (ipc->sock_fd >= 0) ipc->state = PR_CONN_READY;
+        pthread_mutex_unlock(&ipc->mu);
+        pr_plat_wakeup(ipc->plat);
+        return NULL;
+    }
+
+    /* Normal user turn with full native tool loop */
+    if (!ensure_base_context(ipc, false)) {
+        pthread_mutex_lock(&ipc->mu);
+        ipc->agent_busy = false;
+        if (ipc->sock_fd >= 0) ipc->state = PR_CONN_READY;
+        pthread_mutex_unlock(&ipc->mu);
+        pr_plat_wakeup(ipc->plat);
+        free(user_msg);
+        return NULL;
+    }
+
+    /* Build user prompt (prepending 1-line verified tool receipt if prior turn used tool_gc) */
+    PrBuf full_user = {0};
+    pthread_mutex_lock(&ipc->mu);
+    if (ipc->last_tool_receipt[0]) {
+        pr_buf_printf(&full_user, "[Verified tools run in previous turn: %s]\n\n", ipc->last_tool_receipt);
+        ipc->last_tool_receipt[0] = '\0';
+    }
+    bool first_after_base = (ipc->pos == ipc->sys_tokens);
+    char eff[16];
+    strncpy(eff, ipc->effort, sizeof(eff));
+    uint32_t max_toks = ipc->max_tokens;
+    uint32_t th_budget = ipc->think_budget;
+    float temp = ipc->temp;
+    bool gc_think = ipc->gc_think;
+    bool use_tools = ipc->tools_enabled;
+    bool gc_tools = ipc->gc_tools;
+    pthread_mutex_unlock(&ipc->mu);
+
+    pr_buf_puts(&full_user, user_msg);
+    free(user_msg);
+
+    TokVec uids = {0};
+    if (!first_after_base) {
+        tokvec_push(&uids, TOK_EOS);
+        if (eff[0]) {
+            char ms[64];
+            int ml = snprintf(ms, sizeof(ms), "{\"reasoning_effort\": \"%s\"}", eff);
+            tokvec_push(&uids, TOK_MODEL_SETTINGS);
+            (void)rpc_tokenize(ipc, ms, (size_t)ml, &uids);
+            tokvec_push(&uids, TOK_MODEL_SETTINGS_END);
+        }
+    }
+    tokvec_push(&uids, TOK_INST);
+    (void)rpc_tokenize(ipc, full_user.data, full_user.len, &uids);
+    tokvec_push(&uids, TOK_INST_END);
+    pr_buf_free(&full_user);
+
+    bool ok = rpc_append_ids(ipc, uids.data, uids.len, false);
+    tokvec_free(&uids);
+    if (!ok) goto finish;
+
+    uint32_t tool_trace_start = ipc->pos;
+    uint32_t last_step_end = ipc->pos;
+    int tool_steps = 0;
+    PrBuf receipt = {0};
+
+    for (int step = 0; step < PR_MAX_AGENT_STEPS; step++) {
+        if (ipc_is_cancelled_cb(ipc)) break;
+
+        /* Reserve headroom so final answer / save_note never truncates at 32K */
+        pthread_mutex_lock(&ipc->mu);
+        uint32_t cur_pos = ipc->pos;
+        uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
+        uint32_t rem = (mseq > cur_pos + 64u) ? (mseq - cur_pos - 64u) : 64u;
+        uint32_t step_max = (max_toks < rem) ? max_toks : rem;
+        if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
+            pr_str_clear(&ipc->turns[ipc->n_turns - 1].streaming_tools);
+        }
+        pthread_mutex_unlock(&ipc->mu);
+
+        if (!rpc_generate(ipc, step_max, th_budget, temp, gc_think)) break;
+        if (ipc_is_cancelled_cb(ipc)) break;
+
+        /* Check if model emitted [TOOL_CALLS] */
+        PrStr raw_tools = {0};
+        pthread_mutex_lock(&ipc->mu);
+        if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
+            PrTurn *at = &ipc->turns[ipc->n_turns - 1];
+            if (at->streaming_tools.len > 0) {
+                pr_str_append(&raw_tools, at->streaming_tools.data, at->streaming_tools.len);
+            }
+        }
+        pthread_mutex_unlock(&ipc->mu);
+
+        if (!use_tools || raw_tools.len == 0) {
+            pr_str_free(&raw_tools);
+            break; /* Final answer complete! */
+        }
+
+        PrToolCall calls[PR_MAX_PARSED_CALLS];
+        int n_calls = pr_parse_tool_calls(raw_tools.data, calls, PR_MAX_PARSED_CALLS);
+        pr_str_free(&raw_tools);
+        if (n_calls <= 0) break;
+
+        tool_steps++;
+        pthread_mutex_lock(&ipc->mu);
+        ipc->state = PR_CONN_TOOL_EXEC;
+        snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+                 "Running %d tool%s (step %d)...", n_calls, n_calls > 1 ? "s" : "", tool_steps);
+        pthread_mutex_unlock(&ipc->mu);
+        pr_plat_wakeup(ipc->plat);
+
+        /* Execute each tool call and batch all [TOOL_RESULTS] into ONE prefill */
+        TokVec res_ids = {0};
+        size_t batch_chars = 0;
+
+        for (int ci = 0; ci < n_calls; ci++) {
+            if (ipc_is_cancelled_cb(ipc)) break;
+
+            int exec_idx = -1;
+            pthread_mutex_lock(&ipc->mu);
+            if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
+                PrToolExec *te = turn_add_tool_exec(&ipc->turns[ipc->n_turns - 1]);
+                if (te) {
+                    exec_idx = ipc->turns[ipc->n_turns - 1].n_tool_execs - 1;
+                    snprintf(te->name, sizeof(te->name), "%s", calls[ci].name);
+                    snprintf(te->summary, sizeof(te->summary), "running %s...", calls[ci].name);
+                    te->status = PR_TOOL_RUNNING;
+                }
+            }
+            pthread_mutex_unlock(&ipc->mu);
+            pr_plat_wakeup(ipc->plat);
+
+            PrToolResult tres;
+            pr_tools_execute(&ipc->tools, &calls[ci], &tres);
+
+            /* Line-boundary batch pacing so parallel tool bursts stay lean */
+            if (batch_chars + tres.output.len > PR_MAX_BATCH_CHARS && tres.output.len > 600) {
+                size_t allow = (PR_MAX_BATCH_CHARS > batch_chars + 600)
+                                   ? (PR_MAX_BATCH_CHARS - batch_chars)
+                                   : 600;
+                pr_trim_line_boundary(&tres.output, allow);
+            }
+            batch_chars += tres.output.len;
+
+            /* Record compact receipt entry */
+            if (receipt.len < 420) {
+                if (receipt.len > 0) pr_buf_puts(&receipt, ", ");
+                pr_buf_printf(&receipt, "%s(%s)", calls[ci].name, tres.summary);
+            }
+
+            /* Update live UI tool card */
+            pthread_mutex_lock(&ipc->mu);
+            if (exec_idx >= 0 && ipc->n_turns > 0 &&
+                ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT &&
+                exec_idx < ipc->turns[ipc->n_turns - 1].n_tool_execs) {
+                PrToolExec *te = &ipc->turns[ipc->n_turns - 1].tool_execs[exec_idx];
+                snprintf(te->summary, sizeof(te->summary), "%s", tres.summary);
+                snprintf(te->jump_path, sizeof(te->jump_path), "%s", tres.jump_path);
+                te->jump_line = tres.jump_line;
+                te->status = tres.ok ? PR_TOOL_DONE : PR_TOOL_ERROR;
+                te->is_diff = tres.is_diff;
+                te->elapsed_ms = tres.elapsed_ms;
+                te->expanded = tres.is_diff; /* Auto-expand diffs inline! */
+                if (tres.output.data && tres.output.len > 0) {
+                    size_t plen = tres.output.len < 2400 ? tres.output.len : 2400;
+                    pr_str_append(&te->preview, tres.output.data, plen);
+                }
+            }
+            pthread_mutex_unlock(&ipc->mu);
+            pr_plat_wakeup(ipc->plat);
+
+            /* Encode [TOOL_RESULTS] ... [/TOOL_RESULTS] into batched TokVec */
+            PrBuf body = {0};
+            if (calls[ci].call_id[0]) {
+                pr_buf_printf(&body, "{\"call_id\":\"%s\",\"content\":", calls[ci].call_id);
+                pr_buf_json_str(&body, tres.output.data ? tres.output.data : "", tres.output.len);
+                pr_buf_puts(&body, "}");
+            } else {
+                pr_buf_append(&body, tres.output.data ? tres.output.data : "", tres.output.len);
+            }
+
+            /* Add gentle context budget notice on last call if context >= 20K */
+            if (ci == n_calls - 1 && ipc->pos >= PR_WARN_CTX_POS) {
+                pr_buf_printf(&body,
+                              "\n\n[Context budget notice: %u / %u tokens used. "
+                              "Wrap up your findings or call save_note soon.]",
+                              ipc->pos, ipc->max_seq);
+            }
+
+            tokvec_push(&res_ids, TOK_TOOL_RES);
+            (void)rpc_tokenize(ipc, body.data, body.len, &res_ids);
+            tokvec_push(&res_ids, TOK_TOOL_RES_END);
+            pr_buf_free(&body);
+            pr_tool_result_free(&tres);
+        }
+
+        for (int ci = 0; ci < n_calls; ci++) pr_tool_call_free(&calls[ci]);
+
+        if (ipc_is_cancelled_cb(ipc)) {
+            tokvec_free(&res_ids);
+            break;
+        }
+
+        /* Respect MAX_SAFE_PREFILL headroom */
+        if (ipc->pos + res_ids.len > PR_MAX_SAFE_PREFILL) {
+            size_t allow = (PR_MAX_SAFE_PREFILL > ipc->pos + 16u) ? (PR_MAX_SAFE_PREFILL - ipc->pos - 16u) : 0;
+            if (allow < res_ids.len) {
+                res_ids.len = allow;
+                tokvec_push(&res_ids, TOK_TOOL_RES_END);
+            }
+        }
+
+        bool app_ok = rpc_append_ids(ipc, res_ids.data, res_ids.len, false);
+        tokvec_free(&res_ids);
+        if (!app_ok) break;
+        last_step_end = ipc->pos;
+    }
+
+    /* Turn-end sub-5ms tool_gc: evict intermediate [TOOL_CALLS]/[TOOL_RESULTS] KV slots
+     * while keeping User Prompt + Final Answer + GDN recurrent memory intact! */
+    if (gc_tools && tool_steps > 0 && last_step_end > tool_trace_start && !ipc_is_cancelled_cb(ipc)) {
+        uint32_t evicted = 0;
+        if (rpc_kv_evict(ipc, tool_trace_start, last_step_end, &evicted) && evicted > 0) {
+            pthread_mutex_lock(&ipc->mu);
+            ipc->total_tool_gc += evicted;
+            if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
+                ipc->turns[ipc->n_turns - 1].tool_gc_evicted = evicted;
+                ipc->turns[ipc->n_turns - 1].kv_end = ipc->pos;
+            }
+            if (receipt.data && receipt.len > 0) {
+                snprintf(ipc->last_tool_receipt, sizeof(ipc->last_tool_receipt), "%s", receipt.data);
+            }
+            pthread_mutex_unlock(&ipc->mu);
+        }
+    }
+    pr_buf_free(&receipt);
+
+finish:
+    pthread_mutex_lock(&ipc->mu);
+    if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
+        pr_str_clear(&ipc->turns[ipc->n_turns - 1].streaming_tools);
+    }
+    ipc->agent_busy = false;
+    ipc->cancel_requested = false;
+    if (ipc->sock_fd >= 0) ipc->state = PR_CONN_READY;
     pthread_mutex_unlock(&ipc->mu);
     pr_plat_wakeup(ipc->plat);
     return NULL;
@@ -365,9 +1071,11 @@ static void *ipc_reader_main(void *arg) {
 
 /* ---------- Public API ---------- */
 
-void pr_ipc_init(PrIpc *ipc, PrPlatform *plat, const char *sock_path) {
+void pr_ipc_init(PrIpc *ipc, PrPlatform *plat, const char *sock_path, const char *workspace_root) {
     memset(ipc, 0, sizeof(*ipc));
     pthread_mutex_init(&ipc->mu, NULL);
+    pthread_cond_init(&ipc->rpc_cv, NULL);
+    pthread_cond_init(&ipc->approval_cv, NULL);
     ipc->plat = plat;
     ipc->sock_fd = -1;
     ipc->spawned_pid = -1;
@@ -375,27 +1083,67 @@ void pr_ipc_init(PrIpc *ipc, PrPlatform *plat, const char *sock_path) {
     ipc->cache_chunks = 48;
     ipc->cache_max_chunks = 56;
     ipc->gc_think = true;
+    ipc->gc_tools = true;
+    ipc->tools_enabled = true;
     ipc->think_budget = 512;
-    ipc->max_tokens = 2048;
-    ipc->temp = 0.4f;
+    ipc->max_tokens = 2560;
+    ipc->temp = 0.25f;
     strncpy(ipc->sock_path, sock_path ? sock_path : "/tmp/poisson-rouge.sock", sizeof(ipc->sock_path) - 1);
     strncpy(ipc->effort, "low", sizeof(ipc->effort) - 1);
-    strncpy(ipc->system_prompt,
-            "You are a concise, technically rigorous local assistant running on Poisson Rouge (Apple Silicon). "
-            "Be direct, accurate, and cite concrete paths or facts when referencing workspace files.",
-            sizeof(ipc->system_prompt) - 1);
-    snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Offline — click Connect or Spawn Engine");
+    snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Offline — click Connect or Spawn 95B");
+
+    pr_tools_init(&ipc->tools, workspace_root ? workspace_root : ".", false);
+    ipc->tools.is_cancelled = ipc_is_cancelled_cb;
+    ipc->tools.cancel_ud = ipc;
+
+    PrWebConfig wcfg = {
+        .port = 9333,
+        .profile_dir = "/tmp/poisson-rouge-browser",
+        .approve = ipc_web_approve_cb,
+        .approve_ud = ipc,
+        .is_cancelled = ipc_is_cancelled_cb,
+        .cancel_ud = ipc,
+    };
+    ipc->web = pr_web_create(&wcfg);
+    ipc->tools.web = ipc->web;
 }
 
 void pr_ipc_destroy(PrIpc *ipc) {
     pr_ipc_disconnect(ipc, true);
-    for (int i = 0; i < ipc->n_turns; i++) {
-        pr_str_free(&ipc->turns[i].text);
-        pr_str_free(&ipc->turns[i].think);
-        pr_str_free(&ipc->turns[i].tools);
-    }
+    pr_tools_destroy(&ipc->tools);
+    pr_web_destroy(ipc->web);
+    ipc->web = NULL;
+    for (int i = 0; i < ipc->n_turns; i++) turn_free(&ipc->turns[i]);
     pr_str_free(&ipc->kv_history_dump);
+    pr_str_free(&ipc->rpc_last_line);
+    pthread_cond_destroy(&ipc->approval_cv);
+    pthread_cond_destroy(&ipc->rpc_cv);
     pthread_mutex_destroy(&ipc->mu);
+}
+
+void pr_ipc_set_workspace(PrIpc *ipc, const char *workspace_root) {
+    pthread_mutex_lock(&ipc->mu);
+    pr_tools_set_workspace(&ipc->tools, workspace_root);
+    ipc->base_initialized = false;
+    pthread_mutex_unlock(&ipc->mu);
+}
+
+void pr_ipc_set_read_only(PrIpc *ipc, bool read_only) {
+    pthread_mutex_lock(&ipc->mu);
+    if (ipc->tools.read_only_mode != read_only) {
+        ipc->tools.read_only_mode = read_only;
+        ipc->base_initialized = false;
+    }
+    pthread_mutex_unlock(&ipc->mu);
+}
+
+void pr_ipc_set_tools_enabled(PrIpc *ipc, bool enabled) {
+    pthread_mutex_lock(&ipc->mu);
+    if (ipc->tools_enabled != enabled) {
+        ipc->tools_enabled = enabled;
+        ipc->base_initialized = false;
+    }
+    pthread_mutex_unlock(&ipc->mu);
 }
 
 bool pr_ipc_connect(PrIpc *ipc) {
@@ -411,7 +1159,7 @@ bool pr_ipc_connect(PrIpc *ipc) {
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         close(fd);
         pthread_mutex_lock(&ipc->mu);
-        snprintf(ipc->status_msg, sizeof(ipc->status_msg), "No daemon at %s (click Spawn)", ipc->sock_path);
+        snprintf(ipc->status_msg, sizeof(ipc->status_msg), "No daemon at %s (click Spawn 95B)", ipc->sock_path);
         pthread_mutex_unlock(&ipc->mu);
         return false;
     }
@@ -507,7 +1255,8 @@ static void *spawn_wait_thread(void *arg) {
     return NULL;
 }
 
-bool pr_ipc_spawn_and_connect(PrIpc *ipc, const char *binary, const char *model_dir, const char *metallib, const char *tekken, const char *profile) {
+bool pr_ipc_spawn_and_connect(PrIpc *ipc, const char *binary, const char *model_dir,
+                              const char *metallib, const char *tekken, const char *profile) {
     if (ipc->sock_fd >= 0) return true;
     if (pr_ipc_connect(ipc)) return true;
 
@@ -533,6 +1282,7 @@ bool pr_ipc_spawn_and_connect(PrIpc *ipc, const char *binary, const char *model_
 
 void pr_ipc_disconnect(PrIpc *ipc, bool kill_spawned) {
     pthread_mutex_lock(&ipc->mu);
+    ipc->cancel_requested = true;
     if (ipc->sock_fd >= 0) {
         if (kill_spawned && ipc->spawned_pid > 0) {
             const char *q = "{\"op\":\"shutdown\"}\n";
@@ -545,6 +1295,8 @@ void pr_ipc_disconnect(PrIpc *ipc, bool kill_spawned) {
     pid_t sp = ipc->spawned_pid;
     if (kill_spawned) ipc->spawned_pid = -1;
     ipc->state = PR_CONN_OFFLINE;
+    pthread_cond_broadcast(&ipc->rpc_cv);
+    pthread_cond_broadcast(&ipc->approval_cv);
     pthread_mutex_unlock(&ipc->mu);
 
     if (kill_spawned && sp > 0) {
@@ -556,8 +1308,18 @@ void pr_ipc_disconnect(PrIpc *ipc, bool kill_spawned) {
 
 void pr_ipc_send_user_message(PrIpc *ipc, const char *text) {
     if (!text || !text[0]) return;
+    /* Handle `/compact` slash command natively */
+    if (strcmp(text, "/compact") == 0) {
+        pr_ipc_compact(ipc);
+        return;
+    }
+    if (strcmp(text, "/reset") == 0) {
+        pr_ipc_reset(ipc);
+        return;
+    }
+
     pthread_mutex_lock(&ipc->mu);
-    if (ipc->sock_fd < 0 || ipc->state == PR_CONN_STREAMING || ipc->state == PR_CONN_PREFILLING) {
+    if (ipc->sock_fd < 0 || ipc->agent_busy) {
         pthread_mutex_unlock(&ipc->mu);
         return;
     }
@@ -565,7 +1327,6 @@ void pr_ipc_send_user_message(PrIpc *ipc, const char *text) {
         pthread_mutex_unlock(&ipc->mu);
         return;
     }
-    bool first_turn = (ipc->pos == 0);
     PrTurn *ut = &ipc->turns[ipc->n_turns++];
     memset(ut, 0, sizeof(*ut));
     ut->role = PR_TURN_USER;
@@ -576,60 +1337,81 @@ void pr_ipc_send_user_message(PrIpc *ipc, const char *text) {
     memset(at, 0, sizeof(*at));
     at->role = PR_TURN_ASSISTANT;
 
+    ipc->agent_busy = true;
+    ipc->cancel_requested = false;
     ipc->state = PR_CONN_PREFILLING;
     ipc->active_think_tokens = 0;
-
-    PrStr cmd1 = {0};
-    pr_str_append(&cmd1, "{\"op\":\"append\",\"user\":", 22);
-    json_append_escaped(&cmd1, text, strlen(text));
-    if (first_turn && ipc->system_prompt[0]) {
-        pr_str_append(&cmd1, ",\"system\":", 10);
-        json_append_escaped(&cmd1, ipc->system_prompt, strlen(ipc->system_prompt));
-    }
-    if (ipc->effort[0]) {
-        pr_str_append(&cmd1, ",\"effort\":", 10);
-        json_append_escaped(&cmd1, ipc->effort, strlen(ipc->effort));
-    }
-    pr_str_append(&cmd1, "}\n", 2);
-
-    char cmd2[256];
-    int n2 = snprintf(cmd2, sizeof(cmd2),
-                      "{\"op\":\"generate\",\"max_tokens\":%u,\"temp\":%.3f,\"think_budget\":%u,\"gc_think\":%s}\n",
-                      ipc->max_tokens, (double)ipc->temp, ipc->think_budget, ipc->gc_think ? "true" : "false");
-
-    send_raw_line(ipc, cmd1.data, cmd1.len);
-    send_raw_line(ipc, cmd2, (size_t)n2);
-    pr_str_free(&cmd1);
     pthread_mutex_unlock(&ipc->mu);
     pr_plat_wakeup(ipc->plat);
+
+    AgentJob *job = calloc(1, sizeof(*job));
+    if (!job) return;
+    job->ipc = ipc;
+    job->user_msg = strdup(text);
+    job->is_compact = false;
+
+    pthread_t th;
+    pthread_create(&th, NULL, agent_worker_main, job);
+    pthread_detach(th);
+}
+
+void pr_ipc_compact(PrIpc *ipc) {
+    pthread_mutex_lock(&ipc->mu);
+    if (ipc->sock_fd < 0 || ipc->agent_busy || ipc->pos == 0) {
+        pthread_mutex_unlock(&ipc->mu);
+        return;
+    }
+    ipc->agent_busy = true;
+    ipc->cancel_requested = false;
+    ipc->state = PR_CONN_PREFILLING;
+    pthread_mutex_unlock(&ipc->mu);
+    pr_plat_wakeup(ipc->plat);
+
+    AgentJob *job = calloc(1, sizeof(*job));
+    if (!job) return;
+    job->ipc = ipc;
+    job->is_compact = true;
+
+    pthread_t th;
+    pthread_create(&th, NULL, agent_worker_main, job);
+    pthread_detach(th);
 }
 
 void pr_ipc_cancel(PrIpc *ipc) {
     pthread_mutex_lock(&ipc->mu);
+    ipc->cancel_requested = true;
+    ipc->approval.decision = PR_WEB_DENY;
+    ipc->approval.decided = true;
+    ipc->approval.pending = false;
+    pthread_cond_broadcast(&ipc->approval_cv);
     if (ipc->sock_fd >= 0) {
         const char *c = "{\"op\":\"cancel\"}\n";
         send_raw_line(ipc, c, strlen(c));
         snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Cancelling...");
     }
     pthread_mutex_unlock(&ipc->mu);
+    pr_plat_wakeup(ipc->plat);
 }
 
 void pr_ipc_reset(PrIpc *ipc) {
     pthread_mutex_lock(&ipc->mu);
+    if (ipc->agent_busy) {
+        pthread_mutex_unlock(&ipc->mu);
+        return;
+    }
     if (ipc->sock_fd >= 0) {
         const char *c = "{\"op\":\"reset\"}\n";
         send_raw_line(ipc, c, strlen(c));
     }
-    for (int i = 0; i < ipc->n_turns; i++) {
-        pr_str_free(&ipc->turns[i].text);
-        pr_str_free(&ipc->turns[i].think);
-        pr_str_free(&ipc->turns[i].tools);
-    }
+    for (int i = 0; i < ipc->n_turns; i++) turn_free(&ipc->turns[i]);
     ipc->n_turns = 0;
     ipc->pos = 0;
     ipc->sys_tokens = 0;
+    ipc->base_initialized = false;
     ipc->active_think_tokens = 0;
     ipc->total_think_gc = 0;
+    ipc->total_tool_gc = 0;
+    ipc->last_tool_receipt[0] = '\0';
     pr_str_clear(&ipc->kv_history_dump);
     pthread_mutex_unlock(&ipc->mu);
     pr_plat_wakeup(ipc->plat);

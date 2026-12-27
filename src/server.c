@@ -1814,9 +1814,16 @@ static void handle_kv_evict(PrServer *s, Client *c, const JsonCmd *cmd) {
         send_err(s, c, cmd->req_id_raw, "kv_evict_requires_start_and_end");
         return;
     }
-    if (!flush_pending_tok(s)) {
-        send_err(s, c, cmd->req_id_raw, "flush_pending_failed");
-        return;
+    bool defer_flush = false;
+    if (s->has_pending_tok) {
+        uint32_t cur_pos = pr_model_pos(s->m);
+        if (cur_pos >= pr_model_max_seq(s->m) && cmd->end <= cur_pos) {
+            /* Context is full: evict first to free slots, then flush pending_tok. */
+            defer_flush = true;
+        } else if (!flush_pending_tok(s)) {
+            send_err(s, c, cmd->req_id_raw, "flush_pending_failed");
+            return;
+        }
     }
     double t0 = now_ms();
     if (!pr_model_kv_evict_range(s->m, cmd->start, cmd->end)) {
@@ -1829,6 +1836,9 @@ static void handle_kv_evict(PrServer *s, Client *c, const JsonCmd *cmd) {
         memmove(s->hist + cmd->start, s->hist + cmd->end,
                 (size_t)(s->hist_len - cmd->end) * sizeof(uint32_t));
         s->hist_len -= evicted;
+    }
+    if (defer_flush && s->has_pending_tok) {
+        (void)flush_pending_tok(s);
     }
 
     StrBuf sb;
