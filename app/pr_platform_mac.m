@@ -19,6 +19,8 @@
 #define PR_GLYPH_TABLE_CAP 8192 /* power of 2 */
 #define PR_MAX_EVENTS      256
 #define PR_MAX_RECTS       65536
+#define PR_INIT_RECT_CAP   4096
+#define PR_INFLIGHT_FRAMES 3
 #define PR_FONT_CACHE_CAP  32
 
 typedef struct {
@@ -59,7 +61,10 @@ struct PrPlatform {
     id<MTLRenderPipelineState> pipeline;
     id<MTLTexture>             atlas_tex;
     id<MTLSamplerState>        atlas_sampler;
-    id<MTLBuffer>              inst_buf;
+    id<MTLBuffer>              inst_buf[PR_INFLIGHT_FRAMES];
+    size_t                     inst_buf_cap[PR_INFLIGHT_FRAMES];
+    int                        inflight_idx;
+    dispatch_semaphore_t       inflight_sem;
     id<MTLTexture>             offscreen_tex;
     bool                       headless;
 
@@ -363,6 +368,10 @@ static void push_event(PrPlatform *p, PrEvent ev) {
 
 static id<MTLCommandBuffer> encode_rects_pass(PrPlatform *p, id<MTLTexture> target_tex,
                                               id<CAMetalDrawable> drawable) {
+    dispatch_semaphore_wait(p->inflight_sem, DISPATCH_TIME_FOREVER);
+    int slot = p->inflight_idx;
+    p->inflight_idx = (p->inflight_idx + 1) % PR_INFLIGHT_FRAMES;
+
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = target_tex;
     rp.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -370,11 +379,25 @@ static id<MTLCommandBuffer> encode_rects_pass(PrPlatform *p, id<MTLTexture> targ
     rp.colorAttachments[0].clearColor = MTLClearColorMake(0.063, 0.071, 0.086, 1.0); /* #101216 */
 
     id<MTLCommandBuffer> cb = [p->queue commandBuffer];
+    dispatch_semaphore_t sem = p->inflight_sem;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull buf) {
+        (void)buf;
+        dispatch_semaphore_signal(sem);
+    }];
+
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
 
     if (p->n_rects > 0) {
         size_t count = (p->n_rects > PR_MAX_RECTS) ? PR_MAX_RECTS : p->n_rects;
-        memcpy(p->inst_buf.contents, p->rects, count * sizeof(PrRectInst));
+        if (count > p->inst_buf_cap[slot]) {
+            size_t ncap = p->inst_buf_cap[slot] ? p->inst_buf_cap[slot] * 2 : PR_INIT_RECT_CAP;
+            while (ncap < count) ncap *= 2;
+            if (ncap > PR_MAX_RECTS) ncap = PR_MAX_RECTS;
+            p->inst_buf[slot] = [p->device newBufferWithLength:ncap * sizeof(PrRectInst)
+                                                       options:MTLResourceStorageModeShared];
+            p->inst_buf_cap[slot] = ncap;
+        }
+        memcpy(p->inst_buf[slot].contents, p->rects, count * sizeof(PrRectInst));
 
         UiUniforms u = {
             .viewport_size = { p->viewport.x, p->viewport.y },
@@ -383,7 +406,7 @@ static id<MTLCommandBuffer> encode_rects_pass(PrPlatform *p, id<MTLTexture> targ
         };
         [enc setRenderPipelineState:p->pipeline];
         [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
-        [enc setVertexBuffer:p->inst_buf offset:0 atIndex:1];
+        [enc setVertexBuffer:p->inst_buf[slot] offset:0 atIndex:1];
         [enc setFragmentTexture:p->atlas_tex atIndex:0];
         [enc setFragmentSamplerState:p->atlas_sampler atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
@@ -733,8 +756,12 @@ static bool init_metal_core(PrPlatform *p, const char *metallib_path) {
     sd.magFilter = MTLSamplerMinMagFilterLinear;
     p->atlas_sampler = [p->device newSamplerStateWithDescriptor:sd];
 
-    p->inst_buf = [p->device newBufferWithLength:PR_MAX_RECTS * sizeof(PrRectInst)
-                                         options:MTLResourceStorageModeShared];
+    p->inflight_sem = dispatch_semaphore_create(PR_INFLIGHT_FRAMES);
+    for (int i = 0; i < PR_INFLIGHT_FRAMES; i++) {
+        p->inst_buf[i] = [p->device newBufferWithLength:PR_INIT_RECT_CAP * sizeof(PrRectInst)
+                                               options:MTLResourceStorageModeShared];
+        p->inst_buf_cap[i] = PR_INIT_RECT_CAP;
+    }
     return true;
 }
 

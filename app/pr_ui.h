@@ -3,9 +3,39 @@
 
 #include "pr_platform.h"
 
-#define PR_UI_STATE_CAP 1024
-#define PR_UI_MAX_TABS  6
-#define PR_UI_MAX_OBS   512
+#define PR_UI_STATE_CAP    1024
+#define PR_UI_MAX_TABS     6
+#define PR_UI_MAX_OBS      512
+#define PR_UI_EXTERNAL_KEY 0xFFFFFFFFFFFFFFFFULL
+
+typedef struct {
+    bool hovered;
+    bool pressed;
+    bool released;
+    bool clicked;
+    bool dragging;
+} PrUiSignal;
+
+typedef enum {
+    PR_DROP_NONE = 0,
+    PR_DROP_CENTER,
+    PR_DROP_LEFT,
+    PR_DROP_RIGHT,
+    PR_DROP_TOP,
+    PR_DROP_BOTTOM,
+} PrDropZone;
+
+typedef struct PrPanel PrPanel;
+
+typedef struct {
+    bool     active;     /* true once dragged past threshold */
+    bool     pressing;   /* mouse held on a tab before drag threshold */
+    PrPanel *src_panel;
+    int      src_tab_idx;
+    int      view_id;
+    char     label[64];
+    PrVec2   press_pos;
+} PrTabDrag;
 
 typedef struct {
     char   kind[16];  /* "button" | "pill" | "tab" | "edit" | "panel" */
@@ -69,11 +99,14 @@ typedef struct {
     bool         mouse_released;
     PrVec2       scroll_delta;
     PrEvent      events[64];
+    bool         events_taken[64];
     size_t       n_events;
 
+    PrRect       blacklist_rect; /* RAD-style overlay occlusion rect */
     uint64_t     hot_key;
     uint64_t     active_key;
     uint64_t     focus_key;
+    PrTabDrag    tab_drag;
 
     PrWidgetSlot slots[PR_UI_STATE_CAP];
     PrUiObs     *obs; /* Optional headless inspection recorder (NULL in normal mode) */
@@ -94,7 +127,6 @@ typedef enum {
     PR_SPLIT_Y    = 2, /* top / bottom */
 } PrSplitAxis;
 
-typedef struct PrPanel PrPanel;
 struct PrPanel {
     uint64_t    id;
     PrSplitAxis split_axis;
@@ -103,6 +135,7 @@ struct PrPanel {
     int         tabs[PR_UI_MAX_TABS];
     int         n_tabs;
     int         active_tab;
+    bool        collapsed;
     PrRect      computed_rect;
 };
 
@@ -116,10 +149,14 @@ uint64_t      pr_ui_hash(const char *s);
 PrWidgetSlot *pr_ui_slot(PrUi *ui, uint64_t key);
 void          pr_ui_obs_record(PrUi *ui, const char *kind, const char *label, PrRect r, PrRect clip, bool active);
 
+/* RAD-style event-consuming box interaction (respects clip, blacklist_rect, and external_key) */
+PrUiSignal    pr_ui_interact(PrUi *ui, uint64_t key, PrRect r, PrRect clip);
+void          pr_ui_set_blacklist(PrUi *ui, PrRect r);
+
 /* Widgets */
 bool pr_ui_button(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char *label, bool active_accent);
 bool pr_ui_pill(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char *label, PrColor bg, PrColor fg);
-int  pr_ui_tab_bar(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char **labels, int n_tabs, int active_idx, bool focused);
+int  pr_ui_tab_bar(PrUi *ui, PrPanel *panel, PrRect r, PrRect clip, const char **labels, int n_tabs, int active_idx, bool focused);
 void pr_ui_splitter(PrUi *ui, uint64_t key, PrRect parent_rect, PrSplitAxis axis, float *io_pct, PrRect clip);
 
 /* Scroll view */
@@ -146,10 +183,14 @@ void pr_text_edit_init(PrTextEdit *ed, size_t cap);
 void pr_text_edit_free(PrTextEdit *ed);
 void pr_text_edit_clear(PrTextEdit *ed);
 
-/* Panel tree helpers */
+/* Panel tree helpers (movable, splittable, collapsible RAD panels) */
 PrPanel *pr_panel_leaf(uint64_t id, const int *tabs, int n_tabs);
 PrPanel *pr_panel_split(uint64_t id, PrSplitAxis axis, float pct, PrPanel *a, PrPanel *b);
 void     pr_panel_free(PrPanel *p);
 void     pr_panel_layout(PrUi *ui, PrPanel *p, PrRect area, PrRect clip);
+PrPanel *pr_panel_find_view(PrPanel *root, int view_id, int *out_tab_idx);
+/* Draw live drop-zone preview while dragging a tab and execute move/split on release.
+ * Returns true if the panel tree topology changed. */
+bool     pr_panel_handle_tab_drag(PrUi *ui, PrPanel **io_root, PrRect clip);
 
 #endif /* PR_UI_H */

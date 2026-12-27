@@ -80,9 +80,11 @@ void pr_ui_begin_frame(PrUi *ui, float dt) {
     ui->mouse_pressed = false;
     ui->mouse_released = false;
     ui->scroll_delta = (PrVec2){0.0f, 0.0f};
+    ui->blacklist_rect = pr_rect(0.0f, 0.0f, 0.0f, 0.0f);
     ui->hot_key = 0;
 
     ui->n_events = pr_plat_pop_events(ui->plat, ui->events, 64);
+    memset(ui->events_taken, 0, sizeof(ui->events_taken));
     for (size_t i = 0; i < ui->n_events; i++) {
         PrEvent *e = &ui->events[i];
         if (e->kind == PR_EV_MOUSE_DOWN && e->button == 0) ui->mouse_pressed = true;
@@ -92,12 +94,76 @@ void pr_ui_begin_frame(PrUi *ui, float dt) {
             ui->scroll_delta.y += e->scroll.y;
         }
     }
+    if (!ui->mouse_down && ui->active_key == PR_UI_EXTERNAL_KEY) {
+        ui->active_key = 0;
+    }
 }
 
 void pr_ui_end_frame(PrUi *ui) {
-    if (ui->mouse_released) {
+    /* RAD external_key guard: mouse press on empty background blocks accidental drag-over clicks */
+    if (ui->active_key == 0) {
+        for (size_t i = 0; i < ui->n_events; i++) {
+            if (!ui->events_taken[i] && ui->events[i].kind == PR_EV_MOUSE_DOWN && ui->events[i].button == 0) {
+                ui->active_key = PR_UI_EXTERNAL_KEY;
+                break;
+            }
+        }
+    }
+    if (ui->mouse_released || !ui->mouse_down) {
         ui->active_key = 0;
     }
+}
+
+void pr_ui_set_blacklist(PrUi *ui, PrRect r) {
+    ui->blacklist_rect = r;
+}
+
+static bool point_in_ui_rect(const PrUi *ui, PrRect hit, PrVec2 p) {
+    if (pr_rect_w(ui->blacklist_rect) > 0.0f && pr_rect_h(ui->blacklist_rect) > 0.0f &&
+        pr_rect_contains(ui->blacklist_rect, p)) {
+        return false;
+    }
+    return pr_rect_contains(hit, p);
+}
+
+PrUiSignal pr_ui_interact(PrUi *ui, uint64_t key, PrRect r, PrRect clip) {
+    PrUiSignal sig = {0};
+    if (!key) return sig;
+    PrRect hit = pr_rect_intersect(pr_rect_intersect(r, clip), ui->viewport);
+
+    bool can_hover = (ui->active_key == 0 || ui->active_key == key);
+    if (can_hover && point_in_ui_rect(ui, hit, ui->mouse)) {
+        sig.hovered = true;
+        ui->hot_key = key;
+    }
+
+    for (size_t i = 0; i < ui->n_events; i++) {
+        if (ui->events_taken[i]) continue;
+        PrEvent *e = &ui->events[i];
+        if (e->kind == PR_EV_MOUSE_DOWN && e->button == 0) {
+            if (ui->active_key == 0 && point_in_ui_rect(ui, hit, e->pos)) {
+                ui->hot_key = key;
+                ui->active_key = key;
+                sig.pressed = true;
+                sig.hovered = true;
+                ui->events_taken[i] = true;
+            }
+        } else if (e->kind == PR_EV_MOUSE_UP && e->button == 0) {
+            if (ui->active_key == key) {
+                ui->active_key = 0;
+                sig.released = true;
+                if (point_in_ui_rect(ui, hit, e->pos)) {
+                    sig.clicked = true;
+                }
+                ui->events_taken[i] = true;
+            }
+        }
+    }
+
+    if (ui->active_key == key && ui->mouse_down) {
+        sig.dragging = true;
+    }
+    return sig;
 }
 
 static void animate_t(PrPlatform *plat, float *val, bool target, float dt) {
@@ -114,17 +180,12 @@ static void animate_t(PrPlatform *plat, float *val, bool target, float dt) {
 
 bool pr_ui_button(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char *label, bool active_accent) {
     pr_ui_obs_record(ui, "button", label, r, clip, active_accent);
-    PrRect hit = pr_rect_intersect(r, clip);
-    bool hovered = pr_rect_contains(hit, ui->mouse) && (ui->active_key == 0 || ui->active_key == key);
-    if (hovered) {
-        ui->hot_key = key;
-        pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
-        if (ui->mouse_pressed) ui->active_key = key;
-    }
-    bool clicked = (ui->active_key == key && ui->mouse_released && hovered);
+    PrUiSignal sig = pr_ui_interact(ui, key, r, clip);
+    if (sig.hovered || sig.dragging) pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
+
     PrWidgetSlot *sl = pr_ui_slot(ui, key);
-    animate_t(ui->plat, &sl->hot_t, hovered, ui->dt);
-    animate_t(ui->plat, &sl->active_t, ui->active_key == key, ui->dt);
+    animate_t(ui->plat, &sl->hot_t, sig.hovered, ui->dt);
+    animate_t(ui->plat, &sl->active_t, sig.dragging || sig.pressed, ui->dt);
 
     PrColor base = active_accent ? pr_rgba(0xE06C50, 0.22f) : ui->theme.bg_header;
     PrColor bg = pr_color_lerp(base, active_accent ? pr_rgba(0xE06C50, 0.34f) : ui->theme.bg_hover, sl->hot_t);
@@ -143,21 +204,15 @@ bool pr_ui_button(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char *lab
         float ty = r.y0 + 0.5f * (pr_rect_h(r) - fm.line_height) + 1.0f;
         pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, pt, (PrVec2){tx, ty}, fg, pr_rect_intersect(r, clip), label, strlen(label));
     }
-    return clicked;
+    return sig.clicked;
 }
 
 bool pr_ui_pill(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char *label, PrColor bg, PrColor fg) {
     pr_ui_obs_record(ui, "pill", label, r, clip, key != 0);
-    PrRect hit = pr_rect_intersect(r, clip);
-    bool hovered = key && pr_rect_contains(hit, ui->mouse) && (ui->active_key == 0 || ui->active_key == key);
-    if (hovered) {
-        ui->hot_key = key;
-        pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
-        if (ui->mouse_pressed) ui->active_key = key;
-    }
-    bool clicked = (key && ui->active_key == key && ui->mouse_released && hovered);
+    PrUiSignal sig = pr_ui_interact(ui, key, r, clip);
+    if (key && (sig.hovered || sig.dragging)) pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
     pr_plat_push_rect(ui->plat, r, bg, clip, 9.0f, 0.0f, 0.5f);
-    pr_plat_push_rect(ui->plat, r, pr_color_lerp(bg, fg, 0.35f), clip, 9.0f, 1.0f, 0.5f);
+    pr_plat_push_rect(ui->plat, r, pr_color_lerp(bg, fg, sig.hovered ? 0.65f : 0.35f), clip, 9.0f, 1.0f, 0.5f);
     if (label && label[0]) {
         float pt = 10.5f;
         PrFontMetrics fm = pr_plat_font_metrics(ui->plat, PR_FONT_UI_BOLD, pt);
@@ -166,17 +221,36 @@ bool pr_ui_pill(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char *label
         float ty = r.y0 + 0.5f * (pr_rect_h(r) - fm.line_height) + 1.0f;
         pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, pt, (PrVec2){tx, ty}, fg, pr_rect_intersect(r, clip), label, strlen(label));
     }
-    return clicked;
+    return sig.clicked;
 }
 
-int pr_ui_tab_bar(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char **labels, int n_tabs, int active_idx, bool focused) {
+int pr_ui_tab_bar(PrUi *ui, PrPanel *panel, PrRect r, PrRect clip, const char **labels, int n_tabs, int active_idx, bool focused) {
+    uint64_t key = panel ? (panel->id ^ 0x11223344ULL) : 0x11223344ULL;
     pr_plat_push_rect(ui->plat, r, ui->theme.bg_header, clip, 0.0f, 0.0f, 0.5f);
     pr_plat_push_rect(ui->plat, pr_rect(r.x0, r.y1 - 1.0f, r.x1, r.y1), ui->theme.border, clip, 0.0f, 0.0f, 0.5f);
+
+    /* Right-side collapse/expand button on every panel header */
+    float right_lim = r.x1 - 4.0f;
+    if (panel) {
+        PrRect cr = pr_rect(r.x1 - 24.0f, r.y0 + 5.0f, r.x1 - 5.0f, r.y1 - 5.0f);
+        right_lim = cr.x0 - 4.0f;
+        uint64_t ck = panel->id ^ 0xC011A95EULL;
+        PrUiSignal csig = pr_ui_interact(ui, ck, cr, clip);
+        if (csig.hovered) {
+            pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
+            pr_plat_push_rect(ui->plat, cr, ui->theme.bg_hover, clip, 3.0f, 0.0f, 0.5f);
+        }
+        if (csig.clicked) panel->collapsed = !panel->collapsed;
+        const char *glyph = panel->collapsed ? "+" : "-";
+        pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 12.0f, (PrVec2){cr.x0 + 5.0f, cr.y0 + 1.0f},
+                          csig.hovered ? ui->theme.text : ui->theme.text_dim, clip, glyph, 1);
+    }
 
     int out_idx = active_idx;
     float x = r.x0 + 4.0f;
     float pt = 11.5f;
     PrFontMetrics fm = pr_plat_font_metrics(ui->plat, PR_FONT_UI_BOLD, pt);
+    PrRect tabs_clip = pr_rect_intersect(pr_rect(r.x0, r.y0, right_lim, r.y1), clip);
 
     for (int i = 0; i < n_tabs; i++) {
         const char *lbl = labels[i];
@@ -185,27 +259,35 @@ int pr_ui_tab_bar(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char **la
         PrRect tr = pr_rect(x, r.y0 + 2.0f, x + tab_w, r.y1);
         uint64_t tkey = key ^ (uint64_t)(i + 1) * 0x9E3779B97F4A7C15ULL;
         bool is_act = (i == active_idx);
-        pr_ui_obs_record(ui, "tab", lbl, tr, clip, is_act);
-        bool hov = pr_rect_contains(pr_rect_intersect(tr, clip), ui->mouse) && (ui->active_key == 0 || ui->active_key == tkey);
-        if (hov) {
-            ui->hot_key = tkey;
-            pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
-            if (ui->mouse_pressed) ui->active_key = tkey;
+        pr_ui_obs_record(ui, "tab", lbl, tr, tabs_clip, is_act);
+
+        PrUiSignal sig = pr_ui_interact(ui, tkey, tr, tabs_clip);
+        if (sig.hovered || sig.dragging) pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
+        if (sig.pressed && panel) {
+            out_idx = i;
+            if (panel->collapsed) panel->collapsed = false;
+            ui->tab_drag.pressing = true;
+            ui->tab_drag.active = false;
+            ui->tab_drag.src_panel = panel;
+            ui->tab_drag.src_tab_idx = i;
+            ui->tab_drag.view_id = panel->tabs[i];
+            snprintf(ui->tab_drag.label, sizeof(ui->tab_drag.label), "%s", lbl);
+            ui->tab_drag.press_pos = ui->mouse;
         }
-        if (ui->active_key == tkey && ui->mouse_released && hov) {
+        if (sig.clicked) {
             out_idx = i;
         }
 
         if (is_act) {
-            pr_plat_push_rect(ui->plat, tr, ui->theme.bg_panel, clip, 3.0f, 0.0f, 0.5f);
+            pr_plat_push_rect(ui->plat, tr, ui->theme.bg_panel, tabs_clip, 3.0f, 0.0f, 0.5f);
             PrColor bar_c = focused ? ui->theme.accent : ui->theme.blue;
-            pr_plat_push_rect(ui->plat, pr_rect(tr.x0 + 2.0f, tr.y0, tr.x1 - 2.0f, tr.y0 + 2.0f), bar_c, clip, 0.0f, 0.0f, 0.5f);
-        } else if (hov) {
-            pr_plat_push_rect(ui->plat, tr, ui->theme.bg_hover, clip, 3.0f, 0.0f, 0.5f);
+            pr_plat_push_rect(ui->plat, pr_rect(tr.x0 + 2.0f, tr.y0, tr.x1 - 2.0f, tr.y0 + 2.0f), bar_c, tabs_clip, 0.0f, 0.0f, 0.5f);
+        } else if (sig.hovered) {
+            pr_plat_push_rect(ui->plat, tr, ui->theme.bg_hover, tabs_clip, 3.0f, 0.0f, 0.5f);
         }
         PrColor fg = is_act ? ui->theme.text : ui->theme.text_muted;
         float ty = tr.y0 + 0.5f * (pr_rect_h(tr) - fm.line_height) + 1.0f;
-        pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, pt, (PrVec2){tr.x0 + 11.0f, ty}, fg, pr_rect_intersect(tr, clip), lbl, strlen(lbl));
+        pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, pt, (PrVec2){tr.x0 + 11.0f, ty}, fg, pr_rect_intersect(tr, tabs_clip), lbl, strlen(lbl));
         x += tab_w + 3.0f;
     }
     return out_idx;
@@ -224,14 +306,11 @@ void pr_ui_splitter(PrUi *ui, uint64_t key, PrRect parent_rect, PrSplitAxis axis
         hit = pr_rect(parent_rect.x0, sy - 4.0f, parent_rect.x1, sy + 4.0f);
     }
 
-    bool hov = pr_rect_contains(pr_rect_intersect(hit, clip), ui->mouse) && (ui->active_key == 0 || ui->active_key == key);
-    if (hov || ui->active_key == key) {
+    PrUiSignal sig = pr_ui_interact(ui, key, hit, clip);
+    if (sig.hovered || sig.dragging) {
         pr_plat_set_cursor(ui->plat, (axis == PR_SPLIT_X) ? PR_CURSOR_RESIZE_EW : PR_CURSOR_RESIZE_NS);
     }
-    if (hov && ui->mouse_pressed) {
-        ui->active_key = key;
-    }
-    if (ui->active_key == key && ui->mouse_down) {
+    if (sig.dragging) {
         if (axis == PR_SPLIT_X && pr_rect_w(parent_rect) > 10.0f) {
             pct = (ui->mouse.x - parent_rect.x0) / pr_rect_w(parent_rect);
         } else if (axis == PR_SPLIT_Y && pr_rect_h(parent_rect) > 10.0f) {
@@ -242,8 +321,8 @@ void pr_ui_splitter(PrUi *ui, uint64_t key, PrRect parent_rect, PrSplitAxis axis
         *io_pct = pct;
     }
 
-    PrColor col = (ui->active_key == key || hov) ? ui->theme.accent : ui->theme.border;
-    PrRect vis = (ui->active_key == key || hov)
+    PrColor col = (sig.dragging || sig.hovered) ? ui->theme.accent : ui->theme.border;
+    PrRect vis = (sig.dragging || sig.hovered)
         ? ((axis == PR_SPLIT_X) ? pr_rect(bar.x0 - 1.0f, bar.y0, bar.x1 + 1.0f, bar.y1)
                                 : pr_rect(bar.x0, bar.y0 - 1.0f, bar.x1, bar.y1 + 1.0f))
         : bar;
@@ -260,7 +339,7 @@ PrScrollCtx pr_ui_scroll_begin(PrUi *ui, uint64_t key, PrRect r, PrRect clip, bo
     sc.content_h = 0.0f;
 
     PrWidgetSlot *sl = pr_ui_slot(ui, key);
-    if (pr_rect_contains(sc.clip, ui->mouse) && fabsf(ui->scroll_delta.y) > 0.01f) {
+    if (point_in_ui_rect(ui, sc.clip, ui->mouse) && fabsf(ui->scroll_delta.y) > 0.01f) {
         sl->scroll_target_y -= ui->scroll_delta.y * 1.4f;
         if (ui->scroll_delta.y > 0.5f) {
             sl->stick_bottom = false; /* user scrolled up */
@@ -465,16 +544,12 @@ bool pr_ui_text_edit(
     PrTextEdit *ed, const char *placeholder, bool multiline
 ) {
     pr_ui_obs_record(ui, "edit", ed->len > 0 ? ed->buf : placeholder, r, clip, ui->focus_key == key);
-    PrRect hit = pr_rect_intersect(r, clip);
-    bool hov = pr_rect_contains(hit, ui->mouse);
-    if (hov) {
-        ui->hot_key = key;
-        pr_plat_set_cursor(ui->plat, PR_CURSOR_IBEAM);
-        if (ui->mouse_pressed) {
-            ui->focus_key = key;
-            ed->select_all = false;
-            ed->cursor = ed->len;
-        }
+    PrUiSignal sig = pr_ui_interact(ui, key, r, clip);
+    if (sig.hovered || sig.dragging) pr_plat_set_cursor(ui->plat, PR_CURSOR_IBEAM);
+    if (sig.pressed) {
+        ui->focus_key = key;
+        ed->select_all = false;
+        ed->cursor = ed->len;
     }
 
     bool focused = (ui->focus_key == key);
@@ -619,6 +694,23 @@ void pr_panel_layout(PrUi *ui, PrPanel *p, PrRect area, PrRect clip) {
     }
 
     PrRect r0, r1;
+    bool c0_col = (p->child[0] && p->child[0]->split_axis == PR_SPLIT_NONE && p->child[0]->collapsed);
+    bool c1_col = (p->child[1] && p->child[1]->split_axis == PR_SPLIT_NONE && p->child[1]->collapsed);
+
+    if (p->split_axis == PR_SPLIT_Y && (c0_col != c1_col)) {
+        /* Collapsed vertical sibling shrinks cleanly to a 28px header strip! */
+        if (c0_col) {
+            r0 = pr_rect(area.x0, area.y0, area.x1, area.y0 + 28.0f);
+            r1 = pr_rect(area.x0, area.y0 + 29.0f, area.x1, area.y1);
+        } else {
+            r0 = pr_rect(area.x0, area.y0, area.x1, area.y1 - 29.0f);
+            r1 = pr_rect(area.x0, area.y1 - 28.0f, area.x1, area.y1);
+        }
+        pr_panel_layout(ui, p->child[0], r0, clip);
+        pr_panel_layout(ui, p->child[1], r1, clip);
+        return;
+    }
+
     if (p->split_axis == PR_SPLIT_X) {
         float sx = floorf(area.x0 + pr_rect_w(area) * p->split_pct);
         r0 = pr_rect(area.x0, area.y0, sx - 1.0f, area.y1);
@@ -631,4 +723,149 @@ void pr_panel_layout(PrUi *ui, PrPanel *p, PrRect area, PrRect clip) {
     pr_panel_layout(ui, p->child[0], r0, clip);
     pr_panel_layout(ui, p->child[1], r1, clip);
     pr_ui_splitter(ui, p->id ^ 0x55AA55AA12345678ULL, area, p->split_axis, &p->split_pct, clip);
+}
+
+PrPanel *pr_panel_find_view(PrPanel *root, int view_id, int *out_tab_idx) {
+    if (!root) return NULL;
+    if (root->split_axis == PR_SPLIT_NONE) {
+        for (int i = 0; i < root->n_tabs; i++) {
+            if (root->tabs[i] == view_id) {
+                if (out_tab_idx) *out_tab_idx = i;
+                return root;
+            }
+        }
+        return NULL;
+    }
+    PrPanel *f = pr_panel_find_view(root->child[0], view_id, out_tab_idx);
+    return f ? f : pr_panel_find_view(root->child[1], view_id, out_tab_idx);
+}
+
+static PrPanel *find_leaf_at(PrPanel *p, PrVec2 pt) {
+    if (!p) return NULL;
+    if (!pr_rect_contains(p->computed_rect, pt)) return NULL;
+    if (p->split_axis == PR_SPLIT_NONE) return p;
+    PrPanel *a = find_leaf_at(p->child[0], pt);
+    return a ? a : find_leaf_at(p->child[1], pt);
+}
+
+static PrDropZone compute_drop_zone(PrRect r, PrVec2 pt) {
+    if (pt.y <= r.y0 + 32.0f) return PR_DROP_CENTER;
+    float w = pr_rect_w(r), h = pr_rect_h(r);
+    float rx = (pt.x - r.x0) / (w > 1.0f ? w : 1.0f);
+    float ry = (pt.y - r.y0) / (h > 1.0f ? h : 1.0f);
+    if (rx < 0.24f) return PR_DROP_LEFT;
+    if (rx > 0.76f) return PR_DROP_RIGHT;
+    if (ry < 0.24f) return PR_DROP_TOP;
+    if (ry > 0.76f) return PR_DROP_BOTTOM;
+    return PR_DROP_CENTER;
+}
+
+static PrRect drop_zone_rect(PrRect r, PrDropZone z) {
+    float mx = 0.5f * (r.x0 + r.x1);
+    float my = 0.5f * (r.y0 + r.y1);
+    switch (z) {
+        case PR_DROP_LEFT:   return pr_rect(r.x0 + 2.0f, r.y0 + 2.0f, mx - 2.0f, r.y1 - 2.0f);
+        case PR_DROP_RIGHT:  return pr_rect(mx + 2.0f, r.y0 + 2.0f, r.x1 - 2.0f, r.y1 - 2.0f);
+        case PR_DROP_TOP:    return pr_rect(r.x0 + 2.0f, r.y0 + 2.0f, r.x1 - 2.0f, my - 2.0f);
+        case PR_DROP_BOTTOM: return pr_rect(r.x0 + 2.0f, my + 2.0f, r.x1 - 2.0f, r.y1 - 2.0f);
+        default:             return pr_rect(r.x0 + 4.0f, r.y0 + 4.0f, r.x1 - 4.0f, r.y1 - 4.0f);
+    }
+}
+
+static bool replace_panel_ptr(PrPanel **slot, PrPanel *target, PrPanel *replacement) {
+    if (!slot || !*slot) return false;
+    if (*slot == target) { *slot = replacement; return true; }
+    if ((*slot)->split_axis == PR_SPLIT_NONE) return false;
+    return replace_panel_ptr(&(*slot)->child[0], target, replacement) ||
+           replace_panel_ptr(&(*slot)->child[1], target, replacement);
+}
+
+static PrPanel *prune_empty_leaves(PrPanel *p) {
+    if (!p) return NULL;
+    if (p->split_axis == PR_SPLIT_NONE) {
+        if (p->n_tabs <= 0) { free(p); return NULL; }
+        if (p->active_tab >= p->n_tabs) p->active_tab = p->n_tabs - 1;
+        return p;
+    }
+    p->child[0] = prune_empty_leaves(p->child[0]);
+    p->child[1] = prune_empty_leaves(p->child[1]);
+    if (!p->child[0] && !p->child[1]) { free(p); return NULL; }
+    if (!p->child[0]) { PrPanel *keep = p->child[1]; free(p); return keep; }
+    if (!p->child[1]) { PrPanel *keep = p->child[0]; free(p); return keep; }
+    return p;
+}
+
+static uint64_t g_panel_id_seq = 0x10000ULL;
+
+bool pr_panel_handle_tab_drag(PrUi *ui, PrPanel **io_root, PrRect clip) {
+    if (!ui || !io_root || !*io_root) return false;
+    PrTabDrag *td = &ui->tab_drag;
+    if (!td->pressing && !td->active) return false;
+
+    if (td->pressing && !td->active) {
+        float dx = ui->mouse.x - td->press_pos.x;
+        float dy = ui->mouse.y - td->press_pos.y;
+        if (dx * dx + dy * dy >= 36.0f) {
+            td->active = true;
+        }
+    }
+
+    bool changed = false;
+    if (td->active) {
+        PrPanel *dst = find_leaf_at(*io_root, ui->mouse);
+        PrDropZone zone = dst ? compute_drop_zone(dst->computed_rect, ui->mouse) : PR_DROP_NONE;
+        /* Disallow no-op drop onto same single-tab leaf */
+        if (dst == td->src_panel && dst->n_tabs <= 1) zone = PR_DROP_NONE;
+        if (dst == td->src_panel && zone == PR_DROP_CENTER) zone = PR_DROP_NONE;
+        if (zone == PR_DROP_CENTER && dst && dst->n_tabs >= PR_UI_MAX_TABS) zone = PR_DROP_NONE;
+
+        if (dst && zone != PR_DROP_NONE) {
+            PrRect dr = drop_zone_rect(dst->computed_rect, zone);
+            pr_plat_push_rect(ui->plat, dr, pr_rgba(0xE06C50, 0.16f), clip, 4.0f, 0.0f, 0.5f);
+            pr_plat_push_rect(ui->plat, dr, ui->theme.accent, clip, 4.0f, 1.5f, 0.5f);
+        }
+
+        /* Floating ghost tab pill following cursor */
+        float gw = pr_plat_measure_text(ui->plat, PR_FONT_UI_BOLD, 11.5f, td->label, strlen(td->label)) + 24.0f;
+        PrRect gr = pr_rect(ui->mouse.x - gw * 0.5f, ui->mouse.y - 13.0f, ui->mouse.x + gw * 0.5f, ui->mouse.y + 13.0f);
+        pr_plat_push_rect(ui->plat, gr, ui->theme.bg_active, clip, 5.0f, 0.0f, 0.5f);
+        pr_plat_push_rect(ui->plat, gr, ui->theme.accent, clip, 5.0f, 1.0f, 0.5f);
+        pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 11.5f, (PrVec2){gr.x0 + 12.0f, gr.y0 + 5.0f},
+                          ui->theme.text, clip, td->label, strlen(td->label));
+
+        if (ui->mouse_released || !ui->mouse_down) {
+            if (dst && zone != PR_DROP_NONE && td->src_panel &&
+                td->src_tab_idx >= 0 && td->src_tab_idx < td->src_panel->n_tabs) {
+                int vid = td->src_panel->tabs[td->src_tab_idx];
+                /* Remove from source leaf */
+                for (int k = td->src_tab_idx; k + 1 < td->src_panel->n_tabs; k++) {
+                    td->src_panel->tabs[k] = td->src_panel->tabs[k + 1];
+                }
+                td->src_panel->n_tabs--;
+                if (td->src_panel->active_tab >= td->src_panel->n_tabs && td->src_panel->n_tabs > 0) {
+                    td->src_panel->active_tab = td->src_panel->n_tabs - 1;
+                }
+
+                if (zone == PR_DROP_CENTER) {
+                    dst->tabs[dst->n_tabs] = vid;
+                    dst->active_tab = dst->n_tabs;
+                    dst->n_tabs++;
+                    dst->collapsed = false;
+                } else {
+                    int one_tab[1] = { vid };
+                    PrPanel *nl = pr_panel_leaf(++g_panel_id_seq, one_tab, 1);
+                    PrSplitAxis ax = (zone == PR_DROP_LEFT || zone == PR_DROP_RIGHT) ? PR_SPLIT_X : PR_SPLIT_Y;
+                    bool first = (zone == PR_DROP_LEFT || zone == PR_DROP_TOP);
+                    PrPanel *sp = pr_panel_split(++g_panel_id_seq, ax, 0.5f, first ? nl : dst, first ? dst : nl);
+                    replace_panel_ptr(io_root, dst, sp);
+                }
+                *io_root = prune_empty_leaves(*io_root);
+                changed = true;
+            }
+            memset(td, 0, sizeof(*td));
+        }
+    } else if (ui->mouse_released || !ui->mouse_down) {
+        memset(td, 0, sizeof(*td));
+    }
+    return changed;
 }

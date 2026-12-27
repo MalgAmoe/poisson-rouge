@@ -183,6 +183,17 @@ static void populate_rich_conversation(PrIpc *ipc) {
     pr_str_append(&a->text, ans, strlen(ans));
 }
 
+static bool find_widget_center(const PrUiObs *obs, const char *kind, const char *label, PrVec2 *out) {
+    for (int i = 0; i < obs->count; i++) {
+        if (strcmp(obs->items[i].kind, kind) == 0 && strcmp(obs->items[i].label, label) == 0) {
+            out->x = 0.5f * (obs->items[i].rect.x0 + obs->items[i].rect.x1);
+            out->y = 0.5f * (obs->items[i].rect.y0 + obs->items[i].rect.y1);
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name, float scale) {
     int w = (strcmp(name, "narrow") == 0) ? 960 : 1480;
     int h = (strcmp(name, "narrow") == 0) ? 640 : 920;
@@ -231,16 +242,45 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         pr_str_append(&u->text, "Look up Apple Metal 4 tensor op docs online.", 44);
     } else if (strcmp(name, "command-palette") == 0) {
         populate_telemetry(&app->ipc);
-        /* Step 1: initial frame */
+        /* Step 1: initial frame + find Read-Write pill coords behind modal */
         pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+        PrVec2 ro_pt = {0, 0};
+        bool found_ro = find_widget_center(obs, "pill", "Read-Write", &ro_pt);
         /* Step 2: real synthetic Cmd+K */
         PrEvent k = { .kind = PR_EV_KEY_DOWN, .key = PR_KEY_K, .mods = PR_MOD_CMD };
         pr_plat_inject_event(plat, k);
         pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
-        /* Step 3: type "comp" into palette */
+        /* Step 3: click directly on Read-Write pill behind modal -> MUST be blocked by blacklist_rect! */
+        if (found_ro) {
+            PrEvent md = { .kind = PR_EV_MOUSE_DOWN, .pos = ro_pt, .button = 0 };
+            PrEvent mu = { .kind = PR_EV_MOUSE_UP,   .pos = ro_pt, .button = 0 };
+            pr_plat_inject_event(plat, md);
+            pr_plat_inject_event(plat, mu);
+            pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+            if (app->ipc.tools.read_only_mode) {
+                fprintf(stderr, "[inspect_ui] FAIL command-palette: modal click bled through to Read-Write pill!\n");
+                pr_app_destroy(app); free(obs); free(app); return false;
+            }
+        }
+        /* Step 4: type "comp" into palette */
         PrEvent t = { .kind = PR_EV_TEXT };
         snprintf(t.text, sizeof(t.text), "comp");
         pr_plat_inject_event(plat, t);
+    } else if (strcmp(name, "tab-drag") == 0) {
+        populate_telemetry(&app->ipc);
+        populate_rich_conversation(&app->ipc);
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+        PrVec2 tel_pt = {0, 0}, conv_pt = {0, 0};
+        if (find_widget_center(obs, "tab", "Telemetry", &tel_pt) &&
+            find_widget_center(obs, "tab", "Conversation", &conv_pt)) {
+            PrEvent md = { .kind = PR_EV_MOUSE_DOWN, .pos = tel_pt, .button = 0 };
+            pr_plat_inject_event(plat, md);
+            pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+            /* Drag Telemetry tab onto the left split zone of Conversation panel */
+            PrVec2 drop_pt = { conv_pt.x - 10.0f, 340.0f };
+            PrEvent mm = { .kind = PR_EV_MOUSE_MOVE, .pos = drop_pt };
+            pr_plat_inject_event(plat, mm);
+        }
     } else if (strcmp(name, "file-viewer") == 0) {
         populate_telemetry(&app->ipc);
         pr_app_open_file_at(app, "src/server.c", "src/server.c", 722);
@@ -275,6 +315,18 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
     write_snapshot_json(app, obs, name, png_name, w, h, scale, json_path);
 
     bool ok = rendered && check_invariants(name, obs);
+    /* For tab-drag, also complete the drop and verify Telemetry moved cleanly into a new split */
+    if (ok && strcmp(name, "tab-drag") == 0) {
+        PrEvent mu = { .kind = PR_EV_MOUSE_UP, .pos = pr_plat_mouse_pos(plat), .button = 0 };
+        pr_plat_inject_event(plat, mu);
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+        PrPanel *tp = pr_panel_find_view(app->root_panel, VIEW_TELEMETRY, NULL);
+        if (!tp || tp->computed_rect.x0 > 600.0f) {
+            fprintf(stderr, "[inspect_ui] FAIL tab-drag: Telemetry did not move to left split (x0=%.1f)\n",
+                    tp ? tp->computed_rect.x0 : -1.0f);
+            ok = false;
+        }
+    }
     if (ok) {
         printf("[inspect_ui] PASS %-24s (%dx%d @ %.0fx, %d widgets) -> %s\n",
                name, w, h, (double)scale, obs->count, png_path);
@@ -309,6 +361,7 @@ int main(int argc, char **argv) {
         "file-viewer",
         "kv-inspector",
         "focus-mode",
+        "tab-drag",
     };
     const int n_sc = (int)(sizeof(SCENARIOS) / sizeof(SCENARIOS[0]));
 

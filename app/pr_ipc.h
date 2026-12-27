@@ -46,6 +46,11 @@ typedef struct {
 } PrToolExec;
 
 typedef struct {
+    char rel[256];
+    int  line;
+} PrTurnCite;
+
+typedef struct {
     PrTurnRole role;
     PrStr      text;
     PrStr      think;
@@ -53,6 +58,9 @@ typedef struct {
     PrToolExec *tool_execs;
     int         n_tool_execs;
     int         cap_tool_execs;
+    PrTurnCite  citations[6];
+    int         n_citations;
+    size_t      citations_text_len; /* cached length so stat() never runs every frame */
     uint32_t    kv_start;
     uint32_t    kv_end;
     float       tok_s;
