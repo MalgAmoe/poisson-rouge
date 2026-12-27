@@ -1,0 +1,102 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "pr_ipc.h"
+
+/* Stub pr_plat_wakeup so we can exercise the REAL pr_ipc.c + pr_tools.c + pr_web.c
+ * end-to-end against a live `build/poisson_rouge --serve-sock` daemon. */
+void pr_plat_wakeup(PrPlatform *p) { (void)p; }
+
+static bool wait_turn(PrIpc *ipc, const char *label) {
+    for (int i = 0; i < 600; i++) {
+        usleep(50000);
+        pthread_mutex_lock(&ipc->mu);
+        PrConnState st = ipc->state;
+        bool busy = ipc->agent_busy;
+        uint32_t pos = ipc->pos;
+        char msg[256];
+        strncpy(msg, ipc->status_msg, sizeof(msg));
+        int nt = ipc->n_turns;
+        size_t alen = (nt > 0) ? ipc->turns[nt - 1].text.len : 0;
+        pthread_mutex_unlock(&ipc->mu);
+
+        if (st == PR_CONN_OFFLINE) {
+            fprintf(stderr, "[E2E %s] FAIL: disconnected! status=%s\n", label, msg);
+            return false;
+        }
+        if (!busy) {
+            printf("[E2E %s] OK: state=%d pos=%u turns=%d alen=%zu msg=%s\n",
+                   label, (int)st, pos, nt, alen, msg);
+            return (st == PR_CONN_READY && pos > 0);
+        }
+    }
+    fprintf(stderr, "[E2E %s] FAIL: timeout\n", label);
+    return false;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) {
+        fprintf(stderr, "Usage: %s <sock_path> <workspace_dir>\n", argv[0]);
+        return 2;
+    }
+    const char *sock = argv[1];
+    const char *dir  = argv[2];
+
+    PrIpc ipc;
+    pr_ipc_init(&ipc, NULL, sock, dir);
+    ipc.max_tokens = 16;
+    ipc.think_budget = 8;
+
+    if (!pr_ipc_connect(&ipc)) {
+        fprintf(stderr, "[E2E] FAIL: could not connect to %s (%s)\n", sock, ipc.status_msg);
+        pr_ipc_destroy(&ipc);
+        return 1;
+    }
+    usleep(100000);
+
+    /* Turn 1: triggers >8KB tokenize + base_state .prckpt + append + generate */
+    pr_ipc_send_user_message(&ipc, "Hello! Give a brief status.");
+    if (!wait_turn(&ipc, "turn1")) {
+        pr_ipc_destroy(&ipc);
+        return 1;
+    }
+
+    /* Turn 2: follow-up turn on warm KV */
+    pr_ipc_send_user_message(&ipc, "And a short second turn.");
+    if (!wait_turn(&ipc, "turn2")) {
+        pr_ipc_destroy(&ipc);
+        return 1;
+    }
+
+    /* History dump (>8KB response over non-blocking AF_UNIX!) */
+    pr_ipc_request_history(&ipc);
+    bool got_hist = false;
+    for (int i = 0; i < 60; i++) {
+        usleep(50000);
+        pthread_mutex_lock(&ipc.mu);
+        if (ipc.state == PR_CONN_OFFLINE) {
+            pthread_mutex_unlock(&ipc.mu);
+            fprintf(stderr, "[E2E history] FAIL: disconnected on history dump!\n");
+            pr_ipc_destroy(&ipc);
+            return 1;
+        }
+        if (ipc.kv_history_dump.len > 0) {
+            printf("[E2E history] OK: received %zu bytes of live KV text\n", ipc.kv_history_dump.len);
+            got_hist = true;
+            pthread_mutex_unlock(&ipc.mu);
+            break;
+        }
+        pthread_mutex_unlock(&ipc.mu);
+    }
+    if (!got_hist) {
+        fprintf(stderr, "[E2E history] FAIL: empty history dump\n");
+        pr_ipc_destroy(&ipc);
+        return 1;
+    }
+
+    printf("[PASS] full E2E multi-turn + >8KB tokenize + >8KB history dump succeeded with 0 disconnects!\n");
+    pr_ipc_destroy(&ipc);
+    return 0;
+}

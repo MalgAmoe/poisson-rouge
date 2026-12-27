@@ -48,7 +48,7 @@ HEADERS   := include/shared_types.h include/model_format.h include/metal_backend
              include/cache.h include/tokenizer.h include/model.h include/server.h \
              app/pr_ui_types.h app/pr_platform.h app/pr_ui.h app/pr_tools.h app/pr_web.h app/pr_ipc.h
 
-.PHONY: all app clean asan tsan check test-kernels test-tokenizer test-python test-server test-app-tools smoke-44 smoke-44-mxfp8 fetch-weights repack repack-mxfp8 repack-fp4-trunk repack-mtp
+.PHONY: all app clean asan tsan check test-kernels test-tokenizer test-python test-server test-app-tools test-app-e2e smoke-44 smoke-44-mxfp8 fetch-weights repack repack-mxfp8 repack-fp4-trunk repack-mtp
 
 all: $(M1_BIN) $(M1_SHADER) $(M2_BIN) $(M2_SHADER) $(M3_BIN) $(TOK_BIN)
 
@@ -102,6 +102,14 @@ test-python:
 test-app-tools: $(BUILD)/app/pr_tools.o $(BUILD)/app/pr_web.o $(BUILD)/bench/test_app_tools.o
 	$(CC) $(BUILD)/app/pr_tools.o $(BUILD)/app/pr_web.o $(BUILD)/bench/test_app_tools.o -o $(BUILD)/test_app_tools
 	$(call RUN_BIN,$(BUILD)/test_app_tools)
+
+$(BUILD)/test_app_e2e: $(BUILD)/app/pr_ipc.o $(BUILD)/app/pr_tools.o $(BUILD)/app/pr_web.o $(BUILD)/bench/test_app_e2e.o
+	$(CC) $(BUILD)/app/pr_ipc.o $(BUILD)/app/pr_tools.o $(BUILD)/app/pr_web.o $(BUILD)/bench/test_app_e2e.o -lpthread -o $(BUILD)/test_app_e2e
+
+test-app-e2e: $(BUILD)/test_app_e2e $(M3_BIN) $(M2_SHADER)
+	python3 tools/make_synth_model.py $(BUILD)/synth_e2e 262144 96
+	python3 -c 'import subprocess,time,os; s="/tmp/pr_make_e2e.sock"; (os.unlink(s) if os.path.exists(s) else None); p=subprocess.Popen(["./build/poisson_rouge","--model-dir","build/synth_e2e","--metallib","build/nemochonk_kernels.metallib","--tekken","weights/hf/tekken.json","--max-seq","8192","--chunks","1","--serve-sock",s]); [time.sleep(0.05) for _ in range(200) if not os.path.exists(s)]; rc=subprocess.call(["./build/test_app_e2e",s,"."]); p.terminate(); p.wait(); (os.unlink(s) if os.path.exists(s) else None); raise SystemExit(rc)'
+	rm -rf $(BUILD)/synth_e2e
 
 test-server: $(M3_BIN) $(M2_SHADER)
 	python3 tools/make_synth_model.py $(BUILD)/synth_server 8192 96

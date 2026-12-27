@@ -283,7 +283,7 @@ void pr_ipc_resolve_approval(PrIpc *ipc, PrWebDecision decision) {
 /* ---------- Synchronous RPC Helper (called ONLY from Agent Worker Thread) ---------- */
 
 static bool ipc_rpc_call(PrIpc *ipc, const char *cmd_line, size_t cmd_len,
-                         const char *expect_ev, PrStr *out_line) {
+                         const char *expect_ev, const char *expect_op, PrStr *out_line) {
     pthread_mutex_lock(&ipc->mu);
     if (ipc->sock_fd < 0) {
         pthread_mutex_unlock(&ipc->mu);
@@ -292,7 +292,8 @@ static bool ipc_rpc_call(PrIpc *ipc, const char *cmd_line, size_t cmd_len,
     ipc->rpc_waiting = true;
     ipc->rpc_done = false;
     ipc->rpc_ok = false;
-    snprintf(ipc->rpc_expect_ev, sizeof(ipc->rpc_expect_ev), "%s", expect_ev);
+    snprintf(ipc->rpc_expect_ev, sizeof(ipc->rpc_expect_ev), "%s", expect_ev ? expect_ev : "");
+    snprintf(ipc->rpc_expect_op, sizeof(ipc->rpc_expect_op), "%s", expect_op ? expect_op : "");
     pr_str_clear(&ipc->rpc_last_line);
 
     bool sent = send_raw_line(ipc, cmd_line, cmd_len);
@@ -323,7 +324,7 @@ static bool rpc_tokenize(PrIpc *ipc, const char *text, size_t text_len, TokVec *
     pr_str_append(&cmd, "}\n", 2);
 
     PrStr resp = {0};
-    bool ok = ipc_rpc_call(ipc, cmd.data, cmd.len, "ok", &resp);
+    bool ok = ipc_rpc_call(ipc, cmd.data, cmd.len, "ok", "tokenize", &resp);
     pr_str_free(&cmd);
     if (!ok || !resp.data) { pr_str_free(&resp); return false; }
 
@@ -362,7 +363,7 @@ static bool rpc_append_ids(PrIpc *ipc, const uint32_t *ids, size_t n_ids, bool r
     pr_plat_wakeup(ipc->plat);
 
     PrStr resp = {0};
-    bool ok = ipc_rpc_call(ipc, cmd.data, cmd.len, "ok", &resp);
+    bool ok = ipc_rpc_call(ipc, cmd.data, cmd.len, "ok", "append", &resp);
     pr_str_free(&cmd);
     pr_str_free(&resp);
     return ok;
@@ -374,7 +375,7 @@ static bool rpc_generate(PrIpc *ipc, uint32_t max_toks, uint32_t think_budget, f
                      "{\"op\":\"generate\",\"max_tokens\":%u,\"temp\":%.3f,\"think_budget\":%u,\"gc_think\":%s}\n",
                      max_toks, (double)temp, think_budget, gc_think ? "true" : "false");
     PrStr resp = {0};
-    bool ok = ipc_rpc_call(ipc, cmd, (size_t)n, "done", &resp);
+    bool ok = ipc_rpc_call(ipc, cmd, (size_t)n, "done", NULL, &resp);
     pr_str_free(&resp);
     return ok;
 }
@@ -384,7 +385,7 @@ static bool rpc_kv_evict(PrIpc *ipc, uint32_t start, uint32_t end, uint32_t *out
     char cmd[128];
     int n = snprintf(cmd, sizeof(cmd), "{\"op\":\"kv_evict\",\"start\":%u,\"end\":%u}\n", start, end);
     PrStr resp = {0};
-    bool ok = ipc_rpc_call(ipc, cmd, (size_t)n, "ok", &resp);
+    bool ok = ipc_rpc_call(ipc, cmd, (size_t)n, "ok", "kv_evict", &resp);
     if (ok && out_evicted && resp.data) {
         uint32_t ev = 0;
         if (json_get_u32(resp.data, "evicted", &ev)) *out_evicted = ev;
@@ -399,7 +400,7 @@ static bool rpc_checkpoint(PrIpc *ipc, const char *path) {
     json_append_escaped(&cmd, path, strlen(path));
     pr_str_append(&cmd, "}\n", 2);
     PrStr resp = {0};
-    bool ok = ipc_rpc_call(ipc, cmd.data, cmd.len, "ok", &resp);
+    bool ok = ipc_rpc_call(ipc, cmd.data, cmd.len, "ok", "checkpoint", &resp);
     pr_str_free(&cmd);
     pr_str_free(&resp);
     return ok;
@@ -411,7 +412,7 @@ static bool rpc_restore(PrIpc *ipc, const char *path) {
     json_append_escaped(&cmd, path, strlen(path));
     pr_str_append(&cmd, "}\n", 2);
     PrStr resp = {0};
-    bool ok = ipc_rpc_call(ipc, cmd.data, cmd.len, "ok", &resp);
+    bool ok = ipc_rpc_call(ipc, cmd.data, cmd.len, "ok", "restore", &resp);
     pr_str_free(&cmd);
     pr_str_free(&resp);
     return ok;
@@ -641,7 +642,8 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
             snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Restored checkpoint at pos=%u", ipc->pos);
         }
 
-        if (ipc->rpc_waiting && strcmp(ipc->rpc_expect_ev, "ok") == 0) {
+        if (ipc->rpc_waiting && strcmp(ipc->rpc_expect_ev, "ok") == 0 &&
+            (ipc->rpc_expect_op[0] == '\0' || (op.data && strcmp(op.data, ipc->rpc_expect_op) == 0))) {
             pr_str_clear(&ipc->rpc_last_line);
             pr_str_append(&ipc->rpc_last_line, line, strlen(line));
             ipc->rpc_done = true;
@@ -1072,6 +1074,7 @@ finish:
 /* ---------- Public API ---------- */
 
 void pr_ipc_init(PrIpc *ipc, PrPlatform *plat, const char *sock_path, const char *workspace_root) {
+    signal(SIGPIPE, SIG_IGN);
     memset(ipc, 0, sizeof(*ipc));
     pthread_mutex_init(&ipc->mu, NULL);
     pthread_cond_init(&ipc->rpc_cv, NULL);
@@ -1163,6 +1166,10 @@ bool pr_ipc_connect(PrIpc *ipc) {
         pthread_mutex_unlock(&ipc->mu);
         return false;
     }
+
+    int sockbuf = 262144;
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sockbuf, sizeof(sockbuf));
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sockbuf, sizeof(sockbuf));
 
     pthread_mutex_lock(&ipc->mu);
     ipc->sock_fd = fd;

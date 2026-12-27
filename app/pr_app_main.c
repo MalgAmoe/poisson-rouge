@@ -69,6 +69,9 @@ typedef struct {
     int         palette_sel;
     bool        smoke_exit;
     int         frame_count;
+    char        auto_prompt[512];
+    bool        auto_prompt_sent;
+    uint32_t    max_tokens_override;
 
     /* Engine spawn paths */
     char        engine_bin[256];
@@ -1103,8 +1106,34 @@ static void on_frame(PrPlatform *plat, void *userdata, float dt) {
     pr_ui_end_frame(ui);
 
     app->frame_count++;
+    if (app->auto_prompt[0] && !app->auto_prompt_sent && app->frame_count >= 2) {
+        pthread_mutex_lock(&app->ipc.mu);
+        PrConnState st = app->ipc.state;
+        pthread_mutex_unlock(&app->ipc.mu);
+        if (st == PR_CONN_READY) {
+            app->auto_prompt_sent = true;
+            pr_ipc_send_user_message(&app->ipc, app->auto_prompt);
+        }
+        pr_plat_request_anim(plat);
+    }
     if (app->smoke_exit) {
-        if (app->frame_count < 3) {
+        if (app->auto_prompt[0]) {
+            pthread_mutex_lock(&app->ipc.mu);
+            bool busy = app->ipc.agent_busy;
+            PrConnState st = app->ipc.state;
+            uint32_t pos = app->ipc.pos;
+            int nt = app->ipc.n_turns;
+            char smsg[256];
+            strncpy(smsg, app->ipc.status_msg, sizeof(smsg));
+            pthread_mutex_unlock(&app->ipc.mu);
+            if (!app->auto_prompt_sent || busy) {
+                pr_plat_request_anim(plat);
+            } else {
+                fprintf(stderr, "[pr_app] auto-prompt OK (frames=%d, state=%d, pos=%u, turns=%d, msg=%s)\n",
+                        app->frame_count, (int)st, pos, nt, smsg);
+                exit((st == PR_CONN_READY && pos > 0) ? 0 : 1);
+            }
+        } else if (app->frame_count < 3) {
             pr_plat_request_anim(plat);
         } else {
             fprintf(stderr, "[pr_app] smoke render OK (%d frames, %.0fx%.0f @ %.1fx DPI)\n",
@@ -1142,6 +1171,10 @@ int main(int argc, char **argv) {
             start_read_only = true;
         } else if (strcmp(argv[i], "--no-tools") == 0) {
             start_no_tools = true;
+        } else if (strcmp(argv[i], "--auto-prompt") == 0 && i + 1 < argc) {
+            strncpy(app->auto_prompt, argv[++i], sizeof(app->auto_prompt) - 1);
+        } else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) {
+            app->max_tokens_override = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--smoke-exit") == 0) {
             app->smoke_exit = true;
         }
@@ -1168,6 +1201,7 @@ int main(int argc, char **argv) {
     pr_ipc_init(&app->ipc, app->plat, sock_path, app->workspace_root);
     if (start_read_only) pr_ipc_set_read_only(&app->ipc, true);
     if (start_no_tools)  pr_ipc_set_tools_enabled(&app->ipc, false);
+    if (app->max_tokens_override > 0) app->ipc.max_tokens = app->max_tokens_override;
     if (auto_spawn) {
         pr_ipc_spawn_and_connect(&app->ipc, app->engine_bin, app->model_dir,
                                  app->kernels_metallib, app->tekken_path, app->profile_path);

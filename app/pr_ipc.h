@@ -100,6 +100,7 @@ typedef struct {
     bool            rpc_done;
     bool            rpc_ok;
     char            rpc_expect_ev[32]; /* "ok", "done", "history", etc. */
+    char            rpc_expect_op[32]; /* optional op filter when expect_ev == "ok" */
     PrStr           rpc_last_line;
 
     /* Native C11 companion tools & isolated browser */

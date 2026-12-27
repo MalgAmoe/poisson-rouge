@@ -727,6 +727,12 @@ static bool write_all_fd(int fd, const char *buf, size_t len) {
             off += (size_t)n;
         } else if (n < 0 && errno == EINTR) {
             continue;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+            int pr = poll(&pfd, 1, 10000);
+            if (pr > 0 && (pfd.revents & POLLOUT)) continue;
+            if (pr < 0 && errno == EINTR) continue;
+            return false;
         } else {
             return false;
         }
@@ -922,6 +928,10 @@ static void accept_new_client(PrServer *s) {
         close(fd);
         return;
     }
+
+    int sockbuf = 262144;
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sockbuf, sizeof(sockbuf));
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sockbuf, sizeof(sockbuf));
 
     int fl = fcntl(fd, F_GETFL, 0);
     if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
