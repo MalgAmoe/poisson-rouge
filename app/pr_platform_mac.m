@@ -3,6 +3,7 @@
 
 #import <Cocoa/Cocoa.h>
 #import <CoreText/CoreText.h>
+#import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <mach/mach_time.h>
@@ -59,6 +60,8 @@ struct PrPlatform {
     id<MTLTexture>             atlas_tex;
     id<MTLSamplerState>        atlas_sampler;
     id<MTLBuffer>              inst_buf;
+    id<MTLTexture>             offscreen_tex;
+    bool                       headless;
 
     /* Glyph atlas shelf packer */
     int        shelf_x;
@@ -356,6 +359,73 @@ static void push_event(PrPlatform *p, PrEvent ev) {
 
 /* ---------- Metal Frame Rendering ---------- */
 
+static id<MTLCommandBuffer> encode_rects_pass(PrPlatform *p, id<MTLTexture> target_tex,
+                                              id<CAMetalDrawable> drawable) {
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = target_tex;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0.063, 0.071, 0.086, 1.0); /* #101216 */
+
+    id<MTLCommandBuffer> cb = [p->queue commandBuffer];
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+
+    if (p->n_rects > 0) {
+        size_t count = (p->n_rects > PR_MAX_RECTS) ? PR_MAX_RECTS : p->n_rects;
+        memcpy(p->inst_buf.contents, p->rects, count * sizeof(PrRectInst));
+
+        UiUniforms u = {
+            .viewport_size = { p->viewport.x, p->viewport.y },
+            .dpi_scale = p->dpi_scale,
+            .pad = 0.0f,
+        };
+        [enc setRenderPipelineState:p->pipeline];
+        [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
+        [enc setVertexBuffer:p->inst_buf offset:0 atIndex:1];
+        [enc setFragmentTexture:p->atlas_tex atIndex:0];
+        [enc setFragmentSamplerState:p->atlas_sampler atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
+                vertexStart:0
+                vertexCount:4
+              instanceCount:(NSUInteger)count];
+    }
+
+    [enc endEncoding];
+    if (drawable) [cb presentDrawable:drawable];
+    [cb commit];
+    return cb;
+}
+
+static bool write_bgra_texture_png(id<MTLTexture> tex, const char *path) {
+    NSUInteger w = tex.width;
+    NSUInteger h = tex.height;
+    if (w == 0 || h == 0) return false;
+    NSUInteger bpr = w * 4;
+    uint8_t *px = malloc(bpr * h);
+    if (!px) return false;
+    [tex getBytes:px bytesPerRow:bpr fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGBitmapInfo bi = (CGBitmapInfo)kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst;
+    CGDataProviderRef dp = CGDataProviderCreateWithData(NULL, px, bpr * h, NULL);
+    CGImageRef img = CGImageCreate(w, h, 8, 32, bpr, cs, bi, dp, NULL, false, kCGRenderingIntentDefault);
+    bool ok = false;
+    if (img) {
+        NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
+        CGImageDestinationRef dst = CGImageDestinationCreateWithURL((__bridge CFURLRef)url, CFSTR("public.png"), 1, NULL);
+        if (dst) {
+            CGImageDestinationAddImage(dst, img, NULL);
+            ok = CGImageDestinationFinalize(dst);
+            CFRelease(dst);
+        }
+        CGImageRelease(img);
+    }
+    CGDataProviderRelease(dp);
+    CGColorSpaceRelease(cs);
+    free(px);
+    return ok;
+}
+
 static void render_frame(PrPlatform *p) {
     if (!p || !p->metal_layer || !p->pipeline) return;
     @autoreleasepool {
@@ -400,38 +470,7 @@ static void render_frame(PrPlatform *p) {
         id<CAMetalDrawable> drawable = [p->metal_layer nextDrawable];
         if (!drawable) return;
 
-        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-        rp.colorAttachments[0].texture = drawable.texture;
-        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
-        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-        rp.colorAttachments[0].clearColor = MTLClearColorMake(0.063, 0.071, 0.086, 1.0); /* #101216 */
-
-        id<MTLCommandBuffer> cb = [p->queue commandBuffer];
-        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
-
-        if (p->n_rects > 0) {
-            size_t count = (p->n_rects > PR_MAX_RECTS) ? PR_MAX_RECTS : p->n_rects;
-            memcpy(p->inst_buf.contents, p->rects, count * sizeof(PrRectInst));
-
-            UiUniforms u = {
-                .viewport_size = { p->viewport.x, p->viewport.y },
-                .dpi_scale = p->dpi_scale,
-                .pad = 0.0f,
-            };
-            [enc setRenderPipelineState:p->pipeline];
-            [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
-            [enc setVertexBuffer:p->inst_buf offset:0 atIndex:1];
-            [enc setFragmentTexture:p->atlas_tex atIndex:0];
-            [enc setFragmentSamplerState:p->atlas_sampler atIndex:0];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
-                    vertexStart:0
-                    vertexCount:4
-                  instanceCount:(NSUInteger)count];
-        }
-
-        [enc endEncoding];
-        [cb presentDrawable:drawable];
-        [cb commit];
+        (void)encode_rects_pass(p, drawable.texture, drawable);
 
         /* Event-driven animation timer: runs at 60Hz ONLY while anim_requested is true; 0% CPU idle! */
         if (p->anim_requested && !p->anim_timer) {
@@ -613,6 +652,121 @@ static void render_frame(PrPlatform *p) {
 
 /* ---------- Public C API ---------- */
 
+static bool init_metal_core(PrPlatform *p, const char *metallib_path) {
+    p->cap_rects = PR_MAX_RECTS;
+    p->rects = malloc(p->cap_rects * sizeof(PrRectInst));
+    if (!p->rects) return false;
+
+    p->device = MTLCreateSystemDefaultDevice();
+    if (!p->device) {
+        fprintf(stderr, "[pr_ui] Metal device unavailable\n");
+        return false;
+    }
+    p->queue = [p->device newCommandQueue];
+
+    /* Load precompiled ui_rect.metallib if present, else runtime-compile shaders/ui_rect.metal */
+    const char *ml_path = metallib_path ? metallib_path : "build/ui_rect.metallib";
+    NSError *err = nil;
+    id<MTLLibrary> lib = nil;
+    NSString *ml_ns = [NSString stringWithUTF8String:ml_path];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:ml_ns]) {
+        NSURL *ml_url = [NSURL fileURLWithPath:ml_ns];
+        lib = [p->device newLibraryWithURL:ml_url error:&err];
+    }
+    if (!lib) {
+        NSArray<NSString *> *src_candidates = @[
+            @"shaders/ui_rect.metal",
+            [[[NSBundle mainBundle].executablePath stringByDeletingLastPathComponent]
+                stringByAppendingPathComponent:@"../shaders/ui_rect.metal"],
+        ];
+        NSString *src = nil;
+        for (NSString *cand in src_candidates) {
+            src = [NSString stringWithContentsOfFile:cand encoding:NSUTF8StringEncoding error:nil];
+            if (src) break;
+        }
+        if (src) {
+            err = nil;
+            lib = [p->device newLibraryWithSource:src options:nil error:&err];
+        }
+    }
+    if (!lib) {
+        fprintf(stderr, "[pr_ui] failed to load %s or compile shaders/ui_rect.metal: %s\n", ml_path,
+                err ? err.localizedDescription.UTF8String : "not found");
+        return false;
+    }
+
+    id<MTLFunction> vs = [lib newFunctionWithName:@"ui_rect_vs"];
+    id<MTLFunction> fs = [lib newFunctionWithName:@"ui_rect_fs"];
+    MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
+    pd.vertexFunction = vs;
+    pd.fragmentFunction = fs;
+    pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    pd.colorAttachments[0].blendingEnabled = YES;
+    pd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+    pd.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+    pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+    pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+    pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+
+    p->pipeline = [p->device newRenderPipelineStateWithDescriptor:pd error:&err];
+    if (!p->pipeline) {
+        fprintf(stderr, "[pr_ui] pipeline error: %s\n", err ? err.localizedDescription.UTF8String : "unknown");
+        return false;
+    }
+
+    /* R8Unorm glyph atlas */
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                                                                  width:PR_ATLAS_SIZE
+                                                                                 height:PR_ATLAS_SIZE
+                                                                              mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead;
+    p->atlas_tex = [p->device newTextureWithDescriptor:td];
+    p->shelf_x = 1;
+    p->shelf_y = 1;
+    p->shelf_h = 0;
+
+    MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+    sd.minFilter = MTLSamplerMinMagFilterLinear;
+    sd.magFilter = MTLSamplerMinMagFilterLinear;
+    p->atlas_sampler = [p->device newSamplerStateWithDescriptor:sd];
+
+    p->inst_buf = [p->device newBufferWithLength:PR_MAX_RECTS * sizeof(PrRectInst)
+                                         options:MTLResourceStorageModeShared];
+    return true;
+}
+
+static void ensure_offscreen_tex(PrPlatform *p) {
+    NSUInteger pw = (NSUInteger)fmaxf(1.0f, roundf(p->viewport.x * p->dpi_scale));
+    NSUInteger ph = (NSUInteger)fmaxf(1.0f, roundf(p->viewport.y * p->dpi_scale));
+    if (p->offscreen_tex && p->offscreen_tex.width == pw && p->offscreen_tex.height == ph) return;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:pw
+                                                                                 height:ph
+                                                                              mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModeShared;
+    p->offscreen_tex = [p->device newTextureWithDescriptor:td];
+}
+
+PrPlatform *pr_plat_create_headless(int width, int height, float dpi_scale, const char *metallib_path) {
+    @autoreleasepool {
+        PrPlatform *p = calloc(1, sizeof(*p));
+        if (!p) return NULL;
+        p->headless = true;
+        if (!init_metal_core(p, metallib_path)) {
+            free(p->rects);
+            free(p);
+            return NULL;
+        }
+        p->viewport.x = (float)(width > 0 ? width : 1480);
+        p->viewport.y = (float)(height > 0 ? height : 920);
+        p->dpi_scale = (dpi_scale >= 1.0f) ? dpi_scale : 2.0f;
+        ensure_offscreen_tex(p);
+        return p;
+    }
+}
+
 PrPlatform *pr_plat_create(const PrWindowConfig *cfg) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -631,92 +785,11 @@ PrPlatform *pr_plat_create(const PrWindowConfig *cfg) {
 
         PrPlatform *p = calloc(1, sizeof(*p));
         if (!p) return NULL;
-        p->cap_rects = PR_MAX_RECTS;
-        p->rects = malloc(p->cap_rects * sizeof(PrRectInst));
-        if (!p->rects) { free(p); return NULL; }
-
-        p->device = MTLCreateSystemDefaultDevice();
-        if (!p->device) {
-            fprintf(stderr, "[pr_ui] Metal device unavailable\n");
+        if (!init_metal_core(p, cfg ? cfg->metallib_path : NULL)) {
             free(p->rects);
             free(p);
             return NULL;
         }
-        p->queue = [p->device newCommandQueue];
-
-        /* Load precompiled ui_rect.metallib if present, else runtime-compile shaders/ui_rect.metal */
-        const char *ml_path = (cfg && cfg->metallib_path) ? cfg->metallib_path : "build/ui_rect.metallib";
-        NSError *err = nil;
-        id<MTLLibrary> lib = nil;
-        NSString *ml_ns = [NSString stringWithUTF8String:ml_path];
-        if ([[NSFileManager defaultManager] fileExistsAtPath:ml_ns]) {
-            NSURL *ml_url = [NSURL fileURLWithPath:ml_ns];
-            lib = [p->device newLibraryWithURL:ml_url error:&err];
-        }
-        if (!lib) {
-            NSArray<NSString *> *src_candidates = @[
-                @"shaders/ui_rect.metal",
-                [[[NSBundle mainBundle].executablePath stringByDeletingLastPathComponent]
-                    stringByAppendingPathComponent:@"../shaders/ui_rect.metal"],
-            ];
-            NSString *src = nil;
-            for (NSString *cand in src_candidates) {
-                src = [NSString stringWithContentsOfFile:cand encoding:NSUTF8StringEncoding error:nil];
-                if (src) break;
-            }
-            if (src) {
-                err = nil;
-                lib = [p->device newLibraryWithSource:src options:nil error:&err];
-            }
-        }
-        if (!lib) {
-            fprintf(stderr, "[pr_ui] failed to load %s or compile shaders/ui_rect.metal: %s\n", ml_path,
-                    err ? err.localizedDescription.UTF8String : "not found");
-            free(p->rects);
-            free(p);
-            return NULL;
-        }
-
-        id<MTLFunction> vs = [lib newFunctionWithName:@"ui_rect_vs"];
-        id<MTLFunction> fs = [lib newFunctionWithName:@"ui_rect_fs"];
-        MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
-        pd.vertexFunction = vs;
-        pd.fragmentFunction = fs;
-        pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-        pd.colorAttachments[0].blendingEnabled = YES;
-        pd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
-        pd.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
-        pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
-        pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-        pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
-        pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-
-        p->pipeline = [p->device newRenderPipelineStateWithDescriptor:pd error:&err];
-        if (!p->pipeline) {
-            fprintf(stderr, "[pr_ui] pipeline error: %s\n", err ? err.localizedDescription.UTF8String : "unknown");
-            free(p->rects);
-            free(p);
-            return NULL;
-        }
-
-        /* R8Unorm glyph atlas */
-        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
-                                                                                      width:PR_ATLAS_SIZE
-                                                                                     height:PR_ATLAS_SIZE
-                                                                                  mipmapped:NO];
-        td.usage = MTLTextureUsageShaderRead;
-        p->atlas_tex = [p->device newTextureWithDescriptor:td];
-        p->shelf_x = 1;
-        p->shelf_y = 1;
-        p->shelf_h = 0;
-
-        MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
-        sd.minFilter = MTLSamplerMinMagFilterLinear;
-        sd.magFilter = MTLSamplerMinMagFilterLinear;
-        p->atlas_sampler = [p->device newSamplerStateWithDescriptor:sd];
-
-        p->inst_buf = [p->device newBufferWithLength:PR_MAX_RECTS * sizeof(PrRectInst)
-                                             options:MTLResourceStorageModeShared];
 
         int w = (cfg && cfg->width > 0) ? cfg->width : 1440;
         int h = (cfg && cfg->height > 0) ? cfg->height : 900;
@@ -756,6 +829,50 @@ PrPlatform *pr_plat_create(const PrWindowConfig *cfg) {
     }
 }
 
+void pr_plat_set_viewport(PrPlatform *p, float width, float height, float dpi_scale) {
+    if (!p) return;
+    p->viewport.x = width;
+    p->viewport.y = height;
+    if (dpi_scale >= 1.0f) p->dpi_scale = dpi_scale;
+    if (p->headless) ensure_offscreen_tex(p);
+}
+
+void pr_plat_inject_event(PrPlatform *p, PrEvent ev) {
+    if (!p) return;
+    if (ev.kind == PR_EV_MOUSE_MOVE) {
+        p->mouse_pos = ev.pos;
+    } else if (ev.kind == PR_EV_MOUSE_DOWN) {
+        p->mouse_pos = ev.pos;
+        if (ev.button >= 0 && ev.button < 3) p->mouse_down[ev.button] = true;
+    } else if (ev.kind == PR_EV_MOUSE_UP) {
+        p->mouse_pos = ev.pos;
+        if (ev.button >= 0 && ev.button < 3) p->mouse_down[ev.button] = false;
+    }
+    p->mods = ev.mods;
+    push_event(p, ev);
+}
+
+bool pr_plat_step_headless(PrPlatform *p, PrFrameCallback on_frame, void *userdata,
+                           float dt_sec, const char *save_png_path) {
+    if (!p || !p->headless || !p->pipeline) return false;
+    @autoreleasepool {
+        ensure_offscreen_tex(p);
+        p->n_rects = 0;
+        p->anim_requested = false;
+        p->cur_cursor = PR_CURSOR_ARROW;
+
+        if (on_frame) on_frame(p, userdata, dt_sec > 0.0f ? dt_sec : (1.0f / 60.0f));
+        p->n_events = 0;
+
+        id<MTLCommandBuffer> cb = encode_rects_pass(p, p->offscreen_tex, nil);
+        [cb waitUntilCompleted];
+        if (save_png_path && save_png_path[0]) {
+            return write_bgra_texture_png(p->offscreen_tex, save_png_path);
+        }
+        return true;
+    }
+}
+
 void pr_plat_destroy(PrPlatform *p) {
     if (!p) return;
     if (p->anim_timer) {
@@ -786,7 +903,7 @@ void pr_plat_run(PrPlatform *p, PrFrameCallback on_frame, void *userdata) {
 }
 
 void pr_plat_wakeup(PrPlatform *p) {
-    if (!p) return;
+    if (!p || !p->view) return;
     PrMetalView *v = p->view;
     dispatch_async(dispatch_get_main_queue(), ^{
         [v setNeedsDisplay:YES];

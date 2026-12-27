@@ -1,0 +1,323 @@
+// Poisson Rouge — Headless Offscreen Metal UI Scenario Inspector (AudioDigger-style)
+// Runs the EXACT production PrApp + PrUi + Metal shader + CoreText atlas without opening a window,
+// emitting paired Retina PNG + JSON layout/state snapshots and asserting geometry invariants.
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#include "pr_app.h"
+#include "pr_tools.h"
+
+static void write_snapshot_json(const PrApp *app, const PrUiObs *obs,
+                                const char *scenario, const char *png_name,
+                                int width, int height, float scale,
+                                const char *json_path) {
+    PrBuf j = {0};
+    pr_buf_puts(&j, "{\n");
+    pr_buf_printf(&j, "  \"scenario\": \"%s\",\n", scenario);
+    pr_buf_printf(&j, "  \"image\": \"%s\",\n", png_name);
+    pr_buf_printf(&j, "  \"width\": %d,\n  \"height\": %d,\n  \"scale\": %.1f,\n", width, height, (double)scale);
+    pr_buf_printf(&j, "  \"conn_state\": %d,\n", (int)app->ipc.state);
+    pr_buf_printf(&j, "  \"pos\": %u,\n  \"max_seq\": %u,\n", app->ipc.pos, app->ipc.max_seq);
+    pr_buf_printf(&j, "  \"n_turns\": %d,\n", app->ipc.n_turns);
+    pr_buf_printf(&j, "  \"palette_open\": %s,\n", app->palette_open ? "true" : "false");
+    pr_buf_printf(&j, "  \"approval_pending\": %s,\n", app->ipc.approval.pending ? "true" : "false");
+    pr_buf_puts(&j, "  \"status_msg\": ");
+    pr_buf_json_str(&j, app->ipc.status_msg, strlen(app->ipc.status_msg));
+    pr_buf_puts(&j, ",\n  \"widgets\": [\n");
+
+    for (int i = 0; i < obs->count; i++) {
+        const PrUiObsItem *it = &obs->items[i];
+        pr_buf_printf(&j, "    {\"kind\":\"%s\",\"label\":", it->kind);
+        pr_buf_json_str(&j, it->label, strlen(it->label));
+        pr_buf_printf(&j,
+                      ",\"rect\":[%.1f,%.1f,%.1f,%.1f],\"visible\":[%.1f,%.1f,%.1f,%.1f],\"active\":%s}%s\n",
+                      (double)it->rect.x0, (double)it->rect.y0, (double)it->rect.x1, (double)it->rect.y1,
+                      (double)it->visible_rect.x0, (double)it->visible_rect.y0,
+                      (double)it->visible_rect.x1, (double)it->visible_rect.y1,
+                      it->active ? "true" : "false",
+                      (i + 1 < obs->count) ? "," : "");
+    }
+    pr_buf_puts(&j, "  ]\n}\n");
+
+    FILE *fp = fopen(json_path, "wb");
+    if (fp) {
+        fwrite(j.data, 1, j.len, fp);
+        fclose(fp);
+    }
+    pr_buf_free(&j);
+}
+
+static bool rects_overlap(PrRect a, PrRect b) {
+    float x0 = fmaxf(a.x0, b.x0);
+    float y0 = fmaxf(a.y0, b.y0);
+    float x1 = fminf(a.x1, b.x1);
+    float y1 = fminf(a.y1, b.y1);
+    return (x1 - x0) > 1.0f && (y1 - y0) > 1.0f;
+}
+
+static bool check_invariants(const char *scenario, const PrUiObs *obs) {
+    bool ok = true;
+    int panels = 0;
+    for (int i = 0; i < obs->count; i++) {
+        const PrUiObsItem *a = &obs->items[i];
+        if (strcmp(a->kind, "panel") == 0) {
+            panels++;
+            if (pr_rect_w(a->rect) <= 20.0f || pr_rect_h(a->rect) <= 20.0f) {
+                fprintf(stderr, "[inspect_ui] FAIL %s: degenerate panel rect [%.1f,%.1f,%.1f,%.1f]\n",
+                        scenario, a->rect.x0, a->rect.y0, a->rect.x1, a->rect.y1);
+                ok = false;
+            }
+        }
+        /* Check top-bar controls (y1 <= 40) never overlap each other */
+        if ((strcmp(a->kind, "button") == 0 || strcmp(a->kind, "pill") == 0) && a->rect.y1 <= 40.0f) {
+            for (int j = i + 1; j < obs->count; j++) {
+                const PrUiObsItem *b = &obs->items[j];
+                if ((strcmp(b->kind, "button") == 0 || strcmp(b->kind, "pill") == 0) && b->rect.y1 <= 40.0f) {
+                    if (rects_overlap(a->rect, b->rect)) {
+                        fprintf(stderr, "[inspect_ui] FAIL %s: top-bar overlap between '%s' [%.0f..%.0f] and '%s' [%.0f..%.0f]\n",
+                                scenario, a->label, a->rect.x0, a->rect.x1, b->label, b->rect.x0, b->rect.x1);
+                        ok = false;
+                    }
+                }
+            }
+        }
+    }
+    if (panels < 4) {
+        fprintf(stderr, "[inspect_ui] FAIL %s: expected >=4 panels, got %d\n", scenario, panels);
+        ok = false;
+    }
+    return ok;
+}
+
+static void populate_telemetry(PrIpc *ipc) {
+    ipc->state = PR_CONN_READY;
+    ipc->pos = 7420;
+    ipc->max_seq = 32768;
+    ipc->sys_tokens = 2890;
+    ipc->active_think_tokens = 140;
+    ipc->total_think_gc = 680;
+    ipc->total_tool_gc = 4920;
+    ipc->phys_mib = 18420.0f;
+    ipc->os_pressure = 1;
+    ipc->last_tok_s = 16.4f;
+    ipc->last_hit_pct = 96.0f;
+    ipc->last_prefill_tok_s = 392.0f;
+    ipc->last_spec_acc = 28;
+    ipc->last_spec_prop = 36;
+    snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+             "Ready | 16.4 tok/s | hit 96%% | pos 7420/32768");
+
+    static const float toks[] = { 12.1f, 13.4f, 14.8f, 15.2f, 15.9f, 16.1f, 15.7f, 16.4f, 16.8f, 16.4f };
+    static const float hits[] = { 82.0f, 88.0f, 91.0f, 94.0f, 95.0f, 96.0f, 95.0f, 97.0f, 96.0f, 96.0f };
+    ipc->spark_count = 10;
+    for (int i = 0; i < 10; i++) {
+        ipc->spark_tok_s[i] = toks[i];
+        ipc->spark_hit[i] = hits[i];
+    }
+}
+
+static void populate_rich_conversation(PrIpc *ipc) {
+    PrTurn *u = &ipc->turns[ipc->n_turns++];
+    memset(u, 0, sizeof(*u));
+    u->role = PR_TURN_USER;
+    pr_str_append(&u->text, "Check write_all_fd in src/server.c and fix EAGAIN disconnects on >8KB replies.", 78);
+
+    PrTurn *a = &ipc->turns[ipc->n_turns++];
+    memset(a, 0, sizeof(*a));
+    a->role = PR_TURN_ASSISTANT;
+    a->think_toks = 92;
+    a->generated = 184;
+    a->tok_s = 16.4f;
+    a->prefill_ms = 412.0f;
+    a->hit_pct = 96.0f;
+    a->spec_acc = 28;
+    a->spec_prop = 36;
+    a->tool_gc_evicted = 4920;
+    a->kv_start = 2940;
+    a->kv_end = 7420;
+    pr_str_append(&a->think,
+                  "Accepted AF_UNIX sockets use O_NONBLOCK. If write_all_fd returns false on EAGAIN, "
+                  "client_send closes the socket whenever tokenize/history exceeds 8 KiB SO_SNDBUF.", 162);
+
+    a->cap_tool_execs = 4;
+    a->tool_execs = calloc(4, sizeof(PrToolExec));
+    a->n_tool_execs = 2;
+
+    PrToolExec *t0 = &a->tool_execs[0];
+    snprintf(t0->name, sizeof(t0->name), "read_file");
+    snprintf(t0->summary, sizeof(t0->summary), "src/server.c (L720-L760/2372)");
+    snprintf(t0->jump_path, sizeof(t0->jump_path), "src/server.c");
+    t0->jump_line = 720;
+    t0->status = PR_TOOL_DONE;
+    t0->elapsed_ms = 2.4;
+
+    PrToolExec *t1 = &a->tool_execs[1];
+    snprintf(t1->name, sizeof(t1->name), "edit_file");
+    snprintf(t1->summary, sizeof(t1->summary), "edited src/server.c:722");
+    snprintf(t1->jump_path, sizeof(t1->jump_path), "src/server.c");
+    t1->jump_line = 722;
+    t1->status = PR_TOOL_DONE;
+    t1->is_diff = true;
+    t1->expanded = true;
+    t1->elapsed_ms = 4.1;
+    const char *diff =
+        "--- a/src/server.c\n"
+        "+++ b/src/server.c\n"
+        "@@ line 722 @@\n"
+        "- } else {\n"
+        "-     return false;\n"
+        "+ } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {\n"
+        "+     struct pollfd pfd = { .fd = fd, .events = POLLOUT };\n"
+        "+     if (poll(&pfd, 1, 10000) > 0 && (pfd.revents & POLLOUT)) continue;\n"
+        "+     return false;\n";
+    pr_str_append(&t1->preview, diff, strlen(diff));
+
+    const char *ans =
+        "Fixed in src/server.c:722. write_all_fd() now polls POLLOUT on EAGAIN/EWOULDBLOCK instead of "
+        "dropping the client, and accept_new_client() bumps SO_SNDBUF/SO_RCVBUF to 256 KiB.";
+    pr_str_append(&a->text, ans, strlen(ans));
+}
+
+static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name, float scale) {
+    int w = (strcmp(name, "narrow") == 0) ? 960 : 1480;
+    int h = (strcmp(name, "narrow") == 0) ? 640 : 920;
+    pr_plat_set_viewport(plat, (float)w, (float)h, scale);
+
+    PrApp *app = calloc(1, sizeof(*app));
+    PrUiObs *obs = calloc(1, sizeof(*obs));
+    if (!app || !obs) { free(app); free(obs); return false; }
+
+    PrAppConfig cfg = {
+        .workspace_root = ".",
+        .sock_path = "/tmp/pr_inspect_unused.sock",
+        .auto_connect = false,
+    };
+    pr_app_init(app, plat, &cfg);
+    app->ui.obs = obs;
+
+    if (strcmp(name, "narrow") == 0) {
+        populate_telemetry(&app->ipc);
+    } else if (strcmp(name, "conversation-tools-diff") == 0) {
+        populate_telemetry(&app->ipc);
+        populate_rich_conversation(&app->ipc);
+    } else if (strcmp(name, "streaming-tool-viz") == 0) {
+        populate_telemetry(&app->ipc);
+        app->ipc.state = PR_CONN_TOOL_EXEC;
+        app->ipc.agent_busy = true;
+        snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg), "Running tools (step 2)...");
+        PrTurn *u = &app->ipc.turns[app->ipc.n_turns++];
+        u->role = PR_TURN_USER;
+        const char *up = "Hash all files in this workspace with Python and find duplicates.";
+        pr_str_append(&u->text, up, strlen(up));
+        PrTurn *a = &app->ipc.turns[app->ipc.n_turns++];
+        a->role = PR_TURN_ASSISTANT;
+        const char *st = "[TOOL_CALLS]run_python[CALL_ID]call_01[ARGS]{\"code\":\"import hashlib, os\\nfor root, _, files in os.walk('.'):\\n    for f in files:\\n        ...";
+        pr_str_append(&a->streaming_tools, st, strlen(st));
+    } else if (strcmp(name, "browser-approval") == 0) {
+        populate_telemetry(&app->ipc);
+        app->ipc.state = PR_CONN_TOOL_EXEC;
+        app->ipc.agent_busy = true;
+        app->ipc.approval.pending = true;
+        snprintf(app->ipc.approval.action, sizeof(app->ipc.approval.action), "google_search");
+        snprintf(app->ipc.approval.target, sizeof(app->ipc.approval.target), "Apple M5 Metal 4 tensor ops documentation");
+        snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg), "Waiting for browser approval...");
+        PrTurn *u = &app->ipc.turns[app->ipc.n_turns++];
+        u->role = PR_TURN_USER;
+        pr_str_append(&u->text, "Look up Apple Metal 4 tensor op docs online.", 44);
+    } else if (strcmp(name, "command-palette") == 0) {
+        populate_telemetry(&app->ipc);
+        /* Step 1: initial frame */
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+        /* Step 2: real synthetic Cmd+K */
+        PrEvent k = { .kind = PR_EV_KEY_DOWN, .key = PR_KEY_K, .mods = PR_MOD_CMD };
+        pr_plat_inject_event(plat, k);
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+        /* Step 3: type "comp" into palette */
+        PrEvent t = { .kind = PR_EV_TEXT };
+        snprintf(t.text, sizeof(t.text), "comp");
+        pr_plat_inject_event(plat, t);
+    } else if (strcmp(name, "file-viewer") == 0) {
+        populate_telemetry(&app->ipc);
+        pr_app_open_file(app, "Makefile", "Makefile");
+    } else if (strcmp(name, "kv-inspector") == 0) {
+        populate_telemetry(&app->ipc);
+        const char *dump =
+            "[SYSTEM_PROMPT]You are Poisson Rouge, a concise, technically rigorous local coding & research companion...\n"
+            "[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS]\n"
+            "[AVAILABLE_TOOLS][{\"type\":\"function\",\"function\":{\"name\":\"list_dir\",...}}][/AVAILABLE_TOOLS]\n"
+            "[INST]Check write_all_fd in src/server.c[/INST]\n"
+            "Fixed in src/server.c:722. write_all_fd() now polls POLLOUT on EAGAIN...";
+        pr_str_append(&app->ipc.kv_history_dump, dump, strlen(dump));
+    }
+
+    /* Warmup frame so layout/animations settle, then capture PNG + JSON */
+    pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+
+    char png_path[512], json_path[512], png_name[128];
+    snprintf(png_name, sizeof(png_name), "%s.png", name);
+    snprintf(png_path, sizeof(png_path), "%s/%s.png", out_dir, name);
+    snprintf(json_path, sizeof(json_path), "%s/%s.json", out_dir, name);
+
+    bool rendered = pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, png_path);
+    write_snapshot_json(app, obs, name, png_name, w, h, scale, json_path);
+
+    bool ok = rendered && check_invariants(name, obs);
+    if (ok) {
+        printf("[inspect_ui] PASS %-24s (%dx%d @ %.0fx, %d widgets) -> %s\n",
+               name, w, h, (double)scale, obs->count, png_path);
+    }
+
+    pr_app_destroy(app);
+    free(obs);
+    free(app);
+    return ok;
+}
+
+int main(int argc, char **argv) {
+    const char *out_dir = (argc >= 2) ? argv[1] : "/tmp/pr_inspect_ui";
+    const char *only    = (argc >= 3) ? argv[2] : "all";
+    float scale         = (argc >= 4 && strcmp(argv[3], "1") == 0) ? 1.0f : 2.0f;
+
+    (void)mkdir(out_dir, 0755);
+
+    PrPlatform *plat = pr_plat_create_headless(1480, 920, scale, "build/ui_rect.metallib");
+    if (!plat) {
+        fprintf(stderr, "[inspect_ui] SKIP: Metal device unavailable (exit 77)\n");
+        return 77;
+    }
+
+    static const char *SCENARIOS[] = {
+        "welcome",
+        "narrow",
+        "conversation-tools-diff",
+        "streaming-tool-viz",
+        "browser-approval",
+        "command-palette",
+        "file-viewer",
+        "kv-inspector",
+    };
+    const int n_sc = (int)(sizeof(SCENARIOS) / sizeof(SCENARIOS[0]));
+
+    int ran = 0, failed = 0;
+    for (int i = 0; i < n_sc; i++) {
+        if (strcmp(only, "all") != 0 && strcmp(only, SCENARIOS[i]) != 0) continue;
+        ran++;
+        if (!run_scenario(plat, out_dir, SCENARIOS[i], scale)) failed++;
+    }
+
+    pr_plat_destroy(plat);
+    if (ran == 0) {
+        fprintf(stderr, "[inspect_ui] Unknown scenario: %s\n", only);
+        return 2;
+    }
+    if (failed > 0) {
+        fprintf(stderr, "[inspect_ui] FAILED %d / %d scenarios\n", failed, ran);
+        return 1;
+    }
+    printf("[inspect_ui] ALL %d SCENARIOS PASSED -> %s\n", ran, out_dir);
+    return 0;
+}

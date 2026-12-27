@@ -5,6 +5,20 @@
 
 #define PR_UI_STATE_CAP 1024
 #define PR_UI_MAX_TABS  6
+#define PR_UI_MAX_OBS   512
+
+typedef struct {
+    char   kind[16];  /* "button" | "pill" | "tab" | "edit" | "panel" */
+    char   label[96];
+    PrRect rect;
+    PrRect visible_rect;
+    bool   active;
+} PrUiObsItem;
+
+typedef struct {
+    PrUiObsItem items[PR_UI_MAX_OBS];
+    int         count;
+} PrUiObs;
 
 typedef struct {
     PrColor bg_canvas;
@@ -62,6 +76,7 @@ typedef struct {
     uint64_t     focus_key;
 
     PrWidgetSlot slots[PR_UI_STATE_CAP];
+    PrUiObs     *obs; /* Optional headless inspection recorder (NULL in normal mode) */
 } PrUi;
 
 typedef struct {
@@ -99,6 +114,7 @@ void     pr_ui_end_frame(PrUi *ui);
 
 uint64_t      pr_ui_hash(const char *s);
 PrWidgetSlot *pr_ui_slot(PrUi *ui, uint64_t key);
+void          pr_ui_obs_record(PrUi *ui, const char *kind, const char *label, PrRect r, PrRect clip, bool active);
 
 /* Widgets */
 bool pr_ui_button(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char *label, bool active_accent);

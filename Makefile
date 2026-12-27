@@ -36,19 +36,22 @@ TOK_OBJS  := $(BUILD)/src/tokenizer.o $(BUILD)/src/metal_backend.o $(BUILD)/benc
 TOK_BIN   := $(BUILD)/test_tokenizer
 
 # Native macOS RAD-style Desktop App (C11 + ObjC ARC + Metal + CoreText)
-APP_C_SRCS := app/pr_ui.c app/pr_tools.c app/pr_web.c app/pr_ipc.c app/pr_app_main.c
+APP_CORE_C_SRCS := app/pr_ui.c app/pr_tools.c app/pr_web.c app/pr_ipc.c app/pr_app.c
+APP_C_SRCS := $(APP_CORE_C_SRCS) app/pr_app_main.c
 APP_M_SRCS := app/pr_platform_mac.m
+APP_CORE_OBJS := $(patsubst %.c,$(BUILD)/%.o,$(APP_CORE_C_SRCS)) $(patsubst %.m,$(BUILD)/%.o,$(APP_M_SRCS))
 APP_OBJS   := $(patsubst %.c,$(BUILD)/%.o,$(APP_C_SRCS)) $(patsubst %.m,$(BUILD)/%.o,$(APP_M_SRCS))
 APP_BIN    := $(BUILD)/poisson_rouge_app
+INSPECT_BIN := $(BUILD)/inspect_ui
 APP_SHADER := $(BUILD)/ui_rect.metallib
-APP_LDFLAGS := -framework Cocoa -framework Metal -framework QuartzCore -framework CoreText -framework Foundation -lm -lpthread
+APP_LDFLAGS := -framework Cocoa -framework Metal -framework QuartzCore -framework CoreText -framework ImageIO -framework Foundation -lm -lpthread
 
 HEADERS   := include/shared_types.h include/model_format.h include/metal_backend.h \
              include/metal_backend_internal.h include/metal_kernels.h include/vm_slab.h \
              include/cache.h include/tokenizer.h include/model.h include/server.h \
-             app/pr_ui_types.h app/pr_platform.h app/pr_ui.h app/pr_tools.h app/pr_web.h app/pr_ipc.h
+             app/pr_ui_types.h app/pr_platform.h app/pr_ui.h app/pr_tools.h app/pr_web.h app/pr_ipc.h app/pr_app.h
 
-.PHONY: all app clean asan tsan check test-kernels test-tokenizer test-python test-server test-app-tools test-app-e2e smoke-44 smoke-44-mxfp8 fetch-weights repack repack-mxfp8 repack-fp4-trunk repack-mtp
+.PHONY: all app inspect-ui clean asan tsan check test-kernels test-tokenizer test-python test-server test-app-tools test-app-e2e smoke-44 smoke-44-mxfp8 fetch-weights repack repack-mxfp8 repack-fp4-trunk repack-mtp
 
 all: $(M1_BIN) $(M1_SHADER) $(M2_BIN) $(M2_SHADER) $(M3_BIN) $(TOK_BIN)
 
@@ -66,6 +69,13 @@ $(BUILD)/%.o: %.m $(HEADERS)
 $(APP_BIN): $(APP_OBJS)
 	@mkdir -p $(dir $@)
 	$(CC) $(APP_OBJS) $(APP_LDFLAGS) -o $@
+
+$(INSPECT_BIN): $(APP_CORE_OBJS) $(BUILD)/tools/inspect_ui.o
+	@mkdir -p $(dir $@)
+	$(CC) $(APP_CORE_OBJS) $(BUILD)/tools/inspect_ui.o $(APP_LDFLAGS) -o $@
+
+inspect-ui: $(INSPECT_BIN)
+	$(call RUN_BIN,$(INSPECT_BIN)) /tmp/pr_inspect_ui all 2
 
 $(M1_BIN): $(M1_OBJS)
 	@mkdir -p $(dir $@)

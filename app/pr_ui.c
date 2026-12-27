@@ -60,7 +60,18 @@ void pr_ui_init(PrUi *ui, PrPlatform *plat) {
     ui->theme = pr_theme_rad_dark();
 }
 
+void pr_ui_obs_record(PrUi *ui, const char *kind, const char *label, PrRect r, PrRect clip, bool active) {
+    if (!ui || !ui->obs || ui->obs->count >= PR_UI_MAX_OBS) return;
+    PrUiObsItem *it = &ui->obs->items[ui->obs->count++];
+    snprintf(it->kind, sizeof(it->kind), "%s", kind ? kind : "");
+    snprintf(it->label, sizeof(it->label), "%s", label ? label : "");
+    it->rect = r;
+    it->visible_rect = pr_rect_intersect(pr_rect_intersect(r, clip), ui->viewport);
+    it->active = active;
+}
+
 void pr_ui_begin_frame(PrUi *ui, float dt) {
+    if (ui->obs) ui->obs->count = 0;
     ui->dt = dt;
     PrVec2 vp = pr_plat_viewport(ui->plat);
     ui->viewport = pr_rect(0.0f, 0.0f, vp.x, vp.y);
@@ -102,6 +113,7 @@ static void animate_t(PrPlatform *plat, float *val, bool target, float dt) {
 }
 
 bool pr_ui_button(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char *label, bool active_accent) {
+    pr_ui_obs_record(ui, "button", label, r, clip, active_accent);
     PrRect hit = pr_rect_intersect(r, clip);
     bool hovered = pr_rect_contains(hit, ui->mouse) && (ui->active_key == 0 || ui->active_key == key);
     if (hovered) {
@@ -135,6 +147,7 @@ bool pr_ui_button(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char *lab
 }
 
 bool pr_ui_pill(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char *label, PrColor bg, PrColor fg) {
+    pr_ui_obs_record(ui, "pill", label, r, clip, key != 0);
     PrRect hit = pr_rect_intersect(r, clip);
     bool hovered = key && pr_rect_contains(hit, ui->mouse) && (ui->active_key == 0 || ui->active_key == key);
     if (hovered) {
@@ -172,6 +185,7 @@ int pr_ui_tab_bar(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char **la
         PrRect tr = pr_rect(x, r.y0 + 2.0f, x + tab_w, r.y1);
         uint64_t tkey = key ^ (uint64_t)(i + 1) * 0x9E3779B97F4A7C15ULL;
         bool is_act = (i == active_idx);
+        pr_ui_obs_record(ui, "tab", lbl, tr, clip, is_act);
         bool hov = pr_rect_contains(pr_rect_intersect(tr, clip), ui->mouse) && (ui->active_key == 0 || ui->active_key == tkey);
         if (hov) {
             ui->hot_key = tkey;
@@ -450,6 +464,7 @@ bool pr_ui_text_edit(
     PrUi *ui, uint64_t key, PrRect r, PrRect clip,
     PrTextEdit *ed, const char *placeholder, bool multiline
 ) {
+    pr_ui_obs_record(ui, "edit", ed->len > 0 ? ed->buf : placeholder, r, clip, ui->focus_key == key);
     PrRect hit = pr_rect_intersect(r, clip);
     bool hov = pr_rect_contains(hit, ui->mouse);
     if (hov) {
@@ -598,7 +613,10 @@ void pr_panel_free(PrPanel *p) {
 void pr_panel_layout(PrUi *ui, PrPanel *p, PrRect area, PrRect clip) {
     if (!p) return;
     p->computed_rect = area;
-    if (p->split_axis == PR_SPLIT_NONE) return;
+    if (p->split_axis == PR_SPLIT_NONE) {
+        pr_ui_obs_record(ui, "panel", "", area, clip, true);
+        return;
+    }
 
     PrRect r0, r1;
     if (p->split_axis == PR_SPLIT_X) {

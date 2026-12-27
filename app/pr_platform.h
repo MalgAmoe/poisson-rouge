@@ -15,10 +15,16 @@ typedef struct {
 } PrWindowConfig;
 
 PrPlatform *pr_plat_create(const PrWindowConfig *cfg);
+PrPlatform *pr_plat_create_headless(int width, int height, float dpi_scale, const char *metallib_path);
 void        pr_plat_destroy(PrPlatform *plat);
 
 /* Run native macOS event loop (event-driven: 0% CPU when idle). */
 void pr_plat_run(PrPlatform *plat, PrFrameCallback on_frame, void *userdata);
+
+/* Headless deterministic stepping + offscreen Metal -> Retina PNG snapshot */
+void pr_plat_set_viewport(PrPlatform *plat, float width, float height, float dpi_scale);
+void pr_plat_inject_event(PrPlatform *plat, PrEvent ev);
+bool pr_plat_step_headless(PrPlatform *plat, PrFrameCallback on_frame, void *userdata, float dt_sec, const char *save_png_path);
 
 /* Thread-safe wake from background IPC threads so new tokens draw immediately. */
 void pr_plat_wakeup(PrPlatform *plat);
