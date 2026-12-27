@@ -83,7 +83,7 @@ void pr_app_refresh_notes(PrApp *app) {
     closedir(nd);
 }
 
-void pr_app_open_file(PrApp *app, const char *abs_path, const char *display_title) {
+void pr_app_open_file_at(PrApp *app, const char *abs_path, const char *display_title, int target_line) {
     FILE *f = fopen(abs_path, "rb");
     if (!f) return;
     fseek(f, 0, SEEK_END);
@@ -101,7 +101,13 @@ void pr_app_open_file(PrApp *app, const char *abs_path, const char *display_titl
     pr_str_append(&app->viewer_text, raw, got);
     free(raw);
     strncpy(app->viewer_title, display_title, sizeof(app->viewer_title) - 1);
+    app->viewer_highlight_line = (target_line > 0) ? target_line : 0;
+    app->viewer_pending_scroll_line = (target_line > 0) ? target_line : 1;
     if (app->center_panel) app->center_panel->active_tab = 1; /* Switch to File Viewer tab */
+}
+
+void pr_app_open_file(PrApp *app, const char *abs_path, const char *display_title) {
+    pr_app_open_file_at(app, abs_path, display_title, 0);
 }
 
 /* ---------- Panel Views ---------- */
@@ -302,6 +308,65 @@ static float measure_tool_preview_lines(PrUi *ui, float max_w, const char *text,
     return h;
 }
 
+/* Extract up to 6 verified workspace-relative `path` or `path:line` citations from assistant prose */
+typedef struct {
+    char rel[256];
+    int  line;
+} PrCitation;
+
+static int extract_verified_citations(const char *ws_root, const char *text, size_t len,
+                                      PrCitation out[6]) {
+    if (!ws_root || !text || len == 0) return 0;
+    int count = 0;
+    size_t i = 0;
+    while (i < len && count < 6) {
+        while (i < len && (isspace((unsigned char)text[i]) || strchr("`'\"()[]<>,;", text[i]))) i++;
+        size_t s = i;
+        while (i < len && !isspace((unsigned char)text[i]) && !strchr("`'\"()[]<>,;", text[i])) i++;
+        size_t tok_len = i - s;
+        if (tok_len < 3 || tok_len >= 250) continue;
+
+        /* Trim trailing punctuation (e.g. "src/server.c:722.") */
+        while (tok_len > 0 && (text[s + tok_len - 1] == '.' || text[s + tok_len - 1] == ':' || text[s + tok_len - 1] == '!')) {
+            tok_len--;
+        }
+        if (tok_len < 3) continue;
+
+        char cand[260];
+        memcpy(cand, text + s, tok_len);
+        cand[tok_len] = '\0';
+
+        /* Quick filter: must contain '/' or a known file extension or Makefile */
+        if (!strchr(cand, '/') && !strchr(cand, '.') && strcmp(cand, "Makefile") != 0) continue;
+        if (strstr(cand, "://") != NULL) continue; /* skip URLs */
+
+        int line = 0;
+        char *colon = strrchr(cand, ':');
+        if (colon && isdigit((unsigned char)colon[1])) {
+            line = atoi(colon + 1);
+            *colon = '\0';
+        }
+        if (cand[0] == '/' || strstr(cand, "..") != NULL) continue;
+
+        /* Deduplicate */
+        bool dup = false;
+        for (int k = 0; k < count; k++) {
+            if (strcmp(out[k].rel, cand) == 0 && out[k].line == line) { dup = true; break; }
+        }
+        if (dup) continue;
+
+        char abs_p[1024];
+        snprintf(abs_p, sizeof(abs_p), "%s/%s", ws_root, cand);
+        struct stat st;
+        if (stat(abs_p, &st) == 0 && S_ISREG(st.st_mode)) {
+            snprintf(out[count].rel, sizeof(out[count].rel), "%s", cand);
+            out[count].line = line;
+            count++;
+        }
+    }
+    return count;
+}
+
 static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
     PrUi *ui = &app->ui;
     float composer_h = 68.0f;
@@ -327,8 +392,11 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
     PrRect appr_r = pr_rect(r.x0, r.y1 - composer_h - appr_h, r.x1, r.y1 - composer_h);
     PrRect comp_bar = pr_rect(r.x0, r.y1 - composer_h, r.x1, r.y1);
 
-    /* Pending file jump (deferred until mutex released) */
+    /* Pending file jump / clipboard copy (deferred until mutex released) */
     char jump_abs[1280] = {0}, jump_ttl[512] = {0};
+    int  jump_line = 0;
+    char *copy_buf = NULL;
+    size_t copy_len = 0;
 
     /* Scrollable message stream */
     pthread_mutex_lock(&app->ipc.mu);
@@ -442,6 +510,7 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
                         if (pr_ui_button(ui, jk, jr, sc.clip, "Open", false)) {
                             snprintf(jump_abs, sizeof(jump_abs), "%s/%s", app->workspace_root, te->jump_path);
                             snprintf(jump_ttl, sizeof(jump_ttl), "%s", te->jump_path);
+                            jump_line = te->jump_line;
                         }
                     }
 
@@ -495,7 +564,49 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
                 y += 22.0f;
             }
 
-            /* 5. Turn footer telemetry */
+            /* 5. Clickable verified `path:line` citation chips + Copy button */
+            if (t->text.len > 0) {
+                PrCitation cits[6];
+                int n_cits = extract_verified_citations(app->workspace_root, t->text.data, t->text.len, cits);
+                float cx = log_r.x0 + pad + 4.0f;
+                bool drew_row = false;
+                for (int ci = 0; ci < n_cits; ci++) {
+                    char clbl[280];
+                    if (cits[ci].line > 0) snprintf(clbl, sizeof(clbl), "%s:%d", cits[ci].rel, cits[ci].line);
+                    else                   snprintf(clbl, sizeof(clbl), "%s", cits[ci].rel);
+                    float cw = pr_plat_measure_text(ui->plat, PR_FONT_UI_BOLD, 10.5f, clbl, strlen(clbl)) + 16.0f;
+                    if (cx + cw > log_r.x1 - pad - 64.0f && drew_row) {
+                        cx = log_r.x0 + pad + 4.0f;
+                        y += 22.0f;
+                    }
+                    PrRect cr = pr_rect(cx, y, cx + cw, y + 19.0f);
+                    uint64_t ck = pr_ui_hash("cite") ^ ((uint64_t)(i * 16 + ci + 1) * 0x517CC1B727220A95ULL);
+                    if (pr_ui_pill(ui, ck, cr, sc.clip, clbl, pr_rgba(0x58A6FF, 0.14f), ui->theme.blue)) {
+                        snprintf(jump_abs, sizeof(jump_abs), "%s/%s", app->workspace_root, cits[ci].rel);
+                        snprintf(jump_ttl, sizeof(jump_ttl), "%s", cits[ci].rel);
+                        jump_line = cits[ci].line;
+                    }
+                    cx += cw + 6.0f;
+                    drew_row = true;
+                }
+                if (t->tok_s > 0.0f) {
+                    PrRect copy_r = pr_rect(log_r.x1 - pad - 56.0f, y, log_r.x1 - pad - 8.0f, y + 19.0f);
+                    uint64_t cpk = pr_ui_hash("copy_ans") ^ ((uint64_t)(i + 1) * 1315423911ULL);
+                    if (pr_ui_button(ui, cpk, copy_r, sc.clip, "Copy", false)) {
+                        free(copy_buf);
+                        copy_buf = malloc(t->text.len + 1);
+                        if (copy_buf) {
+                            memcpy(copy_buf, t->text.data, t->text.len);
+                            copy_buf[t->text.len] = '\0';
+                            copy_len = t->text.len;
+                        }
+                    }
+                    drew_row = true;
+                }
+                if (drew_row) y += 24.0f;
+            }
+
+            /* 6. Turn footer telemetry */
             if (t->tok_s > 0.0f) {
                 char ft[192];
                 if (t->tool_gc_evicted > 0) {
@@ -518,7 +629,11 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
 
     pr_ui_scroll_end(ui, &sc, (y + sc.scroll_y) - log_r.y0 + 18.0f);
 
-    if (jump_abs[0]) pr_app_open_file(app, jump_abs, jump_ttl);
+    if (jump_abs[0]) pr_app_open_file_at(app, jump_abs, jump_ttl, jump_line);
+    if (copy_buf) {
+        pr_plat_clipboard_set(copy_buf, copy_len);
+        free(copy_buf);
+    }
 
     /* Inline Browser Approval Bar (when google_search / visit_page awaits user consent) */
     if (appr_pending) {
@@ -568,18 +683,42 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
 static void draw_view_file_viewer(PrApp *app, PrRect r, PrRect clip) {
     PrUi *ui = &app->ui;
     pr_plat_push_rect(ui->plat, pr_rect(r.x0, r.y0, r.x1, r.y0 + 26.0f), ui->theme.bg_input, clip, 0.0f, 0.0f, 0.5f);
-    const char *ttl = app->viewer_title[0] ? app->viewer_title : "(Click any file in Files or Notes to inspect)";
-    pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 11.5f, (PrVec2){r.x0 + 10.0f, r.y0 + 5.0f}, ui->theme.blue, clip, ttl, strlen(ttl));
+    char ttl_buf[300];
+    if (app->viewer_title[0] && app->viewer_highlight_line > 0) {
+        snprintf(ttl_buf, sizeof(ttl_buf), "%s : L%d", app->viewer_title, app->viewer_highlight_line);
+    } else if (app->viewer_title[0]) {
+        snprintf(ttl_buf, sizeof(ttl_buf), "%s", app->viewer_title);
+    } else {
+        snprintf(ttl_buf, sizeof(ttl_buf), "(Click any file in Files, Notes, or a path:line chip to inspect)");
+    }
+    pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 11.5f, (PrVec2){r.x0 + 10.0f, r.y0 + 5.0f}, ui->theme.blue, clip, ttl_buf, strlen(ttl_buf));
 
     PrRect body = pr_rect(r.x0, r.y0 + 26.0f, r.x1, r.y1);
     float gutter_w = 46.0f;
     pr_plat_push_rect(ui->plat, pr_rect(body.x0, body.y0, body.x0 + gutter_w, body.y1), pr_rgb(0x13161C), clip, 0.0f, 0.0f, 0.5f);
     pr_plat_push_rect(ui->plat, pr_rect(body.x0 + gutter_w, body.y0, body.x0 + gutter_w + 1.0f, body.y1), ui->theme.border, clip, 0.0f, 0.0f, 0.5f);
 
-    PrScrollCtx sc = pr_ui_scroll_begin(ui, pr_ui_hash("scroll_viewer"), body, clip, false);
+    PrFontMetrics fm = pr_plat_font_metrics(ui->plat, PR_FONT_MONO, 11.5f);
+    uint64_t sc_key = pr_ui_hash("scroll_viewer");
+    if (app->viewer_pending_scroll_line > 0) {
+        PrWidgetSlot *sl = pr_ui_slot(ui, sc_key);
+        float target_y = (float)(app->viewer_pending_scroll_line - 1) * fm.line_height - pr_rect_h(body) * 0.25f;
+        if (target_y < 0.0f) target_y = 0.0f;
+        sl->scroll_y = target_y;
+        sl->scroll_target_y = target_y;
+        app->viewer_pending_scroll_line = 0;
+    }
+
+    size_t tlen = strlen(app->viewer_title);
+    bool is_md = (tlen > 3 && strcasecmp(app->viewer_title + tlen - 3, ".md") == 0);
+    bool is_c  = (tlen > 2 && (strcasecmp(app->viewer_title + tlen - 2, ".c") == 0 ||
+                               strcasecmp(app->viewer_title + tlen - 2, ".h") == 0 ||
+                               strcasecmp(app->viewer_title + tlen - 2, ".m") == 0)) ||
+                 (tlen > 6 && strcasecmp(app->viewer_title + tlen - 6, ".metal") == 0);
+
+    PrScrollCtx sc = pr_ui_scroll_begin(ui, sc_key, body, clip, false);
     float y = body.y0 + 8.0f - sc.scroll_y;
     if (app->viewer_text.len > 0) {
-        PrFontMetrics fm = pr_plat_font_metrics(ui->plat, PR_FONT_MONO, 11.5f);
         float code_x = body.x0 + gutter_w + 10.0f;
         float code_w = pr_rect_w(body) - gutter_w - 24.0f;
         if (code_w < 80.0f) code_w = 80.0f;
@@ -594,18 +733,36 @@ static void draw_view_file_viewer(PrApp *app, PrRect r, PrRect clip) {
             if (lh < fm.line_height) lh = fm.line_height;
 
             if (y + lh >= sc.clip.y0 && y <= sc.clip.y1) {
+                bool is_hl = (app->viewer_highlight_line > 0 && lno == app->viewer_highlight_line);
+                if (is_hl) {
+                    pr_plat_push_rect(ui->plat, pr_rect(body.x0, y - 1.0f, body.x1 - 8.0f, y + lh + 1.0f),
+                                      pr_rgba(0xE06C50, 0.16f), sc.clip, 0.0f, 0.0f, 0.5f);
+                    pr_plat_push_rect(ui->plat, pr_rect(body.x0, y - 1.0f, body.x0 + 3.0f, y + lh + 1.0f),
+                                      ui->theme.accent, sc.clip, 0.0f, 0.0f, 0.5f);
+                }
+
                 char lbuf[16];
                 int ln = snprintf(lbuf, sizeof(lbuf), "%4d", lno);
-                pr_plat_draw_text(ui->plat, PR_FONT_MONO, 11.0f, (PrVec2){body.x0 + 6.0f, y}, ui->theme.text_dim, sc.clip, lbuf, (size_t)ln);
+                pr_plat_draw_text(ui->plat, PR_FONT_MONO, 11.0f, (PrVec2){body.x0 + 6.0f, y},
+                                  is_hl ? ui->theme.accent : ui->theme.text_dim, sc.clip, lbuf, (size_t)ln);
 
                 if (ll > 0) {
                     const char *t = p;
                     while (t < p + ll && (*t == ' ' || *t == '\t')) t++;
+                    PrFontKind fk = PR_FONT_MONO;
                     PrColor col = ui->theme.text;
-                    if (t < p + ll && (*t == '#' || (t + 1 < p + ll && t[0] == '/' && (t[1] == '/' || t[1] == '*')))) {
-                        col = pr_rgb(0x6E8B74); /* subtle comment green-gray */
+                    if (is_md && t < p + ll && *t == '#') {
+                        fk = PR_FONT_MONO_BOLD;
+                        col = ui->theme.blue;
+                    } else if (is_c && t < p + ll && *t == '#') {
+                        col = ui->theme.purple;
+                    } else if (t < p + ll && (*t == '#' || (t + 1 < p + ll && t[0] == '/' && (t[1] == '/' || t[1] == '*')))) {
+                        col = pr_rgb(0x6E8B74);
+                    } else if (is_c && (strncmp(t, "static ", 7) == 0 || strncmp(t, "typedef ", 8) == 0 ||
+                                        strncmp(t, "struct ", 7) == 0 || strncmp(t, "return ", 7) == 0)) {
+                        col = pr_rgb(0xD8E4F8);
                     }
-                    pr_ui_draw_wrapped(ui, PR_FONT_MONO, 11.5f, (PrVec2){code_x, y}, code_w, col, sc.clip, p, ll);
+                    pr_ui_draw_wrapped(ui, fk, 11.5f, (PrVec2){code_x, y}, code_w, col, sc.clip, p, ll);
                 }
             }
             y += lh;
@@ -928,6 +1085,8 @@ static void draw_command_palette(PrApp *app) {
         "Compact Conversation  (/compact)",
         "Toggle Read-Only Sandbox Mode",
         "Toggle Companion Tools ON / OFF",
+        "Toggle Left Sidebar  (Cmd+B)",
+        "Toggle X-Ray Panels  (Cmd+I)",
         "Dump Live KV History",
         "Reset KV Context",
         "Save Session Checkpoint (/tmp/pr_app_session.prckpt)",
@@ -1019,13 +1178,15 @@ static void draw_command_palette(PrApp *app) {
             case 3: pr_ipc_compact(&app->ipc); break;
             case 4: pr_ipc_set_read_only(&app->ipc, !app->ipc.tools.read_only_mode); break;
             case 5: pr_ipc_set_tools_enabled(&app->ipc, !app->ipc.tools_enabled); break;
-            case 6: pr_ipc_request_history(&app->ipc); break;
-            case 7: pr_ipc_reset(&app->ipc); break;
-            case 8: pr_ipc_checkpoint(&app->ipc, "/tmp/pr_app_session.prckpt"); break;
-            case 9: pr_ipc_set_effort(&app->ipc, "low"); break;
-            case 10: pr_ipc_set_effort(&app->ipc, "high"); break;
-            case 11: pr_ipc_set_effort(&app->ipc, "max"); break;
-            case 12: app->show_think = !app->show_think; break;
+            case 6: app->hide_left = !app->hide_left; break;
+            case 7: app->hide_right = !app->hide_right; break;
+            case 8: pr_ipc_request_history(&app->ipc); break;
+            case 9: pr_ipc_reset(&app->ipc); break;
+            case 10: pr_ipc_checkpoint(&app->ipc, "/tmp/pr_app_session.prckpt"); break;
+            case 11: pr_ipc_set_effort(&app->ipc, "low"); break;
+            case 12: pr_ipc_set_effort(&app->ipc, "high"); break;
+            case 13: pr_ipc_set_effort(&app->ipc, "max"); break;
+            case 14: app->show_think = !app->show_think; break;
             default: break;
         }
     }
@@ -1039,7 +1200,7 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
 
     pr_ui_begin_frame(ui, dt);
 
-    /* Global hotkeys (Cmd+K palette, Cmd+O folder, Esc cancel/close palette) */
+    /* Global hotkeys (Cmd+K palette, Cmd+O folder, Cmd+B/I sidebars, Cmd+1..4 tabs, Cmd+L composer, Esc cancel) */
     for (size_t i = 0; i < ui->n_events; i++) {
         PrEvent *e = &ui->events[i];
         if (e->kind == PR_EV_KEY_DOWN) {
@@ -1059,6 +1220,24 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
                     pr_app_refresh_dir(app);
                     pr_app_refresh_notes(app);
                 }
+            } else if (e->key == PR_KEY_B && (e->mods & PR_MOD_CMD)) {
+                app->hide_left = !app->hide_left;
+            } else if (e->key == PR_KEY_I && (e->mods & PR_MOD_CMD)) {
+                app->hide_right = !app->hide_right;
+            } else if (e->key == PR_KEY_L && (e->mods & PR_MOD_CMD)) {
+                app->palette_open = false;
+                if (app->center_panel) app->center_panel->active_tab = 0;
+                ui->focus_key = pr_ui_hash("composer_edit");
+            } else if (e->key == PR_KEY_1 && (e->mods & PR_MOD_CMD)) {
+                if (app->center_panel) app->center_panel->active_tab = 0;
+            } else if (e->key == PR_KEY_2 && (e->mods & PR_MOD_CMD)) {
+                if (app->center_panel) app->center_panel->active_tab = 1;
+            } else if (e->key == PR_KEY_3 && (e->mods & PR_MOD_CMD)) {
+                app->hide_left = false;
+                if (app->left_panel) app->left_panel->active_tab = 0;
+            } else if (e->key == PR_KEY_4 && (e->mods & PR_MOD_CMD)) {
+                app->hide_left = false;
+                if (app->left_panel) app->left_panel->active_tab = 1;
             } else if (e->key == PR_KEY_ESCAPE) {
                 if (app->palette_open) {
                     app->palette_open = false;
@@ -1075,8 +1254,25 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
     PrRect body_r = pr_rect(vp.x0, vp.y0 + 38.0f, vp.x1, vp.y1);
 
     draw_top_bar(app, top_r, vp);
-    pr_panel_layout(ui, app->root_panel, body_r, vp);
-    render_panel_tree(app, app->root_panel, vp);
+    /* Pick active subtree cleanly when left/right sidebars are toggled via Cmd+B / Cmd+I */
+    PrPanel *active_root = app->root_panel;
+    if (app->hide_left && app->hide_right) {
+        active_root = app->center_panel;
+    } else if (app->hide_left) {
+        active_root = app->root_panel->child[1]; /* center | right */
+    } else if (app->hide_right) {
+        /* Temporarily present left | center without allocating */
+        PrPanel tmp = *app->root_panel;
+        tmp.child[1] = app->center_panel;
+        pr_panel_layout(ui, &tmp, body_r, vp);
+        app->root_panel->split_pct = tmp.split_pct;
+        render_panel_tree(app, &tmp, vp);
+        active_root = NULL;
+    }
+    if (active_root) {
+        pr_panel_layout(ui, active_root, body_r, vp);
+        render_panel_tree(app, active_root, vp);
+    }
 
     if (app->palette_open) {
         draw_command_palette(app);
@@ -1175,7 +1371,9 @@ void pr_app_init(PrApp *app, PrPlatform *plat, const PrAppConfig *cfg) {
     PrPanel *right_p  = pr_panel_split(pr_ui_hash("split_right"), PR_SPLIT_Y, 0.46f, rtop_p, rbot_p);
     PrPanel *mid_r    = pr_panel_split(pr_ui_hash("split_mid_r"), PR_SPLIT_X, 0.67f, center_p, right_p);
     app->root_panel   = pr_panel_split(pr_ui_hash("split_root"), PR_SPLIT_X, 0.21f, left_p, mid_r);
+    app->left_panel   = left_p;
     app->center_panel = center_p;
+    app->right_panel  = right_p;
 
     pr_app_refresh_dir(app);
     pr_app_refresh_notes(app);

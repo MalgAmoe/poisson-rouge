@@ -44,7 +44,11 @@ typedef struct {
     PrUi        ui;
     PrIpc       ipc;
     PrPanel    *root_panel;
+    PrPanel    *left_panel;
     PrPanel    *center_panel;
+    PrPanel    *right_panel;
+    bool        hide_left;
+    bool        hide_right;
 
     /* Workspace & File Viewer */
     char        workspace_root[512];
@@ -53,6 +57,8 @@ typedef struct {
     int         n_entries;
     char        viewer_title[256];
     PrStr       viewer_text;
+    int         viewer_highlight_line;
+    int         viewer_pending_scroll_line;
 
     /* Persistent notes viewer */
     char        notes_dir[512];
@@ -85,5 +91,6 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt);
 void pr_app_refresh_dir(PrApp *app);
 void pr_app_refresh_notes(PrApp *app);
 void pr_app_open_file(PrApp *app, const char *abs_path, const char *display_title);
+void pr_app_open_file_at(PrApp *app, const char *abs_path, const char *display_title, int target_line);
 
 #endif /* PR_APP_H */

@@ -332,7 +332,9 @@ static PrKey translate_key(unsigned short kc, NSString *chars) {
         unichar ch = [[chars lowercaseString] characterAtIndex:0];
         switch (ch) {
             case 'a': return PR_KEY_A;
+            case 'b': return PR_KEY_B;
             case 'c': return PR_KEY_C;
+            case 'i': return PR_KEY_I;
             case 'k': return PR_KEY_K;
             case 'l': return PR_KEY_L;
             case 'n': return PR_KEY_N;

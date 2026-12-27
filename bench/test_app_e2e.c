@@ -1,13 +1,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "pr_ipc.h"
 
-/* Stub pr_plat_wakeup so we can exercise the REAL pr_ipc.c + pr_tools.c + pr_web.c
+/* Stubs so we can exercise the REAL pr_ipc.c + pr_tools.c + pr_web.c
  * end-to-end against a live `build/poisson_rouge --serve-sock` daemon. */
 void pr_plat_wakeup(PrPlatform *p) { (void)p; }
+double pr_plat_time_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
 
 static bool wait_turn(PrIpc *ipc, const char *label) {
     for (int i = 0; i < 600; i++) {

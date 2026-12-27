@@ -522,6 +522,33 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
         json_get_str(line, "s", &s);
         bool is_special = (json_find_key(line, "special") != NULL);
 
+        /* Real-time decode tok/s sampling every ~0.35s so sparklines animate live */
+        double now = pr_plat_time_sec();
+        if (ipc->stream_win_t0 <= 0.0) {
+            ipc->stream_win_t0 = now;
+            ipc->stream_win_toks = 0;
+        }
+        ipc->stream_win_toks++;
+        double dt_win = now - ipc->stream_win_t0;
+        if (dt_win >= 0.35 && ipc->stream_win_toks >= 2) {
+            float live_ts = (float)((double)ipc->stream_win_toks / dt_win);
+            if (live_ts > 0.1f && live_ts < 200.0f) {
+                ipc->last_tok_s = live_ts;
+                int c1 = ipc->spark_count;
+                push_spark(ipc->spark_tok_s, &c1, live_ts);
+                int c2 = ipc->spark_count;
+                push_spark(ipc->spark_hit, &c2, ipc->last_hit_pct);
+                int c3 = ipc->spark_count;
+                float sp = ipc->last_spec_prop ? (100.0f * (float)ipc->last_spec_acc / (float)ipc->last_spec_prop) : 0.0f;
+                push_spark(ipc->spark_spec, &c3, sp);
+                ipc->spark_count = c1;
+                snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+                         "Streaming | %.1f tok/s | pos %u/%u", live_ts, ipc->pos, ipc->max_seq);
+            }
+            ipc->stream_win_t0 = now;
+            ipc->stream_win_toks = 0;
+        }
+
         if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
             PrTurn *t = &ipc->turns[ipc->n_turns - 1];
             t->generated++;
@@ -537,6 +564,8 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
             }
         }
     } else if (strcmp(ev.data, "done") == 0) {
+        ipc->stream_win_t0 = 0.0;
+        ipc->stream_win_toks = 0;
         if (!ipc->agent_busy) ipc->state = PR_CONN_READY;
         uint32_t pos = 0, gen = 0, th_toks = 0, th_gc = 0, hits = 0, misses = 0, sp_acc = 0, sp_prop = 0;
         double tok_s = 0.0, phys = 0.0, press = 0.0;

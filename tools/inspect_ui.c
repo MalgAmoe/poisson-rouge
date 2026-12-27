@@ -86,8 +86,9 @@ static bool check_invariants(const char *scenario, const PrUiObs *obs) {
             }
         }
     }
-    if (panels < 4) {
-        fprintf(stderr, "[inspect_ui] FAIL %s: expected >=4 panels, got %d\n", scenario, panels);
+    int min_panels = (strcmp(scenario, "focus-mode") == 0) ? 1 : 4;
+    if (panels < min_panels) {
+        fprintf(stderr, "[inspect_ui] FAIL %s: expected >=%d panels, got %d\n", scenario, min_panels, panels);
         ok = false;
     }
     return ok;
@@ -242,7 +243,15 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         pr_plat_inject_event(plat, t);
     } else if (strcmp(name, "file-viewer") == 0) {
         populate_telemetry(&app->ipc);
-        pr_app_open_file(app, "Makefile", "Makefile");
+        pr_app_open_file_at(app, "src/server.c", "src/server.c", 722);
+    } else if (strcmp(name, "focus-mode") == 0) {
+        populate_telemetry(&app->ipc);
+        populate_rich_conversation(&app->ipc);
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+        PrEvent kb = { .kind = PR_EV_KEY_DOWN, .key = PR_KEY_B, .mods = PR_MOD_CMD };
+        PrEvent ki = { .kind = PR_EV_KEY_DOWN, .key = PR_KEY_I, .mods = PR_MOD_CMD };
+        pr_plat_inject_event(plat, kb);
+        pr_plat_inject_event(plat, ki);
     } else if (strcmp(name, "kv-inspector") == 0) {
         populate_telemetry(&app->ipc);
         const char *dump =
@@ -299,6 +308,7 @@ int main(int argc, char **argv) {
         "command-palette",
         "file-viewer",
         "kv-inspector",
+        "focus-mode",
     };
     const int n_sc = (int)(sizeof(SCENARIOS) / sizeof(SCENARIOS[0]));
 

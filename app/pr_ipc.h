@@ -145,6 +145,10 @@ typedef struct {
     float           spark_spec[PR_SPARK_LEN];
     int             spark_count;
 
+    /* Real-time decode rate sampling window (for live sparklines during streaming) */
+    double          stream_win_t0;
+    uint32_t        stream_win_toks;
+
     /* Conversation turns */
     PrTurn          turns[PR_MAX_TURNS];
     int             n_turns;
