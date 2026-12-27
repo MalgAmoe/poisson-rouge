@@ -4,6 +4,7 @@
 #include "pr_ui_types.h"
 
 typedef struct PrPlatform PrPlatform;
+typedef struct PrImage    PrImage;
 
 typedef void (*PrFrameCallback)(PrPlatform *plat, void *userdata, float dt_sec);
 
@@ -79,6 +80,12 @@ float         pr_plat_draw_text(
     const char *utf8,
     size_t      len
 );
+
+/* Full-color RGBA image & PDF-page loading (ImageIO + CoreGraphics) */
+PrImage *pr_plat_load_image(PrPlatform *plat, const char *abs_path, int pdf_page,
+                             int *out_w, int *out_h, int *out_total_pages);
+void     pr_plat_free_image(PrImage *img);
+void     pr_plat_push_image(PrPlatform *plat, PrImage *img, PrRect rect, PrRect clip, float radius);
 
 /* Clipboard & native macOS folder picker */
 char *pr_plat_clipboard_get(void);

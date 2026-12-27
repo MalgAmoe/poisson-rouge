@@ -266,6 +266,29 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         PrEvent t = { .kind = PR_EV_TEXT };
         snprintf(t.text, sizeof(t.text), "comp");
         pr_plat_inject_event(plat, t);
+    } else if (strcmp(name, "quick-open") == 0) {
+        populate_telemetry(&app->ipc);
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+        PrEvent kp = { .kind = PR_EV_KEY_DOWN, .key = PR_KEY_P, .mods = PR_MOD_CMD };
+        pr_plat_inject_event(plat, kp);
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+        PrEvent tx = { .kind = PR_EV_TEXT };
+        snprintf(tx.text, sizeof(tx.text), "pr_");
+        pr_plat_inject_event(plat, tx);
+    } else if (strcmp(name, "search-panel") == 0) {
+        populate_telemetry(&app->ipc);
+        int ti = 0;
+        PrPanel *sp = pr_panel_find_view(app->root_panel, VIEW_SEARCH, &ti);
+        if (sp) sp->active_tab = ti;
+        pr_app_run_search(app, "write_all_fd");
+    } else if (strcmp(name, "hex-viewer") == 0) {
+        populate_telemetry(&app->ipc);
+        pr_app_open_file(app, "build/nemochonk_kernels.metallib", "build/nemochonk_kernels.metallib");
+    } else if (strcmp(name, "image-viewer") == 0) {
+        populate_telemetry(&app->ipc);
+        char sample_png[512];
+        snprintf(sample_png, sizeof(sample_png), "%s/conversation-tools-diff.png", out_dir);
+        pr_app_open_file(app, sample_png, "conversation-tools-diff.png");
     } else if (strcmp(name, "tab-drag") == 0) {
         populate_telemetry(&app->ipc);
         populate_rich_conversation(&app->ipc);
@@ -362,6 +385,10 @@ int main(int argc, char **argv) {
         "kv-inspector",
         "focus-mode",
         "tab-drag",
+        "quick-open",
+        "search-panel",
+        "hex-viewer",
+        "image-viewer",
     };
     const int n_sc = (int)(sizeof(SCENARIOS) / sizeof(SCENARIOS[0]));
 

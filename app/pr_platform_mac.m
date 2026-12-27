@@ -21,7 +21,15 @@
 #define PR_MAX_RECTS       65536
 #define PR_INIT_RECT_CAP   4096
 #define PR_INFLIGHT_FRAMES 3
+#define PR_MAX_FRAME_IMGS  16
 #define PR_FONT_CACHE_CAP  32
+
+struct PrImage {
+    id<MTLTexture> tex;
+    int            w;
+    int            h;
+    int            total_pages;
+};
 
 typedef struct {
     float viewport_size[2];
@@ -60,12 +68,15 @@ struct PrPlatform {
     id<MTLCommandQueue>        queue;
     id<MTLRenderPipelineState> pipeline;
     id<MTLTexture>             atlas_tex;
+    id<MTLTexture>             dummy_tex;
     id<MTLSamplerState>        atlas_sampler;
     id<MTLBuffer>              inst_buf[PR_INFLIGHT_FRAMES];
     size_t                     inst_buf_cap[PR_INFLIGHT_FRAMES];
     int                        inflight_idx;
     dispatch_semaphore_t       inflight_sem;
     id<MTLTexture>             offscreen_tex;
+    id<MTLTexture>             frame_imgs[PR_MAX_FRAME_IMGS];
+    int                        n_frame_imgs;
     bool                       headless;
 
     /* Glyph atlas shelf packer */
@@ -339,11 +350,13 @@ static PrKey translate_key(unsigned short kc, NSString *chars) {
             case 'a': return PR_KEY_A;
             case 'b': return PR_KEY_B;
             case 'c': return PR_KEY_C;
+            case 'f': return PR_KEY_F;
             case 'i': return PR_KEY_I;
             case 'k': return PR_KEY_K;
             case 'l': return PR_KEY_L;
             case 'n': return PR_KEY_N;
             case 'o': return PR_KEY_O;
+            case 'p': return PR_KEY_P;
             case 'r': return PR_KEY_R;
             case 'v': return PR_KEY_V;
             case 'w': return PR_KEY_W;
@@ -408,12 +421,35 @@ static id<MTLCommandBuffer> encode_rects_pass(PrPlatform *p, id<MTLTexture> targ
         [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
         [enc setVertexBuffer:p->inst_buf[slot] offset:0 atIndex:1];
         [enc setFragmentTexture:p->atlas_tex atIndex:0];
+        [enc setFragmentTexture:p->dummy_tex atIndex:1];
         [enc setFragmentSamplerState:p->atlas_sampler atIndex:0];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
-                vertexStart:0
-                vertexCount:4
-              instanceCount:(NSUInteger)count];
+
+        /* Single draw call when no RGBA images are on screen; batch contiguous runs preserving painter order */
+        size_t i = 0;
+        while (i < count) {
+            int img_slot = (p->rects[i].params[2] > 1.5f) ? (int)p->rects[i].params[3] : -1;
+            size_t j = i + 1;
+            while (j < count) {
+                int ns = (p->rects[j].params[2] > 1.5f) ? (int)p->rects[j].params[3] : -1;
+                if (ns != img_slot) break;
+                j++;
+            }
+            if (img_slot >= 0 && img_slot < p->n_frame_imgs && p->frame_imgs[img_slot]) {
+                [enc setFragmentTexture:p->frame_imgs[img_slot] atIndex:1];
+            } else {
+                [enc setFragmentTexture:p->dummy_tex atIndex:1];
+            }
+            [enc setVertexBufferOffset:(NSUInteger)(i * sizeof(PrRectInst)) atIndex:1];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
+                    vertexStart:0
+                    vertexCount:4
+                  instanceCount:(NSUInteger)(j - i)];
+            i = j;
+        }
     }
+
+    for (int k = 0; k < p->n_frame_imgs; k++) p->frame_imgs[k] = nil;
+    p->n_frame_imgs = 0;
 
     [enc endEncoding];
     if (drawable) [cb presentDrawable:drawable];
@@ -751,6 +787,13 @@ static bool init_metal_core(PrPlatform *p, const char *metallib_path) {
     p->shelf_y = 1;
     p->shelf_h = 0;
 
+    MTLTextureDescriptor *dtd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                   width:1 height:1 mipmapped:NO];
+    dtd.usage = MTLTextureUsageShaderRead;
+    p->dummy_tex = [p->device newTextureWithDescriptor:dtd];
+    uint32_t white_px = 0xFFFFFFFFu;
+    [p->dummy_tex replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&white_px bytesPerRow:4];
+
     MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
     sd.minFilter = MTLSamplerMinMagFilterLinear;
     sd.magFilter = MTLSamplerMinMagFilterLinear;
@@ -1070,6 +1113,142 @@ float pr_plat_draw_text(
         x += g->advance;
     }
     return x - top_left.x;
+}
+
+/* ---------- Full-Color RGBA Image & PDF-Page Loader ---------- */
+
+PrImage *pr_plat_load_image(PrPlatform *p, const char *abs_path, int pdf_page,
+                             int *out_w, int *out_h, int *out_total_pages) {
+    if (!p || !p->device || !abs_path || !abs_path[0]) return NULL;
+    @autoreleasepool {
+        NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:abs_path]];
+        CGImageRef cg_img = NULL;
+        int total_pages = 1;
+        uint8_t *bgra = NULL;
+        int iw = 0, ih = 0;
+
+        size_t plen = strlen(abs_path);
+        bool is_pdf = (plen > 4 && strcasecmp(abs_path + plen - 4, ".pdf") == 0);
+        if (is_pdf) {
+            CGPDFDocumentRef doc = CGPDFDocumentCreateWithURL((__bridge CFURLRef)url);
+            if (!doc) return NULL;
+            total_pages = (int)CGPDFDocumentGetNumberOfPages(doc);
+            if (total_pages < 1) { CGPDFDocumentRelease(doc); return NULL; }
+            int pg = (pdf_page < 1) ? 1 : (pdf_page > total_pages ? total_pages : pdf_page);
+            CGPDFPageRef page = CGPDFDocumentGetPage(doc, (size_t)pg);
+            if (!page) { CGPDFDocumentRelease(doc); return NULL; }
+            CGRect box = CGPDFPageGetBoxRect(page, kCGPDFMediaBox);
+            double scale = 2.0;
+            if (box.size.width * scale > 1800.0) scale = 1800.0 / box.size.width;
+            if (box.size.height * scale > 1800.0) scale = 1800.0 / box.size.height;
+            iw = (int)fmax(1.0, round(box.size.width * scale));
+            ih = (int)fmax(1.0, round(box.size.height * scale));
+            bgra = calloc((size_t)iw * (size_t)ih * 4u, 1);
+            if (bgra) {
+                CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+                CGBitmapInfo bi = (CGBitmapInfo)kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst;
+                CGContextRef ctx = CGBitmapContextCreate(bgra, (size_t)iw, (size_t)ih, 8, (size_t)iw * 4u, cs, bi);
+                if (ctx) {
+                    CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
+                    CGContextFillRect(ctx, CGRectMake(0, 0, iw, ih));
+                    CGContextScaleCTM(ctx, scale, scale);
+                    CGContextTranslateCTM(ctx, -box.origin.x, -box.origin.y);
+                    CGContextDrawPDFPage(ctx, page);
+                    CGContextRelease(ctx);
+                }
+                CGColorSpaceRelease(cs);
+            }
+            CGPDFDocumentRelease(doc);
+        } else {
+            CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+            if (!src) return NULL;
+            cg_img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+            CFRelease(src);
+            if (!cg_img) return NULL;
+
+            iw = (int)CGImageGetWidth(cg_img);
+            ih = (int)CGImageGetHeight(cg_img);
+            if (iw <= 0 || ih <= 0) { CGImageRelease(cg_img); return NULL; }
+            if (iw > 2048 || ih > 2048) {
+                double sc = 2048.0 / (double)(iw > ih ? iw : ih);
+                iw = (int)fmax(1.0, round(iw * sc));
+                ih = (int)fmax(1.0, round(ih * sc));
+            }
+            bgra = calloc((size_t)iw * (size_t)ih * 4u, 1);
+            if (bgra) {
+                CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+                CGBitmapInfo bi = (CGBitmapInfo)kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst;
+                CGContextRef ctx = CGBitmapContextCreate(bgra, (size_t)iw, (size_t)ih, 8, (size_t)iw * 4u, cs, bi);
+                if (ctx) {
+                    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+                    CGContextDrawImage(ctx, CGRectMake(0, 0, iw, ih), cg_img);
+                    CGContextRelease(ctx);
+                }
+                CGColorSpaceRelease(cs);
+            }
+            CGImageRelease(cg_img);
+        }
+
+        if (!bgra) return NULL;
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:(NSUInteger)iw
+                                                                                     height:(NSUInteger)ih
+                                                                                  mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> tex = [p->device newTextureWithDescriptor:td];
+        [tex replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)iw, (NSUInteger)ih)
+               mipmapLevel:0
+                 withBytes:bgra
+               bytesPerRow:(NSUInteger)iw * 4u];
+        free(bgra);
+
+        PrImage *img = calloc(1, sizeof(*img));
+        if (!img) return NULL;
+        img->tex = tex;
+        img->w = iw;
+        img->h = ih;
+        img->total_pages = total_pages;
+        if (out_w) *out_w = iw;
+        if (out_h) *out_h = ih;
+        if (out_total_pages) *out_total_pages = total_pages;
+        return img;
+    }
+}
+
+void pr_plat_free_image(PrImage *img) {
+    if (!img) return;
+    img->tex = nil;
+    free(img);
+}
+
+void pr_plat_push_image(PrPlatform *p, PrImage *img, PrRect rect, PrRect clip, float radius) {
+    if (!p || !img || !img->tex || p->n_rects >= p->cap_rects) return;
+    if (rect.x1 <= rect.x0 || rect.y1 <= rect.y0) return;
+
+    int img_slot = -1;
+    for (int i = 0; i < p->n_frame_imgs; i++) {
+        if (p->frame_imgs[i] == img->tex) { img_slot = i; break; }
+    }
+    if (img_slot < 0) {
+        if (p->n_frame_imgs >= PR_MAX_FRAME_IMGS) return;
+        img_slot = p->n_frame_imgs++;
+        p->frame_imgs[img_slot] = img->tex;
+    }
+
+    PrRectInst *r = &p->rects[p->n_rects++];
+    r->rect[0] = rect.x0; r->rect[1] = rect.y0; r->rect[2] = rect.x1; r->rect[3] = rect.y1;
+    r->uv[0] = 0.0f; r->uv[1] = 0.0f; r->uv[2] = 1.0f; r->uv[3] = 1.0f;
+    PrColor white = {1.0f, 1.0f, 1.0f, 1.0f};
+    set_c4(r->color_tl, white);
+    set_c4(r->color_tr, white);
+    set_c4(r->color_bl, white);
+    set_c4(r->color_br, white);
+    r->clip_rect[0] = clip.x0; r->clip_rect[1] = clip.y0; r->clip_rect[2] = clip.x1; r->clip_rect[3] = clip.y1;
+    r->corner_radii[0] = r->corner_radii[1] = r->corner_radii[2] = r->corner_radii[3] = radius;
+    r->params[0] = 0.0f;
+    r->params[1] = 0.5f;
+    r->params[2] = 2.0f; /* > 1.5 -> full-color RGBA image path */
+    r->params[3] = (float)img_slot;
 }
 
 char *pr_plat_clipboard_get(void) {

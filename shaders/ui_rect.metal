@@ -94,6 +94,7 @@ static inline float rect_sdf(float2 sample_pos, float2 half_sz, float r) {
 fragment float4 ui_rect_fs(
     UiVertOut in [[stage_in]],
     texture2d<float> glyph_atlas [[texture(0)]],
+    texture2d<float> image_tex   [[texture(1)]],
     sampler          atlas_samp  [[sampler(0)]]
 ) {
     // Per-instance software clip rect (zero Metal scissor flushes!)
@@ -103,6 +104,16 @@ fragment float4 ui_rect_fs(
     }
 
     float4 color = in.color;
+
+    // Full-color RGBA image / PDF-page path (with rounded-rect clip)
+    if (in.tex_weight > 1.5f) {
+        float4 texel = image_tex.sample(atlas_samp, in.uv);
+        float d_outer = rect_sdf(in.local_pos, in.half_size, in.corner_radius);
+        float outer_alpha = 1.0f - smoothstep(-in.edge_softness, in.edge_softness, d_outer);
+        float4 out_col = float4(texel.rgb * color.rgb, texel.a * color.a * outer_alpha);
+        if (out_col.a <= 0.002f) discard_fragment();
+        return out_col;
+    }
 
     // Glyph path: sample R8 alpha coverage from CoreText Retina atlas
     if (in.tex_weight > 0.5f) {

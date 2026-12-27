@@ -617,14 +617,16 @@ bool pr_ui_text_edit(
     pr_plat_push_rect(ui->plat, r, ui->theme.bg_input, clip, 5.0f, 0.0f, 0.5f);
     pr_plat_push_rect(ui->plat, r, focused ? ui->theme.accent : ui->theme.border, clip, 5.0f, 1.0f, 0.5f);
 
-    PrRect inner = pr_rect(r.x0 + 10.0f, r.y0 + 8.0f, r.x1 - 10.0f, r.y1 - 8.0f);
-    PrRect iclip = pr_rect_intersect(inner, clip);
-    float pt = 13.0f;
+    float pt = (!multiline && pr_rect_h(r) <= 30.0f) ? 12.0f : 13.0f;
     PrFontMetrics fm = pr_plat_font_metrics(ui->plat, PR_FONT_MONO, pt);
+    float ty = multiline ? (r.y0 + 8.0f) : floorf(r.y0 + 0.5f * (pr_rect_h(r) - fm.line_height));
+    if (ty < r.y0 + 2.0f) ty = r.y0 + 2.0f;
+    PrRect inner = pr_rect(r.x0 + 10.0f, ty, r.x1 - 10.0f, r.y1 - 2.0f);
+    PrRect iclip = pr_rect_intersect(pr_rect(r.x0 + 8.0f, r.y0 + 2.0f, r.x1 - 8.0f, r.y1 - 2.0f), clip);
 
     if (ed->len == 0) {
         if (placeholder && placeholder[0]) {
-            pr_plat_draw_text(ui->plat, PR_FONT_UI, 12.5f, (PrVec2){inner.x0, inner.y0 + 1.0f},
+            pr_plat_draw_text(ui->plat, PR_FONT_UI, pt - 0.5f, (PrVec2){inner.x0, inner.y0},
                               ui->theme.text_dim, iclip, placeholder, strlen(placeholder));
         }
         if (focused) {
