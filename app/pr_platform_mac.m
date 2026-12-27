@@ -1,0 +1,967 @@
+// Poisson Rouge — Native macOS Platform, Metal 2D Renderer & CoreText Glyph Atlas
+// Zero third-party dependencies: AppKit + QuartzCore (CAMetalLayer) + Metal + CoreText.
+
+#import <Cocoa/Cocoa.h>
+#import <CoreText/CoreText.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+#include <mach/mach_time.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "pr_platform.h"
+
+#define PR_ATLAS_SIZE      2048
+#define PR_GLYPH_TABLE_CAP 8192 /* power of 2 */
+#define PR_MAX_EVENTS      256
+#define PR_MAX_RECTS       65536
+#define PR_FONT_CACHE_CAP  32
+
+typedef struct {
+    float viewport_size[2];
+    float dpi_scale;
+    float pad;
+} UiUniforms;
+
+typedef struct {
+    uint64_t key; /* (font_kind << 48) | (px_10x << 32) | codepoint */
+    bool     used;
+    float    u0, v0, u1, v1;
+    float    bx, by; /* bearing in logical points relative to baseline */
+    float    w, h;   /* quad size in logical points */
+    float    advance;
+} GlyphEntry;
+
+typedef struct {
+    PrFontKind    kind;
+    int           pt_10x;
+    CTFontRef     ct_font;
+    PrFontMetrics metrics;
+} CachedFont;
+
+@interface PrMetalView : NSView
+@property (nonatomic, assign) PrPlatform *plat;
+@end
+
+@class PrAppDelegate;
+
+struct PrPlatform {
+    NSWindow                  *window;
+    PrMetalView               *view;
+    PrAppDelegate             *delegate;
+    CAMetalLayer              *metal_layer;
+    id<MTLDevice>              device;
+    id<MTLCommandQueue>        queue;
+    id<MTLRenderPipelineState> pipeline;
+    id<MTLTexture>             atlas_tex;
+    id<MTLSamplerState>        atlas_sampler;
+    id<MTLBuffer>              inst_buf;
+
+    /* Glyph atlas shelf packer */
+    int        shelf_x;
+    int        shelf_y;
+    int        shelf_h;
+    GlyphEntry glyphs[PR_GLYPH_TABLE_CAP];
+
+    /* CoreText font cache */
+    CachedFont fonts[PR_FONT_CACHE_CAP];
+    int        n_fonts;
+
+    /* Per-frame instanced rect batch */
+    PrRectInst *rects;
+    size_t      n_rects;
+    size_t      cap_rects;
+
+    /* Input queue */
+    PrEvent  events[PR_MAX_EVENTS];
+    size_t   n_events;
+    PrVec2   mouse_pos;
+    bool     mouse_down[3];
+    uint32_t mods;
+    PrCursorKind cur_cursor;
+
+    /* Viewport & timing */
+    PrVec2          viewport;
+    float           dpi_scale;
+    double          last_frame_t;
+    bool            anim_requested;
+    NSTimer        *anim_timer;
+    PrFrameCallback on_frame;
+    void           *userdata;
+};
+
+/* ---------- High-Res Time ---------- */
+
+double pr_plat_time_sec(void) {
+    static mach_timebase_info_data_t tb = {0, 0};
+    if (tb.denom == 0) mach_timebase_info(&tb);
+    uint64_t ns = (mach_absolute_time() * tb.numer) / tb.denom;
+    return (double)ns * 1e-9;
+}
+
+/* ---------- UTF-8 Decoder ---------- */
+
+static uint32_t utf8_next(const char *s, size_t len, size_t *io_pos) {
+    size_t i = *io_pos;
+    if (i >= len) return 0;
+    uint8_t c = (uint8_t)s[i++];
+    uint32_t cp = c;
+    if (c < 0x80u) {
+        cp = c;
+    } else if ((c & 0xE0u) == 0xC0u && i < len) {
+        cp = ((uint32_t)(c & 0x1Fu) << 6) | ((uint32_t)s[i++] & 0x3Fu);
+    } else if ((c & 0xF0u) == 0xE0u && i + 1 < len) {
+        cp = ((uint32_t)(c & 0x0Fu) << 12) |
+             (((uint32_t)s[i] & 0x3Fu) << 6) |
+             ((uint32_t)s[i + 1] & 0x3Fu);
+        i += 2;
+    } else if ((c & 0xF8u) == 0xF0u && i + 2 < len) {
+        cp = ((uint32_t)(c & 0x07u) << 18) |
+             (((uint32_t)s[i] & 0x3Fu) << 12) |
+             (((uint32_t)s[i + 1] & 0x3Fu) << 6) |
+             ((uint32_t)s[i + 2] & 0x3Fu);
+        i += 3;
+    } else {
+        cp = '?';
+    }
+    *io_pos = i;
+    return cp;
+}
+
+/* ---------- CoreText Font & Retina Glyph Atlas ---------- */
+
+static CachedFont *get_cached_font(PrPlatform *p, PrFontKind kind, float pt_size) {
+    int pt10 = (int)lrintf(pt_size * 10.0f);
+    if (pt10 < 70) pt10 = 70;
+    for (int i = 0; i < p->n_fonts; i++) {
+        if (p->fonts[i].kind == kind && p->fonts[i].pt_10x == pt10) {
+            return &p->fonts[i];
+        }
+    }
+    if (p->n_fonts >= PR_FONT_CACHE_CAP) return &p->fonts[0];
+
+    CGFloat sz = (CGFloat)pt10 / 10.0;
+    NSFont *nsfont = nil;
+    if (kind == PR_FONT_MONO || kind == PR_FONT_MONO_BOLD) {
+        NSFontWeight w = (kind == PR_FONT_MONO_BOLD) ? NSFontWeightSemibold : NSFontWeightRegular;
+        nsfont = [NSFont monospacedSystemFontOfSize:sz weight:w];
+        if (!nsfont) nsfont = [NSFont fontWithName:@"Menlo" size:sz];
+    } else {
+        NSFontWeight w = (kind == PR_FONT_UI_BOLD) ? NSFontWeightSemibold : NSFontWeightRegular;
+        nsfont = [NSFont systemFontOfSize:sz weight:w];
+    }
+    CTFontRef cf = (__bridge CTFontRef)nsfont;
+    CFRetain(cf);
+
+    CachedFont *f = &p->fonts[p->n_fonts++];
+    f->kind = kind;
+    f->pt_10x = pt10;
+    f->ct_font = cf;
+    f->metrics.ascent = (float)CTFontGetAscent(cf);
+    f->metrics.descent = (float)CTFontGetDescent(cf);
+    float leading = (float)CTFontGetLeading(cf);
+    f->metrics.line_height = ceilf(f->metrics.ascent + f->metrics.descent + leading + 3.0f);
+
+    UniChar mch = 'M';
+    CGGlyph mg = 0;
+    CGSize madv = CGSizeZero;
+    if (CTFontGetGlyphsForCharacters(cf, &mch, &mg, 1)) {
+        CTFontGetAdvancesForGlyphs(cf, kCTFontOrientationHorizontal, &mg, &madv, 1);
+    }
+    f->metrics.mono_advance = (madv.width > 0.0) ? (float)madv.width : (pt_size * 0.6f);
+    return f;
+}
+
+static uint64_t hash_u64(uint64_t x) {
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
+    return x;
+}
+
+static const GlyphEntry *get_or_rasterize_glyph(PrPlatform *p, CachedFont *f, uint32_t cp) {
+    float scale = (p->dpi_scale > 0.5f) ? p->dpi_scale : 2.0f;
+    uint64_t key = ((uint64_t)f->kind << 52) | ((uint64_t)(f->pt_10x & 0xFFFF) << 36) |
+                   ((uint64_t)((int)lrintf(scale * 10.0f) & 0xFF) << 28) | (uint64_t)(cp & 0xFFFFFFFu);
+
+    uint32_t mask = PR_GLYPH_TABLE_CAP - 1u;
+    uint32_t idx = (uint32_t)(hash_u64(key) & mask);
+    for (uint32_t probe = 0; probe < PR_GLYPH_TABLE_CAP; probe++) {
+        GlyphEntry *e = &p->glyphs[(idx + probe) & mask];
+        if (!e->used) {
+            /* Rasterize glyph with CoreText + CoreGraphics */
+            UniChar chars[2];
+            CFIndex n_chars = 1;
+            if (cp <= 0xFFFFu) {
+                chars[0] = (UniChar)cp;
+            } else {
+                uint32_t v = cp - 0x10000u;
+                chars[0] = (UniChar)(0xD800u + (v >> 10));
+                chars[1] = (UniChar)(0xDC00u + (v & 0x3FFu));
+                n_chars = 2;
+            }
+
+            CTFontRef use_font = f->ct_font;
+            bool release_fb = false;
+            CGGlyph glyphs[2] = {0, 0};
+            if (!CTFontGetGlyphsForCharacters(use_font, chars, glyphs, n_chars)) {
+                CFStringRef s = CFStringCreateWithCharacters(kCFAllocatorDefault, chars, n_chars);
+                if (s) {
+                    CTFontRef fb = CTFontCreateForString(use_font, s, CFRangeMake(0, n_chars));
+                    CFRelease(s);
+                    if (fb) {
+                        if (CTFontGetGlyphsForCharacters(fb, chars, glyphs, n_chars)) {
+                            use_font = fb;
+                            release_fb = true;
+                        } else {
+                            CFRelease(fb);
+                        }
+                    }
+                }
+            }
+
+            CGGlyph g = glyphs[0];
+            CGSize adv = CGSizeZero;
+            CGRect bbox = CGRectZero;
+            CTFontGetAdvancesForGlyphs(use_font, kCTFontOrientationHorizontal, &g, &adv, 1);
+            CTFontGetBoundingRectsForGlyphs(use_font, kCTFontOrientationHorizontal, &g, &bbox, 1);
+
+            e->key = key;
+            e->used = true;
+            e->advance = (float)adv.width;
+            e->w = 0.0f;
+            e->h = 0.0f;
+
+            int pad = 2;
+            int min_x = (int)floor(bbox.origin.x * scale) - pad;
+            int min_y = (int)floor(bbox.origin.y * scale) - pad;
+            int max_x = (int)ceil((bbox.origin.x + bbox.size.width) * scale) + pad;
+            int max_y = (int)ceil((bbox.origin.y + bbox.size.height) * scale) + pad;
+            int gw = max_x - min_x;
+            int gh = max_y - min_y;
+
+            if (gw > 0 && gh > 0 && gw < 256 && gh < 256 && cp != ' ') {
+                if (p->shelf_x + gw + 1 >= PR_ATLAS_SIZE) {
+                    p->shelf_x = 1;
+                    p->shelf_y += p->shelf_h + 1;
+                    p->shelf_h = 0;
+                }
+                if (p->shelf_y + gh + 1 < PR_ATLAS_SIZE) {
+                    uint8_t *buf = calloc((size_t)gw * (size_t)gh, 1);
+                    if (buf) {
+                        CGColorSpaceRef cs = CGColorSpaceCreateDeviceGray();
+                        CGContextRef cg = CGBitmapContextCreate(
+                            buf, (size_t)gw, (size_t)gh, 8, (size_t)gw, cs, (CGBitmapInfo)kCGImageAlphaNone
+                        );
+                        if (cg) {
+                            CGContextSetShouldAntialias(cg, true);
+                            CGContextSetShouldSmoothFonts(cg, false);
+                            CGContextSetAllowsFontSmoothing(cg, false);
+                            CGContextSetGrayFillColor(cg, 1.0, 1.0);
+                            CGContextScaleCTM(cg, scale, scale);
+                            CGPoint pos = CGPointMake(-(double)min_x / scale, -(double)min_y / scale);
+                            CTFontDrawGlyphs(use_font, &g, &pos, 1, cg);
+                            CGContextRelease(cg);
+
+                            MTLRegion reg = MTLRegionMake2D((NSUInteger)p->shelf_x, (NSUInteger)p->shelf_y,
+                                                            (NSUInteger)gw, (NSUInteger)gh);
+                            [p->atlas_tex replaceRegion:reg mipmapLevel:0 withBytes:buf bytesPerRow:(NSUInteger)gw];
+
+                            e->u0 = (float)p->shelf_x / (float)PR_ATLAS_SIZE;
+                            e->v0 = (float)p->shelf_y / (float)PR_ATLAS_SIZE;
+                            e->u1 = (float)(p->shelf_x + gw) / (float)PR_ATLAS_SIZE;
+                            e->v1 = (float)(p->shelf_y + gh) / (float)PR_ATLAS_SIZE;
+                            e->bx = (float)min_x / scale;
+                            e->by = (float)max_y / scale; /* top offset above baseline */
+                            e->w  = (float)gw / scale;
+                            e->h  = (float)gh / scale;
+
+                            p->shelf_x += gw + 1;
+                            if (gh > p->shelf_h) p->shelf_h = gh;
+                        }
+                        CGColorSpaceRelease(cs);
+                        free(buf);
+                    }
+                }
+            }
+            if (release_fb) CFRelease(use_font);
+            return e;
+        }
+        if (e->key == key) return e;
+    }
+    return NULL;
+}
+
+/* ---------- Event Helpers ---------- */
+
+static uint32_t translate_mods(NSEventModifierFlags f) {
+    uint32_t m = 0;
+    if (f & NSEventModifierFlagShift)   m |= PR_MOD_SHIFT;
+    if (f & NSEventModifierFlagControl) m |= PR_MOD_CTRL;
+    if (f & NSEventModifierFlagOption)  m |= PR_MOD_ALT;
+    if (f & NSEventModifierFlagCommand) m |= PR_MOD_CMD;
+    return m;
+}
+
+static PrKey translate_key(unsigned short kc, NSString *chars) {
+    switch (kc) {
+        case 36: case 76: return PR_KEY_ENTER;
+        case 51: return PR_KEY_BACKSPACE;
+        case 117: return PR_KEY_DELETE;
+        case 48: return PR_KEY_TAB;
+        case 53: return PR_KEY_ESCAPE;
+        case 123: return PR_KEY_LEFT;
+        case 124: return PR_KEY_RIGHT;
+        case 126: return PR_KEY_UP;
+        case 125: return PR_KEY_DOWN;
+        case 115: return PR_KEY_HOME;
+        case 119: return PR_KEY_END;
+        case 116: return PR_KEY_PAGE_UP;
+        case 121: return PR_KEY_PAGE_DOWN;
+        default: break;
+    }
+    if (chars && chars.length > 0) {
+        unichar ch = [[chars lowercaseString] characterAtIndex:0];
+        switch (ch) {
+            case 'a': return PR_KEY_A;
+            case 'c': return PR_KEY_C;
+            case 'k': return PR_KEY_K;
+            case 'l': return PR_KEY_L;
+            case 'n': return PR_KEY_N;
+            case 'o': return PR_KEY_O;
+            case 'r': return PR_KEY_R;
+            case 'v': return PR_KEY_V;
+            case 'w': return PR_KEY_W;
+            case 'x': return PR_KEY_X;
+            case '1': return PR_KEY_1;
+            case '2': return PR_KEY_2;
+            case '3': return PR_KEY_3;
+            case '4': return PR_KEY_4;
+            default: break;
+        }
+    }
+    return PR_KEY_NONE;
+}
+
+static void push_event(PrPlatform *p, PrEvent ev) {
+    if (p->n_events < PR_MAX_EVENTS) {
+        p->events[p->n_events++] = ev;
+    }
+}
+
+/* ---------- Metal Frame Rendering ---------- */
+
+static void render_frame(PrPlatform *p) {
+    if (!p || !p->metal_layer || !p->pipeline) return;
+    @autoreleasepool {
+        CGSize bounds = p->view.bounds.size;
+        CGFloat scale = p->window.backingScaleFactor;
+        if (scale < 1.0) scale = 2.0;
+        p->viewport.x = (float)bounds.width;
+        p->viewport.y = (float)bounds.height;
+        p->dpi_scale  = (float)scale;
+
+        CGSize draw_sz = CGSizeMake(bounds.width * scale, bounds.height * scale);
+        if (draw_sz.width < 1.0 || draw_sz.height < 1.0) return;
+        if (!CGSizeEqualToSize(p->metal_layer.drawableSize, draw_sz)) {
+            p->metal_layer.drawableSize = draw_sz;
+            p->metal_layer.contentsScale = scale;
+        }
+
+        double now = pr_plat_time_sec();
+        float dt = (p->last_frame_t > 0.0) ? (float)(now - p->last_frame_t) : (1.0f / 60.0f);
+        if (dt < 0.001f) dt = 0.001f;
+        if (dt > 0.1f)   dt = 0.1f;
+        p->last_frame_t = now;
+
+        p->n_rects = 0;
+        p->anim_requested = false;
+        p->cur_cursor = PR_CURSOR_ARROW;
+
+        if (p->on_frame) {
+            p->on_frame(p, p->userdata, dt);
+        }
+        p->n_events = 0;
+
+        /* Apply cursor */
+        switch (p->cur_cursor) {
+            case PR_CURSOR_IBEAM:     [[NSCursor IBeamCursor] set]; break;
+            case PR_CURSOR_POINTER:   [[NSCursor pointingHandCursor] set]; break;
+            case PR_CURSOR_RESIZE_EW: [[NSCursor resizeLeftRightCursor] set]; break;
+            case PR_CURSOR_RESIZE_NS: [[NSCursor resizeUpDownCursor] set]; break;
+            default:                  [[NSCursor arrowCursor] set]; break;
+        }
+
+        id<CAMetalDrawable> drawable = [p->metal_layer nextDrawable];
+        if (!drawable) return;
+
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = drawable.texture;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0.063, 0.071, 0.086, 1.0); /* #101216 */
+
+        id<MTLCommandBuffer> cb = [p->queue commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+
+        if (p->n_rects > 0) {
+            size_t count = (p->n_rects > PR_MAX_RECTS) ? PR_MAX_RECTS : p->n_rects;
+            memcpy(p->inst_buf.contents, p->rects, count * sizeof(PrRectInst));
+
+            UiUniforms u = {
+                .viewport_size = { p->viewport.x, p->viewport.y },
+                .dpi_scale = p->dpi_scale,
+                .pad = 0.0f,
+            };
+            [enc setRenderPipelineState:p->pipeline];
+            [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
+            [enc setVertexBuffer:p->inst_buf offset:0 atIndex:1];
+            [enc setFragmentTexture:p->atlas_tex atIndex:0];
+            [enc setFragmentSamplerState:p->atlas_sampler atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
+                    vertexStart:0
+                    vertexCount:4
+                  instanceCount:(NSUInteger)count];
+        }
+
+        [enc endEncoding];
+        [cb presentDrawable:drawable];
+        [cb commit];
+
+        /* Event-driven animation timer: runs at 60Hz ONLY while anim_requested is true; 0% CPU idle! */
+        if (p->anim_requested && !p->anim_timer) {
+            PrMetalView *v = p->view;
+            p->anim_timer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 60.0)
+                                                            repeats:YES
+                                                              block:^(NSTimer * _Nonnull t) {
+                if (!p->anim_requested) {
+                    [t invalidate];
+                    p->anim_timer = nil;
+                    return;
+                }
+                [v setNeedsDisplay:YES];
+            }];
+        } else if (!p->anim_requested && p->anim_timer) {
+            [p->anim_timer invalidate];
+            p->anim_timer = nil;
+        }
+    }
+}
+
+/* ---------- AppKit NSView & NSApplicationDelegate ---------- */
+
+@implementation PrMetalView
+
+- (BOOL)wantsUpdateLayer { return YES; }
+- (BOOL)isFlipped { return YES; }
+- (BOOL)acceptsFirstResponder { return YES; }
+
+- (CALayer *)makeBackingLayer {
+    CAMetalLayer *layer = [CAMetalLayer layer];
+    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    layer.framebufferOnly = YES;
+    layer.displaySyncEnabled = YES;
+    return layer;
+}
+
+- (void)updateLayer {
+    render_frame(self.plat);
+}
+
+- (void)displayLayer:(CALayer *)layer {
+    (void)layer;
+    render_frame(self.plat);
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    render_frame(self.plat);
+}
+
+- (void)setFrameSize:(NSSize)newSize {
+    [super setFrameSize:newSize];
+    [self setNeedsDisplay:YES];
+}
+
+- (PrVec2)ptFromEvent:(NSEvent *)e {
+    NSPoint lp = [self convertPoint:e.locationInWindow fromView:nil];
+    PrVec2 v = { (float)lp.x, (float)lp.y };
+    return v;
+}
+
+- (void)mouseDown:(NSEvent *)e {
+    PrPlatform *p = self.plat;
+    p->mouse_pos = [self ptFromEvent:e];
+    p->mouse_down[0] = true;
+    p->mods = translate_mods(e.modifierFlags);
+    PrEvent ev = { .kind = PR_EV_MOUSE_DOWN, .pos = p->mouse_pos, .button = 0, .clicks = (int)e.clickCount, .mods = p->mods };
+    push_event(p, ev);
+    [self setNeedsDisplay:YES];
+}
+
+- (void)mouseUp:(NSEvent *)e {
+    PrPlatform *p = self.plat;
+    p->mouse_pos = [self ptFromEvent:e];
+    p->mouse_down[0] = false;
+    p->mods = translate_mods(e.modifierFlags);
+    PrEvent ev = { .kind = PR_EV_MOUSE_UP, .pos = p->mouse_pos, .button = 0, .mods = p->mods };
+    push_event(p, ev);
+    [self setNeedsDisplay:YES];
+}
+
+- (void)rightMouseDown:(NSEvent *)e {
+    PrPlatform *p = self.plat;
+    p->mouse_pos = [self ptFromEvent:e];
+    p->mouse_down[1] = true;
+    p->mods = translate_mods(e.modifierFlags);
+    PrEvent ev = { .kind = PR_EV_MOUSE_DOWN, .pos = p->mouse_pos, .button = 1, .clicks = (int)e.clickCount, .mods = p->mods };
+    push_event(p, ev);
+    [self setNeedsDisplay:YES];
+}
+
+- (void)rightMouseUp:(NSEvent *)e {
+    PrPlatform *p = self.plat;
+    p->mouse_pos = [self ptFromEvent:e];
+    p->mouse_down[1] = false;
+    p->mods = translate_mods(e.modifierFlags);
+    PrEvent ev = { .kind = PR_EV_MOUSE_UP, .pos = p->mouse_pos, .button = 1, .mods = p->mods };
+    push_event(p, ev);
+    [self setNeedsDisplay:YES];
+}
+
+- (void)mouseMoved:(NSEvent *)e {
+    PrPlatform *p = self.plat;
+    p->mouse_pos = [self ptFromEvent:e];
+    p->mods = translate_mods(e.modifierFlags);
+    PrEvent ev = { .kind = PR_EV_MOUSE_MOVE, .pos = p->mouse_pos, .mods = p->mods };
+    push_event(p, ev);
+    [self setNeedsDisplay:YES];
+}
+
+- (void)mouseDragged:(NSEvent *)e {
+    [self mouseMoved:e];
+}
+
+- (void)scrollWheel:(NSEvent *)e {
+    PrPlatform *p = self.plat;
+    p->mouse_pos = [self ptFromEvent:e];
+    p->mods = translate_mods(e.modifierFlags);
+    float mul = e.hasPreciseScrollingDeltas ? 1.0f : 14.0f;
+    PrEvent ev = {
+        .kind = PR_EV_SCROLL,
+        .pos = p->mouse_pos,
+        .scroll = { (float)e.scrollingDeltaX * mul, (float)e.scrollingDeltaY * mul },
+        .mods = p->mods,
+    };
+    push_event(p, ev);
+    [self setNeedsDisplay:YES];
+}
+
+- (void)keyDown:(NSEvent *)e {
+    PrPlatform *p = self.plat;
+    p->mods = translate_mods(e.modifierFlags);
+    PrKey k = translate_key(e.keyCode, e.charactersIgnoringModifiers);
+    if (k != PR_KEY_NONE) {
+        PrEvent ev = { .kind = PR_EV_KEY_DOWN, .key = k, .mods = p->mods };
+        push_event(p, ev);
+    }
+    /* Printable UTF-8 text when Cmd/Ctrl is NOT held */
+    if (!(p->mods & (PR_MOD_CMD | PR_MOD_CTRL)) && e.characters && e.characters.length > 0) {
+        const char *utf8 = e.characters.UTF8String;
+        if (utf8 && (unsigned char)utf8[0] >= 0x20u && utf8[0] != 0x7F) {
+            /* Skip macOS function-key private-use codepoints (0xF700..0xF8FF) */
+            unichar ch0 = [e.characters characterAtIndex:0];
+            if (ch0 < 0xF700u || ch0 > 0xF8FFu) {
+                PrEvent tev = { .kind = PR_EV_TEXT, .mods = p->mods };
+                strncpy(tev.text, utf8, sizeof(tev.text) - 1);
+                push_event(p, tev);
+            }
+        }
+    }
+    [self setNeedsDisplay:YES];
+}
+
+- (void)flagsChanged:(NSEvent *)e {
+    self.plat->mods = translate_mods(e.modifierFlags);
+}
+
+@end
+
+@interface PrAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate>
+@property (nonatomic, assign) PrPlatform *plat;
+@end
+
+@implementation PrAppDelegate
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
+    (void)sender;
+    return YES;
+}
+- (void)windowDidResize:(NSNotification *)notification {
+    (void)notification;
+    [self.plat->view setNeedsDisplay:YES];
+}
+- (void)windowDidChangeBackingProperties:(NSNotification *)notification {
+    (void)notification;
+    [self.plat->view setNeedsDisplay:YES];
+}
+@end
+
+/* ---------- Public C API ---------- */
+
+PrPlatform *pr_plat_create(const PrWindowConfig *cfg) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+
+        /* Minimal menu bar so Cmd+Q works natively */
+        NSMenu *menubar = [[NSMenu alloc] init];
+        NSMenuItem *appItem = [[NSMenuItem alloc] init];
+        [menubar addItem:appItem];
+        NSMenu *appMenu = [[NSMenu alloc] init];
+        [appMenu addItemWithTitle:@"Quit Poisson Rouge"
+                           action:@selector(terminate:)
+                    keyEquivalent:@"q"];
+        [appItem setSubmenu:appMenu];
+        [NSApp setMainMenu:menubar];
+
+        PrPlatform *p = calloc(1, sizeof(*p));
+        if (!p) return NULL;
+        p->cap_rects = PR_MAX_RECTS;
+        p->rects = malloc(p->cap_rects * sizeof(PrRectInst));
+        if (!p->rects) { free(p); return NULL; }
+
+        p->device = MTLCreateSystemDefaultDevice();
+        if (!p->device) {
+            fprintf(stderr, "[pr_ui] Metal device unavailable\n");
+            free(p->rects);
+            free(p);
+            return NULL;
+        }
+        p->queue = [p->device newCommandQueue];
+
+        /* Load precompiled ui_rect.metallib if present, else runtime-compile shaders/ui_rect.metal */
+        const char *ml_path = (cfg && cfg->metallib_path) ? cfg->metallib_path : "build/ui_rect.metallib";
+        NSError *err = nil;
+        id<MTLLibrary> lib = nil;
+        NSString *ml_ns = [NSString stringWithUTF8String:ml_path];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:ml_ns]) {
+            NSURL *ml_url = [NSURL fileURLWithPath:ml_ns];
+            lib = [p->device newLibraryWithURL:ml_url error:&err];
+        }
+        if (!lib) {
+            NSArray<NSString *> *src_candidates = @[
+                @"shaders/ui_rect.metal",
+                [[[NSBundle mainBundle].executablePath stringByDeletingLastPathComponent]
+                    stringByAppendingPathComponent:@"../shaders/ui_rect.metal"],
+            ];
+            NSString *src = nil;
+            for (NSString *cand in src_candidates) {
+                src = [NSString stringWithContentsOfFile:cand encoding:NSUTF8StringEncoding error:nil];
+                if (src) break;
+            }
+            if (src) {
+                err = nil;
+                lib = [p->device newLibraryWithSource:src options:nil error:&err];
+            }
+        }
+        if (!lib) {
+            fprintf(stderr, "[pr_ui] failed to load %s or compile shaders/ui_rect.metal: %s\n", ml_path,
+                    err ? err.localizedDescription.UTF8String : "not found");
+            free(p->rects);
+            free(p);
+            return NULL;
+        }
+
+        id<MTLFunction> vs = [lib newFunctionWithName:@"ui_rect_vs"];
+        id<MTLFunction> fs = [lib newFunctionWithName:@"ui_rect_fs"];
+        MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
+        pd.vertexFunction = vs;
+        pd.fragmentFunction = fs;
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        pd.colorAttachments[0].blendingEnabled = YES;
+        pd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+        pd.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+        pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+        pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+        pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+
+        p->pipeline = [p->device newRenderPipelineStateWithDescriptor:pd error:&err];
+        if (!p->pipeline) {
+            fprintf(stderr, "[pr_ui] pipeline error: %s\n", err ? err.localizedDescription.UTF8String : "unknown");
+            free(p->rects);
+            free(p);
+            return NULL;
+        }
+
+        /* R8Unorm glyph atlas */
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                                                                      width:PR_ATLAS_SIZE
+                                                                                     height:PR_ATLAS_SIZE
+                                                                                  mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        p->atlas_tex = [p->device newTextureWithDescriptor:td];
+        p->shelf_x = 1;
+        p->shelf_y = 1;
+        p->shelf_h = 0;
+
+        MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+        sd.minFilter = MTLSamplerMinMagFilterLinear;
+        sd.magFilter = MTLSamplerMinMagFilterLinear;
+        p->atlas_sampler = [p->device newSamplerStateWithDescriptor:sd];
+
+        p->inst_buf = [p->device newBufferWithLength:PR_MAX_RECTS * sizeof(PrRectInst)
+                                             options:MTLResourceStorageModeShared];
+
+        int w = (cfg && cfg->width > 0) ? cfg->width : 1440;
+        int h = (cfg && cfg->height > 0) ? cfg->height : 900;
+        NSRect frame = NSMakeRect(0, 0, w, h);
+        NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                                  NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable |
+                                  NSWindowStyleMaskFullSizeContentView;
+        p->window = [[NSWindow alloc] initWithContentRect:frame
+                                                styleMask:style
+                                                  backing:NSBackingStoreBuffered
+                                                    defer:NO];
+        p->window.title = [NSString stringWithUTF8String:(cfg && cfg->title) ? cfg->title : "Poisson Rouge"];
+        p->window.titleVisibility = NSWindowTitleHidden;
+        p->window.titlebarAppearsTransparent = YES;
+        p->window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        p->window.backgroundColor = [NSColor colorWithRed:0.063 green:0.071 blue:0.086 alpha:1.0];
+        p->window.acceptsMouseMovedEvents = YES;
+        [p->window center];
+
+        p->view = [[PrMetalView alloc] initWithFrame:frame];
+        p->view.plat = p;
+        p->view.wantsLayer = YES;
+        p->view.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
+        p->metal_layer = (CAMetalLayer *)p->view.layer;
+        p->metal_layer.device = p->device;
+        p->window.contentView = p->view;
+
+        p->delegate = [[PrAppDelegate alloc] init];
+        p->delegate.plat = p;
+        p->window.delegate = p->delegate;
+        [NSApp setDelegate:p->delegate];
+
+        p->viewport.x = (float)w;
+        p->viewport.y = (float)h;
+        p->dpi_scale = (float)(p->window.backingScaleFactor >= 1.0 ? p->window.backingScaleFactor : 2.0);
+        return p;
+    }
+}
+
+void pr_plat_destroy(PrPlatform *p) {
+    if (!p) return;
+    if (p->anim_timer) {
+        [p->anim_timer invalidate];
+        p->anim_timer = nil;
+    }
+    for (int i = 0; i < p->n_fonts; i++) {
+        if (p->fonts[i].ct_font) CFRelease(p->fonts[i].ct_font);
+    }
+    free(p->rects);
+    free(p);
+}
+
+void pr_plat_run(PrPlatform *p, PrFrameCallback on_frame, void *userdata) {
+    if (!p) return;
+    p->on_frame = on_frame;
+    p->userdata = userdata;
+    @autoreleasepool {
+        [p->window makeKeyAndOrderFront:nil];
+        [p->window makeFirstResponder:p->view];
+        [NSApp activateIgnoringOtherApps:YES];
+        PrMetalView *v = p->view;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [v setNeedsDisplay:YES];
+        });
+        [NSApp run];
+    }
+}
+
+void pr_plat_wakeup(PrPlatform *p) {
+    if (!p) return;
+    PrMetalView *v = p->view;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [v setNeedsDisplay:YES];
+    });
+}
+
+void pr_plat_request_anim(PrPlatform *p) {
+    if (p) p->anim_requested = true;
+}
+
+PrVec2   pr_plat_viewport(const PrPlatform *p) { return p ? p->viewport : (PrVec2){0, 0}; }
+float    pr_plat_dpi_scale(const PrPlatform *p) { return p ? p->dpi_scale : 2.0f; }
+PrVec2   pr_plat_mouse_pos(const PrPlatform *p) { return p ? p->mouse_pos : (PrVec2){0, 0}; }
+bool     pr_plat_mouse_down(const PrPlatform *p, int btn) { return (p && btn >= 0 && btn < 3) ? p->mouse_down[btn] : false; }
+uint32_t pr_plat_mods(const PrPlatform *p) { return p ? p->mods : 0; }
+void     pr_plat_set_cursor(PrPlatform *p, PrCursorKind c) { if (p) p->cur_cursor = c; }
+
+size_t pr_plat_pop_events(PrPlatform *p, PrEvent *out, size_t max_events) {
+    if (!p || !out || max_events == 0) return 0;
+    size_t n = (p->n_events < max_events) ? p->n_events : max_events;
+    memcpy(out, p->events, n * sizeof(PrEvent));
+    p->n_events = 0;
+    return n;
+}
+
+static inline void set_c4(float dst[4], PrColor c) {
+    dst[0] = c.r; dst[1] = c.g; dst[2] = c.b; dst[3] = c.a;
+}
+
+void pr_plat_push_rect(
+    PrPlatform *p, PrRect rect, PrColor color, PrRect clip,
+    float radius, float border_thickness, float softness
+) {
+    if (!p || p->n_rects >= p->cap_rects) return;
+    if (rect.x1 <= rect.x0 || rect.y1 <= rect.y0 || color.a <= 0.001f) return;
+    PrRectInst *r = &p->rects[p->n_rects++];
+    r->rect[0] = rect.x0; r->rect[1] = rect.y0; r->rect[2] = rect.x1; r->rect[3] = rect.y1;
+    r->uv[0] = r->uv[1] = r->uv[2] = r->uv[3] = 0.0f;
+    set_c4(r->color_tl, color);
+    set_c4(r->color_tr, color);
+    set_c4(r->color_bl, color);
+    set_c4(r->color_br, color);
+    r->clip_rect[0] = clip.x0; r->clip_rect[1] = clip.y0; r->clip_rect[2] = clip.x1; r->clip_rect[3] = clip.y1;
+    r->corner_radii[0] = r->corner_radii[1] = r->corner_radii[2] = r->corner_radii[3] = radius;
+    r->params[0] = border_thickness;
+    r->params[1] = softness;
+    r->params[2] = 0.0f;
+    r->params[3] = 0.0f;
+}
+
+void pr_plat_push_rect_grad(
+    PrPlatform *p, PrRect rect, PrColor c_tl, PrColor c_tr, PrColor c_bl, PrColor c_br,
+    PrRect clip, float radius
+) {
+    if (!p || p->n_rects >= p->cap_rects) return;
+    if (rect.x1 <= rect.x0 || rect.y1 <= rect.y0) return;
+    PrRectInst *r = &p->rects[p->n_rects++];
+    r->rect[0] = rect.x0; r->rect[1] = rect.y0; r->rect[2] = rect.x1; r->rect[3] = rect.y1;
+    r->uv[0] = r->uv[1] = r->uv[2] = r->uv[3] = 0.0f;
+    set_c4(r->color_tl, c_tl);
+    set_c4(r->color_tr, c_tr);
+    set_c4(r->color_bl, c_bl);
+    set_c4(r->color_br, c_br);
+    r->clip_rect[0] = clip.x0; r->clip_rect[1] = clip.y0; r->clip_rect[2] = clip.x1; r->clip_rect[3] = clip.y1;
+    r->corner_radii[0] = r->corner_radii[1] = r->corner_radii[2] = r->corner_radii[3] = radius;
+    r->params[0] = 0.0f;
+    r->params[1] = 0.5f;
+    r->params[2] = 0.0f;
+    r->params[3] = 0.0f;
+}
+
+PrFontMetrics pr_plat_font_metrics(PrPlatform *p, PrFontKind kind, float pt_size) {
+    CachedFont *f = get_cached_font(p, kind, pt_size);
+    return f->metrics;
+}
+
+float pr_plat_measure_text(PrPlatform *p, PrFontKind kind, float pt_size, const char *utf8, size_t len) {
+    if (!p || !utf8 || len == 0) return 0.0f;
+    CachedFont *f = get_cached_font(p, kind, pt_size);
+    float x = 0.0f;
+    size_t pos = 0;
+    while (pos < len) {
+        uint32_t cp = utf8_next(utf8, len, &pos);
+        if (cp == '\t') { x += f->metrics.mono_advance * 4.0f; continue; }
+        if (cp < 0x20u) continue;
+        const GlyphEntry *g = get_or_rasterize_glyph(p, f, cp);
+        if (g) x += g->advance;
+    }
+    return x;
+}
+
+float pr_plat_draw_text(
+    PrPlatform *p, PrFontKind kind, float pt_size, PrVec2 top_left,
+    PrColor color, PrRect clip, const char *utf8, size_t len
+) {
+    if (!p || !utf8 || len == 0) return 0.0f;
+    CachedFont *f = get_cached_font(p, kind, pt_size);
+    float baseline_y = floorf(top_left.y + f->metrics.ascent + 0.5f);
+    float x = top_left.x;
+
+    /* Fast vertical reject */
+    if (top_left.y > clip.y1 || top_left.y + f->metrics.line_height < clip.y0) {
+        return pr_plat_measure_text(p, kind, pt_size, utf8, len);
+    }
+
+    size_t pos = 0;
+    while (pos < len) {
+        uint32_t cp = utf8_next(utf8, len, &pos);
+        if (cp == '\t') { x += f->metrics.mono_advance * 4.0f; continue; }
+        if (cp < 0x20u) continue;
+        const GlyphEntry *g = get_or_rasterize_glyph(p, f, cp);
+        if (!g) continue;
+        if (g->w > 0.0f && g->h > 0.0f && p->n_rects < p->cap_rects) {
+            float gx0 = floorf((x + g->bx) * p->dpi_scale + 0.5f) / p->dpi_scale;
+            float gy0 = floorf((baseline_y - g->by) * p->dpi_scale + 0.5f) / p->dpi_scale;
+            float gx1 = gx0 + g->w;
+            float gy1 = gy0 + g->h;
+            if (gx1 >= clip.x0 && gx0 <= clip.x1) {
+                PrRectInst *r = &p->rects[p->n_rects++];
+                r->rect[0] = gx0; r->rect[1] = gy0; r->rect[2] = gx1; r->rect[3] = gy1;
+                r->uv[0] = g->u0; r->uv[1] = g->v0; r->uv[2] = g->u1; r->uv[3] = g->v1;
+                set_c4(r->color_tl, color);
+                set_c4(r->color_tr, color);
+                set_c4(r->color_bl, color);
+                set_c4(r->color_br, color);
+                r->clip_rect[0] = clip.x0; r->clip_rect[1] = clip.y0;
+                r->clip_rect[2] = clip.x1; r->clip_rect[3] = clip.y1;
+                r->corner_radii[0] = r->corner_radii[1] = r->corner_radii[2] = r->corner_radii[3] = 0.0f;
+                r->params[0] = 0.0f;
+                r->params[1] = 0.5f;
+                r->params[2] = 1.0f; /* R8 glyph texture */
+                r->params[3] = 0.0f;
+            }
+        }
+        x += g->advance;
+    }
+    return x - top_left.x;
+}
+
+char *pr_plat_clipboard_get(void) {
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        NSString *s = [pb stringForType:NSPasteboardTypeString];
+        if (!s) return NULL;
+        const char *u = s.UTF8String;
+        return u ? strdup(u) : NULL;
+    }
+}
+
+void pr_plat_clipboard_set(const char *utf8, size_t len) {
+    @autoreleasepool {
+        if (!utf8) return;
+        NSString *s = [[NSString alloc] initWithBytes:utf8 length:len encoding:NSUTF8StringEncoding];
+        if (!s) return;
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        [pb setString:s forType:NSPasteboardTypeString];
+    }
+}
+
+bool pr_plat_pick_folder(char *out_path, size_t out_cap) {
+    if (!out_path || out_cap == 0) return false;
+    @autoreleasepool {
+        NSOpenPanel *panel = [NSOpenPanel openPanel];
+        panel.canChooseFiles = NO;
+        panel.canChooseDirectories = YES;
+        panel.allowsMultipleSelection = NO;
+        panel.message = @"Select a folder to attach to Poisson Rouge";
+        if ([panel runModal] == NSModalResponseOK && panel.URL) {
+            const char *p = panel.URL.path.UTF8String;
+            if (p && strlen(p) < out_cap) {
+                strcpy(out_path, p);
+                return true;
+            }
+        }
+    }
+    return false;
+}

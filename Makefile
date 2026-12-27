@@ -35,21 +35,37 @@ M3_BIN    := $(BUILD)/poisson_rouge
 TOK_OBJS  := $(BUILD)/src/tokenizer.o $(BUILD)/src/metal_backend.o $(BUILD)/bench/test_tokenizer.o
 TOK_BIN   := $(BUILD)/test_tokenizer
 
+# Native macOS RAD-style Desktop App (C11 + ObjC ARC + Metal + CoreText)
+APP_C_SRCS := app/pr_ui.c app/pr_ipc.c app/pr_app_main.c
+APP_M_SRCS := app/pr_platform_mac.m
+APP_OBJS   := $(patsubst %.c,$(BUILD)/%.o,$(APP_C_SRCS)) $(patsubst %.m,$(BUILD)/%.o,$(APP_M_SRCS))
+APP_BIN    := $(BUILD)/poisson_rouge_app
+APP_SHADER := $(BUILD)/ui_rect.metallib
+APP_LDFLAGS := -framework Cocoa -framework Metal -framework QuartzCore -framework CoreText -framework Foundation -lm -lpthread
+
 HEADERS   := include/shared_types.h include/model_format.h include/metal_backend.h \
              include/metal_backend_internal.h include/metal_kernels.h include/vm_slab.h \
-             include/cache.h include/tokenizer.h include/model.h include/server.h
+             include/cache.h include/tokenizer.h include/model.h include/server.h \
+             app/pr_ui_types.h app/pr_platform.h app/pr_ui.h app/pr_ipc.h
 
-.PHONY: all clean asan tsan check test-kernels test-tokenizer test-python test-server smoke-44 smoke-44-mxfp8 fetch-weights repack repack-mxfp8 repack-fp4-trunk repack-mtp
+.PHONY: all app clean asan tsan check test-kernels test-tokenizer test-python test-server smoke-44 smoke-44-mxfp8 fetch-weights repack repack-mxfp8 repack-fp4-trunk repack-mtp
 
 all: $(M1_BIN) $(M1_SHADER) $(M2_BIN) $(M2_SHADER) $(M3_BIN) $(TOK_BIN)
 
+app: $(APP_BIN) $(M3_BIN) $(M2_SHADER)
+	@if $(METAL) -v >/dev/null 2>&1; then $(MAKE) $(APP_SHADER); else echo "[app] using runtime Metal shader compilation (shaders/ui_rect.metal)"; fi
+
 $(BUILD)/%.o: %.c $(HEADERS)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) -Iapp -c $< -o $@
 
 $(BUILD)/%.o: %.m $(HEADERS)
 	@mkdir -p $(dir $@)
-	$(CC) $(OBJCFLAGS) -c $< -o $@
+	$(CC) $(OBJCFLAGS) -Iapp -c $< -o $@
+
+$(APP_BIN): $(APP_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(APP_OBJS) $(APP_LDFLAGS) -o $@
 
 $(M1_BIN): $(M1_OBJS)
 	@mkdir -p $(dir $@)

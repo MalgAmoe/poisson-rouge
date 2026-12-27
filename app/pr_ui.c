@@ -1,0 +1,616 @@
+#include "pr_ui.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+PrTheme pr_theme_rad_dark(void) {
+    PrTheme t;
+    t.bg_canvas    = pr_rgb(0x101216);
+    t.bg_panel     = pr_rgb(0x16191F);
+    t.bg_header    = pr_rgb(0x1B1F27);
+    t.bg_input     = pr_rgb(0x12151B);
+    t.bg_hover     = pr_rgb(0x232934);
+    t.bg_active    = pr_rgb(0x2D3545);
+    t.border       = pr_rgb(0x29303D);
+    t.border_focus = pr_rgb(0xE06C50);
+    t.accent       = pr_rgb(0xE06C50); /* Poisson Rouge coral */
+    t.blue         = pr_rgb(0x58A6FF);
+    t.amber        = pr_rgb(0xE5C07B);
+    t.green        = pr_rgb(0x4EC9B0);
+    t.purple       = pr_rgb(0xB388FF);
+    t.red          = pr_rgb(0xF85149);
+    t.text         = pr_rgb(0xE6EDF3);
+    t.text_muted   = pr_rgb(0x9BA3B0);
+    t.text_dim     = pr_rgb(0x636C79);
+    return t;
+}
+
+uint64_t pr_ui_hash(const char *s) {
+    uint64_t h = 14695981039346656037ULL;
+    if (!s) return h;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= (uint64_t)*p;
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
+
+PrWidgetSlot *pr_ui_slot(PrUi *ui, uint64_t key) {
+    uint32_t mask = PR_UI_STATE_CAP - 1u;
+    uint32_t idx = (uint32_t)(key & mask);
+    for (uint32_t i = 0; i < PR_UI_STATE_CAP; i++) {
+        PrWidgetSlot *s = &ui->slots[(idx + i) & mask];
+        if (!s->used) {
+            memset(s, 0, sizeof(*s));
+            s->key = key;
+            s->used = true;
+            s->stick_bottom = true;
+            return s;
+        }
+        if (s->key == key) return s;
+    }
+    return &ui->slots[0];
+}
+
+void pr_ui_init(PrUi *ui, PrPlatform *plat) {
+    memset(ui, 0, sizeof(*ui));
+    ui->plat = plat;
+    ui->theme = pr_theme_rad_dark();
+}
+
+void pr_ui_begin_frame(PrUi *ui, float dt) {
+    ui->dt = dt;
+    PrVec2 vp = pr_plat_viewport(ui->plat);
+    ui->viewport = pr_rect(0.0f, 0.0f, vp.x, vp.y);
+    ui->mouse = pr_plat_mouse_pos(ui->plat);
+    ui->mouse_down = pr_plat_mouse_down(ui->plat, 0);
+    ui->mouse_pressed = false;
+    ui->mouse_released = false;
+    ui->scroll_delta = (PrVec2){0.0f, 0.0f};
+    ui->hot_key = 0;
+
+    ui->n_events = pr_plat_pop_events(ui->plat, ui->events, 64);
+    for (size_t i = 0; i < ui->n_events; i++) {
+        PrEvent *e = &ui->events[i];
+        if (e->kind == PR_EV_MOUSE_DOWN && e->button == 0) ui->mouse_pressed = true;
+        if (e->kind == PR_EV_MOUSE_UP && e->button == 0)   ui->mouse_released = true;
+        if (e->kind == PR_EV_SCROLL) {
+            ui->scroll_delta.x += e->scroll.x;
+            ui->scroll_delta.y += e->scroll.y;
+        }
+    }
+}
+
+void pr_ui_end_frame(PrUi *ui) {
+    if (ui->mouse_released) {
+        ui->active_key = 0;
+    }
+}
+
+static void animate_t(PrPlatform *plat, float *val, bool target, float dt) {
+    float dst = target ? 1.0f : 0.0f;
+    float rate = 1.0f - expf(-16.0f * dt);
+    float diff = dst - *val;
+    if (fabsf(diff) < 0.005f) {
+        *val = dst;
+    } else {
+        *val += diff * rate;
+        pr_plat_request_anim(plat);
+    }
+}
+
+bool pr_ui_button(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char *label, bool active_accent) {
+    PrRect hit = pr_rect_intersect(r, clip);
+    bool hovered = pr_rect_contains(hit, ui->mouse) && (ui->active_key == 0 || ui->active_key == key);
+    if (hovered) {
+        ui->hot_key = key;
+        pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
+        if (ui->mouse_pressed) ui->active_key = key;
+    }
+    bool clicked = (ui->active_key == key && ui->mouse_released && hovered);
+    PrWidgetSlot *sl = pr_ui_slot(ui, key);
+    animate_t(ui->plat, &sl->hot_t, hovered, ui->dt);
+    animate_t(ui->plat, &sl->active_t, ui->active_key == key, ui->dt);
+
+    PrColor base = active_accent ? pr_rgba(0xE06C50, 0.22f) : ui->theme.bg_header;
+    PrColor bg = pr_color_lerp(base, active_accent ? pr_rgba(0xE06C50, 0.34f) : ui->theme.bg_hover, sl->hot_t);
+    bg = pr_color_lerp(bg, ui->theme.bg_active, sl->active_t);
+    PrColor bdr = active_accent ? ui->theme.accent : pr_color_lerp(ui->theme.border, ui->theme.text_dim, sl->hot_t);
+    PrColor fg  = active_accent ? ui->theme.accent : ui->theme.text;
+
+    pr_plat_push_rect(ui->plat, r, bg, clip, 4.0f, 0.0f, 0.5f);
+    pr_plat_push_rect(ui->plat, r, bdr, clip, 4.0f, 1.0f, 0.5f);
+
+    if (label && label[0]) {
+        float pt = 11.5f;
+        PrFontMetrics fm = pr_plat_font_metrics(ui->plat, PR_FONT_UI_BOLD, pt);
+        float tw = pr_plat_measure_text(ui->plat, PR_FONT_UI_BOLD, pt, label, strlen(label));
+        float tx = r.x0 + 0.5f * (pr_rect_w(r) - tw);
+        float ty = r.y0 + 0.5f * (pr_rect_h(r) - fm.line_height) + 1.0f;
+        pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, pt, (PrVec2){tx, ty}, fg, pr_rect_intersect(r, clip), label, strlen(label));
+    }
+    return clicked;
+}
+
+bool pr_ui_pill(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char *label, PrColor bg, PrColor fg) {
+    PrRect hit = pr_rect_intersect(r, clip);
+    bool hovered = key && pr_rect_contains(hit, ui->mouse) && (ui->active_key == 0 || ui->active_key == key);
+    if (hovered) {
+        ui->hot_key = key;
+        pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
+        if (ui->mouse_pressed) ui->active_key = key;
+    }
+    bool clicked = (key && ui->active_key == key && ui->mouse_released && hovered);
+    pr_plat_push_rect(ui->plat, r, bg, clip, 9.0f, 0.0f, 0.5f);
+    pr_plat_push_rect(ui->plat, r, pr_color_lerp(bg, fg, 0.35f), clip, 9.0f, 1.0f, 0.5f);
+    if (label && label[0]) {
+        float pt = 10.5f;
+        PrFontMetrics fm = pr_plat_font_metrics(ui->plat, PR_FONT_UI_BOLD, pt);
+        float tw = pr_plat_measure_text(ui->plat, PR_FONT_UI_BOLD, pt, label, strlen(label));
+        float tx = r.x0 + 0.5f * (pr_rect_w(r) - tw);
+        float ty = r.y0 + 0.5f * (pr_rect_h(r) - fm.line_height) + 1.0f;
+        pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, pt, (PrVec2){tx, ty}, fg, pr_rect_intersect(r, clip), label, strlen(label));
+    }
+    return clicked;
+}
+
+int pr_ui_tab_bar(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char **labels, int n_tabs, int active_idx, bool focused) {
+    pr_plat_push_rect(ui->plat, r, ui->theme.bg_header, clip, 0.0f, 0.0f, 0.5f);
+    pr_plat_push_rect(ui->plat, pr_rect(r.x0, r.y1 - 1.0f, r.x1, r.y1), ui->theme.border, clip, 0.0f, 0.0f, 0.5f);
+
+    int out_idx = active_idx;
+    float x = r.x0 + 4.0f;
+    float pt = 11.5f;
+    PrFontMetrics fm = pr_plat_font_metrics(ui->plat, PR_FONT_UI_BOLD, pt);
+
+    for (int i = 0; i < n_tabs; i++) {
+        const char *lbl = labels[i];
+        float tw = pr_plat_measure_text(ui->plat, PR_FONT_UI_BOLD, pt, lbl, strlen(lbl));
+        float tab_w = tw + 22.0f;
+        PrRect tr = pr_rect(x, r.y0 + 2.0f, x + tab_w, r.y1);
+        uint64_t tkey = key ^ (uint64_t)(i + 1) * 0x9E3779B97F4A7C15ULL;
+        bool is_act = (i == active_idx);
+        bool hov = pr_rect_contains(pr_rect_intersect(tr, clip), ui->mouse) && (ui->active_key == 0 || ui->active_key == tkey);
+        if (hov) {
+            ui->hot_key = tkey;
+            pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
+            if (ui->mouse_pressed) ui->active_key = tkey;
+        }
+        if (ui->active_key == tkey && ui->mouse_released && hov) {
+            out_idx = i;
+        }
+
+        if (is_act) {
+            pr_plat_push_rect(ui->plat, tr, ui->theme.bg_panel, clip, 3.0f, 0.0f, 0.5f);
+            PrColor bar_c = focused ? ui->theme.accent : ui->theme.blue;
+            pr_plat_push_rect(ui->plat, pr_rect(tr.x0 + 2.0f, tr.y0, tr.x1 - 2.0f, tr.y0 + 2.0f), bar_c, clip, 0.0f, 0.0f, 0.5f);
+        } else if (hov) {
+            pr_plat_push_rect(ui->plat, tr, ui->theme.bg_hover, clip, 3.0f, 0.0f, 0.5f);
+        }
+        PrColor fg = is_act ? ui->theme.text : ui->theme.text_muted;
+        float ty = tr.y0 + 0.5f * (pr_rect_h(tr) - fm.line_height) + 1.0f;
+        pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, pt, (PrVec2){tr.x0 + 11.0f, ty}, fg, pr_rect_intersect(tr, clip), lbl, strlen(lbl));
+        x += tab_w + 3.0f;
+    }
+    return out_idx;
+}
+
+void pr_ui_splitter(PrUi *ui, uint64_t key, PrRect parent_rect, PrSplitAxis axis, float *io_pct, PrRect clip) {
+    float pct = *io_pct;
+    PrRect bar, hit;
+    if (axis == PR_SPLIT_X) {
+        float sx = floorf(parent_rect.x0 + pr_rect_w(parent_rect) * pct);
+        bar = pr_rect(sx - 0.5f, parent_rect.y0, sx + 0.5f, parent_rect.y1);
+        hit = pr_rect(sx - 4.0f, parent_rect.y0, sx + 4.0f, parent_rect.y1);
+    } else {
+        float sy = floorf(parent_rect.y0 + pr_rect_h(parent_rect) * pct);
+        bar = pr_rect(parent_rect.x0, sy - 0.5f, parent_rect.x1, sy + 0.5f);
+        hit = pr_rect(parent_rect.x0, sy - 4.0f, parent_rect.x1, sy + 4.0f);
+    }
+
+    bool hov = pr_rect_contains(pr_rect_intersect(hit, clip), ui->mouse) && (ui->active_key == 0 || ui->active_key == key);
+    if (hov || ui->active_key == key) {
+        pr_plat_set_cursor(ui->plat, (axis == PR_SPLIT_X) ? PR_CURSOR_RESIZE_EW : PR_CURSOR_RESIZE_NS);
+    }
+    if (hov && ui->mouse_pressed) {
+        ui->active_key = key;
+    }
+    if (ui->active_key == key && ui->mouse_down) {
+        if (axis == PR_SPLIT_X && pr_rect_w(parent_rect) > 10.0f) {
+            pct = (ui->mouse.x - parent_rect.x0) / pr_rect_w(parent_rect);
+        } else if (axis == PR_SPLIT_Y && pr_rect_h(parent_rect) > 10.0f) {
+            pct = (ui->mouse.y - parent_rect.y0) / pr_rect_h(parent_rect);
+        }
+        if (pct < 0.14f) pct = 0.14f;
+        if (pct > 0.86f) pct = 0.86f;
+        *io_pct = pct;
+    }
+
+    PrColor col = (ui->active_key == key || hov) ? ui->theme.accent : ui->theme.border;
+    PrRect vis = (ui->active_key == key || hov)
+        ? ((axis == PR_SPLIT_X) ? pr_rect(bar.x0 - 1.0f, bar.y0, bar.x1 + 1.0f, bar.y1)
+                                : pr_rect(bar.x0, bar.y0 - 1.0f, bar.x1, bar.y1 + 1.0f))
+        : bar;
+    pr_plat_push_rect(ui->plat, vis, col, clip, 0.0f, 0.0f, 0.5f);
+}
+
+/* ---------- Scroll View ---------- */
+
+PrScrollCtx pr_ui_scroll_begin(PrUi *ui, uint64_t key, PrRect r, PrRect clip, bool auto_follow_bottom) {
+    PrScrollCtx sc;
+    sc.key = key;
+    sc.rect = r;
+    sc.clip = pr_rect_intersect(r, clip);
+    sc.content_h = 0.0f;
+
+    PrWidgetSlot *sl = pr_ui_slot(ui, key);
+    if (pr_rect_contains(sc.clip, ui->mouse) && fabsf(ui->scroll_delta.y) > 0.01f) {
+        sl->scroll_target_y -= ui->scroll_delta.y * 1.4f;
+        if (ui->scroll_delta.y > 0.5f) {
+            sl->stick_bottom = false; /* user scrolled up */
+        }
+    }
+    if (!auto_follow_bottom) {
+        sl->stick_bottom = false;
+    }
+    sc.scroll_y = sl->scroll_y;
+    return sc;
+}
+
+void pr_ui_scroll_end(PrUi *ui, PrScrollCtx *sc, float total_content_h) {
+    PrWidgetSlot *sl = pr_ui_slot(ui, sc->key);
+    float view_h = pr_rect_h(sc->rect);
+    float max_scroll = total_content_h - view_h;
+    if (max_scroll < 0.0f) max_scroll = 0.0f;
+
+    if (sl->stick_bottom) {
+        sl->scroll_target_y = max_scroll;
+    }
+    if (sl->scroll_target_y < 0.0f) sl->scroll_target_y = 0.0f;
+    if (sl->scroll_target_y > max_scroll) sl->scroll_target_y = max_scroll;
+    if (max_scroll > 0.0f && sl->scroll_target_y >= max_scroll - 8.0f) {
+        sl->stick_bottom = true;
+    }
+
+    float diff = sl->scroll_target_y - sl->scroll_y;
+    if (fabsf(diff) < 0.5f) {
+        sl->scroll_y = sl->scroll_target_y;
+    } else {
+        sl->scroll_y += diff * (1.0f - expf(-22.0f * ui->dt));
+        pr_plat_request_anim(ui->plat);
+    }
+
+    /* Thin RAD-style scrollbar thumb */
+    if (max_scroll > 1.0f && view_h > 20.0f) {
+        float thumb_h = view_h * (view_h / total_content_h);
+        if (thumb_h < 22.0f) thumb_h = 22.0f;
+        float t = sl->scroll_y / max_scroll;
+        float ty = sc->rect.y0 + t * (view_h - thumb_h);
+        PrRect sb = pr_rect(sc->rect.x1 - 5.0f, ty + 2.0f, sc->rect.x1 - 1.5f, ty + thumb_h - 2.0f);
+        pr_plat_push_rect(ui->plat, sb, pr_rgba(0x9BA3B0, 0.30f), sc->clip, 2.0f, 0.0f, 0.5f);
+    }
+}
+
+/* ---------- Word-Wrapped UTF-8 Text ---------- */
+
+static float wrapped_text_impl(
+    PrUi *ui, PrFontKind font, float pt, PrVec2 pos, float max_w,
+    PrColor col, PrRect clip, const char *text, size_t len, bool do_draw
+) {
+    if (!text || len == 0 || max_w < 16.0f) return 0.0f;
+    PrFontMetrics fm = pr_plat_font_metrics(ui->plat, font, pt);
+    float lh = fm.line_height;
+    float y = pos.y;
+    size_t i = 0;
+
+    while (i < len) {
+        /* Find hard newline */
+        size_t nl = i;
+        while (nl < len && text[nl] != '\n') nl++;
+
+        if (nl == i) {
+            y += lh;
+            i = nl + 1;
+            continue;
+        }
+
+        size_t cur = i;
+        while (cur < nl) {
+            /* Binary/linear scan for longest prefix fitting max_w */
+            size_t end = cur;
+            size_t last_space = cur;
+            float w = 0.0f;
+            float avg_ch = fm.mono_advance;
+            /* Fast path: if entire remaining line fits, emit directly */
+            size_t rem = nl - cur;
+            if ((float)rem * avg_ch < max_w * 0.85f ||
+                pr_plat_measure_text(ui->plat, font, pt, text + cur, rem) <= max_w) {
+                end = nl;
+            } else {
+                /* Estimate char count then step safely on UTF-8 boundaries */
+                size_t p = cur;
+                while (p < nl) {
+                    size_t next_p = p + 1;
+                    while (next_p < nl && ((unsigned char)text[next_p] & 0xC0u) == 0x80u) next_p++;
+                    float cw = pr_plat_measure_text(ui->plat, font, pt, text + p, next_p - p);
+                    if (w + cw > max_w && p > cur) break;
+                    w += cw;
+                    if (text[p] == ' ' || text[p] == '\t' || text[p] == '-' || text[p] == '/') {
+                        last_space = next_p;
+                    }
+                    p = next_p;
+                }
+                end = (last_space > cur && last_space < nl && (p - last_space) < 24) ? last_space : p;
+                if (end == cur) {
+                    end = cur + 1;
+                    while (end < nl && ((unsigned char)text[end] & 0xC0u) == 0x80u) end++;
+                }
+            }
+
+            if (do_draw && y + lh >= clip.y0 && y <= clip.y1) {
+                pr_plat_draw_text(ui->plat, font, pt, (PrVec2){pos.x, y}, col, clip, text + cur, end - cur);
+            }
+            y += lh;
+            cur = end;
+            while (cur < nl && text[cur] == ' ' && cur > i) cur++;
+        }
+        i = (nl < len) ? (nl + 1) : len;
+    }
+    return y - pos.y;
+}
+
+float pr_ui_measure_wrapped(PrUi *ui, PrFontKind font, float pt, float max_w, const char *text, size_t len) {
+    return wrapped_text_impl(ui, font, pt, (PrVec2){0, 0}, max_w, ui->theme.text, ui->viewport, text, len, false);
+}
+
+float pr_ui_draw_wrapped(PrUi *ui, PrFontKind font, float pt, PrVec2 pos, float max_w, PrColor col, PrRect clip, const char *text, size_t len) {
+    return wrapped_text_impl(ui, font, pt, pos, max_w, col, clip, text, len, true);
+}
+
+/* ---------- Telemetry Sparkline ---------- */
+
+void pr_ui_sparkline(
+    PrUi *ui, PrRect r, PrRect clip,
+    const float *vals, int count, float min_v, float max_v,
+    PrColor bar_col, const char *title, const char *val_str
+) {
+    pr_plat_push_rect(ui->plat, r, ui->theme.bg_input, clip, 4.0f, 0.0f, 0.5f);
+    pr_plat_push_rect(ui->plat, r, ui->theme.border, clip, 4.0f, 1.0f, 0.5f);
+
+    float pad = 8.0f;
+    if (title) {
+        pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 10.5f, (PrVec2){r.x0 + pad, r.y0 + 5.0f}, ui->theme.text_muted, clip, title, strlen(title));
+    }
+    if (val_str) {
+        float vw = pr_plat_measure_text(ui->plat, PR_FONT_MONO_BOLD, 11.5f, val_str, strlen(val_str));
+        pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 11.5f, (PrVec2){r.x1 - pad - vw, r.y0 + 4.0f}, bar_col, clip, val_str, strlen(val_str));
+    }
+
+    PrRect graph = pr_rect(r.x0 + pad, r.y0 + 23.0f, r.x1 - pad, r.y1 - 6.0f);
+    float gw = pr_rect_w(graph);
+    float gh = pr_rect_h(graph);
+    if (count > 0 && gw > 8.0f && gh > 6.0f) {
+        float span = max_v - min_v;
+        if (span < 1e-4f) span = 1.0f;
+        float step = gw / (float)count;
+        float bw = (step > 2.5f) ? (step - 1.5f) : step;
+        for (int i = 0; i < count; i++) {
+            float norm = (vals[i] - min_v) / span;
+            if (norm < 0.0f) norm = 0.0f;
+            if (norm > 1.0f) norm = 1.0f;
+            float bh = norm * gh;
+            if (bh < 1.5f && vals[i] > 0.0f) bh = 1.5f;
+            PrRect br = pr_rect(graph.x0 + (float)i * step, graph.y1 - bh, graph.x0 + (float)i * step + bw, graph.y1);
+            PrColor c = bar_col;
+            c.a = 0.35f + 0.65f * ((float)(i + 1) / (float)count);
+            pr_plat_push_rect(ui->plat, br, c, clip, 1.0f, 0.0f, 0.5f);
+        }
+    }
+}
+
+/* ---------- Editable Text Box ---------- */
+
+void pr_text_edit_init(PrTextEdit *ed, size_t cap) {
+    memset(ed, 0, sizeof(*ed));
+    ed->cap = (cap < 256) ? 256 : cap;
+    ed->buf = calloc(ed->cap, 1);
+}
+
+void pr_text_edit_free(PrTextEdit *ed) {
+    free(ed->buf);
+    memset(ed, 0, sizeof(*ed));
+}
+
+void pr_text_edit_clear(PrTextEdit *ed) {
+    if (ed->buf) ed->buf[0] = '\0';
+    ed->len = 0;
+    ed->cursor = 0;
+    ed->select_all = false;
+}
+
+static void text_edit_insert(PrTextEdit *ed, const char *s, size_t n) {
+    if (!ed->buf || !s || n == 0) return;
+    if (ed->select_all) pr_text_edit_clear(ed);
+    if (ed->len + n + 1 >= ed->cap) {
+        size_t ncap = ed->cap * 2 + n + 256;
+        char *nb = realloc(ed->buf, ncap);
+        if (!nb) return;
+        ed->buf = nb;
+        ed->cap = ncap;
+    }
+    memmove(ed->buf + ed->cursor + n, ed->buf + ed->cursor, ed->len - ed->cursor + 1);
+    memcpy(ed->buf + ed->cursor, s, n);
+    ed->len += n;
+    ed->cursor += n;
+}
+
+bool pr_ui_text_edit(
+    PrUi *ui, uint64_t key, PrRect r, PrRect clip,
+    PrTextEdit *ed, const char *placeholder, bool multiline
+) {
+    PrRect hit = pr_rect_intersect(r, clip);
+    bool hov = pr_rect_contains(hit, ui->mouse);
+    if (hov) {
+        ui->hot_key = key;
+        pr_plat_set_cursor(ui->plat, PR_CURSOR_IBEAM);
+        if (ui->mouse_pressed) {
+            ui->focus_key = key;
+            ed->select_all = false;
+            ed->cursor = ed->len;
+        }
+    }
+
+    bool focused = (ui->focus_key == key);
+    bool submitted = false;
+
+    if (focused) {
+        for (size_t i = 0; i < ui->n_events; i++) {
+            PrEvent *e = &ui->events[i];
+            if (e->kind == PR_EV_TEXT) {
+                text_edit_insert(ed, e->text, strlen(e->text));
+            } else if (e->kind == PR_EV_KEY_DOWN) {
+                if (e->key == PR_KEY_ENTER) {
+                    if (multiline && (e->mods & PR_MOD_SHIFT)) {
+                        text_edit_insert(ed, "\n", 1);
+                    } else {
+                        submitted = true;
+                    }
+                } else if (e->key == PR_KEY_BACKSPACE) {
+                    if (ed->select_all) {
+                        pr_text_edit_clear(ed);
+                    } else if (ed->cursor > 0) {
+                        size_t prev = ed->cursor - 1;
+                        while (prev > 0 && ((unsigned char)ed->buf[prev] & 0xC0u) == 0x80u) prev--;
+                        memmove(ed->buf + prev, ed->buf + ed->cursor, ed->len - ed->cursor + 1);
+                        ed->len -= (ed->cursor - prev);
+                        ed->cursor = prev;
+                    }
+                } else if (e->key == PR_KEY_DELETE && ed->cursor < ed->len) {
+                    size_t nxt = ed->cursor + 1;
+                    while (nxt < ed->len && ((unsigned char)ed->buf[nxt] & 0xC0u) == 0x80u) nxt++;
+                    memmove(ed->buf + ed->cursor, ed->buf + nxt, ed->len - nxt + 1);
+                    ed->len -= (nxt - ed->cursor);
+                } else if (e->key == PR_KEY_LEFT && ed->cursor > 0) {
+                    ed->select_all = false;
+                    ed->cursor--;
+                    while (ed->cursor > 0 && ((unsigned char)ed->buf[ed->cursor] & 0xC0u) == 0x80u) ed->cursor--;
+                } else if (e->key == PR_KEY_RIGHT && ed->cursor < ed->len) {
+                    ed->select_all = false;
+                    ed->cursor++;
+                    while (ed->cursor < ed->len && ((unsigned char)ed->buf[ed->cursor] & 0xC0u) == 0x80u) ed->cursor++;
+                } else if (e->key == PR_KEY_HOME) {
+                    ed->select_all = false;
+                    ed->cursor = 0;
+                } else if (e->key == PR_KEY_END) {
+                    ed->select_all = false;
+                    ed->cursor = ed->len;
+                } else if (e->key == PR_KEY_A && (e->mods & PR_MOD_CMD)) {
+                    ed->select_all = (ed->len > 0);
+                } else if (e->key == PR_KEY_C && (e->mods & PR_MOD_CMD) && ed->len > 0) {
+                    pr_plat_clipboard_set(ed->buf, ed->len);
+                } else if (e->key == PR_KEY_X && (e->mods & PR_MOD_CMD) && ed->len > 0) {
+                    pr_plat_clipboard_set(ed->buf, ed->len);
+                    pr_text_edit_clear(ed);
+                } else if (e->key == PR_KEY_V && (e->mods & PR_MOD_CMD)) {
+                    char *clip_txt = pr_plat_clipboard_get();
+                    if (clip_txt) {
+                        text_edit_insert(ed, clip_txt, strlen(clip_txt));
+                        free(clip_txt);
+                    }
+                }
+            }
+        }
+    }
+
+    pr_plat_push_rect(ui->plat, r, ui->theme.bg_input, clip, 5.0f, 0.0f, 0.5f);
+    pr_plat_push_rect(ui->plat, r, focused ? ui->theme.accent : ui->theme.border, clip, 5.0f, 1.0f, 0.5f);
+
+    PrRect inner = pr_rect(r.x0 + 10.0f, r.y0 + 8.0f, r.x1 - 10.0f, r.y1 - 8.0f);
+    PrRect iclip = pr_rect_intersect(inner, clip);
+    float pt = 13.0f;
+    PrFontMetrics fm = pr_plat_font_metrics(ui->plat, PR_FONT_MONO, pt);
+
+    if (ed->len == 0) {
+        if (placeholder && placeholder[0]) {
+            pr_plat_draw_text(ui->plat, PR_FONT_UI, 12.5f, (PrVec2){inner.x0, inner.y0 + 1.0f},
+                              ui->theme.text_dim, iclip, placeholder, strlen(placeholder));
+        }
+        if (focused) {
+            pr_plat_push_rect(ui->plat, pr_rect(inner.x0, inner.y0 + 1.0f, inner.x0 + 2.0f, inner.y0 + fm.line_height - 2.0f),
+                              ui->theme.accent, iclip, 0.0f, 0.0f, 0.5f);
+        }
+    } else {
+        if (ed->select_all) {
+            pr_plat_push_rect(ui->plat, pr_rect(inner.x0 - 2.0f, inner.y0, inner.x1, inner.y0 + fm.line_height),
+                              pr_rgba(0x58A6FF, 0.25f), iclip, 2.0f, 0.0f, 0.5f);
+        }
+        pr_ui_draw_wrapped(ui, PR_FONT_MONO, pt, (PrVec2){inner.x0, inner.y0}, pr_rect_w(inner),
+                           ui->theme.text, iclip, ed->buf, ed->len);
+        if (focused && !ed->select_all) {
+            /* Compute caret (line, x) cleanly on the current line up to cursor */
+            size_t line_start = ed->cursor;
+            while (line_start > 0 && ed->buf[line_start - 1] != '\n') line_start--;
+            int line_idx = 0;
+            for (size_t k = 0; k < line_start; k++) {
+                if (ed->buf[k] == '\n') line_idx++;
+            }
+            float cx = inner.x0 + pr_plat_measure_text(ui->plat, PR_FONT_MONO, pt, ed->buf + line_start, ed->cursor - line_start);
+            float cy = inner.y0 + (float)line_idx * fm.line_height;
+            if (cx > inner.x1 - 2.0f) cx = inner.x1 - 2.0f;
+            pr_plat_push_rect(ui->plat, pr_rect(cx, cy + 1.0f, cx + 2.0f, cy + fm.line_height - 2.0f),
+                              ui->theme.accent, iclip, 0.0f, 0.0f, 0.5f);
+        }
+    }
+    return submitted;
+}
+
+/* ---------- Binary-Split Dockable Panel Tree ---------- */
+
+PrPanel *pr_panel_leaf(uint64_t id, const int *tabs, int n_tabs) {
+    PrPanel *p = calloc(1, sizeof(*p));
+    p->id = id;
+    p->split_axis = PR_SPLIT_NONE;
+    p->split_pct = 0.5f;
+    p->n_tabs = (n_tabs > PR_UI_MAX_TABS) ? PR_UI_MAX_TABS : n_tabs;
+    for (int i = 0; i < p->n_tabs; i++) p->tabs[i] = tabs[i];
+    return p;
+}
+
+PrPanel *pr_panel_split(uint64_t id, PrSplitAxis axis, float pct, PrPanel *a, PrPanel *b) {
+    PrPanel *p = calloc(1, sizeof(*p));
+    p->id = id;
+    p->split_axis = axis;
+    p->split_pct = pct;
+    p->child[0] = a;
+    p->child[1] = b;
+    return p;
+}
+
+void pr_panel_free(PrPanel *p) {
+    if (!p) return;
+    pr_panel_free(p->child[0]);
+    pr_panel_free(p->child[1]);
+    free(p);
+}
+
+void pr_panel_layout(PrUi *ui, PrPanel *p, PrRect area, PrRect clip) {
+    if (!p) return;
+    p->computed_rect = area;
+    if (p->split_axis == PR_SPLIT_NONE) return;
+
+    PrRect r0, r1;
+    if (p->split_axis == PR_SPLIT_X) {
+        float sx = floorf(area.x0 + pr_rect_w(area) * p->split_pct);
+        r0 = pr_rect(area.x0, area.y0, sx - 1.0f, area.y1);
+        r1 = pr_rect(sx + 1.0f, area.y0, area.x1, area.y1);
+    } else {
+        float sy = floorf(area.y0 + pr_rect_h(area) * p->split_pct);
+        r0 = pr_rect(area.x0, area.y0, area.x1, sy - 1.0f);
+        r1 = pr_rect(area.x0, sy + 1.0f, area.x1, area.y1);
+    }
+    pr_panel_layout(ui, p->child[0], r0, clip);
+    pr_panel_layout(ui, p->child[1], r1, clip);
+    pr_ui_splitter(ui, p->id ^ 0x55AA55AA12345678ULL, area, p->split_axis, &p->split_pct, clip);
+}

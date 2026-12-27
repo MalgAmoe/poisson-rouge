@@ -2093,6 +2093,43 @@ static void handle_history(PrServer *s, Client *c, const JsonCmd *cmd) {
     sb_free(&dec);
 }
 
+static void handle_tokenize(PrServer *s, Client *c, const JsonCmd *cmd) {
+    if (!s->tok) {
+        send_err(s, c, cmd->req_id_raw, "tokenizer_not_loaded");
+        return;
+    }
+    if (!cmd->text) {
+        send_err(s, c, cmd->req_id_raw, "tokenize_requires_text");
+        return;
+    }
+    size_t cap = cmd->text_len + 16u;
+    if (cap < 64u) cap = 64u;
+    uint32_t *ids = malloc(cap * sizeof(uint32_t));
+    if (!ids) {
+        send_err(s, c, cmd->req_id_raw, "oom");
+        return;
+    }
+    int64_t got = pr_tok_encode(s->tok, cmd->text, cmd->text_len, cmd->bos, false, ids, cap);
+    if (got < 0) {
+        free(ids);
+        send_err(s, c, cmd->req_id_raw, "tokenize_failed");
+        return;
+    }
+    StrBuf sb;
+    sb_init(&sb, (size_t)got * 8u + 128u);
+    sb_puts(&sb, "{\"ev\":\"ok\",\"op\":\"tokenize\"");
+    sb_append_req_id(&sb, cmd->req_id_raw);
+    sb_printf(&sb, ",\"n\":%lld,\"ids\":[", (long long)got);
+    for (int64_t i = 0; i < got; i++) {
+        if (i > 0) sb_puts(&sb, ",");
+        sb_printf(&sb, "%u", ids[i]);
+    }
+    sb_puts(&sb, "]}\n");
+    client_send(s, c, sb.data, sb.len);
+    sb_free(&sb);
+    free(ids);
+}
+
 static void dispatch_line(PrServer *s, Client *c, const char *line, size_t len) {
     while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == ' ' || line[len - 1] == '\t')) len--;
     if (len == 0) return;
@@ -2108,6 +2145,8 @@ static void dispatch_line(PrServer *s, Client *c, const char *line, size_t len) 
         send_status(s, c, cmd.req_id_raw);
     } else if (strcmp(cmd.op, "history") == 0) {
         handle_history(s, c, &cmd);
+    } else if (strcmp(cmd.op, "tokenize") == 0) {
+        handle_tokenize(s, c, &cmd);
     } else if (strcmp(cmd.op, "reset") == 0) {
         pr_model_reset_state(s->m);
         s->hist_len = 0;

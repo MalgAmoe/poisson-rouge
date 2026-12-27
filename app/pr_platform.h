@@ -1,0 +1,82 @@
+#ifndef PR_PLATFORM_H
+#define PR_PLATFORM_H
+
+#include "pr_ui_types.h"
+
+typedef struct PrPlatform PrPlatform;
+
+typedef void (*PrFrameCallback)(PrPlatform *plat, void *userdata, float dt_sec);
+
+typedef struct {
+    const char *title;
+    int         width;
+    int         height;
+    const char *metallib_path;
+} PrWindowConfig;
+
+PrPlatform *pr_plat_create(const PrWindowConfig *cfg);
+void        pr_plat_destroy(PrPlatform *plat);
+
+/* Run native macOS event loop (event-driven: 0% CPU when idle). */
+void pr_plat_run(PrPlatform *plat, PrFrameCallback on_frame, void *userdata);
+
+/* Thread-safe wake from background IPC threads so new tokens draw immediately. */
+void pr_plat_wakeup(PrPlatform *plat);
+
+/* Request another frame (for smooth hover/scroll/caret animations). */
+void pr_plat_request_anim(PrPlatform *plat);
+
+/* Frame state */
+PrVec2   pr_plat_viewport(const PrPlatform *plat);
+float    pr_plat_dpi_scale(const PrPlatform *plat);
+PrVec2   pr_plat_mouse_pos(const PrPlatform *plat);
+bool     pr_plat_mouse_down(const PrPlatform *plat, int button);
+uint32_t pr_plat_mods(const PrPlatform *plat);
+double   pr_plat_time_sec(void);
+void     pr_plat_set_cursor(PrPlatform *plat, PrCursorKind cursor);
+
+/* Drain queued input events for the current frame. */
+size_t pr_plat_pop_events(PrPlatform *plat, PrEvent *out, size_t max_events);
+
+/* Submit GPU drawing primitives for the current frame. */
+void pr_plat_push_rect(
+    PrPlatform *plat,
+    PrRect      rect,
+    PrColor     color,
+    PrRect      clip,
+    float       radius,
+    float       border_thickness,
+    float       softness
+);
+
+void pr_plat_push_rect_grad(
+    PrPlatform *plat,
+    PrRect      rect,
+    PrColor     c_tl,
+    PrColor     c_tr,
+    PrColor     c_bl,
+    PrColor     c_br,
+    PrRect      clip,
+    float       radius
+);
+
+/* CoreText Retina font metrics, measurement & rendering */
+PrFontMetrics pr_plat_font_metrics(PrPlatform *plat, PrFontKind kind, float pt_size);
+float         pr_plat_measure_text(PrPlatform *plat, PrFontKind kind, float pt_size, const char *utf8, size_t len);
+float         pr_plat_draw_text(
+    PrPlatform *plat,
+    PrFontKind  kind,
+    float       pt_size,
+    PrVec2      top_left,
+    PrColor     color,
+    PrRect      clip,
+    const char *utf8,
+    size_t      len
+);
+
+/* Clipboard & native macOS folder picker */
+char *pr_plat_clipboard_get(void);
+void  pr_plat_clipboard_set(const char *utf8, size_t len);
+bool  pr_plat_pick_folder(char *out_path, size_t out_cap);
+
+#endif /* PR_PLATFORM_H */

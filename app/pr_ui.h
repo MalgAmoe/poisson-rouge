@@ -1,0 +1,139 @@
+#ifndef PR_UI_H
+#define PR_UI_H
+
+#include "pr_platform.h"
+
+#define PR_UI_STATE_CAP 1024
+#define PR_UI_MAX_TABS  6
+
+typedef struct {
+    PrColor bg_canvas;
+    PrColor bg_panel;
+    PrColor bg_header;
+    PrColor bg_input;
+    PrColor bg_hover;
+    PrColor bg_active;
+    PrColor border;
+    PrColor border_focus;
+    PrColor accent;        /* Poisson Rouge coral */
+    PrColor blue;
+    PrColor amber;
+    PrColor green;
+    PrColor purple;
+    PrColor red;
+    PrColor text;
+    PrColor text_muted;
+    PrColor text_dim;
+} PrTheme;
+
+typedef struct {
+    uint64_t key;
+    bool     used;
+    float    hot_t;
+    float    active_t;
+    float    scroll_y;
+    float    scroll_target_y;
+    bool     stick_bottom;
+} PrWidgetSlot;
+
+typedef struct {
+    char  *buf;
+    size_t len;
+    size_t cap;
+    size_t cursor;
+    bool   select_all;
+} PrTextEdit;
+
+typedef struct {
+    PrPlatform  *plat;
+    PrTheme      theme;
+    float        dt;
+    PrRect       viewport;
+    PrVec2       mouse;
+    bool         mouse_down;
+    bool         mouse_pressed;
+    bool         mouse_released;
+    PrVec2       scroll_delta;
+    PrEvent      events[64];
+    size_t       n_events;
+
+    uint64_t     hot_key;
+    uint64_t     active_key;
+    uint64_t     focus_key;
+
+    PrWidgetSlot slots[PR_UI_STATE_CAP];
+} PrUi;
+
+typedef struct {
+    uint64_t key;
+    PrRect   rect;
+    PrRect   clip;
+    float    scroll_y;
+    float    content_h;
+} PrScrollCtx;
+
+/* Dockable Binary-Split Panel Tree (RAD Debugger style) */
+typedef enum {
+    PR_SPLIT_NONE = 0,
+    PR_SPLIT_X    = 1, /* left | right */
+    PR_SPLIT_Y    = 2, /* top / bottom */
+} PrSplitAxis;
+
+typedef struct PrPanel PrPanel;
+struct PrPanel {
+    uint64_t    id;
+    PrSplitAxis split_axis;
+    float       split_pct; /* [0.12 .. 0.88] */
+    PrPanel    *child[2];
+    int         tabs[PR_UI_MAX_TABS];
+    int         n_tabs;
+    int         active_tab;
+    PrRect      computed_rect;
+};
+
+/* Lifecycle */
+PrTheme  pr_theme_rad_dark(void);
+void     pr_ui_init(PrUi *ui, PrPlatform *plat);
+void     pr_ui_begin_frame(PrUi *ui, float dt);
+void     pr_ui_end_frame(PrUi *ui);
+
+uint64_t      pr_ui_hash(const char *s);
+PrWidgetSlot *pr_ui_slot(PrUi *ui, uint64_t key);
+
+/* Widgets */
+bool pr_ui_button(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char *label, bool active_accent);
+bool pr_ui_pill(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char *label, PrColor bg, PrColor fg);
+int  pr_ui_tab_bar(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char **labels, int n_tabs, int active_idx, bool focused);
+void pr_ui_splitter(PrUi *ui, uint64_t key, PrRect parent_rect, PrSplitAxis axis, float *io_pct, PrRect clip);
+
+/* Scroll view */
+PrScrollCtx pr_ui_scroll_begin(PrUi *ui, uint64_t key, PrRect r, PrRect clip, bool auto_follow_bottom);
+void        pr_ui_scroll_end(PrUi *ui, PrScrollCtx *sc, float total_content_h);
+
+/* Wrapped text measurement & rendering (returns total height used in logical points) */
+float pr_ui_measure_wrapped(PrUi *ui, PrFontKind font, float pt, float max_w, const char *text, size_t len);
+float pr_ui_draw_wrapped(PrUi *ui, PrFontKind font, float pt, PrVec2 pos, float max_w, PrColor col, PrRect clip, const char *text, size_t len);
+
+/* Sparkline bar graph (RAD telemetry panel) */
+void pr_ui_sparkline(
+    PrUi *ui, PrRect r, PrRect clip,
+    const float *vals, int count, float min_v, float max_v,
+    PrColor bar_col, const char *title, const char *val_str
+);
+
+/* Editable single/multiline text box. Returns true when submitted (Enter without Shift). */
+bool pr_ui_text_edit(
+    PrUi *ui, uint64_t key, PrRect r, PrRect clip,
+    PrTextEdit *ed, const char *placeholder, bool multiline
+);
+void pr_text_edit_init(PrTextEdit *ed, size_t cap);
+void pr_text_edit_free(PrTextEdit *ed);
+void pr_text_edit_clear(PrTextEdit *ed);
+
+/* Panel tree helpers */
+PrPanel *pr_panel_leaf(uint64_t id, const int *tabs, int n_tabs);
+PrPanel *pr_panel_split(uint64_t id, PrSplitAxis axis, float pct, PrPanel *a, PrPanel *b);
+void     pr_panel_free(PrPanel *p);
+void     pr_panel_layout(PrUi *ui, PrPanel *p, PrRect area, PrRect clip);
+
+#endif /* PR_UI_H */
