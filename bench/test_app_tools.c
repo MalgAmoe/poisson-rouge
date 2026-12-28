@@ -7,6 +7,12 @@
 
 #include "pr_tools.h"
 #include "pr_web.h"
+#include "pr_vault.h"
+#include "pr_sessions.h"
+
+/* Minimal platform stubs for linking pr_ipc.o in unit tests */
+void   pr_plat_wakeup(PrPlatform *p) { (void)p; }
+double pr_plat_time_sec(void) { return 0.0; }
 
 static PrWebDecision deny_all_cb(void *ud, const char *action, const char *target) {
     int *cnt = (int *)ud;
@@ -248,6 +254,75 @@ int main(void) {
         assert(strstr(sp.data, "read_tool_output(id)") != NULL);
         pr_buf_free(&sp);
         printf("[OK] tool output spill + read_tool_output(id) + [exit=0] + clean ellipsis + cwd\n");
+    }
+
+    /* 13. Vault registry, [[wiki-link]] backlinks index, and persistent Sessions save/load/fork */
+    {
+        char app_data[256], vault_dir[256];
+        snprintf(app_data,  sizeof(app_data),  "%s/appdata", tmp_dir);
+        snprintf(vault_dir, sizeof(vault_dir), "%s/my_vault", tmp_dir);
+        setenv("PR_APP_DATA_DIR", app_data, 1);
+
+        PrVaultConfig vcfg;
+        pr_vault_config_load(&vcfg);
+        assert(pr_vault_create_new(&vcfg, vault_dir, true));
+        assert(vcfg.n_vaults == 1 && strcmp(vcfg.vaults[0].name, "my_vault") == 0);
+
+        char n1_abs[512], n1_rel[128], n2_abs[512], n2_rel[128];
+        assert(pr_vault_create_note(vault_dir, "ideas/Core Idea",
+               "# Core Idea\n\nThis links to [[Home]] and [[Next Step|next]].\n- [ ] Write spec\n",
+               n1_abs, sizeof(n1_abs), n1_rel, sizeof(n1_rel)));
+        assert(pr_vault_create_note(vault_dir, "Next Step",
+               "# Next Step\n\nFollows up on [[Core Idea]].\n",
+               n2_abs, sizeof(n2_abs), n2_rel, sizeof(n2_rel)));
+
+        PrVaultIndex vidx;
+        pr_vault_index_init(&vidx);
+        pr_vault_index_rebuild(&vidx, vault_dir);
+        assert(vidx.n_notes == 3);
+
+        char res_rel[256];
+        assert(pr_vault_resolve_wikilink(&vidx, "Core Idea", res_rel, sizeof(res_rel)));
+        assert(strcmp(res_rel, "ideas/Core Idea.md") == 0);
+
+        PrBacklink bls[8];
+        int nbl = pr_vault_get_backlinks(&vidx, "ideas/Core Idea.md", bls, 8);
+        assert(nbl == 1 && strcmp(bls[0].source_rel, "Next Step.md") == 0 && bls[0].line == 3);
+        pr_vault_index_free(&vidx);
+
+        /* Persistent Sessions round-trip (offline save/load + fork + delete) */
+        PrIpc mock_ipc;
+        pr_ipc_init(&mock_ipc, NULL, "/tmp/pr_unit_unused.sock", vault_dir);
+        mock_ipc.pos = 1420;
+        mock_ipc.n_turns = 2;
+        mock_ipc.turns[0].role = PR_TURN_USER;
+        pr_str_append(&mock_ipc.turns[0].text, "Organize my Core Idea note", 25);
+        mock_ipc.turns[1].role = PR_TURN_ASSISTANT;
+        pr_str_append(&mock_ipc.turns[1].text, "Updated ideas/Core Idea.md with structure.", 42);
+        mock_ipc.turns[1].think_toks = 44;
+
+        PrSessionStore ss;
+        pr_sessions_init(&ss, vault_dir);
+        pr_sessions_new_thread(&ss, NULL);
+        char ckpt_p[512];
+        assert(pr_sessions_save_active(&ss, &mock_ipc, ckpt_p, sizeof(ckpt_p)));
+        assert(ss.count == 1 && strstr(ss.list[0].title, "Organize my Core Idea") != NULL);
+
+        char saved_id[48];
+        snprintf(saved_id, sizeof(saved_id), "%s", ss.active_id);
+        char fork_id[48] = {0};
+        assert(pr_sessions_fork_active(&ss, &mock_ipc, fork_id, sizeof(fork_id)));
+        assert(ss.count == 2 && strcmp(fork_id, saved_id) != 0);
+
+        pr_ipc_reset(&mock_ipc);
+        assert(mock_ipc.n_turns == 0);
+        assert(pr_sessions_load(&ss, saved_id, &mock_ipc, ckpt_p, sizeof(ckpt_p)));
+        assert(mock_ipc.n_turns == 2 && strstr(mock_ipc.turns[1].text.data, "Core Idea.md") != NULL);
+        assert(pr_sessions_delete(&ss, fork_id) && ss.count == 1);
+
+        pr_ipc_destroy(&mock_ipc);
+        unsetenv("PR_APP_DATA_DIR");
+        printf("[OK] vault registry, [[wiki-link]] backlinks index, and persistent sessions (save/load/fork/delete)\n");
     }
 
     pr_tools_destroy(&tools);

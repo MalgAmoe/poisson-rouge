@@ -147,6 +147,8 @@ typedef struct {
     uint32_t        pending_gc_end;
     int             pending_gc_turn_idx;
     char            pending_gc_receipt[768];
+    char            active_note_rel[256]; /* currently open editor file (auto-hinted to Nano) */
+    bool            turn_finished_flag;   /* set on turn completion for session auto-save */
     PrApprovalReq   approval;
 
     char            sock_path[256];
@@ -213,6 +215,9 @@ void pr_ipc_reset(PrIpc *ipc);
 void pr_ipc_request_status(PrIpc *ipc);
 void pr_ipc_request_history(PrIpc *ipc);
 void pr_ipc_checkpoint(PrIpc *ipc, const char *path);
+void pr_ipc_restore(PrIpc *ipc, const char *path);
+void pr_ipc_sleep_engine(PrIpc *ipc);
+void pr_ipc_set_active_note(PrIpc *ipc, const char *rel_path);
 void pr_ipc_set_effort(PrIpc *ipc, const char *effort);
 void pr_ipc_resolve_approval(PrIpc *ipc, PrWebDecision decision);
 

@@ -1,0 +1,88 @@
+#ifndef PR_EDITOR_H
+#define PR_EDITOR_H
+
+/*
+ * Poisson Rouge — Native Metal + CoreText Markdown Editor & Live Preview
+ *
+ * Supports:
+ *   - Edit / Split / Preview modes (Cmd+E)
+ *   - Full multi-line UTF-8 editing (arrows, Home/End, PageUp/Down, Enter, Tab,
+ *     click-to-place caret, selection, Cmd+A/C/X/V, Cmd+Z undo, Cmd+S save, auto-save)
+ *   - Native Markdown preview (H1-H3, lists, clickable [ ]/[x] checkboxes,
+ *     blockquotes, fenced code cards, horizontal rules, clickable [[Wiki Links]])
+ *   - Live mtime reload when Nano updates the open file via edit_file
+ */
+
+#include "pr_ui.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <time.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define PR_EDITOR_UNDO_MAX 24
+
+typedef enum {
+    PR_EDIT_SPLIT = 0,
+    PR_EDIT_SOURCE,
+    PR_EDIT_PREVIEW,
+} PrEditMode;
+
+typedef struct {
+    char  *text;
+    size_t len;
+    size_t cursor;
+} PrUndoSnap;
+
+typedef struct {
+    char       abs_path[1024];
+    char       rel_path[256];
+    bool       is_markdown;
+    PrEditMode mode;
+
+    char      *buf;
+    size_t     len;
+    size_t     cap;
+    size_t     cursor;
+    size_t     sel_anchor; /* == cursor when no selection */
+
+    bool       dirty;
+    double     last_edit_t;
+    time_t     disk_mtime;
+    double     last_stat_t;
+
+    PrUndoSnap undo[PR_EDITOR_UNDO_MAX];
+    int        n_undo;
+
+    int        highlight_line;      /* 1-based line highlight (jump target) */
+    int        pending_scroll_line; /* >0 scrolls editor to this line once */
+} PrEditor;
+
+typedef struct {
+    bool saved;
+    bool modified;
+    char clicked_wikilink[160]; /* non-empty when user clicks a [[Wiki Link]] in Preview */
+} PrEditorEvent;
+
+void pr_editor_init(PrEditor *ed);
+void pr_editor_free(PrEditor *ed);
+
+bool pr_editor_load_file(PrEditor *ed, const char *abs_path, const char *rel_path, int jump_line);
+bool pr_editor_save(PrEditor *ed);
+
+/* Poll disk mtime (~1 Hz) and auto-save dirty buffers after idle; returns true if disk changed */
+bool pr_editor_tick(PrEditor *ed, double now_sec);
+
+/* Draw editor (Source / Split / Preview) inside body rect; handles keyboard & mouse input */
+PrEditorEvent pr_editor_draw(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrRect clip,
+                             const char *find_query);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* PR_EDITOR_H */

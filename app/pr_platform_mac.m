@@ -355,6 +355,7 @@ static PrKey translate_key(unsigned short kc, NSString *chars) {
             case 'a': return PR_KEY_A;
             case 'b': return PR_KEY_B;
             case 'c': return PR_KEY_C;
+            case 'e': return PR_KEY_E;
             case 'f': return PR_KEY_F;
             case 'i': return PR_KEY_I;
             case 'k': return PR_KEY_K;
@@ -363,13 +364,16 @@ static PrKey translate_key(unsigned short kc, NSString *chars) {
             case 'o': return PR_KEY_O;
             case 'p': return PR_KEY_P;
             case 'r': return PR_KEY_R;
+            case 's': return PR_KEY_S;
             case 'v': return PR_KEY_V;
             case 'w': return PR_KEY_W;
             case 'x': return PR_KEY_X;
+            case 'z': return PR_KEY_Z;
             case '1': return PR_KEY_1;
             case '2': return PR_KEY_2;
             case '3': return PR_KEY_3;
             case '4': return PR_KEY_4;
+            case '5': return PR_KEY_5;
             default: break;
         }
     }

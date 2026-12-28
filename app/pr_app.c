@@ -13,10 +13,12 @@
 
 static const char *VIEW_LABELS[VIEW_COUNT] = {
     "Files",
-    "Notes",
     "Search",
+    "Sessions",
+    "Notes",
+    "Editor",
     "Conversation",
-    "File Viewer",
+    "Backlinks",
     "Telemetry",
     "Trace",
     "KV & Context",
@@ -215,18 +217,18 @@ static void app_load_git_diff(PrApp *app) {
 
 static void app_build_default_panels(PrApp *app) {
     pr_panel_free(app->root_panel);
-    int left_tabs[3]   = { VIEW_FILES, VIEW_NOTES, VIEW_SEARCH };
-    int center_tabs[2] = { VIEW_CONVERSATION, VIEW_FILE_VIEWER };
-    int rtop_tabs[1]   = { VIEW_TELEMETRY };
+    int left_tabs[4]   = { VIEW_FILES, VIEW_SEARCH, VIEW_SESSIONS, VIEW_NOTES };
+    int center_tabs[2] = { VIEW_FILE_VIEWER, VIEW_CONVERSATION };
+    int rtop_tabs[2]   = { VIEW_BACKLINKS, VIEW_TELEMETRY };
     int rbot_tabs[2]   = { VIEW_TRACE, VIEW_KV_INSPECTOR };
 
-    PrPanel *left_p   = pr_panel_leaf(pr_ui_hash("panel_left"), left_tabs, 3);
+    PrPanel *left_p   = pr_panel_leaf(pr_ui_hash("panel_left"), left_tabs, 4);
     PrPanel *center_p = pr_panel_leaf(pr_ui_hash("panel_center"), center_tabs, 2);
-    PrPanel *rtop_p   = pr_panel_leaf(pr_ui_hash("panel_rtop"), rtop_tabs, 1);
+    PrPanel *rtop_p   = pr_panel_leaf(pr_ui_hash("panel_rtop"), rtop_tabs, 2);
     PrPanel *rbot_p   = pr_panel_leaf(pr_ui_hash("panel_rbot"), rbot_tabs, 2);
     PrPanel *right_p  = pr_panel_split(pr_ui_hash("split_right"), PR_SPLIT_Y, 0.46f, rtop_p, rbot_p);
     PrPanel *mid_r    = pr_panel_split(pr_ui_hash("split_mid_r"), PR_SPLIT_X, 0.67f, center_p, right_p);
-    app->root_panel   = pr_panel_split(pr_ui_hash("split_root"), PR_SPLIT_X, 0.21f, left_p, mid_r);
+    app->root_panel   = pr_panel_split(pr_ui_hash("split_root"), PR_SPLIT_X, 0.22f, left_p, mid_r);
     app->left_panel   = left_p;
     app->center_panel = center_p;
     app->hide_left    = false;
@@ -305,15 +307,36 @@ void pr_app_open_file_at(PrApp *app, const char *abs_path, const char *display_t
         return;
     }
 
-    /* 3. CSV / TSV -> Table Inspector, else Text / Code Viewer */
+    /* 3. CSV / TSV -> Table Inspector, else Native Editable Markdown / Code Editor */
     pr_str_append(&app->viewer_text, (const char *)raw, got);
     free(raw);
     if (has_ext_ci(abs_path, ".csv") || has_ext_ci(abs_path, ".tsv")) {
         app->viewer_mode = PR_VIEWER_TABLE;
     } else {
         app->viewer_mode = PR_VIEWER_TEXT;
+        (void)pr_editor_load_file(&app->editor, abs_path, app->viewer_title, target_line);
+        pr_ipc_set_active_note(&app->ipc, app->viewer_title);
     }
     app_focus_view(app, VIEW_FILE_VIEWER);
+}
+
+static void app_open_starter_note(PrApp *app) {
+    /* Open Home.md / README.md / first vault note automatically in the Editor */
+    const char *preferred[] = { "Home.md", "README.md", "index.md" };
+    for (size_t i = 0; i < sizeof(preferred) / sizeof(preferred[0]); i++) {
+        char abs_p[1024];
+        snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, preferred[i]);
+        struct stat st;
+        if (stat(abs_p, &st) == 0 && S_ISREG(st.st_mode)) {
+            pr_app_open_file(app, abs_p, preferred[i]);
+            return;
+        }
+    }
+    if (app->vault_idx.n_notes > 0) {
+        char abs_p[1024];
+        snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, app->vault_idx.notes[0].rel_path);
+        pr_app_open_file(app, abs_p, app->vault_idx.notes[0].rel_path);
+    }
 }
 
 void pr_app_open_file(PrApp *app, const char *abs_path, const char *display_title) {
@@ -324,27 +347,46 @@ void pr_app_open_file(PrApp *app, const char *abs_path, const char *display_titl
 
 static void app_set_workspace(PrApp *app, const char *new_path) {
     if (!app || !new_path || !new_path[0]) return;
+    if (app->editor.dirty) (void)pr_editor_save(&app->editor);
     strncpy(app->workspace_root, new_path, sizeof(app->workspace_root) - 1);
     app->workspace_root[sizeof(app->workspace_root) - 1] = '\0';
     app->cur_rel_dir[0] = '\0';
     app->proj_index_dirty = true;
     app->n_search_hits = 0;
     app->search_ran = false;
+    pr_vault_register(&app->vault_cfg, app->workspace_root);
+    pr_vault_index_rebuild(&app->vault_idx, app->workspace_root);
     pr_ipc_set_workspace(&app->ipc, app->workspace_root);
+    pr_sessions_init(&app->sessions, app->ipc.tools.workspace_real[0] ? app->ipc.tools.workspace_real : app->workspace_root);
     pr_app_refresh_dir(app);
     pr_app_refresh_notes(app);
+    app_open_starter_note(app);
 }
 
 static void draw_view_files(PrApp *app, PrRect r, PrRect clip) {
     PrUi *ui = &app->ui;
     float pad = 8.0f;
     PrRect hdr = pr_rect(r.x0 + pad, r.y0 + 6.0f, r.x1 - pad, r.y0 + 30.0f);
-    if (pr_ui_button(ui, pr_ui_hash("btn_open_folder"), pr_rect(hdr.x0, hdr.y0, hdr.x0 + 106.0f, hdr.y1), clip, "Open Folder...", false)) {
+    float hw = pr_rect_w(hdr);
+    bool compact = (hw < 238.0f);
+    float gap = compact ? 5.0f : 6.0f;
+    float b1 = compact ? 54.0f : 66.0f;
+    float b3 = compact ? 42.0f : 60.0f;
+    float b2 = compact ? fmaxf(52.0f, hw - b1 - b3 - 2.0f * gap) : 96.0f;
+    if (pr_ui_button(ui, pr_ui_hash("btn_new_note"), pr_rect(hdr.x0, hdr.y0, hdr.x0 + b1, hdr.y1), clip, "+ Note", true)) {
+        app->new_note_modal_open = true;
+        pr_text_edit_clear(&app->new_note_input);
+        ui->focus_key = pr_ui_hash("new_note_edit");
+    }
+    if (pr_ui_button(ui, pr_ui_hash("btn_open_folder"), pr_rect(hdr.x0 + b1 + gap, hdr.y0, hdr.x0 + b1 + gap + b2, hdr.y1), clip,
+                     compact ? "Folder" : "Open Folder...", false)) {
         pr_plat_pick_folder_async(app->plat, app->workspace_root);
     }
-    if (pr_ui_button(ui, pr_ui_hash("btn_refresh_dir"), pr_rect(hdr.x0 + 112.0f, hdr.y0, hdr.x0 + 178.0f, hdr.y1), clip, "Refresh", false)) {
+    if (pr_ui_button(ui, pr_ui_hash("btn_refresh_dir"), pr_rect(hdr.x0 + b1 + gap + b2 + gap, hdr.y0, hdr.x0 + b1 + gap + b2 + gap + b3, hdr.y1), clip,
+                     compact ? "Ref" : "Refresh", false)) {
         pr_app_refresh_dir(app);
         pr_app_refresh_notes(app);
+        app->vault_idx.dirty = true;
     }
 
     /* Current path breadcrumb (use resolved real path so "." displays actual folder name) */
@@ -1127,6 +1169,30 @@ static void draw_view_file_viewer(PrApp *app, PrRect r, PrRect clip) {
             if (app->viewer_find_open) ui->focus_key = pr_ui_hash("fv_find_edit");
         }
         rx -= 54.0f;
+        if (app->viewer_mode == PR_VIEWER_TEXT) {
+            if (pr_ui_button(ui, pr_ui_hash("fv_save"), pr_rect(rx - 48.0f, hdr.y0 + 3.0f, rx, hdr.y1 - 4.0f), clip,
+                             app->editor.dirty ? "Save*" : "Save", app->editor.dirty)) {
+                if (pr_editor_save(&app->editor)) app->vault_idx.dirty = true;
+            }
+            rx -= 54.0f;
+            if (app->editor.is_markdown) {
+                if (pr_ui_button(ui, pr_ui_hash("fv_mprev"), pr_rect(rx - 56.0f, hdr.y0 + 3.0f, rx, hdr.y1 - 4.0f), clip,
+                                 "Preview", app->editor.mode == PR_EDIT_PREVIEW)) {
+                    app->editor.mode = PR_EDIT_PREVIEW;
+                }
+                rx -= 60.0f;
+                if (pr_ui_button(ui, pr_ui_hash("fv_msplit"), pr_rect(rx - 42.0f, hdr.y0 + 3.0f, rx, hdr.y1 - 4.0f), clip,
+                                 "Split", app->editor.mode == PR_EDIT_SPLIT)) {
+                    app->editor.mode = PR_EDIT_SPLIT;
+                }
+                rx -= 46.0f;
+                if (pr_ui_button(ui, pr_ui_hash("fv_msrc"), pr_rect(rx - 38.0f, hdr.y0 + 3.0f, rx, hdr.y1 - 4.0f), clip,
+                                 "Edit", app->editor.mode == PR_EDIT_SOURCE)) {
+                    app->editor.mode = PR_EDIT_SOURCE;
+                }
+                rx -= 44.0f;
+            }
+        }
     }
 
     char ttl_buf[360];
@@ -1141,12 +1207,14 @@ static void draw_view_file_viewer(PrApp *app, PrRect r, PrRect clip) {
         }
     } else if (app->viewer_mode == PR_VIEWER_HEX) {
         snprintf(ttl_buf, sizeof(ttl_buf), "%s  [HEX %zu bytes]", app->viewer_title, app->viewer_bin_len);
+    } else if (app->viewer_title[0] && app->viewer_mode == PR_VIEWER_TEXT) {
+        snprintf(ttl_buf, sizeof(ttl_buf), "%s%s", app->viewer_title, app->editor.dirty ? " *" : "");
     } else if (app->viewer_title[0] && app->viewer_highlight_line > 0) {
         snprintf(ttl_buf, sizeof(ttl_buf), "%s : L%d", app->viewer_title, app->viewer_highlight_line);
     } else if (app->viewer_title[0]) {
         snprintf(ttl_buf, sizeof(ttl_buf), "%s", app->viewer_title);
     } else {
-        snprintf(ttl_buf, sizeof(ttl_buf), "(Cmd+P Quick Open, or click any file / image / PDF / CSV / binary)");
+        snprintf(ttl_buf, sizeof(ttl_buf), "Editor — Cmd+N new note, Cmd+P quick open, or pick a file");
     }
     PrRect tclip = pr_rect_intersect(pr_rect(hdr.x0, hdr.y0, rx - 4.0f, hdr.y1), clip);
     pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 11.5f, (PrVec2){hdr.x0 + 10.0f, hdr.y0 + 6.0f}, ui->theme.blue, tclip, ttl_buf, strlen(ttl_buf));
@@ -1313,6 +1381,33 @@ static void draw_view_file_viewer(PrApp *app, PrRect r, PrRect clip) {
     bool is_c  = has_ext_ci(app->viewer_title, ".c") || has_ext_ci(app->viewer_title, ".h") ||
                  has_ext_ci(app->viewer_title, ".m") || has_ext_ci(app->viewer_title, ".metal");
 
+    /* Mode 4: Native Editable Markdown / Code Editor (when PR_VIEWER_TEXT) */
+    if (app->viewer_mode == PR_VIEWER_TEXT) {
+        if (!app->viewer_title[0]) {
+            const char *empty = "No note open.\n\nPress Cmd+N (or click + Note) to create a Markdown note,\nCmd+P to quick-open any file, or Wake Nano for local 95B AI help.";
+            pr_ui_draw_wrapped(ui, PR_FONT_UI, 13.0f, (PrVec2){body.x0 + 24.0f, body.y0 + 24.0f},
+                               pr_rect_w(body) - 48.0f, ui->theme.text_muted, clip, empty, strlen(empty));
+            return;
+        }
+        const char *fq = (app->viewer_find_open && app->viewer_find_input.len > 0) ? app->viewer_find_input.buf : NULL;
+        PrEditorEvent eev = pr_editor_draw(&app->editor, ui, pr_ui_hash("md_editor"), body, clip, fq);
+        if (eev.saved) app->vault_idx.dirty = true;
+        if (eev.clicked_wikilink[0]) {
+            char rel[256], abs_p[1280];
+            if (pr_vault_resolve_wikilink(&app->vault_idx, eev.clicked_wikilink, rel, sizeof(rel))) {
+                snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, rel);
+                pr_app_open_file(app, abs_p, rel);
+            } else if (pr_vault_create_note(app->workspace_root, rel, NULL, abs_p, sizeof(abs_p), rel, sizeof(rel))) {
+                app->vault_idx.dirty = true;
+                app->proj_index_dirty = true;
+                pr_app_refresh_dir(app);
+                pr_app_open_file(app, abs_p, rel);
+            }
+        }
+        return;
+    }
+
+    /* Mode 5: Git Diff viewer */
     PrScrollCtx sc = pr_ui_scroll_begin(ui, sc_key, body, clip, false);
     float y = body.y0 + 8.0f - sc.scroll_y;
     if (src_str->len > 0) {
@@ -1812,6 +1907,256 @@ static void draw_view_trace(PrApp *app, PrRect r, PrRect clip) {
     if (jump_abs[0]) pr_app_open_file_at(app, jump_abs, jump_ttl, jump_line);
 }
 
+static void draw_view_backlinks(PrApp *app, PrRect r, PrRect clip) {
+    PrUi *ui = &app->ui;
+    if (app->vault_idx.dirty) {
+        pr_vault_index_rebuild(&app->vault_idx, app->workspace_root);
+    }
+
+    PrRect hdr = pr_rect(r.x0, r.y0, r.x1, r.y0 + 26.0f);
+    pr_plat_push_rect(ui->plat, hdr, ui->theme.bg_input, clip, 0.0f, 0.0f, 0.5f);
+    pr_plat_push_rect(ui->plat, pr_rect(hdr.x0, hdr.y1 - 1.0f, hdr.x1, hdr.y1), ui->theme.border, clip, 0.0f, 0.0f, 0.5f);
+    char hbuf[256];
+    if (app->viewer_title[0]) snprintf(hbuf, sizeof(hbuf), "Links for %s", app->viewer_title);
+    else                      snprintf(hbuf, sizeof(hbuf), "Vault Links (%d notes)", app->vault_idx.n_notes);
+    PrRect hclip = pr_rect_intersect(pr_rect(hdr.x0 + 8.0f, hdr.y0, hdr.x1 - 8.0f, hdr.y1), clip);
+    pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 10.5f, (PrVec2){hdr.x0 + 8.0f, hdr.y0 + 6.0f},
+                      ui->theme.blue, hclip, hbuf, strlen(hbuf));
+
+    PrRect body = pr_rect(r.x0, hdr.y1, r.x1, r.y1);
+    PrScrollCtx sc = pr_ui_scroll_begin(ui, pr_ui_hash("scroll_backlinks"), body, clip, false);
+    float pad = 10.0f;
+    float max_w = pr_rect_w(body) - 2.0f * pad - 6.0f;
+    float y = body.y0 + 10.0f - sc.scroll_y;
+
+    char open_rel[256] = {0};
+    int  open_line = 0;
+    char create_wl[160] = {0};
+
+    if (!app->viewer_title[0] || !app->editor.is_markdown) {
+        const char *msg = "Open a Markdown note to see outgoing [[links]] and incoming backlinks.";
+        y += pr_ui_draw_wrapped(ui, PR_FONT_UI, 11.5f, (PrVec2){body.x0 + pad, y}, max_w, ui->theme.text_dim, sc.clip, msg, strlen(msg)) + 8.0f;
+    } else {
+        /* 1. Outgoing [[Wiki Links]] from current note */
+        const PrVaultNote *cur_note = NULL;
+        for (int i = 0; i < app->vault_idx.n_notes; i++) {
+            if (strcasecmp(app->vault_idx.notes[i].rel_path, app->viewer_title) == 0) {
+                cur_note = &app->vault_idx.notes[i];
+                break;
+            }
+        }
+        char ohdr[64];
+        snprintf(ohdr, sizeof(ohdr), "OUTGOING LINKS (%d)", cur_note ? cur_note->n_links : 0);
+        pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 9.5f, (PrVec2){body.x0 + pad, y}, ui->theme.text_dim, sc.clip, ohdr, strlen(ohdr));
+        y += 18.0f;
+
+        if (cur_note && cur_note->n_links > 0) {
+            float px = body.x0 + pad;
+            for (int j = 0; j < cur_note->n_links; j++) {
+                char lbl[180];
+                snprintf(lbl, sizeof(lbl), "[[%s]]", cur_note->links[j].target);
+                float pw = pr_plat_measure_text(ui->plat, PR_FONT_UI_BOLD, 10.5f, lbl, strlen(lbl)) + 14.0f;
+                if (px + pw > body.x1 - pad - 6.0f && px > body.x0 + pad) { px = body.x0 + pad; y += 22.0f; }
+                PrRect pr = pr_rect(px, y, px + pw, y + 19.0f);
+                uint64_t k = pr_ui_hash("bl_out") ^ ((uint64_t)(j + 1) * 0x9E3779B97F4A7C15ULL);
+                if (pr_ui_pill(ui, k, pr, sc.clip, lbl, pr_rgba(0xB388FF, 0.16f), ui->theme.purple)) {
+                    snprintf(create_wl, sizeof(create_wl), "%s", cur_note->links[j].target);
+                }
+                px += pw + 6.0f;
+            }
+            y += 28.0f;
+        } else {
+            const char *none_out = "None yet — type [[Note Name]] to link.";
+            y += pr_ui_draw_wrapped(ui, PR_FONT_UI, 11.0f, (PrVec2){body.x0 + pad, y}, max_w,
+                                    ui->theme.text_dim, sc.clip, none_out, strlen(none_out)) + 8.0f;
+        }
+
+        /* 2. Incoming Backlinks */
+        PrBacklink bls[32];
+        int n_bl = pr_vault_get_backlinks(&app->vault_idx, app->viewer_title, bls, 32);
+        char ihdr[64];
+        snprintf(ihdr, sizeof(ihdr), "INCOMING BACKLINKS (%d)", n_bl);
+        pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 9.5f, (PrVec2){body.x0 + pad, y}, ui->theme.text_dim, sc.clip, ihdr, strlen(ihdr));
+        y += 18.0f;
+
+        if (n_bl == 0) {
+            const char *none_in = "No other notes link here yet.";
+            y += pr_ui_draw_wrapped(ui, PR_FONT_UI, 11.0f, (PrVec2){body.x0 + pad, y}, max_w,
+                                    ui->theme.text_dim, sc.clip, none_in, strlen(none_in)) + 6.0f;
+        } else {
+            for (int i = 0; i < n_bl; i++) {
+                float sh = pr_ui_measure_wrapped(ui, PR_FONT_MONO, 10.0f, max_w - 16.0f, bls[i].snippet, strlen(bls[i].snippet));
+                float ch = 22.0f + sh + 6.0f;
+                PrRect cr = pr_rect(body.x0 + pad, y, body.x1 - pad - 6.0f, y + ch);
+                if (cr.y1 >= sc.clip.y0 && cr.y0 <= sc.clip.y1) {
+                    uint64_t bk = pr_ui_hash("bl_in") ^ ((uint64_t)(i + 1) * 0x9E3779B97F4A7C15ULL);
+                    PrUiSignal sig = pr_ui_interact(ui, bk, cr, sc.clip);
+                    if (sig.hovered) pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
+                    if (sig.clicked) {
+                        snprintf(open_rel, sizeof(open_rel), "%s", bls[i].source_rel);
+                        open_line = bls[i].line;
+                    }
+                    pr_plat_push_rect(ui->plat, cr, sig.hovered ? ui->theme.bg_hover : pr_rgb(0x141820), sc.clip, 4.0f, 0.0f, 0.5f);
+                    pr_plat_push_rect(ui->plat, pr_rect(cr.x0, cr.y0, cr.x0 + 2.5f, cr.y1), ui->theme.purple, sc.clip, 0.0f, 0.0f, 0.5f);
+                    pr_plat_push_rect(ui->plat, cr, ui->theme.border, sc.clip, 4.0f, 1.0f, 0.5f);
+                    char loc[280];
+                    snprintf(loc, sizeof(loc), "%s : L%d", bls[i].source_rel, bls[i].line);
+                    PrRect lclip = pr_rect_intersect(pr_rect(cr.x0 + 8.0f, cr.y0, cr.x1 - 6.0f, cr.y0 + 20.0f), sc.clip);
+                    pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 10.5f, (PrVec2){cr.x0 + 8.0f, cr.y0 + 4.0f},
+                                      ui->theme.blue, lclip, loc, strlen(loc));
+                    pr_ui_draw_wrapped(ui, PR_FONT_MONO, 10.0f, (PrVec2){cr.x0 + 8.0f, cr.y0 + 20.0f},
+                                       max_w - 16.0f, ui->theme.text_muted, sc.clip, bls[i].snippet, strlen(bls[i].snippet));
+                }
+                y += ch + 6.0f;
+            }
+        }
+    }
+    pr_ui_scroll_end(ui, &sc, (y + sc.scroll_y) - body.y0 + 16.0f);
+
+    if (open_rel[0]) {
+        char abs_p[1280];
+        snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, open_rel);
+        pr_app_open_file_at(app, abs_p, open_rel, open_line);
+    } else if (create_wl[0]) {
+        char rel[256], abs_p[1280];
+        if (pr_vault_resolve_wikilink(&app->vault_idx, create_wl, rel, sizeof(rel))) {
+            snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, rel);
+            pr_app_open_file(app, abs_p, rel);
+        } else if (pr_vault_create_note(app->workspace_root, rel, NULL, abs_p, sizeof(abs_p), rel, sizeof(rel))) {
+            app->vault_idx.dirty = true;
+            app->proj_index_dirty = true;
+            pr_app_refresh_dir(app);
+            pr_app_open_file(app, abs_p, rel);
+        }
+    }
+}
+
+static void draw_view_sessions(PrApp *app, PrRect r, PrRect clip) {
+    PrUi *ui = &app->ui;
+    float pad = 8.0f;
+    PrRect hdr = pr_rect(r.x0 + pad, r.y0 + 6.0f, r.x1 - pad, r.y0 + 30.0f);
+    float hw = pr_rect_w(hdr);
+    bool compact = (hw < 210.0f);
+    float gap = compact ? 4.0f : 6.0f;
+    float b1 = compact ? 64.0f : 72.0f;
+    float b3 = compact ? 38.0f : 44.0f;
+    float b2 = compact ? fmaxf(58.0f, hw - b1 - b3 - 2.0f * gap) : 76.0f;
+
+    if (pr_ui_button(ui, pr_ui_hash("sess_new"), pr_rect(hdr.x0, hdr.y0, hdr.x0 + b1, hdr.y1), clip, "+ Thread", true)) {
+        pr_ipc_reset(&app->ipc);
+        pr_sessions_new_thread(&app->sessions, NULL);
+        app_focus_view(app, VIEW_CONVERSATION);
+    }
+    if (pr_ui_button(ui, pr_ui_hash("sess_quick"), pr_rect(hdr.x0 + b1 + gap, hdr.y0, hdr.x0 + b1 + gap + b2, hdr.y1), clip,
+                     compact ? "Quick" : "Quick Ask", app->sessions.is_quick_ask)) {
+        pr_ipc_reset(&app->ipc);
+        pr_sessions_enter_quick_ask(&app->sessions);
+        app_focus_view(app, VIEW_CONVERSATION);
+    }
+    if (pr_ui_button(ui, pr_ui_hash("sess_fork"), pr_rect(hdr.x0 + b1 + gap + b2 + gap, hdr.y0, hdr.x0 + b1 + gap + b2 + gap + b3, hdr.y1), clip, "Fork", false)) {
+        char nid[48] = {0};
+        if (pr_sessions_fork_active(&app->sessions, &app->ipc, nid, sizeof(nid))) {
+            char ckpt[1024];
+            pr_sessions_ckpt_path(&app->sessions, nid, ckpt, sizeof(ckpt));
+            pr_ipc_checkpoint(&app->ipc, ckpt);
+        }
+    }
+
+    /* Active mode indicator */
+    float y0 = hdr.y1 + 6.0f;
+    char sub[160];
+    if (app->sessions.is_quick_ask) {
+        snprintf(sub, sizeof(sub), "Mode: Quick Ask (ephemeral)");
+    } else if (app->sessions.active_title[0]) {
+        snprintf(sub, sizeof(sub), "Active: %s", app->sessions.active_title);
+    } else {
+        snprintf(sub, sizeof(sub), "Saved threads (%d)", app->sessions.count);
+    }
+    PrRect sclip = pr_rect_intersect(pr_rect(r.x0 + pad, y0, r.x1 - pad, y0 + 18.0f), clip);
+    pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.5f, (PrVec2){r.x0 + pad, y0 + 1.0f},
+                      app->sessions.is_quick_ask ? ui->theme.amber : ui->theme.text_muted, sclip, sub, strlen(sub));
+
+    PrRect list_r = pr_rect(r.x0, y0 + 20.0f, r.x1, r.y1);
+    PrScrollCtx sc = pr_ui_scroll_begin(ui, pr_ui_hash("scroll_sessions"), list_r, clip, false);
+    float y = list_r.y0 + 4.0f - sc.scroll_y;
+
+    char load_id[48] = {0};
+    char del_id[48] = {0};
+
+    if (app->sessions.count == 0) {
+        const char *em = "No saved project threads yet.\nChat with Nano in Thread mode and it auto-saves here.";
+        pr_ui_draw_wrapped(ui, PR_FONT_UI, 11.5f, (PrVec2){list_r.x0 + pad, y + 6.0f},
+                           pr_rect_w(list_r) - 2.0f * pad, ui->theme.text_dim, sc.clip, em, strlen(em));
+        y += 44.0f;
+    } else {
+        for (int i = 0; i < app->sessions.count; i++) {
+            const PrSessionMeta *m = &app->sessions.list[i];
+            bool is_act = (!app->sessions.is_quick_ask && strcmp(m->id, app->sessions.active_id) == 0);
+            PrRect row = pr_rect(list_r.x0 + 6.0f, y, list_r.x1 - 8.0f, y + 38.0f);
+            if (row.y1 >= sc.clip.y0 && row.y0 <= sc.clip.y1) {
+                uint64_t rk = pr_ui_hash("srow") ^ ((uint64_t)(i + 1) * 0x9E3779B97F4A7C15ULL);
+                PrRect hit = pr_rect(row.x0, row.y0, row.x1 - 24.0f, row.y1);
+                PrUiSignal sig = pr_ui_interact(ui, rk, hit, sc.clip);
+                if (sig.hovered) pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
+                if (sig.clicked) snprintf(load_id, sizeof(load_id), "%s", m->id);
+
+                PrColor bg = is_act ? pr_rgba(0x58A6FF, 0.14f) : (sig.hovered ? ui->theme.bg_hover : pr_rgb(0x141820));
+                pr_plat_push_rect(ui->plat, row, bg, sc.clip, 4.0f, 0.0f, 0.5f);
+                if (is_act) {
+                    pr_plat_push_rect(ui->plat, pr_rect(row.x0, row.y0, row.x0 + 2.5f, row.y1), ui->theme.blue, sc.clip, 0.0f, 0.0f, 0.5f);
+                }
+                pr_plat_push_rect(ui->plat, row, ui->theme.border, sc.clip, 4.0f, 1.0f, 0.5f);
+
+                PrRect tclip = pr_rect_intersect(pr_rect(row.x0 + 8.0f, row.y0, row.x1 - 26.0f, row.y0 + 20.0f), sc.clip);
+                pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 11.5f, (PrVec2){row.x0 + 8.0f, row.y0 + 4.0f},
+                                  is_act ? ui->theme.text : pr_rgb(0xC9D1D9), tclip, m->title, strlen(m->title));
+
+                char meta[96];
+                snprintf(meta, sizeof(meta), "%d turns | %u tok%s", m->n_turns, m->pos, m->has_ckpt ? " | HOT" : "");
+                PrRect mclip = pr_rect_intersect(pr_rect(row.x0 + 8.0f, row.y0 + 19.0f, row.x1 - 26.0f, row.y1), sc.clip);
+                pr_plat_draw_text(ui->plat, PR_FONT_MONO, 9.5f, (PrVec2){row.x0 + 8.0f, row.y0 + 21.0f},
+                                  m->has_ckpt ? ui->theme.green : ui->theme.text_dim, mclip, meta, strlen(meta));
+
+                if (pr_ui_button(ui, rk ^ 0xDE1EULL, pr_rect(row.x1 - 22.0f, row.y0 + 8.0f, row.x1 - 4.0f, row.y0 + 28.0f),
+                                 sc.clip, "x", false)) {
+                    snprintf(del_id, sizeof(del_id), "%s", m->id);
+                }
+            }
+            y += 42.0f;
+        }
+    }
+    pr_ui_scroll_end(ui, &sc, (y + sc.scroll_y) - list_r.y0 + 12.0f);
+
+    if (del_id[0]) {
+        pr_sessions_delete(&app->sessions, del_id);
+    } else if (load_id[0]) {
+        char ckpt[1024] = {0};
+        if (pr_sessions_load(&app->sessions, load_id, &app->ipc, ckpt, sizeof(ckpt))) {
+            if (ckpt[0]) pr_ipc_restore(&app->ipc, ckpt);
+            app_focus_view(app, VIEW_CONVERSATION);
+        }
+    }
+}
+
+typedef void (*PrViewDrawFn)(PrApp *app, PrRect r, PrRect clip);
+
+static PrViewDrawFn view_draw_fn(int vid) {
+    /* Plugin-ready view dispatch table (clean seam for future custom graph/visualizer views) */
+    static const PrViewDrawFn TABLE[VIEW_COUNT] = {
+        [VIEW_FILES]        = draw_view_files,
+        [VIEW_SEARCH]       = draw_view_search,
+        [VIEW_SESSIONS]     = draw_view_sessions,
+        [VIEW_NOTES]        = draw_view_notes,
+        [VIEW_FILE_VIEWER]  = draw_view_file_viewer,
+        [VIEW_CONVERSATION] = draw_view_conversation,
+        [VIEW_BACKLINKS]    = draw_view_backlinks,
+        [VIEW_TELEMETRY]    = draw_view_telemetry,
+        [VIEW_TRACE]        = draw_view_trace,
+        [VIEW_KV_INSPECTOR] = draw_view_kv_inspector,
+    };
+    return (vid >= 0 && vid < VIEW_COUNT) ? TABLE[vid] : NULL;
+}
+
 static void render_panel_tree(PrApp *app, PrPanel *p, PrRect clip) {
     if (!p) return;
     if (p->split_axis != PR_SPLIT_NONE) {
@@ -1834,18 +2179,8 @@ static void render_panel_tree(PrApp *app, PrPanel *p, PrRect clip) {
 
     PrRect body = pr_rect(r.x0, r.y0 + 28.0f, r.x1, r.y1);
     PrRect bclip = pr_rect_intersect(body, clip);
-    int vid = p->tabs[p->active_tab];
-    switch (vid) {
-        case VIEW_FILES:        draw_view_files(app, body, bclip); break;
-        case VIEW_NOTES:        draw_view_notes(app, body, bclip); break;
-        case VIEW_SEARCH:       draw_view_search(app, body, bclip); break;
-        case VIEW_CONVERSATION: draw_view_conversation(app, body, bclip); break;
-        case VIEW_FILE_VIEWER:  draw_view_file_viewer(app, body, bclip); break;
-        case VIEW_TELEMETRY:    draw_view_telemetry(app, body, bclip); break;
-        case VIEW_TRACE:        draw_view_trace(app, body, bclip); break;
-        case VIEW_KV_INSPECTOR: draw_view_kv_inspector(app, body, bclip); break;
-        default: break;
-    }
+    PrViewDrawFn draw_fn = view_draw_fn(p->tabs[p->active_tab]);
+    if (draw_fn) draw_fn(app, body, bclip);
 }
 
 /* ---------- Top Bar & RAD Command Palette ---------- */
@@ -1860,7 +2195,26 @@ static void draw_top_bar(PrApp *app, PrRect r, PrRect clip) {
     float cy = r.y0 + 9.0f;
 
     pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 12.5f, (PrVec2){x, cy + 3.0f}, ui->theme.accent, clip, "POISSON ROUGE", 13);
-    x += 120.0f;
+    x += 116.0f;
+
+    /* Vault switcher pill */
+    const char *vname = (app->vault_cfg.n_vaults > 0) ? app->vault_cfg.vaults[0].name : "Vault";
+    char vlbl[64];
+    snprintf(vlbl, sizeof(vlbl), "Vault: %.20s", vname);
+    float vw = pr_plat_measure_text(ui->plat, PR_FONT_UI_BOLD, 11.0f, vlbl, strlen(vlbl)) + 16.0f;
+    if (vw > 150.0f) vw = 150.0f;
+    if (pr_ui_pill(ui, pr_ui_hash("top_vault_btn"), pr_rect(x, cy, x + vw, cy + 20.0f), clip,
+                   vlbl, pr_rgba(0xB388FF, 0.14f), ui->theme.purple)) {
+        app->vault_modal_open = !app->vault_modal_open;
+        app->palette_open = false;
+        app->quick_open_open = false;
+        app->new_note_modal_open = false;
+        if (app->vault_modal_open) {
+            pr_text_edit_clear(&app->vault_new_input);
+            ui->focus_key = pr_ui_hash("vault_new_edit");
+        }
+    }
+    x += vw + 8.0f;
 
     pthread_mutex_lock(&app->ipc.mu);
     PrConnState st = app->ipc.state;
@@ -1873,26 +2227,29 @@ static void draw_top_bar(PrApp *app, PrRect r, PrRect clip) {
     int bg_jobs = pr_tools_active_jobs(&app->ipc.tools);
     pthread_mutex_unlock(&app->ipc.mu);
 
-    const char *pill_txt = "OFFLINE";
+    const char *pill_txt = "ASLEEP";
     PrColor pbg = pr_rgba(0x636C79, 0.22f), pfg = ui->theme.text_muted;
     if (st == PR_CONN_READY)      { pill_txt = "READY";     pbg = pr_rgba(0x4EC9B0, 0.20f); pfg = ui->theme.green; }
-    if (st == PR_CONN_SPAWNING)   { pill_txt = "LOADING";   pbg = pr_rgba(0xE5C07B, 0.22f); pfg = ui->theme.amber; }
+    if (st == PR_CONN_SPAWNING)   { pill_txt = "WAKING";    pbg = pr_rgba(0xE5C07B, 0.22f); pfg = ui->theme.amber; }
     if (st == PR_CONN_PREFILLING) { pill_txt = "PREFILL";   pbg = pr_rgba(0x58A6FF, 0.22f); pfg = ui->theme.blue; }
     if (st == PR_CONN_STREAMING)  { pill_txt = "STREAMING"; pbg = pr_rgba(0xE06C50, 0.25f); pfg = ui->theme.accent; }
     if (st == PR_CONN_TOOL_EXEC)  { pill_txt = "TOOLS";     pbg = pr_rgba(0xC678DD, 0.25f); pfg = ui->theme.purple; }
-    pr_ui_pill(ui, 0, pr_rect(x, cy, x + 78.0f, cy + 20.0f), clip, pill_txt, pbg, pfg);
-    x += 86.0f;
+    pr_ui_pill(ui, 0, pr_rect(x, cy, x + 74.0f, cy + 20.0f), clip, pill_txt, pbg, pfg);
+    x += 80.0f;
 
     if (st == PR_CONN_OFFLINE) {
-        if (pr_ui_button(ui, pr_ui_hash("top_connect"), pr_rect(x, cy - 1.0f, x + 70.0f, cy + 21.0f), clip, "Connect", false)) {
-            pr_ipc_connect(&app->ipc);
+        if (pr_ui_button(ui, pr_ui_hash("top_spawn"), pr_rect(x, cy - 1.0f, x + 88.0f, cy + 21.0f), clip, "Wake Nano", true)) {
+            if (!pr_ipc_connect(&app->ipc)) {
+                pr_ipc_spawn_and_connect(&app->ipc, app->engine_bin, app->model_dir,
+                                         app->kernels_metallib, app->tekken_path, app->profile_path);
+            }
         }
-        x += 76.0f;
-        if (pr_ui_button(ui, pr_ui_hash("top_spawn"), pr_rect(x, cy - 1.0f, x + 86.0f, cy + 21.0f), clip, "Spawn 95B", true)) {
-            pr_ipc_spawn_and_connect(&app->ipc, app->engine_bin, app->model_dir,
-                                     app->kernels_metallib, app->tekken_path, app->profile_path);
+        x += 96.0f;
+    } else if (st == PR_CONN_READY) {
+        if (pr_ui_button(ui, pr_ui_hash("top_sleep"), pr_rect(x, cy - 1.0f, x + 56.0f, cy + 21.0f), clip, "Sleep", false)) {
+            pr_ipc_sleep_engine(&app->ipc);
         }
-        x += 94.0f;
+        x += 64.0f;
     } else if (st == PR_CONN_STREAMING || st == PR_CONN_PREFILLING || st == PR_CONN_TOOL_EXEC) {
         if (pr_ui_button(ui, pr_ui_hash("top_cancel"), pr_rect(x, cy - 1.0f, x + 84.0f, cy + 21.0f), clip, "Stop (Esc)", true)) {
             pr_ipc_cancel(&app->ipc);
@@ -1960,18 +2317,21 @@ static void draw_command_palette(PrApp *app) {
     pr_plat_push_rect(ui->plat, vp, pr_rgba(0x000000, 0.55f), vp, 0.0f, 0.0f, 0.5f);
 
     static const char *CMDS[] = {
+        "New Markdown Note  (Cmd+N)",
+        "Switch / Create Vault",
         "Open Workspace Folder...  (Cmd+O)",
-        "Spawn 95.2B Local Engine",
-        "Connect to Existing Daemon",
+        "Wake Nano (95.2B Local Engine)",
+        "Sleep Nano (Unload 95.2B / 0 MiB)",
+        "Quick Ask (Ephemeral Chat)",
+        "New Persistent Project Thread",
         "Compact Conversation  (/compact)",
         "Toggle Read-Only Sandbox Mode",
         "Toggle Companion Tools ON / OFF",
         "Toggle Left Sidebar  (Cmd+B)",
-        "Toggle X-Ray Panels  (Cmd+I)",
+        "Toggle Right Panels  (Cmd+I)",
         "Reset Panel Layout",
         "Dump Live KV History",
         "Reset KV Context",
-        "Save Session Checkpoint (/tmp/pr_app_session.prckpt)",
         "Set Effort: low",
         "Set Effort: high",
         "Set Effort: max",
@@ -1980,7 +2340,7 @@ static void draw_command_palette(PrApp *app) {
     const int n_cmds = (int)(sizeof(CMDS) / sizeof(CMDS[0]));
 
     /* Filter first so the modal box hugs its matching commands tightly */
-    int matched[16];
+    int matched[24];
     int n_m = 0;
     for (int i = 0; i < n_cmds; i++) {
         if (app->palette_input.len == 0) {
@@ -2044,22 +2404,45 @@ static void draw_command_palette(PrApp *app) {
         app->palette_open = false;
         ui->focus_key = pr_ui_hash("composer_edit");
         switch (exec_cmd) {
-            case 0: pr_plat_pick_folder_async(app->plat, app->workspace_root); break;
-            case 1: pr_ipc_spawn_and_connect(&app->ipc, app->engine_bin, app->model_dir, app->kernels_metallib, app->tekken_path, app->profile_path); break;
-            case 2: pr_ipc_connect(&app->ipc); break;
-            case 3: pr_ipc_compact(&app->ipc); break;
-            case 4: pr_ipc_set_read_only(&app->ipc, !app->ipc.tools.read_only_mode); break;
-            case 5: pr_ipc_set_tools_enabled(&app->ipc, !app->ipc.tools_enabled); break;
-            case 6: app->hide_left = !app->hide_left; break;
-            case 7: app->hide_right = !app->hide_right; break;
-            case 8: app_build_default_panels(app); break;
-            case 9: pr_ipc_request_history(&app->ipc); break;
-            case 10: pr_ipc_reset(&app->ipc); break;
-            case 11: pr_ipc_checkpoint(&app->ipc, "/tmp/pr_app_session.prckpt"); break;
-            case 12: pr_ipc_set_effort(&app->ipc, "low"); break;
-            case 13: pr_ipc_set_effort(&app->ipc, "high"); break;
-            case 14: pr_ipc_set_effort(&app->ipc, "max"); break;
-            case 15: app->show_think = !app->show_think; break;
+            case 0:
+                app->new_note_modal_open = true;
+                pr_text_edit_clear(&app->new_note_input);
+                ui->focus_key = pr_ui_hash("new_note_edit");
+                break;
+            case 1:
+                app->vault_modal_open = true;
+                pr_text_edit_clear(&app->vault_new_input);
+                ui->focus_key = pr_ui_hash("vault_new_edit");
+                break;
+            case 2: pr_plat_pick_folder_async(app->plat, app->workspace_root); break;
+            case 3:
+                if (!pr_ipc_connect(&app->ipc)) {
+                    pr_ipc_spawn_and_connect(&app->ipc, app->engine_bin, app->model_dir, app->kernels_metallib, app->tekken_path, app->profile_path);
+                }
+                break;
+            case 4: pr_ipc_sleep_engine(&app->ipc); break;
+            case 5:
+                pr_ipc_reset(&app->ipc);
+                pr_sessions_enter_quick_ask(&app->sessions);
+                app_focus_view(app, VIEW_CONVERSATION);
+                break;
+            case 6:
+                pr_ipc_reset(&app->ipc);
+                pr_sessions_new_thread(&app->sessions, NULL);
+                app_focus_view(app, VIEW_CONVERSATION);
+                break;
+            case 7: pr_ipc_compact(&app->ipc); break;
+            case 8: pr_ipc_set_read_only(&app->ipc, !app->ipc.tools.read_only_mode); break;
+            case 9: pr_ipc_set_tools_enabled(&app->ipc, !app->ipc.tools_enabled); break;
+            case 10: app->hide_left = !app->hide_left; break;
+            case 11: app->hide_right = !app->hide_right; break;
+            case 12: app_build_default_panels(app); break;
+            case 13: pr_ipc_request_history(&app->ipc); break;
+            case 14: pr_ipc_reset(&app->ipc); break;
+            case 15: pr_ipc_set_effort(&app->ipc, "low"); break;
+            case 16: pr_ipc_set_effort(&app->ipc, "high"); break;
+            case 17: pr_ipc_set_effort(&app->ipc, "max"); break;
+            case 18: app->show_think = !app->show_think; break;
             default: break;
         }
     }
@@ -2131,6 +2514,104 @@ static void draw_quick_open(PrApp *app) {
     }
 }
 
+static void draw_vault_modal(PrApp *app) {
+    PrUi *ui = &app->ui;
+    PrRect vp = ui->viewport;
+    pr_plat_push_rect(ui->plat, vp, pr_rgba(0x000000, 0.55f), vp, 0.0f, 0.0f, 0.5f);
+
+    float pw = 520.0f;
+    int nv = app->vault_cfg.n_vaults;
+    float ph = 136.0f + (float)(nv > 0 ? (nv < 8 ? nv : 8) : 1) * 32.0f;
+    PrRect box = pr_rect(0.5f * (vp.x1 - pw), 92.0f, 0.5f * (vp.x1 + pw), 92.0f + ph);
+    pr_plat_push_rect(ui->plat, box, ui->theme.bg_panel, vp, 8.0f, 0.0f, 0.5f);
+    pr_plat_push_rect(ui->plat, box, ui->theme.purple, vp, 8.0f, 1.0f, 0.5f);
+
+    pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 13.0f, (PrVec2){box.x0 + 14.0f, box.y0 + 12.0f},
+                      ui->theme.text, box, "Vaults & Workspaces", 19);
+    if (pr_ui_button(ui, pr_ui_hash("vm_open"), pr_rect(box.x1 - 122.0f, box.y0 + 8.0f, box.x1 - 12.0f, box.y0 + 32.0f),
+                     box, "Open Folder...", false)) {
+        app->vault_modal_open = false;
+        pr_plat_pick_folder_async(app->plat, app->workspace_root);
+    }
+
+    /* Create new vault input */
+    PrRect in_r = pr_rect(box.x0 + 14.0f, box.y0 + 42.0f, box.x1 - 110.0f, box.y0 + 70.0f);
+    bool enter = pr_ui_text_edit(ui, pr_ui_hash("vault_new_edit"), in_r, box, &app->vault_new_input,
+                                 "New vault path (e.g. ~/Notes/MyVault)...", false);
+    bool create_btn = pr_ui_button(ui, pr_ui_hash("vm_create"), pr_rect(box.x1 - 102.0f, box.y0 + 42.0f, box.x1 - 12.0f, box.y0 + 70.0f),
+                                   box, "Create Vault", true);
+    if ((enter || create_btn) && app->vault_new_input.len > 0) {
+        char expanded[1024];
+        if (app->vault_new_input.buf[0] == '~' && getenv("HOME")) {
+            snprintf(expanded, sizeof(expanded), "%s%s", getenv("HOME"), app->vault_new_input.buf + 1);
+        } else {
+            snprintf(expanded, sizeof(expanded), "%s", app->vault_new_input.buf);
+        }
+        if (pr_vault_create_new(&app->vault_cfg, expanded, true)) {
+            app->vault_modal_open = false;
+            app_set_workspace(app, expanded);
+        }
+    }
+
+    float y = box.y0 + 84.0f;
+    pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 10.0f, (PrVec2){box.x0 + 14.0f, y},
+                      ui->theme.text_dim, box, "RECENT VAULTS", 13);
+    y += 18.0f;
+    char switch_to[1024] = {0};
+    for (int i = 0; i < nv && i < 8; i++) {
+        const PrVaultEntry *ve = &app->vault_cfg.vaults[i];
+        PrRect rr = pr_rect(box.x0 + 12.0f, y, box.x1 - 12.0f, y + 28.0f);
+        uint64_t vk = pr_ui_hash("vrow") ^ ((uint64_t)(i + 1) * 0x9E3779B97F4A7C15ULL);
+        PrUiSignal sig = pr_ui_interact(ui, vk, rr, box);
+        if (sig.hovered) pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
+        if (sig.clicked) snprintf(switch_to, sizeof(switch_to), "%s", ve->path);
+        pr_plat_push_rect(ui->plat, rr, (i == 0) ? pr_rgba(0xB388FF, 0.14f) : (sig.hovered ? ui->theme.bg_hover : pr_rgb(0x13161C)),
+                          box, 4.0f, 0.0f, 0.5f);
+        pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 12.0f, (PrVec2){rr.x0 + 10.0f, rr.y0 + 6.0f},
+                          ui->theme.text, box, ve->name, strlen(ve->name));
+        float nw = pr_plat_measure_text(ui->plat, PR_FONT_UI_BOLD, 12.0f, ve->name, strlen(ve->name));
+        PrRect pclip = pr_rect_intersect(pr_rect(rr.x0 + nw + 20.0f, rr.y0, rr.x1 - 8.0f, rr.y1), box);
+        pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.5f, (PrVec2){rr.x0 + nw + 20.0f, rr.y0 + 7.0f},
+                          ui->theme.text_dim, pclip, ve->path, strlen(ve->path));
+        y += 32.0f;
+    }
+    if (switch_to[0]) {
+        app->vault_modal_open = false;
+        app_set_workspace(app, switch_to);
+    }
+}
+
+static void draw_new_note_modal(PrApp *app) {
+    PrUi *ui = &app->ui;
+    PrRect vp = ui->viewport;
+    pr_plat_push_rect(ui->plat, vp, pr_rgba(0x000000, 0.55f), vp, 0.0f, 0.0f, 0.5f);
+
+    float pw = 440.0f, ph = 92.0f;
+    PrRect box = pr_rect(0.5f * (vp.x1 - pw), 120.0f, 0.5f * (vp.x1 + pw), 120.0f + ph);
+    pr_plat_push_rect(ui->plat, box, ui->theme.bg_panel, vp, 8.0f, 0.0f, 0.5f);
+    pr_plat_push_rect(ui->plat, box, ui->theme.accent, vp, 8.0f, 1.0f, 0.5f);
+
+    pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 12.0f, (PrVec2){box.x0 + 14.0f, box.y0 + 12.0f},
+                      ui->theme.text, box, "Create New Markdown Note", 24);
+    PrRect in_r = pr_rect(box.x0 + 14.0f, box.y0 + 40.0f, box.x1 - 92.0f, box.y0 + 70.0f);
+    bool enter = pr_ui_text_edit(ui, pr_ui_hash("new_note_edit"), in_r, box, &app->new_note_input,
+                                 "ideas/my-note.md", false);
+    bool ok_btn = pr_ui_button(ui, pr_ui_hash("nn_ok"), pr_rect(box.x1 - 84.0f, box.y0 + 40.0f, box.x1 - 14.0f, box.y0 + 70.0f),
+                               box, "Create", true);
+    if ((enter || ok_btn) && app->new_note_input.len > 0) {
+        char abs_p[1280], rel[256];
+        if (pr_vault_create_note(app->workspace_root, app->new_note_input.buf, NULL,
+                                 abs_p, sizeof(abs_p), rel, sizeof(rel))) {
+            app->new_note_modal_open = false;
+            app->vault_idx.dirty = true;
+            app->proj_index_dirty = true;
+            pr_app_refresh_dir(app);
+            pr_app_open_file(app, abs_p, rel);
+            ui->focus_key = pr_ui_hash("md_editor");
+        }
+    }
+}
+
 /* ---------- Frame Callback ---------- */
 
 void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
@@ -2143,6 +2624,29 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
     char picked_dir[512];
     if (pr_plat_take_picked_folder(plat, picked_dir, sizeof(picked_dir))) {
         app_set_workspace(app, picked_dir);
+    }
+
+    /* Auto-save dirty Markdown notes & live-reload external edits (e.g. Nano edit_file) */
+    if (app->viewer_mode == PR_VIEWER_TEXT && pr_editor_tick(&app->editor, pr_plat_time_sec())) {
+        app->vault_idx.dirty = true;
+    }
+
+    /* Auto-save active persistent thread (.json + .prckpt) right after Nano finishes a turn */
+    bool just_finished = false;
+    pthread_mutex_lock(&app->ipc.mu);
+    if (app->ipc.turn_finished_flag) {
+        app->ipc.turn_finished_flag = false;
+        just_finished = true;
+    }
+    pthread_mutex_unlock(&app->ipc.mu);
+    if (just_finished) {
+        app->vault_idx.dirty = true;
+        if (!app->sessions.is_quick_ask) {
+            char ckpt[1024] = {0};
+            if (pr_sessions_save_active(&app->sessions, &app->ipc, ckpt, sizeof(ckpt)) && ckpt[0]) {
+                pr_ipc_checkpoint(&app->ipc, ckpt);
+            }
+        }
     }
 
     /* Global hotkeys (Cmd+K palette, Cmd+P quick open, Cmd+Shift+F project search, Cmd+F in-file find, Cmd+O folder, Cmd+B/I sidebars, Cmd+1..4 tabs, Cmd+L composer, Esc) */
@@ -2185,20 +2689,35 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
                 app->quick_open_open = false;
                 app_focus_view(app, VIEW_CONVERSATION);
                 ui->focus_key = pr_ui_hash("composer_edit");
+            } else if (e->key == PR_KEY_N && (e->mods & PR_MOD_CMD)) {
+                app->palette_open = false;
+                app->quick_open_open = false;
+                app->vault_modal_open = false;
+                app->new_note_modal_open = !app->new_note_modal_open;
+                if (app->new_note_modal_open) {
+                    pr_text_edit_clear(&app->new_note_input);
+                    ui->focus_key = pr_ui_hash("new_note_edit");
+                }
+            } else if (e->key == PR_KEY_E && (e->mods & PR_MOD_CMD) && app->editor.is_markdown) {
+                app->editor.mode = (PrEditMode)((app->editor.mode + 1) % 3);
             } else if (e->key == PR_KEY_1 && (e->mods & PR_MOD_CMD)) {
-                app_focus_view(app, VIEW_CONVERSATION);
-            } else if (e->key == PR_KEY_2 && (e->mods & PR_MOD_CMD)) {
                 app_focus_view(app, VIEW_FILE_VIEWER);
+            } else if (e->key == PR_KEY_2 && (e->mods & PR_MOD_CMD)) {
+                app_focus_view(app, VIEW_CONVERSATION);
             } else if (e->key == PR_KEY_3 && (e->mods & PR_MOD_CMD)) {
                 app_focus_view(app, VIEW_FILES);
             } else if (e->key == PR_KEY_4 && (e->mods & PR_MOD_CMD)) {
-                app_focus_view(app, VIEW_NOTES);
+                app_focus_view(app, VIEW_SESSIONS);
+            } else if (e->key == PR_KEY_5 && (e->mods & PR_MOD_CMD)) {
+                app_focus_view(app, VIEW_BACKLINKS);
             } else if (e->key == PR_KEY_ESCAPE) {
-                if (app->palette_open || app->quick_open_open || app->viewer_find_open) {
+                if (app->palette_open || app->quick_open_open || app->vault_modal_open ||
+                    app->new_note_modal_open || app->viewer_find_open) {
                     app->palette_open = false;
                     app->quick_open_open = false;
+                    app->vault_modal_open = false;
+                    app->new_note_modal_open = false;
                     app->viewer_find_open = false;
-                    ui->focus_key = pr_ui_hash("composer_edit");
                 } else {
                     pr_ipc_cancel(&app->ipc);
                 }
@@ -2210,8 +2729,8 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
     PrRect top_r = pr_rect(vp.x0, vp.y0, vp.x1, vp.y0 + 38.0f);
     PrRect body_r = pr_rect(vp.x0, vp.y0 + 38.0f, vp.x1, vp.y1);
 
-    /* RAD modal occlusion: when Cmd+K or Cmd+P modal is open, blacklist background layer pointer events! */
-    bool modal_open = app->palette_open || app->quick_open_open;
+    /* RAD modal occlusion: when any modal is open, blacklist background layer pointer events! */
+    bool modal_open = app->palette_open || app->quick_open_open || app->vault_modal_open || app->new_note_modal_open;
     if (modal_open) {
         pr_ui_set_blacklist(ui, vp);
     }
@@ -2249,6 +2768,8 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
         pr_ui_set_blacklist(ui, pr_rect(0.0f, 0.0f, 0.0f, 0.0f));
         if (app->palette_open) draw_command_palette(app);
         else if (app->quick_open_open) draw_quick_open(app);
+        else if (app->vault_modal_open) draw_vault_modal(app);
+        else if (app->new_note_modal_open) draw_new_note_modal(app);
     }
 
     pr_ui_end_frame(ui);
@@ -2301,11 +2822,18 @@ void pr_app_init(PrApp *app, PrPlatform *plat, const PrAppConfig *cfg) {
     strncpy(app->tekken_path, "weights/hf/tekken.json", sizeof(app->tekken_path) - 1);
     strncpy(app->profile_path, "weights/cache_profile.bin", sizeof(app->profile_path) - 1);
 
+    pr_vault_config_load(&app->vault_cfg);
+    pr_vault_index_init(&app->vault_idx);
+    pr_editor_init(&app->editor);
+
     if (cfg && cfg->workspace_root && cfg->workspace_root[0]) {
         strncpy(app->workspace_root, cfg->workspace_root, sizeof(app->workspace_root) - 1);
+    } else if (app->vault_cfg.last_vault[0] && access(app->vault_cfg.last_vault, R_OK) == 0) {
+        strncpy(app->workspace_root, app->vault_cfg.last_vault, sizeof(app->workspace_root) - 1);
     } else if (!getcwd(app->workspace_root, sizeof(app->workspace_root))) {
         strncpy(app->workspace_root, ".", sizeof(app->workspace_root) - 1);
     }
+    pr_vault_register(&app->vault_cfg, app->workspace_root);
 
     if (cfg && cfg->auto_prompt && cfg->auto_prompt[0]) {
         strncpy(app->auto_prompt, cfg->auto_prompt, sizeof(app->auto_prompt) - 1);
@@ -2313,7 +2841,7 @@ void pr_app_init(PrApp *app, PrPlatform *plat, const PrAppConfig *cfg) {
     app->smoke_exit = cfg ? cfg->smoke_exit : false;
 
     pr_ui_init(&app->ui, app->plat);
-    app->ui.focus_key = pr_ui_hash("composer_edit");
+    app->ui.focus_key = pr_ui_hash("md_editor");
     app->show_think = false;
     app->trace_live = true;
     app->trace_turn_idx = -1;
@@ -2322,6 +2850,8 @@ void pr_app_init(PrApp *app, PrPlatform *plat, const PrAppConfig *cfg) {
     pr_text_edit_init(&app->quick_open_input, 256);
     pr_text_edit_init(&app->viewer_find_input, 256);
     pr_text_edit_init(&app->search_input, 256);
+    pr_text_edit_init(&app->vault_new_input, 512);
+    pr_text_edit_init(&app->new_note_input, 256);
     app->proj_index_dirty = true;
     app->viewer_zoom = 1.0f;
 
@@ -2338,15 +2868,21 @@ void pr_app_init(PrApp *app, PrPlatform *plat, const PrAppConfig *cfg) {
         (void)pr_ipc_connect(&app->ipc);
     }
 
-    /* Build default RAD-style 3-column dockable binary-split Panel Tree */
+    /* Build default Editor-First RAD Panel Tree */
     app_build_default_panels(app);
 
+    pr_vault_index_rebuild(&app->vault_idx, app->workspace_root);
+    pr_sessions_init(&app->sessions, app->ipc.tools.workspace_real[0] ? app->ipc.tools.workspace_real : app->workspace_root);
     pr_app_refresh_dir(app);
     pr_app_refresh_notes(app);
+    app_open_starter_note(app);
 }
 
 void pr_app_destroy(PrApp *app) {
     if (!app) return;
+    if (app->editor.dirty) (void)pr_editor_save(&app->editor);
+    pr_editor_free(&app->editor);
+    pr_vault_index_free(&app->vault_idx);
     pr_ipc_destroy(&app->ipc);
     pr_panel_free(app->root_panel);
     pr_plat_free_image(app->viewer_img);
@@ -2357,6 +2893,8 @@ void pr_app_destroy(PrApp *app) {
     pr_text_edit_free(&app->quick_open_input);
     pr_text_edit_free(&app->viewer_find_input);
     pr_text_edit_free(&app->search_input);
+    pr_text_edit_free(&app->vault_new_input);
+    pr_text_edit_free(&app->new_note_input);
     pr_str_free(&app->viewer_text);
     pr_str_free(&app->viewer_diff_text);
 }

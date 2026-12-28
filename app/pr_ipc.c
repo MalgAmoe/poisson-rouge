@@ -968,9 +968,12 @@ static void *agent_worker_main(void *arg) {
         return NULL;
     }
 
-    /* Build user prompt (prepending honest receipt ONLY for tool outputs already evicted from KV) */
+    /* Build user prompt (prepending active editor note hint + honest evicted-tool receipt) */
     PrBuf full_user = {0};
     pthread_mutex_lock(&ipc->mu);
+    if (ipc->active_note_rel[0]) {
+        pr_buf_printf(&full_user, "[Currently open in editor: %s]\n", ipc->active_note_rel);
+    }
     if (ipc->last_tool_receipt[0]) {
         pr_buf_printf(&full_user,
                       "[Evicted earlier tool outputs from KV (NOT directly visible; do not cite stdout/lines from memory"
@@ -1339,6 +1342,7 @@ finish:
     }
     ipc->agent_busy = false;
     ipc->cancel_requested = false;
+    ipc->turn_finished_flag = true;
     if (ipc->sock_fd >= 0) ipc->state = PR_CONN_READY;
     pthread_mutex_unlock(&ipc->mu);
     pr_plat_wakeup(ipc->plat);
@@ -1367,7 +1371,7 @@ void pr_ipc_init(PrIpc *ipc, PrPlatform *plat, const char *sock_path, const char
     ipc->temp = 0.25f;
     strncpy(ipc->sock_path, sock_path ? sock_path : "/tmp/poisson-rouge.sock", sizeof(ipc->sock_path) - 1);
     strncpy(ipc->effort, "low", sizeof(ipc->effort) - 1);
-    snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Offline — click Connect or Spawn 95B");
+    snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Nano asleep (0 MiB) — click Wake Nano when needed");
 
     pr_tools_init(&ipc->tools, workspace_root ? workspace_root : ".", false);
     ipc->tools.is_cancelled = ipc_is_cancelled_cb;
@@ -1743,6 +1747,41 @@ void pr_ipc_checkpoint(PrIpc *ipc, const char *path) {
         pr_str_append(&cmd, "}\n", 2);
         send_raw_line(ipc, cmd.data, cmd.len);
         pr_str_free(&cmd);
+    }
+    pthread_mutex_unlock(&ipc->mu);
+}
+
+void pr_ipc_restore(PrIpc *ipc, const char *path) {
+    pthread_mutex_lock(&ipc->mu);
+    if (ipc->sock_fd >= 0 && !ipc->agent_busy && path && path[0]) {
+        PrStr cmd = {0};
+        pr_str_append(&cmd, "{\"op\":\"restore\",\"path\":", 23);
+        json_append_escaped(&cmd, path, strlen(path));
+        pr_str_append(&cmd, "}\n", 2);
+        send_raw_line(ipc, cmd.data, cmd.len);
+        pr_str_free(&cmd);
+        ipc->base_initialized = true;
+    }
+    pthread_mutex_unlock(&ipc->mu);
+}
+
+void pr_ipc_sleep_engine(PrIpc *ipc) {
+    pthread_mutex_lock(&ipc->mu);
+    if (ipc->sock_fd >= 0) {
+        const char *c = "{\"op\":\"shutdown\"}\n";
+        send_raw_line(ipc, c, strlen(c));
+        snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Nano asleep (0 MiB) — click Wake Nano when needed");
+    }
+    pthread_mutex_unlock(&ipc->mu);
+    pr_ipc_disconnect(ipc, true);
+}
+
+void pr_ipc_set_active_note(PrIpc *ipc, const char *rel_path) {
+    pthread_mutex_lock(&ipc->mu);
+    if (rel_path && rel_path[0]) {
+        snprintf(ipc->active_note_rel, sizeof(ipc->active_note_rel), "%s", rel_path);
+    } else {
+        ipc->active_note_rel[0] = '\0';
     }
     pthread_mutex_unlock(&ipc->mu);
 }

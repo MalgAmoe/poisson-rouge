@@ -8,13 +8,18 @@
 #include "pr_ipc.h"
 #include "pr_platform.h"
 #include "pr_ui.h"
+#include "pr_vault.h"
+#include "pr_editor.h"
+#include "pr_sessions.h"
 
 typedef enum {
     VIEW_FILES = 0,
-    VIEW_NOTES,
     VIEW_SEARCH,
+    VIEW_SESSIONS,
+    VIEW_NOTES,
+    VIEW_FILE_VIEWER, /* "Editor" — native Markdown Editor/Preview + Universal Media/Hex/CSV/Diff */
     VIEW_CONVERSATION,
-    VIEW_FILE_VIEWER,
+    VIEW_BACKLINKS,
     VIEW_TELEMETRY,
     VIEW_TRACE,
     VIEW_KV_INSPECTOR,
@@ -73,6 +78,12 @@ typedef struct {
     bool        hide_left;
     bool        hide_right;
 
+    /* Vault registry, [[wiki-link]] index, native Markdown Editor & Sessions */
+    PrVaultConfig  vault_cfg;
+    PrVaultIndex   vault_idx;
+    PrEditor       editor;
+    PrSessionStore sessions;
+
     /* Workspace & Universal RAD File Viewer */
     char         workspace_root[512];
     char         cur_rel_dir[512];
@@ -127,6 +138,12 @@ typedef struct {
     bool          trace_live;
     int           trace_turn_idx;
     PrTraceFilter trace_filter;
+    /* Vault switcher & New Note modals */
+    bool          vault_modal_open;
+    PrTextEdit    vault_new_input;
+    bool          new_note_modal_open;
+    PrTextEdit    new_note_input;
+
     bool          palette_open;
     PrTextEdit   palette_input;
     int          palette_sel;

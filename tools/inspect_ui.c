@@ -221,10 +221,21 @@ static bool find_widget_center(const PrUiObs *obs, const char *kind, const char 
     return false;
 }
 
+static void focus_panel_view(PrApp *app, int view_id) {
+    int ti = 0;
+    PrPanel *p = pr_panel_find_view(app->root_panel, view_id, &ti);
+    if (p) p->active_tab = ti;
+}
+
 static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name, float scale) {
     int w = (strcmp(name, "narrow") == 0) ? 960 : 1480;
     int h = (strcmp(name, "narrow") == 0) ? 640 : 920;
     pr_plat_set_viewport(plat, (float)w, (float)h, scale);
+
+    /* Isolate headless inspect app data so tests never touch user's real config/sessions */
+    char app_data[256];
+    snprintf(app_data, sizeof(app_data), "%s/appdata", out_dir);
+    setenv("PR_APP_DATA_DIR", app_data, 1);
 
     PrApp *app = calloc(1, sizeof(*app));
     PrUiObs *obs = calloc(1, sizeof(*obs));
@@ -240,11 +251,52 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
 
     if (strcmp(name, "narrow") == 0) {
         populate_telemetry(&app->ipc);
+        focus_panel_view(app, VIEW_TELEMETRY);
+    } else if (strcmp(name, "editor-backlinks") == 0) {
+        /* Create a realistic mini vault in /tmp so Split Markdown Preview + [[links]] + Backlinks shine */
+        char vdir[256];
+        snprintf(vdir, sizeof(vdir), "%s/demo_vault", out_dir);
+        pr_vault_create_new(&app->vault_cfg, vdir, true);
+        char a1[512], r1[128], a2[512], r2[128];
+        pr_vault_create_note(vdir, "Local Workbench Ideas",
+            "# Local Workbench Ideas\n\n"
+            "Building an **offline-first** Markdown & research space with on-demand local 95B AI.\n\n"
+            "## Key Workflows\n"
+            "- [x] Native Metal Markdown editor with Split/Preview\n"
+            "- [x] Fast [[Wiki Links]] and incoming backlinks\n"
+            "- [ ] Custom graph / canvas plugin view\n\n"
+            "> Plain `.md` files stay the single source of truth; wake Nano only when needed.\n\n"
+            "Related: [[Home]] and [[Research Notes]].\n",
+            a1, sizeof(a1), r1, sizeof(r1));
+        pr_vault_create_note(vdir, "Research Notes",
+            "# Research Notes\n\nSynthesizing findings connected to [[Local Workbench Ideas]] and [[Home]].\n",
+            a2, sizeof(a2), r2, sizeof(r2));
+        strncpy(app->workspace_root, vdir, sizeof(app->workspace_root) - 1);
+        pr_ipc_set_workspace(&app->ipc, vdir);
+        pr_vault_index_rebuild(&app->vault_idx, vdir);
+        pr_app_refresh_dir(app);
+        pr_app_open_file(app, a1, r1);
+        app->editor.mode = PR_EDIT_SPLIT;
+        focus_panel_view(app, VIEW_BACKLINKS);
+    } else if (strcmp(name, "sessions-panel") == 0) {
+        populate_telemetry(&app->ipc);
+        populate_rich_conversation(&app->ipc);
+        pr_sessions_new_thread(&app->sessions, "EU Compute Markets Synthesis");
+        pr_sessions_save_active(&app->sessions, &app->ipc, NULL, 0);
+        pr_sessions_new_thread(&app->sessions, "AF_UNIX Disconnect Fix");
+        pr_sessions_save_active(&app->sessions, &app->ipc, NULL, 0);
+        focus_panel_view(app, VIEW_SESSIONS);
+        focus_panel_view(app, VIEW_CONVERSATION);
+        focus_panel_view(app, VIEW_TELEMETRY);
     } else if (strcmp(name, "conversation-tools-diff") == 0) {
         populate_telemetry(&app->ipc);
         populate_rich_conversation(&app->ipc);
+        focus_panel_view(app, VIEW_CONVERSATION);
+        focus_panel_view(app, VIEW_TELEMETRY);
     } else if (strcmp(name, "streaming-tool-viz") == 0) {
         populate_telemetry(&app->ipc);
+        focus_panel_view(app, VIEW_CONVERSATION);
+        focus_panel_view(app, VIEW_TELEMETRY);
         app->ipc.state = PR_CONN_TOOL_EXEC;
         app->ipc.agent_busy = true;
         snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg), "Running tools (step 2)...");
@@ -258,6 +310,8 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         pr_str_append(&a->streaming_tools, st, strlen(st));
     } else if (strcmp(name, "browser-approval") == 0) {
         populate_telemetry(&app->ipc);
+        focus_panel_view(app, VIEW_CONVERSATION);
+        focus_panel_view(app, VIEW_TELEMETRY);
         app->ipc.state = PR_CONN_TOOL_EXEC;
         app->ipc.agent_busy = true;
         app->ipc.approval.pending = true;
@@ -407,6 +461,8 @@ int main(int argc, char **argv) {
     static const char *SCENARIOS[] = {
         "welcome",
         "narrow",
+        "editor-backlinks",
+        "sessions-panel",
         "conversation-tools-diff",
         "streaming-tool-viz",
         "browser-approval",

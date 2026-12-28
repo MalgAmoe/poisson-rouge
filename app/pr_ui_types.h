@@ -121,6 +121,7 @@ typedef enum {
     PR_KEY_A,
     PR_KEY_B,
     PR_KEY_C,
+    PR_KEY_E,
     PR_KEY_F,
     PR_KEY_I,
     PR_KEY_K,
@@ -129,13 +130,16 @@ typedef enum {
     PR_KEY_O,
     PR_KEY_P,
     PR_KEY_R,
+    PR_KEY_S,
     PR_KEY_V,
     PR_KEY_W,
     PR_KEY_X,
+    PR_KEY_Z,
     PR_KEY_1,
     PR_KEY_2,
     PR_KEY_3,
     PR_KEY_4,
+    PR_KEY_5,
 } PrKey;
 
 enum {
