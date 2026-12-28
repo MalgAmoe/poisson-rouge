@@ -244,6 +244,8 @@ int main(void) {
     exec_helper(&tools, "edit_file",
                 "{\"path\":\"sub/demo.txt\",\"old\":\"beta\\n[upto]\\ndelta\",\"new\":\"BETA_DELTA\"}", &r);
     assert(r.ok && r.is_diff && strstr(r.output.data, "+ BETA_DELTA") != NULL);
+    assert(strstr(r.output.data, "[Line shift: lines after L4 moved by -2") != NULL);
+    assert(strstr(r.output.data, "[Post-edit context sub/demo.txt") != NULL);
     pr_tool_result_free(&r);
 
     exec_helper(&tools, "read_file", "{\"path\":\"sub/demo.txt\"}", &r);
@@ -509,12 +511,12 @@ int main(void) {
         exec_helper(&tools, "read_file", "{\"path\":\"chatgpt_long.md\"}", &r);
         assert(r.ok && !r.truncated);
         int next_ln = tools.last_read_next_line;
-        /* Budget-aware pagination stops well before line 80 without dropping lines */
-        assert(next_ln > 1 && next_ln < 40);
+        /* Leaner 6 KB default peek stops well before line 80 without dropping lines */
+        assert(next_ln > 1 && next_ln < 25);
         char expect_last[64];
         snprintf(expect_last, sizeof(expect_last), "END_LINE_%02d", next_ln - 1);
         assert(strstr(r.output.data, expect_last) != NULL);
-        assert(strstr(r.output.data, "Large document") != NULL);
+        assert(strstr(r.output.data, "file_map(") != NULL);
         pr_tool_result_free(&r);
 
         /* more() MUST resume at exact next_ln (zero skipped lines!) */
@@ -525,17 +527,76 @@ int main(void) {
         assert(strstr(r.output.data, expect_first) != NULL);
         pr_tool_result_free(&r);
 
-        /* Reading the 15 KB single-line paragraph slices cleanly instead of returning empty */
+        /* Reading the 15 KB single-line paragraph uses byte-offset mid-line pagination + more() */
         exec_helper(&tools, "read_file", "{\"path\":\"chatgpt_long.md\",\"start_line\":81,\"end_line\":81}", &r);
         assert(r.ok && strstr(r.output.data, "GIANT_LINE_START") != NULL);
-        assert(strstr(r.output.data, "line 81 truncated") != NULL);
+        assert(strstr(r.output.data, "Line 81 continues at byte") != NULL);
+        assert(tools.last_read_mid_line && tools.last_read_next_line == 81);
         pr_tool_result_free(&r);
 
-        /* Regex alternation in grep() works natively (e.g. Strat|Fender) */
-        exec_helper(&tools, "grep", "{\"pattern\":\"END_LINE_05|GIANT_LINE_START\",\"path\":\"chatgpt_long.md\"}", &r);
-        assert(r.ok && strstr(r.output.data, "END_LINE_05") != NULL && strstr(r.output.data, "GIANT_LINE_START") != NULL);
+        exec_helper(&tools, "more", "{}", &r);
+        assert(r.ok && strstr(r.output.data, "81 (cont)") != NULL);
+        assert(strstr(r.output.data, "GIANT_LINE_END") != NULL);
         pr_tool_result_free(&r);
-        printf("[OK] large dense Markdown read_file + lossless more() pagination + giant single-line + regex grep\n");
+
+        /* Single-file smart grep: regex alternation, context lines, start_line/end_line, and Match Density Map */
+        exec_helper(&tools, "grep",
+                    "{\"pattern\":\"Paragraph\",\"path\":\"chatgpt_long.md\",\"max_results\":10,\"context\":1}", &r);
+        assert(r.ok && strstr(r.output.data, "Showing 10 of 80 total matches") != NULL);
+        assert(strstr(r.output.data, "Remaining 70 hits by range:") != NULL);
+        pr_tool_result_free(&r);
+
+        exec_helper(&tools, "grep",
+                    "{\"pattern\":\"END_LINE_75|GIANT_LINE_START\",\"path\":\"chatgpt_long.md\",\"start_line\":60,\"end_line\":81}", &r);
+        assert(r.ok && strstr(r.output.data, "END_LINE_75") != NULL && strstr(r.output.data, "GIANT_LINE_START") != NULL);
+        assert(strstr(r.output.data, "END_LINE_05") == NULL);
+        pr_tool_result_free(&r);
+        printf("[OK] large dense file read_file + byte-offset mid-line more() + smart grep density map\n");
+    }
+
+    /* 16. Universal file_map across Markdown/transcript, C code, CSV, and JSON */
+    {
+        exec_helper(&tools, "file_map", "{\"path\":\"chatgpt_long.md\"}", &r);
+        assert(r.ok && strstr(r.output.data, "type=document") != NULL);
+        assert(strstr(r.output.data, "Landmarks across") != NULL);
+        pr_tool_result_free(&r);
+
+        exec_helper(&tools, "write_file",
+                    "{\"path\":\"sub/sample.c\",\"content\":\"/* --- Core Types --- */\\n"
+                    "typedef struct { int x; } Widget;\\n\\n"
+                    "static int compute_sum(int a, int b) {\\n    return a + b;\\n}\\n\"}", &r);
+        assert(r.ok);
+        pr_tool_result_free(&r);
+
+        exec_helper(&tools, "file_map", "{\"path\":\"sub/sample.c\"}", &r);
+        assert(r.ok && strstr(r.output.data, "type=code") != NULL);
+        assert(strstr(r.output.data, "Widget") != NULL && strstr(r.output.data, "compute_sum") != NULL);
+        pr_tool_result_free(&r);
+
+        char csv_p[512];
+        snprintf(csv_p, sizeof(csv_p), "%s/sub/metrics.csv", tmp_dir);
+        FILE *cf = fopen(csv_p, "wb");
+        assert(cf != NULL);
+        fprintf(cf, "id,region,mw_capacity\n");
+        for (int i = 1; i <= 30; i++) fprintf(cf, "%d,eu-west-%d,%d\n", i, i % 4, i * 100);
+        fclose(cf);
+
+        exec_helper(&tools, "file_map", "{\"path\":\"sub/metrics.csv\"}", &r);
+        assert(r.ok && strstr(r.output.data, "type=table") != NULL);
+        assert(strstr(r.output.data, "Header (L1): id,region,mw_capacity") != NULL);
+        assert(strstr(r.output.data, "L31:") != NULL || strstr(r.output.data, "L30:") != NULL);
+        pr_tool_result_free(&r);
+
+        exec_helper(&tools, "write_file",
+                    "{\"path\":\"sub/config.json\",\"content\":\"{\\n  \\\"model\\\": \\\"nano\\\",\\n  \\\"max_seq\\\": 32768\\n}\\n\"}", &r);
+        assert(r.ok);
+        pr_tool_result_free(&r);
+
+        exec_helper(&tools, "file_map", "{\"path\":\"sub/config.json\"}", &r);
+        assert(r.ok && strstr(r.output.data, "type=structured") != NULL);
+        assert(strstr(r.output.data, "\"model\"") != NULL && strstr(r.output.data, "\"max_seq\"") != NULL);
+        pr_tool_result_free(&r);
+        printf("[OK] universal file_map (document/code/CSV/JSON)\n");
     }
 
     pr_tools_destroy(&tools);

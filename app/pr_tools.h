@@ -93,10 +93,12 @@ typedef struct PrTools {
     bool   enable_web;          /* when true: exposes google_search / visit_page */
     bool   notes_dirty;         /* set when save_note modifies notes */
 
-    /* `more()` read cursor state (ds4 pattern) */
+    /* `more()` read cursor state (ds4 byte-offset + mid-line pattern) */
     char   last_read_rel[512];
     int    last_read_next_line;
     int    last_read_total_lines;
+    size_t last_read_byte_offset;
+    bool   last_read_mid_line;
 
     /* Background bash jobs & spilled tool output artifacts */
     PrBgJob jobs[PR_MAX_BG_JOBS];

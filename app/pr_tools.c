@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <mach/mach_time.h>
+#include <regex.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -593,24 +594,32 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
         "\"description\":\"List immediate subdirectories and files (with sizes) in a directory inside the workspace.\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative directory path (empty for root)\"}}}}},"
 
+        "{\"type\":\"function\",\"function\":{\"name\":\"file_map\","
+        "\"description\":\"Fast structural map of any file (code functions/structs, markdown headings/questions/landmarks, CSV columns/sample rows, JSON/YAML/TOML keys, or log sections) with exact line numbers. Call this FIRST on large files (>24 KB) before reading.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative path to the file\"}},\"required\":[\"path\"]}}},"
+
         "{\"type\":\"function\",\"function\":{\"name\":\"grep\","
-        "\"description\":\"Search text files across the workspace (or a subdirectory/file) returning file:line matches.\","
+        "\"description\":\"Search text files across the workspace (or a single file/line range) using literal text or POSIX extended regex (e.g. a|b). Returns bounded matches plus a match-density map across the rest of the file.\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
-        "\"pattern\":{\"type\":\"string\",\"description\":\"Text or regex pattern to search for\"},"
+        "\"pattern\":{\"type\":\"string\",\"description\":\"Text or POSIX extended regex pattern\"},"
         "\"path\":{\"type\":\"string\",\"description\":\"Optional relative subdirectory or file\"},"
-        "\"ignore_case\":{\"type\":\"boolean\",\"description\":\"Case-insensitive match (default true)\"}},"
+        "\"ignore_case\":{\"type\":\"boolean\",\"description\":\"Case-insensitive match (default true)\"},"
+        "\"context\":{\"type\":\"integer\",\"description\":\"Context lines before/after each match (0-5, default 0)\"},"
+        "\"start_line\":{\"type\":\"integer\",\"description\":\"Optional 1-indexed start line when searching a file\"},"
+        "\"end_line\":{\"type\":\"integer\",\"description\":\"Optional 1-indexed inclusive end line when searching a file\"},"
+        "\"max_results\":{\"type\":\"integer\",\"description\":\"Max matches to show (default 35, max 150)\"}},"
         "\"required\":[\"pattern\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"read_file\","
-        "\"description\":\"Read a bounded line range (up to 180 lines) from a workspace file (supports text, code, markdown, CSV, JSON, PDF). Call more() afterwards to continue reading.\","
+        "\"description\":\"Read a line range from a workspace file (supports code, markdown, CSV, JSON, logs, PDF). Default peeks ~6 KB; pass start_line/end_line for targeted sections (up to 12 KB). Call more() to continue seamlessly (even mid-line).\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
         "\"path\":{\"type\":\"string\",\"description\":\"Relative path to the file\"},"
         "\"start_line\":{\"type\":\"integer\",\"description\":\"1-indexed start line (default 1)\"},"
-        "\"end_line\":{\"type\":\"integer\",\"description\":\"1-indexed inclusive end line (default start+149)\"}},"
+        "\"end_line\":{\"type\":\"integer\",\"description\":\"1-indexed inclusive end line\"}},"
         "\"required\":[\"path\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"more\","
-        "\"description\":\"Continue reading the next 150 lines of the file most recently opened with read_file.\","
+        "\"description\":\"Continue reading from the exact line/byte cursor of the file most recently opened with read_file.\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{}}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"view_image\","
@@ -760,7 +769,7 @@ void pr_tools_build_system_prompt(const PrTools *t, PrBuf *out) {
         "- Explore files directly with your tools. Never invent facts, symbols, numbers, or paths.\n"
         "- Only cite file lines, counts, or command output directly visible in your current context. If an earlier tool output was evicted or truncated, call read_tool_output(id), re-read/re-run, or state that it was not verified.\n"
         "- Always cite exact relative paths (and line numbers like path:line when referring to code or documents).\n"
-        "- Use read_file + more() to inspect files cleanly; for large documents (>24 KB, e.g. long transcripts/logs), use run_python to map headings/sections or extract key parts first, or paginate with more() and save_note() as you go.\n",
+        "- For large files (>24 KB — code, transcripts, logs, CSV, JSON), call file_map(path) FIRST to get an instant structural map, then use grep(pattern, path, context=1, start_line=...) or targeted read_file(path, start_line, end_line) instead of reading sequentially from line 1. Use run_python for bulk aggregation/parsing.\n",
         base,
         t->workspace_real,
         git_info[0] ? " | git: " : "",
@@ -1065,12 +1074,459 @@ static void grep_walk(const char *base_real, const char *cur_abs, const char *pa
     free(data);
 }
 
+/* Helper: load workspace file text (with on-demand pdftotext for PDFs) */
+static char *load_text_or_pdf(PrTools *t, const char *abs_p, size_t max_bytes, size_t *out_len, bool *out_binary) {
+    if (out_binary) *out_binary = false;
+    if (out_len) *out_len = 0;
+    size_t pl = strlen(abs_p);
+    bool is_pdf = (pl > 4 && strcasecmp(abs_p + pl - 4, ".pdf") == 0);
+    if (is_pdf) {
+        const char *pdf_bin = NULL;
+        if (access("/opt/homebrew/bin/pdftotext", X_OK) == 0) pdf_bin = "/opt/homebrew/bin/pdftotext";
+        else if (access("/usr/local/bin/pdftotext", X_OK) == 0) pdf_bin = "/usr/local/bin/pdftotext";
+        if (pdf_bin) {
+            PrBuf pbuf = {0};
+            const char *argv[] = { pdf_bin, abs_p, "-", NULL };
+            int ec = 0;
+            run_capture_argv(argv, t->workspace_real, 12, t->is_cancelled, t->cancel_ud, &pbuf, &ec);
+            if (ec == 0 && pbuf.data) {
+                if (out_len) *out_len = pbuf.len;
+                return pbuf.data;
+            }
+            pr_buf_free(&pbuf);
+        }
+    }
+    size_t clen = 0;
+    char *content = read_entire_file(abs_p, max_bytes, &clen);
+    if (!content) return NULL;
+    if (is_binary_sample(content, clen)) {
+        free(content);
+        if (out_binary) *out_binary = true;
+        return NULL;
+    }
+    if (out_len) *out_len = clen;
+    return content;
+}
+
+static bool path_has_ext_ci(const char *path, const char *ext) {
+    size_t pl = strlen(path), el = strlen(ext);
+    return pl >= el && strcasecmp(path + pl - el, ext) == 0;
+}
+
+static void append_trimmed_snippet(PrBuf *out, const char *s, size_t len, size_t max_len) {
+    while (len > 0 && (*s == ' ' || *s == '\t')) { s++; len--; }
+    while (len > 0 && (s[len - 1] == '\r' || s[len - 1] == '\n' || s[len - 1] == ' ' || s[len - 1] == '\t')) len--;
+    size_t n = (len > max_len) ? max_len : len;
+    while (n > 0 && ((unsigned char)s[n] & 0xC0u) == 0x80u) n--;
+    for (size_t i = 0; i < n; i++) {
+        char c = (s[i] == '\t' || s[i] == '\r' || s[i] == '\n') ? ' ' : s[i];
+        pr_buf_append(out, &c, 1);
+    }
+    if (len > n) pr_buf_puts(out, "...");
+}
+
+/* Universal <2ms C11 structural map of ANY file (code, CSV/TSV, JSON/YAML/TOML, Markdown, logs, transcripts) */
+static void exec_file_map(PrTools *t, const char *args_json, PrToolResult *res) {
+    PrBuf path_arg = {0};
+    pr_json_get_str(args_json, "path", &path_arg);
+    if (!path_arg.data || !path_arg.data[0]) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "file_map -> missing path");
+        pr_buf_puts(&res->output, "Error: file_map requires 'path'.");
+        pr_buf_free(&path_arg);
+        return;
+    }
+
+    char abs_p[1024], norm_rel[512];
+    if (!resolve_scoped_path(t, path_arg.data, false, abs_p, norm_rel)) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "file_map(%s) -> not found", path_arg.data);
+        pr_buf_printf(&res->output, "Error: file '%s' not found inside workspace.", path_arg.data);
+        pr_buf_free(&path_arg);
+        return;
+    }
+
+    size_t clen = 0;
+    bool is_bin = false;
+    char *content = load_text_or_pdf(t, abs_p, 8 * 1024 * 1024, &clen, &is_bin);
+    if (!content) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "file_map(%s) -> %s", norm_rel, is_bin ? "binary" : "error");
+        if (is_bin) pr_buf_printf(&res->output, "'%s' is a binary file. Use run_python or view_image.", norm_rel);
+        else        pr_buf_printf(&res->output, "Error: cannot read '%s': %s", norm_rel, strerror(errno));
+        pr_buf_free(&path_arg);
+        return;
+    }
+
+    /* Index line starts once in a single linear pass */
+    int cap_l = 256, n_lines = 0;
+    const char **lptr = malloc((size_t)cap_l * sizeof(const char *));
+    size_t *llen = malloc((size_t)cap_l * sizeof(size_t));
+    if (!lptr || !llen) {
+        free(lptr); free(llen); free(content); pr_buf_free(&path_arg);
+        res->ok = false;
+        pr_buf_puts(&res->output, "Error: out of memory.");
+        return;
+    }
+    const char *p = content, *cend = content + clen;
+    while (p < cend) {
+        if (n_lines >= cap_l) {
+            cap_l *= 2;
+            const char **np = realloc(lptr, (size_t)cap_l * sizeof(const char *));
+            size_t *nl = realloc(llen, (size_t)cap_l * sizeof(size_t));
+            if (!np || !nl) { free(np ? np : lptr); free(nl ? nl : llen); free(content); pr_buf_free(&path_arg); return; }
+            lptr = np; llen = nl;
+        }
+        const char *nl = memchr(p, '\n', (size_t)(cend - p));
+        size_t len = nl ? (size_t)(nl - p) : (size_t)(cend - p);
+        while (len > 0 && p[len - 1] == '\r') len--;
+        lptr[n_lines] = p;
+        llen[n_lines] = len;
+        n_lines++;
+        if (!nl) break;
+        p = nl + 1;
+    }
+
+    bool is_code = path_has_ext_ci(norm_rel, ".c") || path_has_ext_ci(norm_rel, ".h") ||
+                   path_has_ext_ci(norm_rel, ".m") || path_has_ext_ci(norm_rel, ".mm") ||
+                   path_has_ext_ci(norm_rel, ".cpp") || path_has_ext_ci(norm_rel, ".hpp") ||
+                   path_has_ext_ci(norm_rel, ".metal") || path_has_ext_ci(norm_rel, ".py") ||
+                   path_has_ext_ci(norm_rel, ".js") || path_has_ext_ci(norm_rel, ".ts") ||
+                   path_has_ext_ci(norm_rel, ".tsx") || path_has_ext_ci(norm_rel, ".rs") ||
+                   path_has_ext_ci(norm_rel, ".go") || path_has_ext_ci(norm_rel, ".java") ||
+                   path_has_ext_ci(norm_rel, ".swift") || path_has_ext_ci(norm_rel, ".sh") ||
+                   strcasecmp(norm_rel, "Makefile") == 0;
+    bool is_csv  = path_has_ext_ci(norm_rel, ".csv") || path_has_ext_ci(norm_rel, ".tsv");
+    bool is_struct = path_has_ext_ci(norm_rel, ".json") || path_has_ext_ci(norm_rel, ".jsonl") ||
+                     path_has_ext_ci(norm_rel, ".yaml") || path_has_ext_ci(norm_rel, ".yml") ||
+                     path_has_ext_ci(norm_rel, ".toml");
+
+    pr_buf_printf(&res->output, "File Map: %s (%d lines | %.1f KB | ~%zuK tokens | type=%s)\n",
+                  norm_rel, n_lines, (double)clen / 1024.0, (clen / 4096) ? (clen / 4096) : 1,
+                  is_code ? "code" : (is_csv ? "table" : (is_struct ? "structured" : "document")));
+
+    if (is_csv) {
+        if (n_lines > 0) {
+            pr_buf_puts(&res->output, "Header (L1): ");
+            append_trimmed_snippet(&res->output, lptr[0], llen[0], 180);
+            pr_buf_puts(&res->output, "\nSample rows across file:\n");
+            int samples[6] = { 1, n_lines / 5, (2 * n_lines) / 5, (3 * n_lines) / 5, (4 * n_lines) / 5, n_lines - 1 };
+            int last_s = -1;
+            for (int k = 0; k < 6; k++) {
+                int idx = samples[k];
+                if (idx < 1 || idx >= n_lines || idx == last_s) continue;
+                last_s = idx;
+                pr_buf_printf(&res->output, "  L%d: ", idx + 1);
+                append_trimmed_snippet(&res->output, lptr[idx], llen[idx], 130);
+                pr_buf_puts(&res->output, "\n");
+            }
+        }
+    } else if (is_code) {
+        pr_buf_puts(&res->output, "Declarations & section headers:\n");
+        int shown = 0;
+        for (int i = 0; i < n_lines && shown < 55; i++) {
+            const char *s = lptr[i];
+            size_t len = llen[i];
+            if (len < 3) continue;
+            bool hit = false;
+            /* Section comment banners like C block-comment or line-comment dividers */
+            if (len >= 6 && ((strncmp(s, "/* ---", 6) == 0) || (strncmp(s, "// ---", 6) == 0) ||
+                             (strncmp(s, "# ===", 5) == 0) || (strncmp(s, "/* ===", 6) == 0))) {
+                hit = true;
+            } else if (s[0] != ' ' && s[0] != '\t' && s[0] != '/' && s[0] != '*' && s[0] != '#' && s[0] != '}' && s[0] != '{') {
+                /* Top-level declarations (functions, structs, classes, defs, targets) */
+                if (strncmp(s, "def ", 4) == 0 || strncmp(s, "async def ", 10) == 0 ||
+                    strncmp(s, "class ", 6) == 0 || strncmp(s, "fn ", 3) == 0 ||
+                    strncmp(s, "pub fn ", 7) == 0 || strncmp(s, "func ", 5) == 0 ||
+                    strncmp(s, "struct ", 7) == 0 || strncmp(s, "typedef ", 8) == 0 ||
+                    strncmp(s, "enum ", 5) == 0 || strncmp(s, "export ", 7) == 0 ||
+                    strncmp(s, "function ", 9) == 0 || strncmp(s, "@implementation ", 16) == 0 ||
+                    strncmp(s, "@interface ", 11) == 0 || strncmp(s, "kernel ", 7) == 0 ||
+                    (memchr(s, '(', len) != NULL && (s[len - 1] == '{' || s[len - 1] == ')' || s[len - 1] == ':'))) {
+                    hit = true;
+                }
+            }
+            if (hit) {
+                pr_buf_printf(&res->output, "  L%d: ", i + 1);
+                append_trimmed_snippet(&res->output, s, len, 110);
+                pr_buf_puts(&res->output, "\n");
+                shown++;
+            }
+        }
+        if (shown == 0) pr_buf_puts(&res->output, "  (no top-level symbols detected)\n");
+    } else if (is_struct) {
+        if (path_has_ext_ci(norm_rel, ".jsonl")) {
+            pr_buf_puts(&res->output, "Sample JSONL records across file:\n");
+            int step = (n_lines > 12) ? (n_lines / 12) : 1;
+            for (int i = 0; i < n_lines; i += step) {
+                pr_buf_printf(&res->output, "  L%d: ", i + 1);
+                append_trimmed_snippet(&res->output, lptr[i], llen[i], 120);
+                pr_buf_puts(&res->output, "\n");
+            }
+        } else {
+            pr_buf_puts(&res->output, "Top-level keys / sections:\n");
+            int shown = 0;
+            for (int i = 0; i < n_lines && shown < 50; i++) {
+                const char *s = lptr[i];
+                size_t len = llen[i];
+                if (len < 2) continue;
+                size_t ind = 0;
+                while (ind < len && s[ind] == ' ') ind++;
+                if (ind <= 2 && ((s[ind] == '"' && memchr(s + ind, ':', len - ind)) ||
+                                 s[ind] == '[' ||
+                                 (isalnum((unsigned char)s[ind]) && memchr(s + ind, ':', len - ind)))) {
+                    pr_buf_printf(&res->output, "  L%d: ", i + 1);
+                    append_trimmed_snippet(&res->output, s, len, 110);
+                    pr_buf_puts(&res->output, "\n");
+                    shown++;
+                }
+            }
+        }
+    } else {
+        /* Markdown / Prose / Transcripts / Logs: headings + evenly sampled landmarks across ENTIRE file */
+        int n_heads = 0;
+        PrBuf heads = {0};
+        for (int i = 0; i < n_lines && n_heads < 40; i++) {
+            const char *s = lptr[i];
+            size_t len = llen[i];
+            if (len >= 2 && s[0] == '#' && (s[1] == ' ' || s[1] == '#')) {
+                pr_buf_printf(&heads, "  L%d: ", i + 1);
+                append_trimmed_snippet(&heads, s, len, 100);
+                pr_buf_puts(&heads, "\n");
+                n_heads++;
+            }
+        }
+        if (n_heads > 0) {
+            pr_buf_printf(&res->output, "Headings (%d%s):\n", n_heads, n_heads == 40 ? "+" : "");
+            pr_buf_append(&res->output, heads.data, heads.len);
+        }
+        pr_buf_free(&heads);
+
+        /* Always emit evenly spaced landmarks across the whole file so unheaded stretches (like ChatGPT exports or logs) are 100% visible! */
+        int buckets = (n_lines > 400) ? 16 : ((n_lines > 80) ? 8 : 0);
+        if (buckets > 0) {
+            pr_buf_printf(&res->output, "Landmarks across L1..L%d (sampled prompts / section starts):\n", n_lines);
+            int span = n_lines / buckets;
+            if (span < 1) span = 1;
+            for (int b = 0; b < buckets; b++) {
+                int lo = b * span;
+                int hi = (b + 1 == buckets) ? n_lines : (b + 1) * span;
+                /* Prefer a short standalone question/prompt line (ends with '?' or follows blank line) inside this bucket */
+                int pick = -1;
+                for (int i = lo; i < hi; i++) {
+                    size_t len = llen[i];
+                    if (len >= 8 && len <= 140 && (i == 0 || llen[i - 1] == 0) &&
+                        (lptr[i][len - 1] == '?' || strncmp(lptr[i], "User:", 5) == 0 ||
+                         strncmp(lptr[i], "##", 2) == 0 || strncmp(lptr[i], "You said:", 9) == 0)) {
+                        pick = i;
+                        break;
+                    }
+                }
+                if (pick < 0) {
+                    for (int i = lo; i < hi; i++) {
+                        if (llen[i] >= 6) { pick = i; break; }
+                    }
+                }
+                if (pick >= 0) {
+                    pr_buf_printf(&res->output, "  L%d: ", pick + 1);
+                    append_trimmed_snippet(&res->output, lptr[pick], llen[pick], 105);
+                    pr_buf_puts(&res->output, "\n");
+                }
+            }
+        }
+    }
+
+    pr_buf_puts(&res->output, "Tip: use grep(pattern, path, context=1, start_line=...) or read_file(path, start_line, end_line) to inspect any section.");
+    res->ok = true;
+    snprintf(res->summary, sizeof(res->summary), "map %s (%d lines)", norm_rel, n_lines);
+    snprintf(res->jump_path, sizeof(res->jump_path), "%s", norm_rel);
+    res->jump_line = 1;
+
+    free(lptr);
+    free(llen);
+    free(content);
+    pr_buf_free(&path_arg);
+}
+
+/* Single-file fast pure-C regex/literal grep with context, line range, and full-file Match Density Map */
+static void grep_single_file_smart(PrTools *t, const char *abs_p, const char *norm_rel,
+                                   const char *pat, bool ignore_case, int context,
+                                   int start_line, int end_line, int max_results, PrToolResult *res) {
+    size_t clen = 0;
+    bool is_bin = false;
+    char *content = load_text_or_pdf(t, abs_p, 8 * 1024 * 1024, &clen, &is_bin);
+    if (!content) {
+        res->ok = false;
+        pr_buf_printf(&res->output, is_bin ? "'%s' is binary." : "Error reading '%s'.", norm_rel);
+        return;
+    }
+
+    regex_t rx;
+    bool use_rx = false;
+    int rflags = REG_EXTENDED | (ignore_case ? REG_ICASE : 0);
+    if (regcomp(&rx, pat, rflags) == 0) use_rx = true;
+
+    /* Index lines once */
+    int cap_l = 256, n_lines = 0;
+    const char **lptr = malloc((size_t)cap_l * sizeof(const char *));
+    size_t *llen = malloc((size_t)cap_l * sizeof(size_t));
+    if (!lptr || !llen) {
+        if (use_rx) regfree(&rx);
+        free(lptr); free(llen); free(content);
+        res->ok = false;
+        pr_buf_puts(&res->output, "Error: out of memory.");
+        return;
+    }
+    const char *p = content, *cend = content + clen;
+    while (p < cend) {
+        if (n_lines >= cap_l) {
+            cap_l *= 2;
+            const char **np = realloc(lptr, (size_t)cap_l * sizeof(const char *));
+            size_t *nl = realloc(llen, (size_t)cap_l * sizeof(size_t));
+            if (!np || !nl) { if (use_rx) regfree(&rx); free(np ? np : lptr); free(nl ? nl : llen); free(content); return; }
+            lptr = np; llen = nl;
+        }
+        const char *nl = memchr(p, '\n', (size_t)(cend - p));
+        size_t len = nl ? (size_t)(nl - p) : (size_t)(cend - p);
+        while (len > 0 && p[len - 1] == '\r') len--;
+        lptr[n_lines] = p;
+        llen[n_lines] = len;
+        n_lines++;
+        if (!nl) break;
+        p = nl + 1;
+    }
+
+    int lo = (start_line > 1) ? (start_line - 1) : 0;
+    int hi = (end_line > 0 && end_line <= n_lines) ? end_line : n_lines;
+    if (lo > n_lines) lo = n_lines;
+
+    /* Match density buckets for remaining hits across the entire file */
+    int total_matches = 0;
+    int shown_matches = 0;
+    int first_hit_line = 0;
+    int last_shown_line = 0;
+    int last_emitted = -1;
+    int rem_buckets[4] = {0, 0, 0, 0};
+    int rem_start = 0;
+
+    char *line_tmp = NULL;
+    size_t line_tmp_cap = 0;
+
+    for (int i = lo; i < hi; i++) {
+        size_t len = llen[i];
+        bool hit = false;
+        size_t match_off = 0;
+        if (len + 1 > line_tmp_cap) {
+            line_tmp_cap = (len + 256) * 2;
+            char *nt = realloc(line_tmp, line_tmp_cap);
+            if (!nt) break;
+            line_tmp = nt;
+        }
+        memcpy(line_tmp, lptr[i], len);
+        line_tmp[len] = '\0';
+        if (use_rx) {
+            regmatch_t pm;
+            if (regexec(&rx, line_tmp, 1, &pm, 0) == 0) {
+                hit = true;
+                match_off = (pm.rm_so > 0) ? (size_t)pm.rm_so : 0;
+            }
+        } else if (!ignore_case) {
+            const char *m = strstr(line_tmp, pat);
+            if (m) { hit = true; match_off = (size_t)(m - line_tmp); }
+        } else {
+            size_t nl = strlen(pat);
+            for (size_t k = 0; k + nl <= len; k++) {
+                size_t m = 0;
+                while (m < nl && tolower((unsigned char)line_tmp[k + m]) == tolower((unsigned char)pat[m])) m++;
+                if (m == nl) { hit = true; match_off = k; break; }
+            }
+        }
+        if (!hit) continue;
+
+        total_matches++;
+        if (first_hit_line == 0) first_hit_line = i + 1;
+
+        if (shown_matches < max_results) {
+            int c0 = (i - context > lo) ? (i - context) : lo;
+            int c1 = (i + context < hi - 1) ? (i + context) : (hi - 1);
+            if (last_emitted >= 0 && c0 > last_emitted + 1 && context > 0) {
+                pr_buf_puts(&res->output, "--\n");
+            }
+            if (c0 <= last_emitted) c0 = last_emitted + 1;
+            for (int j = c0; j <= c1; j++) {
+                pr_buf_printf(&res->output, "%s:%d%c ", norm_rel, j + 1, (j == i) ? ':' : '-');
+                if (j == i && llen[j] > 220 && match_off > 120) {
+                    size_t ws = (match_off > 70) ? (match_off - 70) : 0;
+                    while (ws < llen[j] && ((unsigned char)lptr[j][ws] & 0xC0u) == 0x80u) ws++;
+                    pr_buf_puts(&res->output, "...");
+                    append_trimmed_snippet(&res->output, lptr[j] + ws, llen[j] - ws, 210);
+                } else {
+                    append_trimmed_snippet(&res->output, lptr[j], llen[j], 220);
+                }
+                pr_buf_puts(&res->output, "\n");
+                last_emitted = j;
+            }
+            shown_matches++;
+            last_shown_line = i + 1;
+            if (shown_matches == max_results) rem_start = i + 1;
+        } else {
+            int span = hi - rem_start;
+            int bi = (span > 0) ? (int)(((int64_t)(i - rem_start) * 4) / span) : 0;
+            if (bi < 0) bi = 0;
+            if (bi > 3) bi = 3;
+            rem_buckets[bi]++;
+        }
+    }
+
+    res->ok = true;
+    if (total_matches == 0) {
+        pr_buf_printf(&res->output, "No matches for '%s' in %s (L%d-L%d).", pat, norm_rel, lo + 1, hi);
+    } else if (total_matches > shown_matches) {
+        pr_buf_printf(&res->output,
+                      "[Showing %d of %d total matches in %s (L%d..L%d). Remaining %d hits by range:",
+                      shown_matches, total_matches, norm_rel, first_hit_line, last_shown_line,
+                      total_matches - shown_matches);
+        int span = hi - rem_start;
+        for (int b = 0; b < 4; b++) {
+            if (rem_buckets[b] == 0) continue;
+            int b_lo = rem_start + (b * span) / 4 + 1;
+            int b_hi = (b == 3) ? hi : (rem_start + ((b + 1) * span) / 4);
+            pr_buf_printf(&res->output, " L%d-%d (%d)", b_lo, b_hi, rem_buckets[b]);
+        }
+        pr_buf_puts(&res->output, ". Use start_line/end_line or a narrower pattern to jump directly to later sections.]");
+    } else {
+        pr_buf_printf(&res->output, "[%d match%s in %s (L%d-L%d)]",
+                      total_matches, total_matches == 1 ? "" : "es", norm_rel, lo + 1, hi);
+    }
+
+    if (first_hit_line > 0) {
+        snprintf(res->jump_path, sizeof(res->jump_path), "%s", norm_rel);
+        res->jump_line = first_hit_line;
+    }
+
+    free(line_tmp);
+    if (use_rx) regfree(&rx);
+    free(lptr);
+    free(llen);
+    free(content);
+}
+
 static void exec_grep(PrTools *t, const char *args_json, PrToolResult *res) {
     PrBuf pat = {0}, path_arg = {0};
     bool ignore_case = true;
+    int context = 0, start_line = 0, end_line = 0, max_results = 35;
     pr_json_get_str(args_json, "pattern", &pat);
     pr_json_get_str(args_json, "path", &path_arg);
     pr_json_get_bool(args_json, "ignore_case", &ignore_case);
+    pr_json_get_int(args_json, "context", &context);
+    pr_json_get_int(args_json, "start_line", &start_line);
+    pr_json_get_int(args_json, "end_line", &end_line);
+    pr_json_get_int(args_json, "max_results", &max_results);
+
+    if (context < 0) context = 0;
+    if (context > 5) context = 5;
+    if (max_results < 1) max_results = 35;
+    if (max_results > 150) max_results = 150;
 
     if (!pat.data || !pat.data[0]) {
         res->ok = false;
@@ -1088,19 +1544,33 @@ static void exec_grep(PrTools *t, const char *args_json, PrToolResult *res) {
         goto done;
     }
 
-    /* Try ripgrep first, else macOS /usr/bin/grep -rnE (supports full regex like a|b), else native walker */
+    struct stat st;
+    if (stat(abs_p, &st) == 0 && S_ISREG(st.st_mode)) {
+        grep_single_file_smart(t, abs_p, norm_rel, pat.data, ignore_case, context,
+                               start_line, end_line, max_results, res);
+        snprintf(res->summary, sizeof(res->summary), "grep \"%s\" in %s", pat.data, norm_rel);
+        goto done;
+    }
+
+    /* Directory search: ripgrep first, else macOS /usr/bin/grep -rnEI, else native walker */
     const char *rg_bin = NULL;
     if (access("/opt/homebrew/bin/rg", X_OK) == 0) rg_bin = "/opt/homebrew/bin/rg";
     else if (access("/usr/local/bin/rg", X_OK) == 0) rg_bin = "/usr/local/bin/rg";
 
+    char max_arg[32], ctx_arg[16];
+    snprintf(max_arg, sizeof(max_arg), "%d", max_results);
+    snprintf(ctx_arg, sizeof(ctx_arg), "%d", context);
+
     if (rg_bin) {
-        const char *argv[12];
+        const char *argv[16];
         int ac = 0;
         argv[ac++] = rg_bin;
         argv[ac++] = "--no-heading";
         argv[ac++] = "--line-number";
         argv[ac++] = "--color=never";
-        argv[ac++] = "--max-count=120";
+        argv[ac++] = "--max-count";
+        argv[ac++] = max_arg;
+        if (context > 0) { argv[ac++] = "-C"; argv[ac++] = ctx_arg; }
         if (ignore_case) argv[ac++] = "-i";
         argv[ac++] = "--";
         argv[ac++] = pat.data;
@@ -1112,19 +1582,16 @@ static void exec_grep(PrTools *t, const char *args_json, PrToolResult *res) {
         res->ok = true;
         if (res->output.len == 0) pr_buf_printf(&res->output, "No matches for '%s'.", pat.data);
     } else if (access("/usr/bin/grep", X_OK) == 0) {
-        struct stat st;
-        bool is_dir = (stat(abs_p, &st) == 0 && S_ISDIR(st.st_mode));
-        const char *argv[14];
+        const char *argv[18];
         int ac = 0;
         argv[ac++] = "/usr/bin/grep";
-        argv[ac++] = is_dir ? "-rnEI" : "-nEI";
+        argv[ac++] = "-rnEI";
         argv[ac++] = "-m";
-        argv[ac++] = "120";
-        if (is_dir) {
-            argv[ac++] = "--exclude-dir=.git";
-            argv[ac++] = "--exclude-dir=build";
-            argv[ac++] = "--exclude-dir=weights";
-        }
+        argv[ac++] = max_arg;
+        if (context > 0) { argv[ac++] = "-C"; argv[ac++] = ctx_arg; }
+        argv[ac++] = "--exclude-dir=.git";
+        argv[ac++] = "--exclude-dir=build";
+        argv[ac++] = "--exclude-dir=weights";
         if (ignore_case) argv[ac++] = "-i";
         argv[ac++] = "--";
         argv[ac++] = pat.data;
@@ -1137,14 +1604,13 @@ static void exec_grep(PrTools *t, const char *args_json, PrToolResult *res) {
         if (res->output.len == 0) pr_buf_printf(&res->output, "No matches for '%s'.", pat.data);
     } else {
         int matches = 0;
-        grep_walk(t->workspace_real, abs_p, pat.data, ignore_case, &res->output, &matches, 120);
+        grep_walk(t->workspace_real, abs_p, pat.data, ignore_case, &res->output, &matches, max_results);
         res->ok = true;
         if (matches == 0) pr_buf_printf(&res->output, "No matches for '%s'.", pat.data);
     }
 
     snprintf(res->summary, sizeof(res->summary), "grep \"%s\"%s%s",
              pat.data, norm_rel[0] ? " in " : "", norm_rel);
-    /* Extract first file:line for jump-to-viewer */
     if (res->output.data) {
         const char *c1 = strchr(res->output.data, ':');
         if (c1 && (size_t)(c1 - res->output.data) < sizeof(res->jump_path)) {
@@ -1162,7 +1628,8 @@ done:
     pr_buf_free(&path_arg);
 }
 
-static void read_file_range(PrTools *t, const char *rel, int start_line, int end_line, PrToolResult *res) {
+static void read_file_range(PrTools *t, const char *rel, int start_line, int end_line,
+                            bool explicit_end, size_t byte_offset, bool mid_line, PrToolResult *res) {
     char abs_p[1024], norm_rel[512];
     if (!resolve_scoped_path(t, rel, false, abs_p, norm_rel)) {
         res->ok = false;
@@ -1172,51 +1639,21 @@ static void read_file_range(PrTools *t, const char *rel, int start_line, int end
     }
 
     if (start_line < 1) start_line = 1;
-    if (end_line < start_line) end_line = start_line + 199;
+    if (!explicit_end || end_line < start_line) end_line = start_line + (explicit_end ? 219 : 99);
     if (end_line - start_line + 1 > 220) end_line = start_line + 219;
 
-    char *content = NULL;
     size_t clen = 0;
-
-    /* On-demand PDF extraction via pdftotext if available */
-    size_t pl = strlen(abs_p);
-    bool is_pdf = (pl > 4 && strcasecmp(abs_p + pl - 4, ".pdf") == 0);
-    if (is_pdf) {
-        const char *pdf_bin = NULL;
-        if (access("/opt/homebrew/bin/pdftotext", X_OK) == 0) pdf_bin = "/opt/homebrew/bin/pdftotext";
-        else if (access("/usr/local/bin/pdftotext", X_OK) == 0) pdf_bin = "/usr/local/bin/pdftotext";
-        if (pdf_bin) {
-            PrBuf pbuf = {0};
-            const char *argv[] = { pdf_bin, abs_p, "-", NULL };
-            int ec = 0;
-            run_capture_argv(argv, t->workspace_real, 12, t->is_cancelled, t->cancel_ud, &pbuf, &ec);
-            if (ec == 0 && pbuf.data) {
-                content = pbuf.data;
-                clen = pbuf.len;
-            } else {
-                pr_buf_free(&pbuf);
-            }
-        }
-    }
-
+    bool is_bin = false;
+    char *content = load_text_or_pdf(t, abs_p, 8 * 1024 * 1024, &clen, &is_bin);
     if (!content) {
-        content = read_entire_file(abs_p, 8 * 1024 * 1024, &clen);
-        if (!content) {
-            res->ok = false;
-            snprintf(res->summary, sizeof(res->summary), "read(%s) -> error", norm_rel);
-            pr_buf_printf(&res->output, "Error: cannot read '%s': %s", norm_rel, strerror(errno));
-            return;
-        }
-        if (is_binary_sample(content, clen)) {
-            free(content);
-            res->ok = false;
-            snprintf(res->summary, sizeof(res->summary), "read(%s) -> binary", norm_rel);
-            pr_buf_printf(&res->output, "'%s' is a binary file (%zu bytes). Use run_python to inspect it.", norm_rel, clen);
-            return;
-        }
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "read(%s) -> %s", norm_rel, is_bin ? "binary" : "error");
+        if (is_bin) pr_buf_printf(&res->output, "'%s' is a binary file. Use run_python or view_image.", norm_rel);
+        else        pr_buf_printf(&res->output, "Error: cannot read '%s': %s", norm_rel, strerror(errno));
+        return;
     }
 
-    /* Split lines */
+    /* Count total lines */
     int total_lines = 1;
     for (size_t i = 0; i < clen; i++) if (content[i] == '\n') total_lines++;
 
@@ -1230,39 +1667,60 @@ static void read_file_range(PrTools *t, const char *rel, int start_line, int end
     }
     if (end_line > total_lines) end_line = total_lines;
 
-    /* Budget-aware line pagination: stop cleanly on a whole line within PR_MAX_TOOL_CHARS
-     * so more() NEVER skips unread lines and dense ChatGPT/prose transcripts read losslessly! */
-    const size_t read_budget = PR_MAX_TOOL_CHARS - 640; /* leave room for header + footer */
+    /* Leaner default peek (6 KB = 2x faster prefill!) vs full 11.2 KB when caller requests an explicit range */
+    const size_t read_budget = explicit_end ? (PR_MAX_TOOL_CHARS - 640) : 6000u;
     PrBuf body = {0};
     int cur_line = 1;
     int actual_end = start_line - 1;
+    size_t next_byte_off = 0;
+    bool next_mid_line = false;
+    bool more_remaining = false;
+
     const char *p = content;
     const char *cend = content + clen;
+
+    if (byte_offset > 0 && byte_offset < clen) {
+        p = content + byte_offset;
+        cur_line = start_line;
+    }
+
     while (p <= cend && cur_line <= end_line) {
         const char *nl = (p < cend) ? memchr(p, '\n', (size_t)(cend - p)) : NULL;
         size_t ll = nl ? (size_t)(nl - p) : (size_t)(cend - p);
         if (cur_line >= start_line) {
-            if (actual_end >= start_line && body.len + ll + 12 > read_budget) {
+            if (actual_end >= start_line && body.len + ll + 14 > read_budget) {
+                next_byte_off = (size_t)(p - content);
+                next_mid_line = false;
+                more_remaining = true;
                 break;
             }
             if (ll > read_budget - 128) {
-                /* Single giant line (e.g., unwrapped pasted ChatGPT paragraph): slice safely on UTF-8 boundary */
+                /* Byte-offset mid-line pagination (ds4 pattern): NEVER drop bytes of a giant line! */
                 size_t slice = read_budget - 128;
                 while (slice > 0 && ((unsigned char)p[slice] & 0xC0u) == 0x80u) slice--;
                 size_t sp = slice;
                 while (sp > slice / 2 && p[sp] != ' ') sp--;
                 if (p[sp] == ' ') slice = sp;
-                pr_buf_printf(&body, "%5d | %.*s\n[line %d truncated at %zu / %zu bytes — use run_python to read full line]\n",
-                              cur_line, (int)slice, p, cur_line, slice, ll);
+                pr_buf_printf(&body, "%5d%s | %.*s\n", cur_line, mid_line ? " (cont)" : "", (int)slice, p);
                 actual_end = cur_line;
+                next_byte_off = (size_t)((p + slice) - content);
+                next_mid_line = true;
+                more_remaining = (next_byte_off < clen);
                 break;
             }
-            pr_buf_printf(&body, "%5d | %.*s\n", cur_line, (int)ll, p);
+            pr_buf_printf(&body, "%5d%s | %.*s\n", cur_line, mid_line ? " (cont)" : "", (int)ll, p);
+            mid_line = false;
             actual_end = cur_line;
         }
-        if (!nl) break;
+        if (!nl) {
+            next_byte_off = clen;
+            more_remaining = false;
+            break;
+        }
         p = nl + 1;
         cur_line++;
+        next_byte_off = (size_t)(p - content);
+        more_remaining = (p < cend);
     }
     free(content);
 
@@ -1277,20 +1735,27 @@ static void read_file_range(PrTools *t, const char *rel, int start_line, int end
     if (body.data && body.len > 0) pr_buf_append(&res->output, body.data, body.len);
     pr_buf_free(&body);
 
-    /* Save exact `more()` cursor right after actual_end so zero lines are ever skipped */
+    /* Save exact byte-offset + mid-line cursor for seamless more() */
     snprintf(t->last_read_rel, sizeof(t->last_read_rel), "%s", norm_rel);
-    t->last_read_next_line = actual_end + 1;
+    t->last_read_next_line = next_mid_line ? actual_end : (actual_end + 1);
     t->last_read_total_lines = total_lines;
+    t->last_read_byte_offset = next_byte_off;
+    t->last_read_mid_line = next_mid_line;
 
-    if (actual_end < total_lines) {
-        pr_buf_printf(&res->output, "[%d more lines remaining — call more() to continue from L%d]\n",
-                      total_lines - actual_end, actual_end + 1);
+    if (more_remaining) {
+        if (next_mid_line) {
+            pr_buf_printf(&res->output, "[Line %d continues at byte %zu — call more() to continue reading this line]\n",
+                          actual_end, next_byte_off);
+        } else {
+            pr_buf_printf(&res->output, "[%d more lines remaining — call more() to continue from L%d]\n",
+                          total_lines - actual_end, actual_end + 1);
+        }
     }
-    if (clen > 24576) {
+    if (clen > 24576 && start_line == 1 && !next_mid_line) {
         pr_buf_printf(&res->output,
-                      "[Large document (%.1f KB, %d lines): for full-document synthesis without overflowing context, "
-                      "use run_python to inspect headings/turns/sections or grep() for topics, or paginate with more().]\n",
-                      (double)clen / 1024.0, total_lines);
+                      "[Large file (%.1f KB, %d lines): call file_map(\"%s\") for a fast full-file outline, "
+                      "or grep(pattern, path=\"%s\", start_line=...) to jump directly to relevant sections.]\n",
+                      (double)clen / 1024.0, total_lines, norm_rel, norm_rel);
     }
 
     res->ok = true;
@@ -1304,7 +1769,7 @@ static void exec_read_file(PrTools *t, const char *args_json, PrToolResult *res)
     int sline = 1, eline = 0;
     pr_json_get_str(args_json, "path", &path_arg);
     pr_json_get_int(args_json, "start_line", &sline);
-    pr_json_get_int(args_json, "end_line", &eline);
+    bool has_end = pr_json_get_int(args_json, "end_line", &eline);
     if (!path_arg.data || !path_arg.data[0]) {
         res->ok = false;
         snprintf(res->summary, sizeof(res->summary), "read_file -> missing path");
@@ -1312,7 +1777,7 @@ static void exec_read_file(PrTools *t, const char *args_json, PrToolResult *res)
         pr_buf_free(&path_arg);
         return;
     }
-    read_file_range(t, path_arg.data, sline, eline, res);
+    read_file_range(t, path_arg.data, sline, eline, has_end, 0, false, res);
     pr_buf_free(&path_arg);
 }
 
@@ -1323,7 +1788,8 @@ static void exec_more(PrTools *t, PrToolResult *res) {
         pr_buf_puts(&res->output, "Error: no previous read_file call to continue from.");
         return;
     }
-    read_file_range(t, t->last_read_rel, t->last_read_next_line, t->last_read_next_line + 199, res);
+    read_file_range(t, t->last_read_rel, t->last_read_next_line, t->last_read_next_line + 149,
+                    false, t->last_read_byte_offset, t->last_read_mid_line, res);
 }
 
 static bool write_atomic_file(const char *abs_path, const char *data, size_t len) {
@@ -1505,16 +1971,22 @@ static void exec_edit_file(PrTools *t, const char *args_json, PrToolResult *res)
     pr_buf_append(&updated, match_start + match_len, flen - prefix_len - match_len);
 
     bool wrote = write_atomic_file(abs_p, updated.data ? updated.data : "", updated.len);
-    pr_buf_free(&updated);
     free(content);
 
     if (!wrote) {
         free(old_span);
+        pr_buf_free(&updated);
         res->ok = false;
         snprintf(res->summary, sizeof(res->summary), "edit(%s) -> write failed", norm_rel);
         pr_buf_printf(&res->output, "Error: failed to write '%s': %s", norm_rel, strerror(errno));
         goto done;
     }
+
+    int old_nl = 0, new_nl = 0;
+    for (size_t i = 0; i < match_len; i++) if (old_span[i] == '\n') old_nl++;
+    for (size_t i = 0; i < new_arg.len; i++) if (new_s[i] == '\n') new_nl++;
+    int old_end_line = start_line + old_nl;
+    int delta = new_nl - old_nl;
 
     res->ok = true;
     res->is_diff = true;
@@ -1523,6 +1995,31 @@ static void exec_edit_file(PrTools *t, const char *args_json, PrToolResult *res)
     res->jump_line = start_line;
     build_simple_diff(norm_rel, start_line, old_span, new_s, &res->output);
     free(old_span);
+
+    /* Post-edit line-shift feedback + surrounding context (ds4 pattern — saves follow-up read_file calls) */
+    if (delta != 0) {
+        pr_buf_printf(&res->output, "\n[Line shift: lines after L%d moved by %+d (old L%d is now L%d)]\n",
+                      old_end_line, delta, old_end_line + 1, old_end_line + 1 + delta);
+    }
+    if (updated.data && updated.len > 0) {
+        int ctx_lo = (start_line > 3) ? (start_line - 3) : 1;
+        int ctx_hi = start_line + new_nl + 3;
+        if (ctx_hi > ctx_lo + 18) ctx_hi = ctx_lo + 18;
+        pr_buf_printf(&res->output, "[Post-edit context %s L%d-L%d:]\n", norm_rel, ctx_lo, ctx_hi);
+        const char *up = updated.data, *uend = updated.data + updated.len;
+        int cln = 1;
+        while (up <= uend && cln <= ctx_hi) {
+            const char *nl = (up < uend) ? memchr(up, '\n', (size_t)(uend - up)) : NULL;
+            size_t ll = nl ? (size_t)(nl - up) : (size_t)(uend - up);
+            if (cln >= ctx_lo) {
+                pr_buf_printf(&res->output, "%5d | %.*s\n", cln, (int)(ll > 200 ? 200 : ll), up);
+            }
+            if (!nl) break;
+            up = nl + 1;
+            cln++;
+        }
+    }
+    pr_buf_free(&updated);
 
 done:
     pr_buf_free(&path_arg);
@@ -2142,6 +2639,7 @@ void pr_tools_execute(PrTools *t, const PrToolCall *call, PrToolResult *out) {
     const char *args = (call->args_json.data && call->args_json.data[0]) ? call->args_json.data : "{}";
 
     if (strcmp(call->name, "list_dir") == 0)                exec_list_dir(t, args, out);
+    else if (strcmp(call->name, "file_map") == 0)           exec_file_map(t, args, out);
     else if (strcmp(call->name, "grep") == 0)               exec_grep(t, args, out);
     else if (strcmp(call->name, "read_file") == 0)          exec_read_file(t, args, out);
     else if (strcmp(call->name, "more") == 0)               exec_more(t, out);
