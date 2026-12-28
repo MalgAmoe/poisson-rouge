@@ -534,6 +534,10 @@ void pr_tools_set_workspace(PrTools *t, const char *workspace_root) {
     t->last_read_rel[0] = '\0';
     t->last_read_next_line = 1;
     t->last_read_total_lines = 0;
+    t->last_read_byte_offset = 0;
+    t->last_read_mid_line = false;
+    memset(t->read_stamps, 0, sizeof(t->read_stamps));
+    t->read_stamp_next = 0;
 }
 
 void pr_tools_init(PrTools *t, const char *workspace_root, bool read_only_mode) {
@@ -1624,6 +1628,41 @@ done:
     pr_buf_free(&path_arg);
 }
 
+static void record_read_stamp(PrTools *t, const char *abs_p) {
+    if (!t || !abs_p || !abs_p[0]) return;
+    struct stat st;
+    if (stat(abs_p, &st) != 0 || !S_ISREG(st.st_mode)) return;
+    int slot = -1;
+    for (int i = 0; i < PR_MAX_READ_STAMPS; i++) {
+        if (t->read_stamps[i].abs_path[0] && strcmp(t->read_stamps[i].abs_path, abs_p) == 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        slot = t->read_stamp_next % PR_MAX_READ_STAMPS;
+        t->read_stamp_next = (t->read_stamp_next + 1) % PR_MAX_READ_STAMPS;
+    }
+    snprintf(t->read_stamps[slot].abs_path, sizeof(t->read_stamps[slot].abs_path), "%s", abs_p);
+    t->read_stamps[slot].mtime_sec  = (int64_t)st.st_mtimespec.tv_sec;
+    t->read_stamps[slot].mtime_nsec = (int64_t)st.st_mtimespec.tv_nsec;
+    t->read_stamps[slot].size       = (size_t)st.st_size;
+}
+
+static bool check_read_stamp_fresh(const PrTools *t, const char *abs_p) {
+    if (!t || !abs_p || !abs_p[0]) return true;
+    for (int i = 0; i < PR_MAX_READ_STAMPS; i++) {
+        if (t->read_stamps[i].abs_path[0] && strcmp(t->read_stamps[i].abs_path, abs_p) == 0) {
+            struct stat st;
+            if (stat(abs_p, &st) != 0) return false;
+            return ((int64_t)st.st_mtimespec.tv_sec  == t->read_stamps[i].mtime_sec &&
+                    (int64_t)st.st_mtimespec.tv_nsec == t->read_stamps[i].mtime_nsec &&
+                    (size_t)st.st_size               == t->read_stamps[i].size);
+        }
+    }
+    return true;
+}
+
 static void read_file_range(PrTools *t, const char *rel, int start_line, int end_line,
                             bool explicit_end, size_t byte_offset, bool mid_line, PrToolResult *res) {
     char abs_p[1024], norm_rel[512];
@@ -1731,7 +1770,8 @@ static void read_file_range(PrTools *t, const char *rel, int start_line, int end
     if (body.data && body.len > 0) pr_buf_append(&res->output, body.data, body.len);
     pr_buf_free(&body);
 
-    /* Save exact byte-offset + mid-line cursor for seamless more() */
+    /* Save exact byte-offset + mid-line cursor for seamless more() + fresh mtime stamp */
+    record_read_stamp(t, abs_p);
     snprintf(t->last_read_rel, sizeof(t->last_read_rel), "%s", norm_rel);
     t->last_read_next_line = next_mid_line ? actual_end : (actual_end + 1);
     t->last_read_total_lines = total_lines;
@@ -1863,6 +1903,17 @@ static void exec_edit_file(PrTools *t, const char *args_json, PrToolResult *res)
         goto done;
     }
 
+    /* Optimistic concurrent-edit guard: refuse to clobber edits made by user in Editor */
+    if (!check_read_stamp_fresh(t, abs_p)) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "edit(%s) -> changed on disk", norm_rel);
+        pr_buf_printf(&res->output,
+                      "Error: '%s' was modified on disk since you last read it. "
+                      "Call read_file(\"%s\") to inspect the latest contents before editing.",
+                      norm_rel, norm_rel);
+        goto done;
+    }
+
     size_t flen = 0;
     char *content = read_entire_file(abs_p, 8 * 1024 * 1024, &flen);
     if (!content) {
@@ -1977,6 +2028,7 @@ static void exec_edit_file(PrTools *t, const char *args_json, PrToolResult *res)
         pr_buf_printf(&res->output, "Error: failed to write '%s': %s", norm_rel, strerror(errno));
         goto done;
     }
+    record_read_stamp(t, abs_p);
 
     int old_nl = 0, new_nl = 0;
     for (size_t i = 0; i < match_len; i++) if (old_span[i] == '\n') old_nl++;
@@ -2054,6 +2106,7 @@ static void exec_write_file(PrTools *t, const char *args_json, PrToolResult *res
         pr_buf_printf(&res->output, "Error: could not write '%s': %s", norm_rel, strerror(errno));
         goto done;
     }
+    record_read_stamp(t, abs_p);
 
     res->ok = true;
     snprintf(res->summary, sizeof(res->summary), "wrote %s (%zu B)", norm_rel, content_arg.len);
@@ -2627,6 +2680,18 @@ static void exec_read_tool_output(PrTools *t, const char *args_json, PrToolResul
     pr_trim_line_boundary_id(&res->output, PR_MAX_TOOL_CHARS, 0, res->output.len);
 }
 
+int pr_tools_save_spill(PrTools *t, const char *data, size_t len) {
+    if (!t || !t->scratch_dir[0] || !data || len == 0) return 0;
+    int oid = ++t->next_output_id;
+    char spath[640];
+    snprintf(spath, sizeof(spath), "%s/tool_%04d.txt", t->scratch_dir, oid);
+    FILE *sf = fopen(spath, "wb");
+    if (!sf) return 0;
+    size_t nw = fwrite(data, 1, len, sf);
+    fclose(sf);
+    return (nw == len) ? oid : 0;
+}
+
 /* ---------- Main Dispatch ---------- */
 
 void pr_tools_execute(PrTools *t, const PrToolCall *call, PrToolResult *out) {
@@ -2662,17 +2727,7 @@ void pr_tools_execute(PrTools *t, const PrToolCall *call, PrToolResult *out) {
     if (strcmp(call->name, "read_tool_output") != 0 && out->output.data && out->output.len > 0) {
         out->raw_bytes = out->output.len;
         extract_meaningful_tail(out->output.data, out->output.len, out->tail_line);
-        if (t->scratch_dir[0]) {
-            int oid = ++t->next_output_id;
-            char spath[640];
-            snprintf(spath, sizeof(spath), "%s/tool_%04d.txt", t->scratch_dir, oid);
-            FILE *sf = fopen(spath, "wb");
-            if (sf) {
-                fwrite(out->output.data, 1, out->output.len, sf);
-                fclose(sf);
-                out->output_id = oid;
-            }
-        }
+        out->output_id = pr_tools_save_spill(t, out->output.data, out->output.len);
         if (out->output.len > PR_MAX_TOOL_CHARS) {
             out->truncated = true;
             pr_trim_line_boundary_id(&out->output, PR_MAX_TOOL_CHARS, out->output_id, out->raw_bytes);

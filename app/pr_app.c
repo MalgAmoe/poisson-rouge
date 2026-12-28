@@ -1105,6 +1105,10 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
     if (send_clicked && is_busy) {
         pr_ipc_cancel(&app->ipc);
     } else if ((submitted || send_clicked) && !is_busy && app->composer.len > 0) {
+        /* Flush unsaved Editor edits immediately so Nano always reads the latest file on disk */
+        if (app->editor.dirty && pr_editor_save(&app->editor)) {
+            app->vault_idx.dirty = true;
+        }
         pr_ipc_send_user_message_ex(&app->ipc, app->composer.buf,
                                      app->attached_image_path, app->attached_image_page);
         pr_text_edit_clear(&app->composer);

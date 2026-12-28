@@ -1122,7 +1122,42 @@ static bool perform_compaction(PrIpc *ipc, const char *reason, bool is_manual, i
         return false;
     }
 
-    /* 5. Rebuild clean KV: base_state + durable summary + verbatim recent tail */
+    /* 5. Save searchable plain-text pre-compaction transcript as spill artifact (0 extra tools!)
+     *    and rebuild clean KV: base_state + durable summary + verbatim recent tail */
+    int transcript_id = 0;
+    {
+        PrBuf xscript = {0};
+        pthread_mutex_lock(&ipc->mu);
+        bool save_xscript = ipc->tools_enabled && hist_end > 0;
+        if (save_xscript) {
+            pr_buf_puts(&xscript, "# Pre-Compaction Conversation Transcript\n\n");
+            for (int i = 0; i < hist_end && i < ipc->n_turns; i++) {
+                const PrTurn *tr = &ipc->turns[i];
+                const char *who = (tr->role == PR_TURN_USER) ? "User"
+                                : (tr->role == PR_TURN_ASSISTANT ? "Assistant" : "Compacted");
+                pr_buf_printf(&xscript, "## Turn %d [%s]\n", i + 1, who);
+                if (tr->role == PR_TURN_ASSISTANT && tr->n_tool_execs > 0) {
+                    pr_buf_puts(&xscript, "Tools: ");
+                    for (int k = 0; k < tr->n_tool_execs; k++) {
+                        if (k > 0) pr_buf_puts(&xscript, "; ");
+                        pr_buf_printf(&xscript, "%s(%s)", tr->tool_execs[k].name, tr->tool_execs[k].summary);
+                    }
+                    pr_buf_puts(&xscript, "\n");
+                }
+                if (tr->text.data && tr->text.len > 0) {
+                    pr_buf_append(&xscript, tr->text.data, tr->text.len);
+                    pr_buf_puts(&xscript, "\n");
+                }
+                pr_buf_puts(&xscript, "\n");
+            }
+            if (xscript.len > 0) {
+                transcript_id = pr_tools_save_spill(&ipc->tools, xscript.data, xscript.len);
+            }
+        }
+        pthread_mutex_unlock(&ipc->mu);
+        pr_buf_free(&xscript);
+    }
+
     bool rebuilt = ensure_base_context(ipc, true);
     if (rebuilt) {
         int active_bg = pr_tools_active_jobs(&ipc->tools);
@@ -1130,6 +1165,11 @@ static bool perform_compaction(PrIpc *ipc, const char *reason, bool is_manual, i
         pr_buf_printf(&handoff,
                       "[Compacted earlier conversation (%u -> fresh KV). Durable task-state summary:]\n%s\n",
                       old_pos, summary.data);
+        if (transcript_id > 0) {
+            pr_buf_printf(&handoff,
+                          "(Full pre-compaction chat transcript saved as output #%d — call read_tool_output(id=%d, start_line=1, end_line=200) if an earlier detail is needed.)\n",
+                          transcript_id, transcript_id);
+        }
         if (active_bg > 0) {
             pr_buf_printf(&handoff, "(%d background bash job%s still running — use bash_status/bash_stop if needed.)\n",
                           active_bg, active_bg == 1 ? "" : "s");

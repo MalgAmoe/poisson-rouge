@@ -599,6 +599,55 @@ int main(void) {
         printf("[OK] universal file_map (document/code/CSV/JSON)\n");
     }
 
+    /* 17. Concurrent-edit mtime guard + pre-compaction transcript spill via read_tool_output */
+    {
+        /* Nano reads sub/demo.txt, then user modifies it on disk concurrently */
+        exec_helper(&tools, "read_file", "{\"path\":\"sub/demo.txt\"}", &r);
+        assert(r.ok && strstr(r.output.data, "BETA_DELTA") != NULL);
+        pr_tool_result_free(&r);
+
+        char demo_p[512];
+        snprintf(demo_p, sizeof(demo_p), "%s/sub/demo.txt", tmp_dir);
+        FILE *df = fopen(demo_p, "ab");
+        assert(df != NULL);
+        fprintf(df, "USER_CONCURRENT_EDIT\n");
+        fclose(df);
+
+        /* edit_file MUST reject stale edit and leave user's concurrent edit untouched */
+        exec_helper(&tools, "edit_file",
+                    "{\"path\":\"sub/demo.txt\",\"old\":\"BETA_DELTA\",\"new\":\"STALE_OVERWRITE\"}", &r);
+        assert(!r.ok && strstr(r.output.data, "modified on disk") != NULL);
+        pr_tool_result_free(&r);
+
+        /* Re-reading refreshes the mtime stamp; consecutive edits by Nano both succeed */
+        exec_helper(&tools, "read_file", "{\"path\":\"sub/demo.txt\"}", &r);
+        assert(r.ok && strstr(r.output.data, "USER_CONCURRENT_EDIT") != NULL);
+        pr_tool_result_free(&r);
+
+        exec_helper(&tools, "edit_file",
+                    "{\"path\":\"sub/demo.txt\",\"old\":\"BETA_DELTA\",\"new\":\"FRESH_EDIT_1\"}", &r);
+        assert(r.ok && strstr(r.output.data, "+ FRESH_EDIT_1") != NULL);
+        pr_tool_result_free(&r);
+
+        exec_helper(&tools, "edit_file",
+                    "{\"path\":\"sub/demo.txt\",\"old\":\"FRESH_EDIT_1\",\"new\":\"FRESH_EDIT_2\"}", &r);
+        assert(r.ok && strstr(r.output.data, "+ FRESH_EDIT_2") != NULL);
+        pr_tool_result_free(&r);
+
+        /* Pre-compaction transcript spill works even in read-only mode via read_tool_output(id) */
+        const char *xscript = "## Turn 1 [User]\nRemember decision XYZ-42.\n\n## Turn 2 [Assistant]\nNoted XYZ-42.\n";
+        int tid = pr_tools_save_spill(&tools, xscript, strlen(xscript));
+        assert(tid > 0);
+        tools.read_only_mode = true;
+        char rargs[128];
+        snprintf(rargs, sizeof(rargs), "{\"id\":%d,\"start_line\":1,\"end_line\":20}", tid);
+        exec_helper(&tools, "read_tool_output", rargs, &r);
+        assert(r.ok && strstr(r.output.data, "XYZ-42") != NULL);
+        pr_tool_result_free(&r);
+        tools.read_only_mode = false;
+        printf("[OK] concurrent-edit mtime guard + pre-compaction transcript spill (read-only safe)\n");
+    }
+
     pr_tools_destroy(&tools);
     pr_web_destroy(web);
 

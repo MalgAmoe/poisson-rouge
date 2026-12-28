@@ -12,6 +12,7 @@ extern "C" {
 
 #define PR_MAX_PARSED_CALLS  16
 #define PR_MAX_BG_JOBS       16
+#define PR_MAX_READ_STAMPS   16
 #define PR_MAX_TOOL_CHARS    12000
 #define PR_MAX_BATCH_CHARS   24000
 
@@ -61,6 +62,14 @@ typedef struct {
     char   log_path[512];
 } PrBgJob;
 
+/* File read timestamp for optimistic concurrent-edit protection */
+typedef struct {
+    char    abs_path[1024];
+    int64_t mtime_sec;
+    int64_t mtime_nsec;
+    size_t  size;
+} PrReadStamp;
+
 /* Execution result for one tool call */
 typedef struct {
     bool   ok;
@@ -94,11 +103,15 @@ typedef struct PrTools {
     bool   notes_dirty;         /* set when save_note modifies notes */
 
     /* `more()` read cursor state (ds4 byte-offset + mid-line pattern) */
-    char   last_read_rel[512];
-    int    last_read_next_line;
-    int    last_read_total_lines;
-    size_t last_read_byte_offset;
-    bool   last_read_mid_line;
+    char        last_read_rel[512];
+    int         last_read_next_line;
+    int         last_read_total_lines;
+    size_t      last_read_byte_offset;
+    bool        last_read_mid_line;
+
+    /* Recent read file stamps (blocks stale edit_file if user edited file in parallel) */
+    PrReadStamp read_stamps[PR_MAX_READ_STAMPS];
+    int         read_stamp_next;
 
     /* Background bash jobs & spilled tool output artifacts */
     PrBgJob jobs[PR_MAX_BG_JOBS];
@@ -131,6 +144,10 @@ int pr_tools_active_jobs(PrTools *t);
 
 /* Execute a single parsed tool call */
 void pr_tools_execute(PrTools *t, const PrToolCall *call, PrToolResult *out);
+
+/* Save arbitrary text (e.g. pre-compaction chat transcript) as a numbered spill artifact
+ * retrievable via read_tool_output(id). Returns 1-based output_id or 0 on error. */
+int  pr_tools_save_spill(PrTools *t, const char *data, size_t len);
 
 /* Utility: cleanly trim text on a line boundary (with optional spill artifact id) */
 void pr_trim_line_boundary_id(PrBuf *b, size_t max_chars, int output_id, size_t orig_bytes);
