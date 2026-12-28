@@ -941,6 +941,8 @@ static void *agent_worker_main(void *arg) {
             pr_str_append(&nt->text, "Session compacted into structured handoff (background jobs preserved):\n\n", 72);
             pr_str_append(&nt->text, summary.data, summary.len);
             ipc->last_tool_receipt[0] = '\0';
+            ipc->has_pending_gc = false;
+            ipc->pending_gc_receipt[0] = '\0';
             snprintf(ipc->status_msg, sizeof(ipc->status_msg),
                      "Compacted! KV now %u / %u tokens", ipc->pos, ipc->max_seq);
             pthread_mutex_unlock(&ipc->mu);
@@ -966,11 +968,14 @@ static void *agent_worker_main(void *arg) {
         return NULL;
     }
 
-    /* Build user prompt (prepending 1-line verified tool receipt if prior turn used tool_gc) */
+    /* Build user prompt (prepending honest receipt ONLY for tool outputs already evicted from KV) */
     PrBuf full_user = {0};
     pthread_mutex_lock(&ipc->mu);
     if (ipc->last_tool_receipt[0]) {
-        pr_buf_printf(&full_user, "[Verified tools run in previous turn: %s]\n\n", ipc->last_tool_receipt);
+        pr_buf_printf(&full_user,
+                      "[Evicted earlier tool outputs from KV (NOT directly visible; do not cite stdout/lines from memory"
+                      "—call read_tool_output(id) or re-run to verify): %s]\n\n",
+                      ipc->last_tool_receipt);
         ipc->last_tool_receipt[0] = '\0';
     }
     bool first_after_base = (ipc->pos == ipc->sys_tokens);
@@ -1137,14 +1142,33 @@ static void *agent_worker_main(void *arg) {
                 size_t allow = (PR_MAX_BATCH_CHARS > batch_chars + 600)
                                    ? (PR_MAX_BATCH_CHARS - batch_chars)
                                    : 600;
-                pr_trim_line_boundary(&tres.output, allow);
+                tres.truncated = true;
+                pr_trim_line_boundary_id(&tres.output, allow, tres.output_id, tres.raw_bytes);
             }
             batch_chars += tres.output.len;
 
-            /* Record compact receipt entry */
-            if (receipt.len < 420) {
-                if (receipt.len > 0) pr_buf_puts(&receipt, ", ");
-                pr_buf_printf(&receipt, "%s(%s)", calls[ci].name, tres.summary);
+            /* Record honest compact receipt entry with artifact #id, truncation flag & observed tail */
+            {
+                char entry[320];
+                bool show_tail = (tres.tail_line[0] != '\0') &&
+                                 (strcmp(calls[ci].name, "bash") == 0 ||
+                                  strcmp(calls[ci].name, "run_python") == 0 ||
+                                  strcmp(calls[ci].name, "grep") == 0);
+                if (tres.output_id > 0 && show_tail) {
+                    snprintf(entry, sizeof(entry), "#%d %s(%s%s | tail: \"%.64s\")",
+                             tres.output_id, calls[ci].name, tres.summary,
+                             tres.truncated ? " TRUNC" : "", tres.tail_line);
+                } else if (tres.output_id > 0) {
+                    snprintf(entry, sizeof(entry), "#%d %s(%s%s)",
+                             tres.output_id, calls[ci].name, tres.summary,
+                             tres.truncated ? " TRUNC" : "");
+                } else {
+                    snprintf(entry, sizeof(entry), "%s(%s)", calls[ci].name, tres.summary);
+                }
+                if (receipt.len + strlen(entry) + 4 < 680) {
+                    if (receipt.len > 0) pr_buf_puts(&receipt, "; ");
+                    pr_buf_puts(&receipt, entry);
+                }
             }
 
             /* Update live UI tool card */
@@ -1229,21 +1253,81 @@ static void *agent_worker_main(void *arg) {
         last_step_end = ipc->pos;
     }
 
-    /* Turn-end sub-5ms tool_gc: evict intermediate [TOOL_CALLS]/[TOOL_RESULTS] KV slots
-     * while keeping User Prompt + Final Answer + GDN recurrent memory intact! */
-    if (gc_tools && tool_steps > 0 && last_step_end > tool_trace_start && !ipc_is_cancelled_cb(ipc)) {
-        uint32_t evicted = 0;
-        if (rpc_kv_evict(ipc, tool_trace_start, last_step_end, &evicted) && evicted > 0) {
-            pthread_mutex_lock(&ipc->mu);
-            ipc->total_tool_gc += evicted;
-            if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
-                ipc->turns[ipc->n_turns - 1].tool_gc_evicted = evicted;
-                ipc->turns[ipc->n_turns - 1].kv_end = ipc->pos;
+    /* 1-Turn-Lag sub-5ms tool_gc:
+     *   1. First evict the PREVIOUS turn's deferred tool trace (which stayed live in KV during
+     *      this turn so immediate follow-up questions saw exact verbatim stdout/file lines!).
+     *   2. Keep the CURRENT turn's tool trace hot for the next turn unless KV >= 14K tokens. */
+    if (gc_tools && !ipc_is_cancelled_cb(ipc)) {
+        bool do_prev_gc = false;
+        uint32_t pg_start = 0, pg_end = 0;
+        int pg_turn = -1;
+        char pg_receipt[768] = {0};
+
+        pthread_mutex_lock(&ipc->mu);
+        if (ipc->has_pending_gc && ipc->pending_gc_end > ipc->pending_gc_start &&
+            ipc->pending_gc_end <= ipc->pos) {
+            do_prev_gc = true;
+            pg_start = ipc->pending_gc_start;
+            pg_end = ipc->pending_gc_end;
+            pg_turn = ipc->pending_gc_turn_idx;
+            strncpy(pg_receipt, ipc->pending_gc_receipt, sizeof(pg_receipt) - 1);
+            ipc->has_pending_gc = false;
+            ipc->pending_gc_receipt[0] = '\0';
+        }
+        pthread_mutex_unlock(&ipc->mu);
+
+        if (do_prev_gc) {
+            uint32_t evicted = 0;
+            if (rpc_kv_evict(ipc, pg_start, pg_end, &evicted) && evicted > 0) {
+                if (tool_trace_start >= pg_end) tool_trace_start -= evicted;
+                if (last_step_end >= pg_end)    last_step_end -= evicted;
+                pthread_mutex_lock(&ipc->mu);
+                ipc->total_tool_gc += evicted;
+                if (pg_turn >= 0 && pg_turn < ipc->n_turns && ipc->turns[pg_turn].role == PR_TURN_ASSISTANT) {
+                    ipc->turns[pg_turn].tool_gc_evicted += evicted;
+                }
+                if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
+                    PrTurn *ct = &ipc->turns[ipc->n_turns - 1];
+                    if (ct->kv_start >= pg_end) ct->kv_start -= evicted;
+                    ct->kv_end = ipc->pos;
+                }
+                if (pg_receipt[0]) {
+                    snprintf(ipc->last_tool_receipt, sizeof(ipc->last_tool_receipt), "%s", pg_receipt);
+                }
+                pthread_mutex_unlock(&ipc->mu);
             }
-            if (receipt.data && receipt.len > 0) {
-                snprintf(ipc->last_tool_receipt, sizeof(ipc->last_tool_receipt), "%s", receipt.data);
+        }
+
+        if (tool_steps > 0 && last_step_end > tool_trace_start) {
+            if (ipc->pos >= 14000u) {
+                /* High KV pressure: evict current turn immediately to preserve headroom */
+                uint32_t evicted = 0;
+                if (rpc_kv_evict(ipc, tool_trace_start, last_step_end, &evicted) && evicted > 0) {
+                    pthread_mutex_lock(&ipc->mu);
+                    ipc->total_tool_gc += evicted;
+                    if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
+                        ipc->turns[ipc->n_turns - 1].tool_gc_evicted += evicted;
+                        ipc->turns[ipc->n_turns - 1].kv_end = ipc->pos;
+                    }
+                    if (receipt.data && receipt.len > 0) {
+                        snprintf(ipc->last_tool_receipt, sizeof(ipc->last_tool_receipt), "%s", receipt.data);
+                    }
+                    pthread_mutex_unlock(&ipc->mu);
+                }
+            } else {
+                /* Keep current turn's verbatim tool outputs live in KV for the next follow-up turn */
+                pthread_mutex_lock(&ipc->mu);
+                ipc->has_pending_gc = true;
+                ipc->pending_gc_start = tool_trace_start;
+                ipc->pending_gc_end = last_step_end;
+                ipc->pending_gc_turn_idx = ipc->n_turns - 1;
+                if (receipt.data && receipt.len > 0) {
+                    snprintf(ipc->pending_gc_receipt, sizeof(ipc->pending_gc_receipt), "%s", receipt.data);
+                } else {
+                    ipc->pending_gc_receipt[0] = '\0';
+                }
+                pthread_mutex_unlock(&ipc->mu);
             }
-            pthread_mutex_unlock(&ipc->mu);
         }
     }
     pr_buf_free(&receipt);
@@ -1625,6 +1709,8 @@ void pr_ipc_reset(PrIpc *ipc) {
     ipc->total_think_gc = 0;
     ipc->total_tool_gc = 0;
     ipc->last_tool_receipt[0] = '\0';
+    ipc->has_pending_gc = false;
+    ipc->pending_gc_receipt[0] = '\0';
     pr_str_clear(&ipc->kv_history_dump);
     pthread_mutex_unlock(&ipc->mu);
     pr_plat_wakeup(ipc->plat);

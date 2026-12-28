@@ -65,8 +65,12 @@ typedef struct {
 typedef struct {
     bool   ok;
     bool   is_diff;
+    bool   truncated;             /* true if output exceeded budget and was trimmed */
+    int    output_id;             /* 1-based spill artifact id in scratch_dir (0 if none) */
+    size_t raw_bytes;             /* untruncated byte count before trimming */
     double elapsed_ms;
     char   summary[256];          /* 1-line UI summary, e.g. "app/pr_ui.c (L10-L85)" */
+    char   tail_line[128];        /* last meaningful output line for honest evicted receipt */
     char   jump_path[512];        /* optional workspace-relative file for click-to-open */
     int    jump_line;
     char   attach_image_path[1024]; /* optional abs path for native Pixtral vision injection */
@@ -94,9 +98,10 @@ typedef struct PrTools {
     int    last_read_next_line;
     int    last_read_total_lines;
 
-    /* Background bash jobs */
+    /* Background bash jobs & spilled tool output artifacts */
     PrBgJob jobs[PR_MAX_BG_JOBS];
     int     next_job_id;
+    int     next_output_id;
 
     /* Optional local browser subsystem */
     struct PrWeb *web;
@@ -125,8 +130,9 @@ int pr_tools_active_jobs(PrTools *t);
 /* Execute a single parsed tool call */
 void pr_tools_execute(PrTools *t, const PrToolCall *call, PrToolResult *out);
 
-/* Utility: cleanly trim text on a line boundary */
+/* Utility: cleanly trim text on a line boundary (with optional spill artifact id) */
 void pr_trim_line_boundary(PrBuf *b, size_t max_chars);
+void pr_trim_line_boundary_id(PrBuf *b, size_t max_chars, int output_id, size_t orig_bytes);
 
 #ifdef __cplusplus
 }

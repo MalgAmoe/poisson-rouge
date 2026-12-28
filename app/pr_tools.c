@@ -174,16 +174,26 @@ void pr_buf_free(PrBuf *b) {
     b->cap = 0;
 }
 
-void pr_trim_line_boundary(PrBuf *b, size_t max_chars) {
+void pr_trim_line_boundary_id(PrBuf *b, size_t max_chars, int output_id, size_t orig_bytes) {
     if (!b || !b->data || b->len <= max_chars) return;
+    size_t total = (orig_bytes >= b->len) ? orig_bytes : b->len;
     size_t cut = max_chars;
     size_t nl = cut;
     while (nl > max_chars / 2 && b->data[nl] != '\n') nl--;
     if (b->data[nl] == '\n') cut = nl;
-    size_t dropped = b->len - cut;
     b->len = cut;
     b->data[b->len] = '\0';
-    pr_buf_printf(b, "\n... [truncated %zu chars; narrow range or path to see more]", dropped);
+    if (output_id > 0) {
+        pr_buf_printf(b, "\n[TRUNCATED: showing %zu / %zu bytes — call read_tool_output(id=%d) for full output]",
+                      cut, total, output_id);
+    } else {
+        pr_buf_printf(b, "\n[TRUNCATED: showing %zu / %zu bytes — narrow range or path to see more]",
+                      cut, total);
+    }
+}
+
+void pr_trim_line_boundary(PrBuf *b, size_t max_chars) {
+    pr_trim_line_boundary_id(b, max_chars, 0, b ? b->len : 0);
 }
 
 /* ---------- Minimal JSON Argument Parser ---------- */
@@ -663,7 +673,15 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
 
         "{\"type\":\"function\",\"function\":{\"name\":\"read_note\","
         "\"description\":\"Read a persistent note by name.\","
-        "\"parameters\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Note slug name\"}},\"required\":[\"name\"]}}}"
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Note slug name\"}},\"required\":[\"name\"]}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"read_tool_output\","
+        "\"description\":\"Read lines from a saved full tool output artifact by its numeric id (used when an earlier tool output was truncated or evicted from KV).\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"id\":{\"type\":\"integer\",\"description\":\"Numeric tool output artifact id (e.g. 2)\"},"
+        "\"start_line\":{\"type\":\"integer\",\"description\":\"1-indexed start line (default 1)\"},"
+        "\"end_line\":{\"type\":\"integer\",\"description\":\"1-indexed inclusive end line (default start+149)\"}},"
+        "\"required\":[\"id\"]}}}"
     );
 
     if (t->enable_web) {
@@ -691,18 +709,57 @@ static int cmp_str_ptr(const void *a, const void *b) {
     return strcmp(sa, sb);
 }
 
+/* Fast zero-fork reader for .git/HEAD -> "branch @ short_sha" (if workspace is a git repo) */
+static void read_git_head_short(const char *ws_real, char *out, size_t out_cap) {
+    out[0] = '\0';
+    char head_path[1200];
+    snprintf(head_path, sizeof(head_path), "%s/.git/HEAD", ws_real);
+    FILE *f = fopen(head_path, "r");
+    if (!f) return;
+    char line[256] = {0};
+    if (!fgets(line, sizeof(line), f)) { fclose(f); return; }
+    fclose(f);
+    size_t n = strlen(line);
+    while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+
+    if (strncmp(line, "ref: ", 5) == 0) {
+        const char *ref = line + 5;
+        const char *branch = (strncmp(ref, "refs/heads/", 11) == 0) ? (ref + 11) : ref;
+        char ref_path[1400], sha[64] = {0};
+        snprintf(ref_path, sizeof(ref_path), "%s/.git/%s", ws_real, ref);
+        FILE *rf = fopen(ref_path, "r");
+        if (rf) {
+            if (fgets(sha, sizeof(sha), rf)) {
+                sha[7] = '\0';
+            }
+            fclose(rf);
+        }
+        if (sha[0]) snprintf(out, out_cap, "%s @ %s", branch, sha);
+        else        snprintf(out, out_cap, "%s", branch);
+    } else if (n >= 7) {
+        line[7] = '\0';
+        snprintf(out, out_cap, "detached @ %s", line);
+    }
+}
+
 void pr_tools_build_system_prompt(const PrTools *t, PrBuf *out) {
     pr_buf_clear(out);
     const char *base = strrchr(t->workspace_real, '/');
     base = base ? (base + 1) : t->workspace_real;
+    char git_info[128];
+    read_git_head_short(t->workspace_real, git_info, sizeof(git_info));
 
     pr_buf_printf(out,
         "You are Poisson Rouge, a concise, technically rigorous local coding & research companion running on Apple Silicon.\n"
-        "Workspace: '%s' (%s mode).\n"
+        "Workspace: '%s' (cwd: %s%s%s | %s mode).\n"
         "- Explore files directly with your tools. Never invent facts, symbols, numbers, or paths.\n"
+        "- Only cite file lines, counts, or command output directly visible in your current context. If an earlier tool output was evicted or truncated, call read_tool_output(id), re-read/re-run, or state that it was not verified.\n"
         "- Always cite exact relative paths (and line numbers like path:line when referring to code or documents).\n"
         "- Use read_file + more() to inspect files cleanly; use run_python for bulk analysis, duplicate hashing, CSV/XLSX/JSON/PDF parsing.\n",
         base,
+        t->workspace_real,
+        git_info[0] ? " | git: " : "",
+        git_info[0] ? git_info : "",
         t->read_only_mode ? "READ-ONLY SANDBOX" : "READ-WRITE"
     );
     if (!t->read_only_mode) {
@@ -1558,13 +1615,25 @@ static void exec_bash(PrTools *t, const char *args_json, PrToolResult *res) {
     pr_buf_free(&prof);
 
     res->ok = (ec == 0);
-    char short_cmd[80];
-    snprintf(short_cmd, sizeof(short_cmd), "%s", cmd.data);
-    for (char *p = short_cmd; *p; p++) if (*p == '\n' || *p == '\r') *p = ' ';
+    char short_cmd[112];
+    size_t cl = strlen(cmd.data);
+    size_t copy_n = (cl > 100) ? 100 : cl;
+    for (size_t i = 0; i < copy_n; i++) {
+        char ch = cmd.data[i];
+        short_cmd[i] = (ch == '\n' || ch == '\r' || ch == '\t') ? ' ' : ch;
+    }
+    if (cl > 100) {
+        /* Back up to whitespace when reasonable so we don't chop mid-word */
+        size_t sp = copy_n;
+        while (sp > 72 && short_cmd[sp - 1] != ' ') sp--;
+        if (sp > 72) copy_n = sp - 1;
+        memcpy(short_cmd + copy_n, "...", 4);
+    } else {
+        short_cmd[copy_n] = '\0';
+    }
     snprintf(res->summary, sizeof(res->summary), "$ %s (exit %d)", short_cmd, ec);
-    if (ec != 0) pr_buf_printf(&res->output, "\n[exit code %d]", ec);
     if (res->output.len == 0) pr_buf_puts(&res->output, "(no output)");
-    pr_trim_line_boundary(&res->output, PR_MAX_TOOL_CHARS);
+    pr_buf_printf(&res->output, "\n[exit=%d]", ec);
     pr_buf_free(&cmd);
 }
 
@@ -1679,9 +1748,8 @@ static void exec_run_python(PrTools *t, const char *args_json, PrToolResult *res
 
     res->ok = (ec == 0);
     snprintf(res->summary, sizeof(res->summary), "run_python (sandboxed, exit %d)", ec);
-    if (ec != 0) pr_buf_printf(&res->output, "\n[exit code %d]", ec);
     if (res->output.len == 0) pr_buf_puts(&res->output, "(no output)");
-    pr_trim_line_boundary(&res->output, PR_MAX_TOOL_CHARS);
+    pr_buf_printf(&res->output, "\n[exit=%d]", ec);
     pr_buf_free(&code);
 }
 
@@ -1929,6 +1997,84 @@ static void exec_view_image(PrTools *t, const char *args_json, PrToolResult *res
     pr_buf_free(&path_arg);
 }
 
+static void extract_meaningful_tail(const char *s, size_t len, char out[128]) {
+    out[0] = '\0';
+    if (!s || len == 0) return;
+    const char *end = s + len;
+    while (end > s) {
+        while (end > s && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ' || end[-1] == '\t')) end--;
+        if (end <= s) break;
+        const char *ls = end;
+        while (ls > s && ls[-1] != '\n') ls--;
+        size_t ll = (size_t)(end - ls);
+        while (ll > 0 && (*ls == ' ' || *ls == '\t')) { ls++; ll--; }
+        /* Skip synthetic [exit=N] / [TRUNCATED:...] lines to grab the real last output line */
+        if (ll > 0 && strncmp(ls, "[exit=", 6) != 0 && strncmp(ls, "[TRUNCATED:", 11) != 0) {
+            size_t take = (ll > 96) ? 96 : ll;
+            memcpy(out, ls, take);
+            if (ll > 96) memcpy(out + take, "...", 4);
+            else out[take] = '\0';
+            return;
+        }
+        end = (ls > s) ? (ls - 1) : s;
+    }
+}
+
+static void exec_read_tool_output(PrTools *t, const char *args_json, PrToolResult *res) {
+    int id = 0, start_line = 1, end_line = 0;
+    pr_json_get_int(args_json, "id", &id);
+    pr_json_get_int(args_json, "start_line", &start_line);
+    pr_json_get_int(args_json, "end_line", &end_line);
+    if (id <= 0) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "read_tool_output -> invalid id");
+        pr_buf_puts(&res->output, "Error: read_tool_output requires a positive integer 'id'.");
+        return;
+    }
+    if (start_line < 1) start_line = 1;
+    if (end_line < start_line) end_line = start_line + 149;
+    if (end_line - start_line + 1 > 180) end_line = start_line + 179;
+
+    char path[640];
+    snprintf(path, sizeof(path), "%s/tool_%04d.txt", t->scratch_dir, id);
+    size_t flen = 0;
+    char *txt = read_entire_file(path, 4 * 1024 * 1024, &flen);
+    if (!txt) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "tool #%d not found", id);
+        pr_buf_printf(&res->output, "Error: tool output #%d not found (it may belong to an earlier session).", id);
+        return;
+    }
+
+    int total_lines = 0;
+    for (size_t i = 0; i < flen; i++) if (txt[i] == '\n') total_lines++;
+    if (flen > 0 && txt[flen - 1] != '\n') total_lines++;
+
+    res->ok = true;
+    int actual_end = (end_line > total_lines) ? total_lines : end_line;
+    snprintf(res->summary, sizeof(res->summary), "tool #%d (L%d-L%d/%d)", id, start_line, actual_end, total_lines);
+    pr_buf_printf(&res->output, "[tool_output #%d | lines %d-%d of %d | %zu bytes]\n",
+                  id, start_line, actual_end, total_lines, flen);
+
+    int cur_line = 1;
+    const char *p = txt;
+    const char *end = txt + flen;
+    while (p < end && cur_line <= end_line) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        if (cur_line >= start_line) {
+            pr_buf_printf(&res->output, "%4d | ", cur_line);
+            pr_buf_append(&res->output, p, ll);
+            pr_buf_append(&res->output, "\n", 1);
+        }
+        cur_line++;
+        if (!nl) break;
+        p = nl + 1;
+    }
+    free(txt);
+    pr_trim_line_boundary(&res->output, PR_MAX_TOOL_CHARS);
+}
+
 /* ---------- Main Dispatch ---------- */
 
 void pr_tools_execute(PrTools *t, const PrToolCall *call, PrToolResult *out) {
@@ -1936,26 +2082,48 @@ void pr_tools_execute(PrTools *t, const PrToolCall *call, PrToolResult *out) {
     double t0 = tools_now_ms();
     const char *args = (call->args_json.data && call->args_json.data[0]) ? call->args_json.data : "{}";
 
-    if (strcmp(call->name, "list_dir") == 0)           exec_list_dir(t, args, out);
-    else if (strcmp(call->name, "grep") == 0)          exec_grep(t, args, out);
-    else if (strcmp(call->name, "read_file") == 0)     exec_read_file(t, args, out);
-    else if (strcmp(call->name, "more") == 0)          exec_more(t, out);
-    else if (strcmp(call->name, "view_image") == 0)    exec_view_image(t, args, out);
-    else if (strcmp(call->name, "edit_file") == 0)     exec_edit_file(t, args, out);
-    else if (strcmp(call->name, "write_file") == 0)    exec_write_file(t, args, out);
-    else if (strcmp(call->name, "bash") == 0)          exec_bash(t, args, out);
-    else if (strcmp(call->name, "bash_status") == 0)   exec_bash_status(t, args, out);
-    else if (strcmp(call->name, "bash_stop") == 0)     exec_bash_stop(t, args, out);
-    else if (strcmp(call->name, "run_python") == 0)    exec_run_python(t, args, out);
-    else if (strcmp(call->name, "save_note") == 0)     exec_save_note(t, args, out);
-    else if (strcmp(call->name, "list_notes") == 0)    exec_list_notes(t, out);
-    else if (strcmp(call->name, "read_note") == 0)     exec_read_note(t, args, out);
-    else if (strcmp(call->name, "google_search") == 0) exec_google_search(t, args, out);
-    else if (strcmp(call->name, "visit_page") == 0)    exec_visit_page(t, args, out);
+    if (strcmp(call->name, "list_dir") == 0)                exec_list_dir(t, args, out);
+    else if (strcmp(call->name, "grep") == 0)               exec_grep(t, args, out);
+    else if (strcmp(call->name, "read_file") == 0)          exec_read_file(t, args, out);
+    else if (strcmp(call->name, "more") == 0)               exec_more(t, out);
+    else if (strcmp(call->name, "view_image") == 0)         exec_view_image(t, args, out);
+    else if (strcmp(call->name, "edit_file") == 0)          exec_edit_file(t, args, out);
+    else if (strcmp(call->name, "write_file") == 0)         exec_write_file(t, args, out);
+    else if (strcmp(call->name, "bash") == 0)               exec_bash(t, args, out);
+    else if (strcmp(call->name, "bash_status") == 0)        exec_bash_status(t, args, out);
+    else if (strcmp(call->name, "bash_stop") == 0)          exec_bash_stop(t, args, out);
+    else if (strcmp(call->name, "run_python") == 0)         exec_run_python(t, args, out);
+    else if (strcmp(call->name, "save_note") == 0)          exec_save_note(t, args, out);
+    else if (strcmp(call->name, "list_notes") == 0)         exec_list_notes(t, out);
+    else if (strcmp(call->name, "read_note") == 0)          exec_read_note(t, args, out);
+    else if (strcmp(call->name, "read_tool_output") == 0)   exec_read_tool_output(t, args, out);
+    else if (strcmp(call->name, "google_search") == 0)      exec_google_search(t, args, out);
+    else if (strcmp(call->name, "visit_page") == 0)         exec_visit_page(t, args, out);
     else {
         out->ok = false;
         snprintf(out->summary, sizeof(out->summary), "unknown tool '%s'", call->name);
         pr_buf_printf(&out->output, "Error: unknown tool '%s'.", call->name);
+    }
+
+    /* Spill full untruncated output to numbered scratch artifact & apply explicit truncation marker */
+    if (strcmp(call->name, "read_tool_output") != 0 && out->output.data && out->output.len > 0) {
+        out->raw_bytes = out->output.len;
+        extract_meaningful_tail(out->output.data, out->output.len, out->tail_line);
+        if (t->scratch_dir[0]) {
+            int oid = ++t->next_output_id;
+            char spath[640];
+            snprintf(spath, sizeof(spath), "%s/tool_%04d.txt", t->scratch_dir, oid);
+            FILE *sf = fopen(spath, "wb");
+            if (sf) {
+                fwrite(out->output.data, 1, out->output.len, sf);
+                fclose(sf);
+                out->output_id = oid;
+            }
+        }
+        if (out->output.len > PR_MAX_TOOL_CHARS) {
+            out->truncated = true;
+            pr_trim_line_boundary_id(&out->output, PR_MAX_TOOL_CHARS, out->output_id, out->raw_bytes);
+        }
     }
 
     out->elapsed_ms = tools_now_ms() - t0;

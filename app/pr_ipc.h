@@ -141,7 +141,12 @@ typedef struct {
     bool            gc_tools;
     bool            base_initialized;
     char            base_ckpt_path[640];
-    char            last_tool_receipt[512];
+    char            last_tool_receipt[768];
+    bool            has_pending_gc;
+    uint32_t        pending_gc_start;
+    uint32_t        pending_gc_end;
+    int             pending_gc_turn_idx;
+    char            pending_gc_receipt[768];
     PrApprovalReq   approval;
 
     char            sock_path[256];

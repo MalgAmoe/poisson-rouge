@@ -213,6 +213,43 @@ int main(void) {
         printf("[OK] view_image tool (workspace scoping + image attachment + traversal guard)\n");
     }
 
+    /* 12. Tool output spill artifacts + read_tool_output(id) + [exit=0] + clean ellipsis */
+    {
+        /* Generate >8KB output from bash so truncation + spill artifact triggers */
+        PrToolCall bc = {0};
+        strncpy(bc.name, "bash", sizeof(bc.name) - 1);
+        pr_buf_puts(&bc.args_json,
+            "{\"command\":\"python3 -c 'for i in range(1, 401): print(f\\\"LINE_{i:04d} some_payload_value_for_spill_test\\\")' && echo FINAL_MARKER_OK\"}");
+        pr_tools_execute(&tools, &bc, &r);
+        assert(r.ok && r.truncated && r.output_id > 0 && r.raw_bytes > PR_MAX_TOOL_CHARS);
+        assert(strstr(r.summary, "...") != NULL && strstr(r.summary, "(exit 0)") != NULL);
+        assert(strstr(r.tail_line, "FINAL_MARKER_OK") != NULL);
+        assert(strstr(r.output.data, "[TRUNCATED: showing") != NULL);
+        assert(strstr(r.output.data, "read_tool_output(id=") != NULL);
+        int saved_id = r.output_id;
+        pr_tool_result_free(&r);
+        pr_tool_call_free(&bc);
+
+        /* Retrieve tail lines via read_tool_output(id=saved_id) */
+        PrToolCall rc = {0};
+        strncpy(rc.name, "read_tool_output", sizeof(rc.name) - 1);
+        pr_buf_printf(&rc.args_json, "{\"id\":%d,\"start_line\":395,\"end_line\":410}", saved_id);
+        pr_tools_execute(&tools, &rc, &r);
+        assert(r.ok && strstr(r.output.data, "LINE_0400") != NULL);
+        assert(strstr(r.output.data, "FINAL_MARKER_OK") != NULL);
+        assert(strstr(r.output.data, "[exit=0]") != NULL);
+        pr_tool_result_free(&r);
+        pr_tool_call_free(&rc);
+
+        /* Verify system prompt includes cwd + epistemic discipline */
+        PrBuf sp = {0};
+        pr_tools_build_system_prompt(&tools, &sp);
+        assert(strstr(sp.data, "cwd: ") != NULL);
+        assert(strstr(sp.data, "read_tool_output(id)") != NULL);
+        pr_buf_free(&sp);
+        printf("[OK] tool output spill + read_tool_output(id) + [exit=0] + clean ellipsis + cwd\n");
+    }
+
     pr_tools_destroy(&tools);
     pr_web_destroy(web);
 
