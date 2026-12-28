@@ -488,6 +488,50 @@ int main(void) {
         printf("[OK] Chrome CDP visit_page E2E + /json/list pretty-JSON page count + tab close\n");
     }
 
+    /* 15. Large dense Markdown file (ChatGPT transcript style): lossless read_file + more() cursor + giant single line */
+    {
+        char big_p[512];
+        snprintf(big_p, sizeof(big_p), "%s/chatgpt_long.md", tmp_dir);
+        FILE *bf = fopen(big_p, "wb");
+        assert(bf != NULL);
+        for (int ln = 1; ln <= 80; ln++) {
+            fprintf(bf, "Paragraph %02d: ", ln);
+            for (int k = 0; k < 50; k++) fprintf(bf, "dense prose token ");
+            fprintf(bf, "END_LINE_%02d\n", ln);
+        }
+        /* Line 81: single unwrapped 15 KB paragraph */
+        fprintf(bf, "GIANT_LINE_START ");
+        for (int k = 0; k < 1000; k++) fprintf(bf, "unwrapped text ");
+        fprintf(bf, "GIANT_LINE_END\n");
+        fclose(bf);
+
+        exec_helper(&tools, "read_file", "{\"path\":\"chatgpt_long.md\"}", &r);
+        assert(r.ok && !r.truncated);
+        int next_ln = tools.last_read_next_line;
+        /* Budget-aware pagination stops well before line 80 without dropping lines */
+        assert(next_ln > 1 && next_ln < 40);
+        char expect_last[64];
+        snprintf(expect_last, sizeof(expect_last), "END_LINE_%02d", next_ln - 1);
+        assert(strstr(r.output.data, expect_last) != NULL);
+        assert(strstr(r.output.data, "Large document") != NULL);
+        pr_tool_result_free(&r);
+
+        /* more() MUST resume at exact next_ln (zero skipped lines!) */
+        exec_helper(&tools, "more", "{}", &r);
+        assert(r.ok && !r.truncated);
+        char expect_first[64];
+        snprintf(expect_first, sizeof(expect_first), "Paragraph %02d:", next_ln);
+        assert(strstr(r.output.data, expect_first) != NULL);
+        pr_tool_result_free(&r);
+
+        /* Reading the 15 KB single-line paragraph slices cleanly instead of returning empty */
+        exec_helper(&tools, "read_file", "{\"path\":\"chatgpt_long.md\",\"start_line\":81,\"end_line\":81}", &r);
+        assert(r.ok && strstr(r.output.data, "GIANT_LINE_START") != NULL);
+        assert(strstr(r.output.data, "line 81 truncated") != NULL);
+        pr_tool_result_free(&r);
+        printf("[OK] large dense Markdown read_file + lossless more() pagination + giant single-line handling\n");
+    }
+
     pr_tools_destroy(&tools);
     pr_web_destroy(web);
 

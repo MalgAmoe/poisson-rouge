@@ -12,8 +12,8 @@ extern "C" {
 
 #define PR_MAX_PARSED_CALLS  16
 #define PR_MAX_BG_JOBS       16
-#define PR_MAX_TOOL_CHARS    7500
-#define PR_MAX_BATCH_CHARS   18000
+#define PR_MAX_TOOL_CHARS    12000
+#define PR_MAX_BATCH_CHARS   24000
 
 struct PrWeb;
 

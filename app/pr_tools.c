@@ -180,7 +180,12 @@ void pr_trim_line_boundary_id(PrBuf *b, size_t max_chars, int output_id, size_t 
     size_t cut = max_chars;
     size_t nl = cut;
     while (nl > max_chars / 2 && b->data[nl] != '\n') nl--;
-    if (b->data[nl] == '\n') cut = nl;
+    if (b->data[nl] == '\n') {
+        cut = nl;
+    } else {
+        /* Avoid slicing mid-UTF-8 codepoint on huge single-line paragraphs */
+        while (cut > 0 && ((unsigned char)b->data[cut] & 0xC0u) == 0x80u) cut--;
+    }
     b->len = cut;
     b->data[b->len] = '\0';
     if (output_id > 0) {
@@ -755,7 +760,7 @@ void pr_tools_build_system_prompt(const PrTools *t, PrBuf *out) {
         "- Explore files directly with your tools. Never invent facts, symbols, numbers, or paths.\n"
         "- Only cite file lines, counts, or command output directly visible in your current context. If an earlier tool output was evicted or truncated, call read_tool_output(id), re-read/re-run, or state that it was not verified.\n"
         "- Always cite exact relative paths (and line numbers like path:line when referring to code or documents).\n"
-        "- Use read_file + more() to inspect files cleanly; use run_python for bulk analysis, duplicate hashing, CSV/XLSX/JSON/PDF parsing.\n",
+        "- Use read_file + more() to inspect files cleanly; for large documents (>24 KB, e.g. long transcripts/logs), use run_python to map headings/sections or extract key parts first, or paginate with more() and save_note() as you go.\n",
         base,
         t->workspace_real,
         git_info[0] ? " | git: " : "",
@@ -904,7 +909,6 @@ static void exec_list_dir(PrTools *t, const char *args_json, PrToolResult *res) 
     }
     free(items);
     pr_buf_free(&path_arg);
-    pr_trim_line_boundary(&res->output, PR_MAX_TOOL_CHARS);
 }
 
 /* Native recursive grep fallback + subprocess helper */
@@ -1128,7 +1132,6 @@ static void exec_grep(PrTools *t, const char *args_json, PrToolResult *res) {
             }
         }
     }
-    pr_trim_line_boundary(&res->output, PR_MAX_TOOL_CHARS);
 
 done:
     pr_buf_free(&pat);
@@ -1145,8 +1148,8 @@ static void read_file_range(PrTools *t, const char *rel, int start_line, int end
     }
 
     if (start_line < 1) start_line = 1;
-    if (end_line < start_line) end_line = start_line + 149;
-    if (end_line - start_line + 1 > 180) end_line = start_line + 179;
+    if (end_line < start_line) end_line = start_line + 199;
+    if (end_line - start_line + 1 > 220) end_line = start_line + 219;
 
     char *content = NULL;
     size_t clen = 0;
@@ -1203,14 +1206,35 @@ static void read_file_range(PrTools *t, const char *rel, int start_line, int end
     }
     if (end_line > total_lines) end_line = total_lines;
 
-    pr_buf_printf(&res->output, "File: %s (lines %d-%d of %d)\n", norm_rel, start_line, end_line, total_lines);
+    /* Budget-aware line pagination: stop cleanly on a whole line within PR_MAX_TOOL_CHARS
+     * so more() NEVER skips unread lines and dense ChatGPT/prose transcripts read losslessly! */
+    const size_t read_budget = PR_MAX_TOOL_CHARS - 640; /* leave room for header + footer */
+    PrBuf body = {0};
     int cur_line = 1;
+    int actual_end = start_line - 1;
     const char *p = content;
-    while (*p && cur_line <= end_line) {
-        const char *nl = strchr(p, '\n');
-        size_t ll = nl ? (size_t)(nl - p) : strlen(p);
+    const char *cend = content + clen;
+    while (p <= cend && cur_line <= end_line) {
+        const char *nl = (p < cend) ? memchr(p, '\n', (size_t)(cend - p)) : NULL;
+        size_t ll = nl ? (size_t)(nl - p) : (size_t)(cend - p);
         if (cur_line >= start_line) {
-            pr_buf_printf(&res->output, "%5d | %.*s\n", cur_line, (int)ll, p);
+            if (actual_end >= start_line && body.len + ll + 12 > read_budget) {
+                break;
+            }
+            if (ll > read_budget - 128) {
+                /* Single giant line (e.g., unwrapped pasted ChatGPT paragraph): slice safely on UTF-8 boundary */
+                size_t slice = read_budget - 128;
+                while (slice > 0 && ((unsigned char)p[slice] & 0xC0u) == 0x80u) slice--;
+                size_t sp = slice;
+                while (sp > slice / 2 && p[sp] != ' ') sp--;
+                if (p[sp] == ' ') slice = sp;
+                pr_buf_printf(&body, "%5d | %.*s\n[line %d truncated at %zu / %zu bytes — use run_python to read full line]\n",
+                              cur_line, (int)slice, p, cur_line, slice, ll);
+                actual_end = cur_line;
+                break;
+            }
+            pr_buf_printf(&body, "%5d | %.*s\n", cur_line, (int)ll, p);
+            actual_end = cur_line;
         }
         if (!nl) break;
         p = nl + 1;
@@ -1218,21 +1242,37 @@ static void read_file_range(PrTools *t, const char *rel, int start_line, int end
     }
     free(content);
 
-    /* Save `more()` cursor */
+    if (actual_end < start_line) actual_end = start_line;
+    if (clen >= 1024) {
+        pr_buf_printf(&res->output, "File: %s (lines %d-%d of %d | %.1f KB)\n",
+                      norm_rel, start_line, actual_end, total_lines, (double)clen / 1024.0);
+    } else {
+        pr_buf_printf(&res->output, "File: %s (lines %d-%d of %d | %zu B)\n",
+                      norm_rel, start_line, actual_end, total_lines, clen);
+    }
+    if (body.data && body.len > 0) pr_buf_append(&res->output, body.data, body.len);
+    pr_buf_free(&body);
+
+    /* Save exact `more()` cursor right after actual_end so zero lines are ever skipped */
     snprintf(t->last_read_rel, sizeof(t->last_read_rel), "%s", norm_rel);
-    t->last_read_next_line = end_line + 1;
+    t->last_read_next_line = actual_end + 1;
     t->last_read_total_lines = total_lines;
 
-    if (end_line < total_lines) {
-        pr_buf_printf(&res->output, "[%d more lines remaining — call more() to continue]\n",
-                      total_lines - end_line);
+    if (actual_end < total_lines) {
+        pr_buf_printf(&res->output, "[%d more lines remaining — call more() to continue from L%d]\n",
+                      total_lines - actual_end, actual_end + 1);
+    }
+    if (clen > 24576) {
+        pr_buf_printf(&res->output,
+                      "[Large document (%.1f KB, %d lines): for full-document synthesis without overflowing context, "
+                      "use run_python to inspect headings/turns/sections or grep() for topics, or paginate with more().]\n",
+                      (double)clen / 1024.0, total_lines);
     }
 
     res->ok = true;
-    snprintf(res->summary, sizeof(res->summary), "%s (L%d-%d/%d)", norm_rel, start_line, end_line, total_lines);
+    snprintf(res->summary, sizeof(res->summary), "%s (L%d-%d/%d)", norm_rel, start_line, actual_end, total_lines);
     snprintf(res->jump_path, sizeof(res->jump_path), "%s", norm_rel);
     res->jump_line = start_line;
-    pr_trim_line_boundary(&res->output, PR_MAX_TOOL_CHARS);
 }
 
 static void exec_read_file(PrTools *t, const char *args_json, PrToolResult *res) {
@@ -1259,7 +1299,7 @@ static void exec_more(PrTools *t, PrToolResult *res) {
         pr_buf_puts(&res->output, "Error: no previous read_file call to continue from.");
         return;
     }
-    read_file_range(t, t->last_read_rel, t->last_read_next_line, t->last_read_next_line + 149, res);
+    read_file_range(t, t->last_read_rel, t->last_read_next_line, t->last_read_next_line + 199, res);
 }
 
 static bool write_atomic_file(const char *abs_path, const char *data, size_t len) {
@@ -1459,7 +1499,6 @@ static void exec_edit_file(PrTools *t, const char *args_json, PrToolResult *res)
     res->jump_line = start_line;
     build_simple_diff(norm_rel, start_line, old_span, new_s, &res->output);
     free(old_span);
-    pr_trim_line_boundary(&res->output, PR_MAX_TOOL_CHARS);
 
 done:
     pr_buf_free(&path_arg);
@@ -1663,7 +1702,6 @@ static void exec_bash_status(PrTools *t, const char *args_json, PrToolResult *re
     }
     if (shown == 0) pr_buf_puts(&res->output, "No matching background jobs.");
     snprintf(res->summary, sizeof(res->summary), "bash_status (%d jobs)", shown);
-    pr_trim_line_boundary(&res->output, PR_MAX_TOOL_CHARS);
 }
 
 static void exec_bash_stop(PrTools *t, const char *args_json, PrToolResult *res) {
@@ -1866,7 +1904,6 @@ static void exec_read_note(PrTools *t, const char *args_json, PrToolResult *res)
     snprintf(res->summary, sizeof(res->summary), "read note '%s.md'", slug);
     pr_buf_append(&res->output, txt, flen);
     free(txt);
-    pr_trim_line_boundary(&res->output, PR_MAX_TOOL_CHARS);
     pr_buf_free(&name);
 }
 
@@ -1900,7 +1937,6 @@ static void exec_google_search(PrTools *t, const char *args_json, PrToolResult *
         snprintf(res->summary, sizeof(res->summary), "search \"%s\"", q.data);
         pr_buf_puts(&res->output, out);
         free(out);
-        pr_trim_line_boundary(&res->output, PR_MAX_TOOL_CHARS);
     }
     pr_buf_free(&q);
 }
@@ -1933,7 +1969,6 @@ static void exec_visit_page(PrTools *t, const char *args_json, PrToolResult *res
         snprintf(res->summary, sizeof(res->summary), "visited %s", url.data);
         pr_buf_puts(&res->output, out);
         free(out);
-        pr_trim_line_boundary(&res->output, PR_MAX_TOOL_CHARS);
     }
     pr_buf_free(&url);
 }
@@ -2032,8 +2067,8 @@ static void exec_read_tool_output(PrTools *t, const char *args_json, PrToolResul
         return;
     }
     if (start_line < 1) start_line = 1;
-    if (end_line < start_line) end_line = start_line + 149;
-    if (end_line - start_line + 1 > 180) end_line = start_line + 179;
+    if (end_line < start_line) end_line = start_line + 199;
+    if (end_line - start_line + 1 > 220) end_line = start_line + 219;
 
     char path[640];
     snprintf(path, sizeof(path), "%s/tool_%04d.txt", t->scratch_dir, id);
