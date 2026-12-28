@@ -1,9 +1,9 @@
 # Poisson Rouge — Architecture Specification
 
-A custom **C11 + ARC Objective-C + Metal 4.0** inference engine built specifically to run **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** (95.2B total / 6.7B active) up to **128K context (`131,072` tokens)** natively on a **32 GiB Apple M5 Mac** while staying polite to macOS multitasking.
+Current-state architecture for the **C11 + ARC Objective-C + Metal 4.0** 95.2B inference engine and native macOS **RAD-style Markdown Vault & Research Workbench**, built specifically for **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** on a **32 GiB Apple M5 Mac**.
 
-- Design rationales & reproduction fingerprints: [docs/DECISIONS.md](docs/DECISIONS.md)
-- Chronological M0–M9 experiment & benchmark journal: [docs/LOG.md](docs/LOG.md)
+- Design rationales, empirical harness laws & reproduction fingerprints: [docs/DECISIONS.md](docs/DECISIONS.md)
+- Historical M0–M9 engine experiment & benchmark journal: [docs/LOG.md](docs/LOG.md)
 
 ---
 
@@ -23,7 +23,7 @@ Target machine: **Apple M5, 32.00 GiB Unified Memory (`153.6 GB/s`), macOS 26.2,
 
 ## 2. Target Model Geometry (`NemoChonk-Nano-95B-A7B-Preview`)
 
-Verified from upstream [docs/params.json](docs/params.json) and [docs/tensor_manifest.json](docs/tensor_manifest.json) (`60,861` tensors; `3.110 GiB` vision tower stripped; `1.749 GiB` 1-layer MTP head optionally repacked via `make repack-mtp`):
+Verified from upstream [docs/params.json](docs/params.json) (`60,861` tensors; optional `1.749 GiB` 1-layer MTP head via `make repack-mtp`; optional Pixtral vision encoder repacked via `make repack-vision` and loaded strictly on-demand, `0 MiB` when idle):
 
 - **Core**: `dim = 3072`, `vocab_size = 262144` (untied), `hidden_dim = 12288`, `norm_eps = 1e-5`, `max_position_embeddings = 1048576`.
 - **44 Checkpoint Blocks (72 Sublayers)**: `M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-`
@@ -69,13 +69,36 @@ Verified from upstream [docs/params.json](docs/params.json) and [docs/tensor_man
 - **Chunkwise Parallel WY-DeltaProduct GDP**: 3-stage pure-FP32 `C=16, M=48` WY scan with log-decay cumsum (`12 KiB` scan TG RAM, `st_diff ≤ 2.09e-07`).
 - **Long-Context SparseMQA**: `dsa_indexer_score_batch_mpp` (FP16 `half×half→float` MPP `64×64×32`), `dsa_topk_select_batch_radix` (4-pass 8-bit radix), and `sparse_mqa_batch_shared_kv` (shared FP16 KV tile across all 16 Q heads, `16.06 KiB` TG RAM).
 
+### Native On-Demand Pixtral Vision (`src/vision.m`, `shaders/vision_kernels.metal`)
+- Optional `vision.bin` (`make repack-vision`) encodes PNG/JPEG/PDF pages via Metal 4 Pixtral ViT (24-layer + patch merger + multimodal projector, numerical parity `max_abs_err = 1.47e-07`, `cos_sim = 1.00000000` vs Python reference) and feeds embeddings directly into `append_image`. Loaded on demand and released when idle (`0 MiB` resident cost during text-only work).
+
 ### Memory Politeness & Native NDJSON Engine Server
 - **Startup Mach VM Admission Guard** (`pr_vm_available_bytes`) clamps initial `--chunks` to preserve `>= 3 GiB` OS headroom; **elastic growth** expands `+1` chunk when `OS pressure == 1`; `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` hard-releases coldest chunks in `5 ms` on `WARN`/`CRITICAL`.
-- **[src/server.c](src/server.c) & [tools/pr_client.py](tools/pr_client.py)**: Native stateful NDJSON protocol over `--serve-sock <path>` (`AF_UNIX` daemon, default `--max-seq 32768`) and `--serve-stdio`: delta-only `append`, native Tekken `think`/`content`/`tool` token classification with split-UTF-8 buffering, native `think_budget` + automatic post-turn `gc_think` KV eviction, explicit `.prckpt` `checkpoint`/`restore` + `.prkv` `kv_save`/`kv_mount`/`kv_evict`, `subscribe` event fan-out, and non-blocking `poll()` `cancel`.
+- **[src/server.c](src/server.c) & [tools/pr_client.py](tools/pr_client.py)**: Native stateful NDJSON protocol over `--serve-sock <path>` (`AF_UNIX` daemon, default `--max-seq 32768`) and `--serve-stdio`: delta-only `append`, `tokenize`, `append_image`, native Tekken `think`/`content`/`tool` token classification with split-UTF-8 buffering, native `think_budget` + automatic post-turn `gc_think` KV eviction, explicit `.prckpt` `checkpoint`/`restore` + `.prkv` `kv_save`/`kv_mount`/`kv_evict`, `subscribe` event fan-out, and non-blocking `poll()` `cancel`.
 
 ---
 
-## 5. Current Measured Baseline (95.2B on 32 GiB M5, `repacked-fp4-trunk`, `chunks=48`)
+## 5. Native macOS RAD-Style Workbench (`app/`)
+
+Zero-dependency **C11 + ARC Objective-C + Metal + CoreText** desktop application (`build/poisson_rouge_app`, ~40–60 MiB RAM while Nano is asleep):
+
+- **RAD-Style Immediate-Mode UI (`pr_ui.c`, `pr_platform_mac.m`, `shaders/ui_rect.metal`)**: Dockable, splittable, collapsible panel tree with drag-and-drop tab docking, universal text selection + `Cmd+C`, macOS Option/Cmd cursor navigation, auto-growing scrollable composer, command palette (`Cmd+K`), and Quick Open (`Cmd+P`).
+- **Offline-First Markdown Vault & Editor (`pr_vault.c`, `pr_editor.c`, `pr_app.c`)**:
+  - Multi-vault registry stored in `~/Library/Application Support/poisson-rouge/` (`$PR_APP_DATA_DIR` for tests); vaults stay 100% pure plain files on disk.
+  - Native Edit / Split / Preview Markdown editor (`Cmd+E`) with clickable checkboxes, clickable `[[Wiki Links]]`, live **Backlinks** panel, auto-save + immediate flush before sending a prompt, and `mtime` live reload when Nano edits a file.
+  - Universal center inspector for Images/PDF pages (zoom + page nav + "Ask Vision"), CSV/TSV tables (with Raw toggle), Binary Hex, and Git Diff.
+- **Sessions, Wake/Sleep Nano & X-Ray Visibility (`pr_sessions.c`, `pr_ipc.c`)**:
+  - **Wake / Sleep Nano**: Launch and unload the 95.2B daemon on demand (`0 MiB` when writing offline).
+  - **Quick Ask** (ephemeral) & **Persistent Project Threads** (JSON history + per-thread `.prckpt` snapshots, fork/delete, auto KV sync on load/wake).
+  - Dedicated dockable **Trace** (per-step thinking, tool calls, vision tokens), **Telemetry** (decode `tok/s`, Tier-2 cache `hit%`, MTP spec, OS pressure), and **KV & Context** (live token window bar, `Dump`, `Compact`, `Reset`, `GC: ON/OFF`) panels.
+- **Companion Tools & Context Hygiene (`pr_tools.c`, `pr_web.c`, `pr_ipc.c`)**:
+  - Workspace-scoped core: `list_dir`, universal `file_map` (code symbols, CSV headers/samples, JSON/YAML/TOML keys, Markdown headings + evenly sampled landmarks), single-file POSIX `<regex.h>` `grep` (context, line ranges, match-centered snippets, Match Density Map), leaner `read_file` + byte-offset mid-line `more()`, `[upto]` `edit_file` (with sub-second `mtime` concurrent-edit guard + post-edit line-shift context), `write_file`, foreground/background `bash`, macOS Seatbelt-sandboxed `run_python`, native `view_image`, `read_tool_output(id)` spill reader, and approval-gated isolated Chromium browser (`google_search`, `visit_page`).
+  - Automatic & manual `/compact` (`80%` / `84%` / overflow trigger) with `.prckpt` rollback safety, `[TOOL_CALLS]` stop guard, verbatim recent tail, visible inline `COMPACTED HANDOFF` card (never wipes chat UI), and pre-compaction transcript spill retrievable via `read_tool_output(id)`.
+- **Headless 6-Gate Verification (`verify_app.sh`, `tools/inspect_ui.c`)**: Builds with 0 warnings, runs 17 C11 unit tests (`bench/test_app_tools.c`), NDJSON server suite, live Metal AF_UNIX E2E (`bench/test_app_e2e.c`), 18 headless offscreen Metal Retina UI scenarios with geometry assertions, and Pixtral vision parity (`tools/test_vision_parity.py`).
+
+---
+
+## 6. Current Measured Baseline (95.2B on 32 GiB M5, `repacked-fp4-trunk`, `chunks=48`)
 
 | Metric | Measured Result | Notes |
 | --- | --- | --- |
@@ -87,46 +110,26 @@ Verified from upstream [docs/params.json](docs/params.json) and [docs/tensor_man
 
 ---
 
-## 6. Repository Layout
+## 7. Repository Layout
 
 ```text
 poisson-rouge/
-├── README.md               # Quick build, repack, eval, and bridge launch commands
-├── SPEC.md                 # This current-state architecture specification
-├── Makefile                # xcrun clang + xcrun metal + make check + repack targets
-├── docs/
-│   ├── DECISIONS.md        # Architecture decisions, tradeoffs & reproduction fingerprints
-│   ├── LOG.md              # Full chronological M0–M7 experiment & benchmark journal
-│   ├── params.json         # Upstream NemoChonk-Nano config
-│   └── tensor_manifest.json# Full 60,861-tensor safetensors manifest
-├── include/
-│   ├── shared_types.h      # Plain C11 structs shared across .c, .m, and .metal
-│   ├── model_format.h      # On-disk trunk.bin / tok_embeddings.bin / experts.bin ABI
-│   ├── metal_backend.h     # Swappable Tier 2 ABI (Path A + Path B), MTLIO, pressure hooks
-│   ├── metal_kernels.h     # Batched GPU compute encoder & pipeline declarations
-│   └── vm_slab.h / cache.h / tokenizer.h / model.h / server.h
-├── src/
-│   ├── metal_backend.m     # Objective-C (-fobjc-arc) Metal 4 / MTLIO / libdispatch driver
-│   ├── metal_kernels.m     # Objective-C (-fobjc-arc) compute pipelines & command batching
-│   ├── vm_slab.c           # Path A: Mach VM allocation, MAP_NOCACHE, F_NOCACHE pread
-│   ├── cache.c             # Clock-LFU state machine, slab/tile scheduler, prefill ring
-│   ├── tokenizer.c         # Native C11 n4-v6 Tekken tokenizer (ICU regex + BPE)
-│   ├── model.c             # 44-block execution graph, WideResidual, .prstate/.prckpt, sampling
-│   ├── server.c            # Native stateful NDJSON server (--serve-sock AF_UNIX & --serve-stdio)
-│   └── main.c              # CLI + server + --verify-features entrypoints
-├── shaders/
-│   ├── bench_kernels.metal     # M1 I/O & sparse-cache verification kernels
-│   └── nemochonk_kernels.metal # Production Metal 4.0 kernels
-├── bench/
-│   ├── bench_io_cache.c    # M1 harness for Experiments E1–E6
-│   ├── test_kernels.c      # 15-suite FP64 parity + M5 microbenchmarks
-│   └── test_tokenizer.c    # C11 Tekken round-trip verification
-└── tools/
-    ├── fetch_weights.sh    # Official HF checkpoint downloader
-    ├── inspect_hf.py       # Fetch params.json + safetensors index (no 60 GB download)
-    ├── repack.py           # Build BF16 / MXFP8 / surgical FP4-F16 trunk.bin + experts.bin
-    ├── make_synth_model.py # Tiny 44-block synthetic model generator for smoke tests
-    ├── eval_precision.py   # Exact full-vocab FP64 NLL/KL + fresh-process speed + C11/tool gate
-    ├── verify_parity.py    # Single-prompt top-10 logit & greedy inspector
-    └── pr_client.py        # Zero-dependency NDJSON AF_UNIX/stdio client & server test suite
+├── README.md               # Overview, build/run commands, and workbench shortcuts
+├── SPEC.md                 # Current-state architecture (engine + native workbench)
+├── Makefile                # xcrun clang + xcrun metal + app/check/repack targets
+├── verify_app.sh           # 6-gate app + engine + Retina UI + vision verification
+├── app/                    # Native macOS RAD-style Workbench (C11 + ObjC ARC + Metal)
+│   ├── pr_app_main.c / pr_app.c    # Workbench panels, modals, shortcuts, universal viewer
+│   ├── pr_ui.c / pr_platform_mac.m # Immediate-mode widgets, dock tree, Metal/CoreText/AppKit
+│   ├── pr_editor.c / pr_vault.c    # Markdown Edit/Split/Preview, multi-vault & [[backlinks]]
+│   ├── pr_sessions.c / pr_ipc.c    # Persistent threads, Quick Ask, NDJSON IPC, auto-compaction
+│   └── pr_tools.c / pr_web.c       # Workspace tools, Seatbelt sandbox, approval-gated Chromium CDP
+├── include/ & src/         # 95.2B Metal 4 engine (vm_slab, cache, tokenizer, model, vision, server)
+├── shaders/                # nemochonk_kernels.metal, vision_kernels.metal, ui_rect.metal, bench_kernels.metal
+├── bench/                  # Engine kernel/IO/tokenizer/vision tests + test_app_tools.c + test_app_e2e.c
+├── tools/                  # repack.py, eval_precision.py, inspect_ui.c, test_vision_parity.py, pr_client.py
+└── docs/
+    ├── DECISIONS.md        # Architecture decisions, tradeoffs & empirical harness laws
+    ├── LOG.md              # Historical M0–M9 engine experiment & benchmark journal
+    └── params.json         # Upstream NemoChonk-Nano config
 ```
