@@ -663,7 +663,11 @@ static int extract_verified_citations(const char *ws_root, const char *text, siz
 
 static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
     PrUi *ui = &app->ui;
-    float composer_h = 68.0f;
+    float btn_w = 78.0f;
+    float ed_w = pr_rect_w(r) - btn_w - 28.0f;
+    float max_comp_h = fminf(220.0f, fmaxf(96.0f, pr_rect_h(r) * 0.42f));
+    float ed_pref_h = pr_ui_text_edit_preferred_height(ui, &app->composer, ed_w, 48.0f, max_comp_h - 20.0f);
+    float composer_h = ed_pref_h + 20.0f;
 
     /* Check if a browser approval banner is pending */
     pthread_mutex_lock(&app->ipc.mu);
@@ -1079,12 +1083,11 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
     pr_plat_push_rect(ui->plat, comp_bar, ui->theme.bg_header, clip, 0.0f, 0.0f, 0.5f);
     pr_plat_push_rect(ui->plat, pr_rect(comp_bar.x0, comp_bar.y0, comp_bar.x1, comp_bar.y0 + 1.0f), ui->theme.border, clip, 0.0f, 0.0f, 0.5f);
 
-    float btn_w = 78.0f;
     PrRect ed_r = pr_rect(comp_bar.x0 + 10.0f, comp_bar.y0 + 10.0f, comp_bar.x1 - btn_w - 18.0f, comp_bar.y1 - 10.0f);
-    PrRect send_r = pr_rect(comp_bar.x1 - btn_w - 10.0f, comp_bar.y0 + 10.0f, comp_bar.x1 - 10.0f, comp_bar.y1 - 10.0f);
+    PrRect send_r = pr_rect(comp_bar.x1 - btn_w - 10.0f, comp_bar.y1 - 58.0f, comp_bar.x1 - 10.0f, comp_bar.y1 - 10.0f);
 
     bool submitted = pr_ui_text_edit(ui, pr_ui_hash("composer_edit"), ed_r, clip, &app->composer,
-                                     "Ask Nano... (Enter to send, /compact, Cmd+P files, Cmd+K menu)", true);
+                                     "Ask Nano... (Enter send, Shift+Enter newline, /compact, Cmd+K)", true);
     bool send_clicked = pr_ui_button(ui, pr_ui_hash("btn_send"), send_r, clip, is_busy ? "Stop" : "Send", true);
 
     if (send_clicked && is_busy) {

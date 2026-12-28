@@ -396,6 +396,42 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         PrEvent ki = { .kind = PR_EV_KEY_DOWN, .key = PR_KEY_I, .mods = PR_MOD_CMD };
         pr_plat_inject_event(plat, kb);
         pr_plat_inject_event(plat, ki);
+    } else if (strcmp(name, "composer-multiline") == 0) {
+        populate_telemetry(&app->ipc);
+        populate_rich_conversation(&app->ipc);
+        focus_panel_view(app, VIEW_CONVERSATION);
+        app->ui.focus_key = pr_ui_hash("composer_edit");
+        const char *long_prompt =
+            "Please review these 14 points across our vault and synthesize them into a single architecture note:\n"
+            "1. Keep plain Markdown files on disk with zero hidden dotfiles inside vault folders.\n"
+            "2. Store app config, session JSON transcripts, and heavy .prckpt KV snapshots in Application Support.\n"
+            "3. Ensure Nano starts asleep (0 MiB RAM) so writing and organizing notes stays instant.\n"
+            "4. Support Shift+Enter newlines and long wrapped paragraphs inside the prompt box.\n"
+            "5. Auto-grow the prompt box smoothly up to ~10 lines.\n"
+            "6. Once the prompt exceeds the max height, scroll automatically so the active cursor stays visible.\n"
+            "7. Allow mouse-wheel scrolling and Up/Down arrow navigation inside the prompt box.\n"
+            "8. Click anywhere inside the prompt to reposition the caret.\n"
+            "9. Verify the Send button stays neatly anchored at the bottom-right corner.\n"
+            "10. Verify the conversation stream above never overlaps the expanded composer.\n"
+            "11. Check backlinks index updates immediately after edits.\n"
+            "12. Check Chrome CDP visit_page handles pretty-printed /json/list without crashing.\n"
+            "13. Keep zero compiler warnings under -Wall -Wextra -Wunreachable-code -Wunused.\n"
+            "14. Final line: cursor should be visible right here at the bottom!";
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+        /* Inject via text buffer + final character event so caret-follow scroll engages identically to real typing */
+        size_t lplen = strlen(long_prompt);
+        if (lplen + 16 > app->composer.cap) {
+            app->composer.cap = lplen + 64;
+            app->composer.buf = realloc(app->composer.buf, app->composer.cap);
+        }
+        memcpy(app->composer.buf, long_prompt, lplen - 1);
+        app->composer.len = lplen - 1;
+        app->composer.buf[app->composer.len] = '\0';
+        app->composer.cursor = app->composer.len;
+        PrEvent ev = { .kind = PR_EV_TEXT };
+        ev.text[0] = long_prompt[lplen - 1];
+        ev.text[1] = '\0';
+        pr_plat_inject_event(plat, ev);
     } else if (strcmp(name, "kv-inspector") == 0) {
         populate_telemetry(&app->ipc);
         int kti = 0;
@@ -434,6 +470,14 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
             ok = false;
         }
     }
+    /* For composer-multiline, assert that the prompt box actually scrolled to follow the caret! */
+    if (ok && strcmp(name, "composer-multiline") == 0) {
+        if (app->composer.scroll_y <= 1.0f) {
+            fprintf(stderr, "[inspect_ui] FAIL composer-multiline: expected scroll_y > 0 for 14-line prompt, got %.1f\n",
+                    (double)app->composer.scroll_y);
+            ok = false;
+        }
+    }
     if (ok) {
         printf("[inspect_ui] PASS %-24s (%dx%d @ %.0fx, %d widgets) -> %s\n",
                name, w, h, (double)scale, obs->count, png_path);
@@ -464,6 +508,7 @@ int main(int argc, char **argv) {
         "editor-backlinks",
         "sessions-panel",
         "conversation-tools-diff",
+        "composer-multiline",
         "streaming-tool-viz",
         "browser-approval",
         "command-palette",

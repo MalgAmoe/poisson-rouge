@@ -517,6 +517,128 @@ void pr_text_edit_clear(PrTextEdit *ed) {
     ed->len = 0;
     ed->cursor = 0;
     ed->select_all = false;
+    ed->scroll_x = 0.0f;
+    ed->scroll_y = 0.0f;
+}
+
+typedef struct {
+    size_t start;
+    size_t end;
+} PrEditRow;
+
+/* Split UTF-8 buffer into exact visual wrapped rows preserving every byte offset (1-to-1 caret mapping). */
+static int text_edit_wrap_rows(
+    PrUi *ui, PrFontKind font, float pt, float max_w,
+    const char *text, size_t len, PrEditRow **out_rows
+) {
+    int cap = 32, n = 0;
+    PrEditRow *rows = malloc((size_t)cap * sizeof(PrEditRow));
+    if (!rows) { *out_rows = NULL; return 0; }
+
+    if (!text || len == 0 || max_w < 16.0f) {
+        rows[n++] = (PrEditRow){ 0, 0 };
+        *out_rows = rows;
+        return n;
+    }
+
+    PrFontMetrics fm = pr_plat_font_metrics(ui->plat, font, pt);
+    float avg_ch = fm.mono_advance > 2.0f ? fm.mono_advance : 7.5f;
+    size_t i = 0;
+    for (;;) {
+        size_t nl = i;
+        while (nl < len && text[nl] != '\n') nl++;
+
+        if (nl == i) {
+            if (n >= cap) { cap *= 2; PrEditRow *nr = realloc(rows, (size_t)cap * sizeof(PrEditRow)); if (!nr) break; rows = nr; }
+            rows[n++] = (PrEditRow){ i, i };
+        } else {
+            size_t cur = i;
+            while (cur < nl) {
+                size_t rem = nl - cur;
+                size_t end = cur;
+                if ((float)rem * avg_ch < max_w * 0.85f ||
+                    pr_plat_measure_text(ui->plat, font, pt, text + cur, rem) <= max_w) {
+                    end = nl;
+                } else {
+                    size_t p = cur, last_space = cur;
+                    float w = 0.0f;
+                    while (p < nl) {
+                        size_t next_p = p + 1;
+                        while (next_p < nl && ((unsigned char)text[next_p] & 0xC0u) == 0x80u) next_p++;
+                        float cw = pr_plat_measure_text(ui->plat, font, pt, text + p, next_p - p);
+                        if (w + cw > max_w && p > cur) break;
+                        w += cw;
+                        if (text[p] == ' ' || text[p] == '\t' || text[p] == '-' || text[p] == '/') {
+                            last_space = next_p;
+                        }
+                        p = next_p;
+                    }
+                    end = (last_space > cur && last_space < nl && (p - last_space) < 28) ? last_space : p;
+                    if (end == cur) {
+                        end = cur + 1;
+                        while (end < nl && ((unsigned char)text[end] & 0xC0u) == 0x80u) end++;
+                    }
+                }
+                if (n >= cap) { cap *= 2; PrEditRow *nr = realloc(rows, (size_t)cap * sizeof(PrEditRow)); if (!nr) break; rows = nr; }
+                rows[n++] = (PrEditRow){ cur, end };
+                cur = end;
+            }
+        }
+
+        if (nl >= len) break;
+        i = nl + 1;
+        /* Trailing newline starts an empty visual row at end of buffer */
+        if (i == len) {
+            if (n >= cap) { cap *= 2; PrEditRow *nr = realloc(rows, (size_t)cap * sizeof(PrEditRow)); if (!nr) break; rows = nr; }
+            rows[n++] = (PrEditRow){ len, len };
+            break;
+        }
+    }
+    *out_rows = rows;
+    return n;
+}
+
+static size_t text_edit_x_to_offset(PrUi *ui, PrFontKind font, float pt, const char *s, size_t start, size_t end, float rel_x) {
+    if (rel_x <= 0.0f || start >= end) return start;
+    size_t p = start;
+    float w = 0.0f;
+    while (p < end) {
+        size_t nxt = p + 1;
+        while (nxt < end && ((unsigned char)s[nxt] & 0xC0u) == 0x80u) nxt++;
+        float cw = pr_plat_measure_text(ui->plat, font, pt, s + p, nxt - p);
+        if (w + 0.5f * cw >= rel_x) return p;
+        w += cw;
+        p = nxt;
+    }
+    return end;
+}
+
+static int text_edit_cursor_row(const PrEditRow *rows, int n_rows, size_t cursor, const char *buf) {
+    for (int i = 0; i < n_rows; i++) {
+        if (cursor >= rows[i].start && cursor <= rows[i].end) {
+            /* If cursor is right at a soft-wrap boundary, prefer the start of the next wrapped row */
+            if (cursor == rows[i].end && i + 1 < n_rows && rows[i + 1].start == cursor &&
+                !(cursor > 0 && buf[cursor - 1] == '\n')) {
+                return i + 1;
+            }
+            return i;
+        }
+    }
+    return n_rows > 0 ? (n_rows - 1) : 0;
+}
+
+float pr_ui_text_edit_preferred_height(PrUi *ui, const PrTextEdit *ed, float box_w, float min_h, float max_h) {
+    float pt = 13.0f;
+    PrFontMetrics fm = pr_plat_font_metrics(ui->plat, PR_FONT_MONO, pt);
+    float inner_w = box_w - 24.0f; /* 10px left + 14px right (room for thin scrollbar) */
+    if (!ed || ed->len == 0 || inner_w < 32.0f) return min_h;
+    PrEditRow *rows = NULL;
+    int n_rows = text_edit_wrap_rows(ui, PR_FONT_MONO, pt, inner_w, ed->buf, ed->len, &rows);
+    free(rows);
+    float h = 16.0f + (float)n_rows * fm.line_height;
+    if (h < min_h) h = min_h;
+    if (h > max_h) h = max_h;
+    return h;
 }
 
 static void text_edit_insert(PrTextEdit *ed, const char *s, size_t n) {
@@ -542,10 +664,36 @@ bool pr_ui_text_edit(
     pr_ui_obs_record(ui, "edit", ed->len > 0 ? ed->buf : placeholder, r, clip, ui->focus_key == key);
     PrUiSignal sig = pr_ui_interact(ui, key, r, clip);
     if (sig.hovered || sig.dragging) pr_plat_set_cursor(ui->plat, PR_CURSOR_IBEAM);
+
+    float pt = (!multiline && pr_rect_h(r) <= 30.0f) ? 12.0f : 13.0f;
+    PrFontMetrics fm = pr_plat_font_metrics(ui->plat, PR_FONT_MONO, pt);
+    float ty = multiline ? (r.y0 + 8.0f) : floorf(r.y0 + 0.5f * (pr_rect_h(r) - fm.line_height));
+    if (ty < r.y0 + 2.0f) ty = r.y0 + 2.0f;
+    float right_pad = multiline ? 14.0f : 10.0f;
+    PrRect inner = pr_rect(r.x0 + 10.0f, ty, r.x1 - right_pad, r.y1 - (multiline ? 8.0f : 2.0f));
+    float inner_w = pr_rect_w(inner);
+    float inner_h = pr_rect_h(inner);
+    if (inner_h < fm.line_height) inner_h = fm.line_height;
+
+    bool caret_moved = false;
+
     if (sig.pressed) {
         ui->focus_key = key;
         ed->select_all = false;
-        ed->cursor = ed->len;
+        if (multiline && ed->len > 0 && inner_w > 16.0f) {
+            PrEditRow *rows = NULL;
+            int n_rows = text_edit_wrap_rows(ui, PR_FONT_MONO, pt, inner_w, ed->buf, ed->len, &rows);
+            int row = (int)floorf((ui->mouse.y - inner.y0 + ed->scroll_y) / fm.line_height);
+            if (row < 0) row = 0;
+            if (row >= n_rows) row = n_rows - 1;
+            ed->cursor = text_edit_x_to_offset(ui, PR_FONT_MONO, pt, ed->buf, rows[row].start, rows[row].end, ui->mouse.x - inner.x0);
+            free(rows);
+        } else if (!multiline && ed->len > 0) {
+            ed->cursor = text_edit_x_to_offset(ui, PR_FONT_MONO, pt, ed->buf, 0, ed->len, ui->mouse.x - inner.x0 + ed->scroll_x);
+        } else {
+            ed->cursor = ed->len;
+        }
+        caret_moved = true;
     }
 
     bool focused = (ui->focus_key == key);
@@ -556,10 +704,12 @@ bool pr_ui_text_edit(
             PrEvent *e = &ui->events[i];
             if (e->kind == PR_EV_TEXT) {
                 text_edit_insert(ed, e->text, strlen(e->text));
+                caret_moved = true;
             } else if (e->kind == PR_EV_KEY_DOWN) {
                 if (e->key == PR_KEY_ENTER) {
                     if (multiline && (e->mods & PR_MOD_SHIFT)) {
                         text_edit_insert(ed, "\n", 1);
+                        caret_moved = true;
                     } else {
                         submitted = true;
                     }
@@ -573,25 +723,47 @@ bool pr_ui_text_edit(
                         ed->len -= (ed->cursor - prev);
                         ed->cursor = prev;
                     }
+                    caret_moved = true;
                 } else if (e->key == PR_KEY_DELETE && ed->cursor < ed->len) {
                     size_t nxt = ed->cursor + 1;
                     while (nxt < ed->len && ((unsigned char)ed->buf[nxt] & 0xC0u) == 0x80u) nxt++;
                     memmove(ed->buf + ed->cursor, ed->buf + nxt, ed->len - nxt + 1);
                     ed->len -= (nxt - ed->cursor);
+                    caret_moved = true;
                 } else if (e->key == PR_KEY_LEFT && ed->cursor > 0) {
                     ed->select_all = false;
                     ed->cursor--;
                     while (ed->cursor > 0 && ((unsigned char)ed->buf[ed->cursor] & 0xC0u) == 0x80u) ed->cursor--;
+                    caret_moved = true;
                 } else if (e->key == PR_KEY_RIGHT && ed->cursor < ed->len) {
                     ed->select_all = false;
                     ed->cursor++;
                     while (ed->cursor < ed->len && ((unsigned char)ed->buf[ed->cursor] & 0xC0u) == 0x80u) ed->cursor++;
+                    caret_moved = true;
+                } else if (multiline && (e->key == PR_KEY_UP || e->key == PR_KEY_DOWN) && ed->len > 0 && inner_w > 16.0f) {
+                    ed->select_all = false;
+                    PrEditRow *rows = NULL;
+                    int n_rows = text_edit_wrap_rows(ui, PR_FONT_MONO, pt, inner_w, ed->buf, ed->len, &rows);
+                    int cur_r = text_edit_cursor_row(rows, n_rows, ed->cursor, ed->buf);
+                    float cur_x = pr_plat_measure_text(ui->plat, PR_FONT_MONO, pt, ed->buf + rows[cur_r].start, ed->cursor - rows[cur_r].start);
+                    int dst_r = (e->key == PR_KEY_UP) ? (cur_r - 1) : (cur_r + 1);
+                    if (dst_r < 0) {
+                        ed->cursor = 0;
+                    } else if (dst_r >= n_rows) {
+                        ed->cursor = ed->len;
+                    } else {
+                        ed->cursor = text_edit_x_to_offset(ui, PR_FONT_MONO, pt, ed->buf, rows[dst_r].start, rows[dst_r].end, cur_x);
+                    }
+                    free(rows);
+                    caret_moved = true;
                 } else if (e->key == PR_KEY_HOME) {
                     ed->select_all = false;
                     ed->cursor = 0;
+                    caret_moved = true;
                 } else if (e->key == PR_KEY_END) {
                     ed->select_all = false;
                     ed->cursor = ed->len;
+                    caret_moved = true;
                 } else if (e->key == PR_KEY_A && (e->mods & PR_MOD_CMD)) {
                     ed->select_all = (ed->len > 0);
                 } else if (e->key == PR_KEY_C && (e->mods & PR_MOD_CMD) && ed->len > 0) {
@@ -599,11 +771,13 @@ bool pr_ui_text_edit(
                 } else if (e->key == PR_KEY_X && (e->mods & PR_MOD_CMD) && ed->len > 0) {
                     pr_plat_clipboard_set(ed->buf, ed->len);
                     pr_text_edit_clear(ed);
+                    caret_moved = true;
                 } else if (e->key == PR_KEY_V && (e->mods & PR_MOD_CMD)) {
                     char *clip_txt = pr_plat_clipboard_get();
                     if (clip_txt) {
                         text_edit_insert(ed, clip_txt, strlen(clip_txt));
                         free(clip_txt);
+                        caret_moved = true;
                     }
                 }
             }
@@ -613,14 +787,11 @@ bool pr_ui_text_edit(
     pr_plat_push_rect(ui->plat, r, ui->theme.bg_input, clip, 5.0f, 0.0f, 0.5f);
     pr_plat_push_rect(ui->plat, r, focused ? ui->theme.accent : ui->theme.border, clip, 5.0f, 1.0f, 0.5f);
 
-    float pt = (!multiline && pr_rect_h(r) <= 30.0f) ? 12.0f : 13.0f;
-    PrFontMetrics fm = pr_plat_font_metrics(ui->plat, PR_FONT_MONO, pt);
-    float ty = multiline ? (r.y0 + 8.0f) : floorf(r.y0 + 0.5f * (pr_rect_h(r) - fm.line_height));
-    if (ty < r.y0 + 2.0f) ty = r.y0 + 2.0f;
-    PrRect inner = pr_rect(r.x0 + 10.0f, ty, r.x1 - 10.0f, r.y1 - 2.0f);
-    PrRect iclip = pr_rect_intersect(pr_rect(r.x0 + 8.0f, r.y0 + 2.0f, r.x1 - 8.0f, r.y1 - 2.0f), clip);
+    PrRect iclip = pr_rect_intersect(pr_rect(r.x0 + 8.0f, r.y0 + 4.0f, r.x1 - (multiline ? 10.0f : 8.0f), r.y1 - 4.0f), clip);
 
     if (ed->len == 0) {
+        ed->scroll_x = 0.0f;
+        ed->scroll_y = 0.0f;
         if (placeholder && placeholder[0]) {
             pr_plat_draw_text(ui->plat, PR_FONT_UI, pt - 0.5f, (PrVec2){inner.x0, inner.y0},
                               ui->theme.text_dim, iclip, placeholder, strlen(placeholder));
@@ -629,25 +800,87 @@ bool pr_ui_text_edit(
             pr_plat_push_rect(ui->plat, pr_rect(inner.x0, inner.y0 + 1.0f, inner.x0 + 2.0f, inner.y0 + fm.line_height - 2.0f),
                               ui->theme.accent, iclip, 0.0f, 0.0f, 0.5f);
         }
+    } else if (multiline) {
+        PrEditRow *rows = NULL;
+        int n_rows = text_edit_wrap_rows(ui, PR_FONT_MONO, pt, inner_w, ed->buf, ed->len, &rows);
+        float total_h = (float)n_rows * fm.line_height;
+        float max_scroll = total_h - inner_h;
+        if (max_scroll < 0.0f) max_scroll = 0.0f;
+
+        /* Mouse wheel scroll when hovering inside multiline box */
+        if (sig.hovered && ui->scroll_delta.y != 0.0f && max_scroll > 0.0f) {
+            ed->scroll_y -= ui->scroll_delta.y * 28.0f;
+            ui->scroll_delta.y = 0.0f;
+        }
+
+        int cur_r = text_edit_cursor_row(rows, n_rows, ed->cursor, ed->buf);
+        float caret_y_rel = (float)cur_r * fm.line_height;
+        if (caret_moved) {
+            if (caret_y_rel < ed->scroll_y) {
+                ed->scroll_y = caret_y_rel;
+            } else if (caret_y_rel + fm.line_height > ed->scroll_y + inner_h) {
+                ed->scroll_y = caret_y_rel + fm.line_height - inner_h;
+            }
+        }
+        if (ed->scroll_y < 0.0f) ed->scroll_y = 0.0f;
+        if (ed->scroll_y > max_scroll) ed->scroll_y = max_scroll;
+
+        for (int ri = 0; ri < n_rows; ri++) {
+            float ry = inner.y0 + (float)ri * fm.line_height - ed->scroll_y;
+            if (ry + fm.line_height < iclip.y0 || ry > iclip.y1) continue;
+            if (ed->select_all) {
+                pr_plat_push_rect(ui->plat, pr_rect(inner.x0 - 2.0f, ry, inner.x1, ry + fm.line_height),
+                                  pr_rgba(0x58A6FF, 0.25f), iclip, 2.0f, 0.0f, 0.5f);
+            }
+            size_t rlen = rows[ri].end - rows[ri].start;
+            if (rlen > 0) {
+                pr_plat_draw_text(ui->plat, PR_FONT_MONO, pt, (PrVec2){inner.x0, ry},
+                                  ui->theme.text, iclip, ed->buf + rows[ri].start, rlen);
+            }
+        }
+
+        if (focused && !ed->select_all && cur_r >= 0 && cur_r < n_rows) {
+            float cx = inner.x0 + pr_plat_measure_text(ui->plat, PR_FONT_MONO, pt,
+                                                       ed->buf + rows[cur_r].start, ed->cursor - rows[cur_r].start);
+            float cy = inner.y0 + caret_y_rel - ed->scroll_y;
+            if (cx > inner.x1 - 2.0f) cx = inner.x1 - 2.0f;
+            pr_plat_push_rect(ui->plat, pr_rect(cx, cy + 1.0f, cx + 2.0f, cy + fm.line_height - 2.0f),
+                              ui->theme.accent, iclip, 0.0f, 0.0f, 0.5f);
+        }
+
+        /* Thin scrollbar thumb when prompt exceeds max auto-grow height */
+        if (max_scroll > 1.0f && inner_h > 20.0f) {
+            float track_h = pr_rect_h(r) - 10.0f;
+            float thumb_h = track_h * (inner_h / total_h);
+            if (thumb_h < 20.0f) thumb_h = 20.0f;
+            float t = ed->scroll_y / max_scroll;
+            float sby = r.y0 + 5.0f + t * (track_h - thumb_h);
+            PrRect sb = pr_rect(r.x1 - 6.0f, sby, r.x1 - 2.5f, sby + thumb_h);
+            pr_plat_push_rect(ui->plat, sb, pr_rgba(0x9BA3B0, 0.35f), clip, 2.0f, 0.0f, 0.5f);
+        }
+        free(rows);
     } else {
+        /* Single-line input with horizontal caret-follow scroll */
+        float total_w = pr_plat_measure_text(ui->plat, PR_FONT_MONO, pt, ed->buf, ed->len);
+        float caret_x_rel = pr_plat_measure_text(ui->plat, PR_FONT_MONO, pt, ed->buf, ed->cursor);
+        float max_sx = total_w - inner_w + 6.0f;
+        if (max_sx < 0.0f) max_sx = 0.0f;
+        if (caret_moved || ed->scroll_x > max_sx) {
+            if (caret_x_rel < ed->scroll_x) ed->scroll_x = caret_x_rel;
+            else if (caret_x_rel > ed->scroll_x + inner_w - 6.0f) ed->scroll_x = caret_x_rel - (inner_w - 6.0f);
+        }
+        if (ed->scroll_x < 0.0f) ed->scroll_x = 0.0f;
+        if (ed->scroll_x > max_sx) ed->scroll_x = max_sx;
+
         if (ed->select_all) {
             pr_plat_push_rect(ui->plat, pr_rect(inner.x0 - 2.0f, inner.y0, inner.x1, inner.y0 + fm.line_height),
                               pr_rgba(0x58A6FF, 0.25f), iclip, 2.0f, 0.0f, 0.5f);
         }
-        pr_ui_draw_wrapped(ui, PR_FONT_MONO, pt, (PrVec2){inner.x0, inner.y0}, pr_rect_w(inner),
-                           ui->theme.text, iclip, ed->buf, ed->len);
+        pr_plat_draw_text(ui->plat, PR_FONT_MONO, pt, (PrVec2){inner.x0 - ed->scroll_x, inner.y0},
+                          ui->theme.text, iclip, ed->buf, ed->len);
         if (focused && !ed->select_all) {
-            /* Compute caret (line, x) cleanly on the current line up to cursor */
-            size_t line_start = ed->cursor;
-            while (line_start > 0 && ed->buf[line_start - 1] != '\n') line_start--;
-            int line_idx = 0;
-            for (size_t k = 0; k < line_start; k++) {
-                if (ed->buf[k] == '\n') line_idx++;
-            }
-            float cx = inner.x0 + pr_plat_measure_text(ui->plat, PR_FONT_MONO, pt, ed->buf + line_start, ed->cursor - line_start);
-            float cy = inner.y0 + (float)line_idx * fm.line_height;
-            if (cx > inner.x1 - 2.0f) cx = inner.x1 - 2.0f;
-            pr_plat_push_rect(ui->plat, pr_rect(cx, cy + 1.0f, cx + 2.0f, cy + fm.line_height - 2.0f),
+            float cx = inner.x0 + caret_x_rel - ed->scroll_x;
+            pr_plat_push_rect(ui->plat, pr_rect(cx, inner.y0 + 1.0f, cx + 2.0f, inner.y0 + fm.line_height - 2.0f),
                               ui->theme.accent, iclip, 0.0f, 0.0f, 0.5f);
         }
     }

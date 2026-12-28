@@ -83,6 +83,8 @@ typedef struct {
     size_t cap;
     size_t cursor;
     bool   select_all;
+    float  scroll_x;
+    float  scroll_y;
 } PrTextEdit;
 
 typedef struct {
@@ -171,6 +173,7 @@ void pr_ui_sparkline(
 );
 
 /* Editable single/multiline text box. Returns true when submitted (Enter without Shift). */
+float pr_ui_text_edit_preferred_height(PrUi *ui, const PrTextEdit *ed, float box_w, float min_h, float max_h);
 bool pr_ui_text_edit(
     PrUi *ui, uint64_t key, PrRect r, PrRect clip,
     PrTextEdit *ed, const char *placeholder, bool multiline
