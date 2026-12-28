@@ -76,6 +76,7 @@ typedef struct {
     PrPanel    *root_panel;
     PrPanel    *left_panel;
     PrPanel    *center_panel;
+    PrImage    *logo_img;
     bool        hide_left;
     bool        hide_right;
 

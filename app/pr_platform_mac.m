@@ -920,6 +920,15 @@ PrPlatform *pr_plat_create(const PrWindowConfig *cfg) {
         p->window.delegate = p->delegate;
         [NSApp setDelegate:p->delegate];
 
+        /* Set native macOS Dock / App Switcher icon */
+        NSString *iconPath = @"assets/app_icon.png";
+        if (![[NSFileManager defaultManager] fileExistsAtPath:iconPath]) {
+            NSString *exeDir = [[[[NSProcessInfo processInfo] arguments] firstObject] stringByDeletingLastPathComponent];
+            iconPath = [exeDir stringByAppendingPathComponent:@"../assets/app_icon.png"];
+        }
+        NSImage *dockIcon = [[NSImage alloc] initWithContentsOfFile:iconPath];
+        if (dockIcon) [NSApp setApplicationIconImage:dockIcon];
+
         p->viewport.x = (float)w;
         p->viewport.y = (float)h;
         p->dpi_scale = (float)(p->window.backingScaleFactor >= 1.0 ? p->window.backingScaleFactor : 2.0);

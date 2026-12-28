@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" alt="Poisson Rouge" width="220">
+</p>
+
 # Poisson Rouge
 
 A zero-dependency **C11 + ARC Objective-C + Metal 4.0** local 95B inference engine and native macOS **RAD-Debugger-style Markdown Vault & Research Workbench** built for a **32 GiB Apple M5 Mac**.

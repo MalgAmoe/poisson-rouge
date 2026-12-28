@@ -2253,11 +2253,16 @@ static void draw_top_bar(PrApp *app, PrRect r, PrRect clip) {
     pr_plat_push_rect(ui->plat, pr_rect(r.x0, r.y1 - 1.0f, r.x1, r.y1), ui->theme.border, clip, 0.0f, 0.0f, 0.5f);
 
     /* Leave 78px on left for macOS window traffic lights */
-    float x = r.x0 + 82.0f;
+    float x = r.x0 + 80.0f;
     float cy = r.y0 + 9.0f;
 
+    if (app->logo_img) {
+        PrRect lr = pr_rect(x, cy - 1.0f, x + 21.0f, cy + 20.0f);
+        pr_plat_push_image(ui->plat, app->logo_img, lr, clip, 0.0f);
+        x += 25.0f;
+    }
     pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 12.5f, (PrVec2){x, cy + 3.0f}, ui->theme.accent, clip, "POISSON ROUGE", 13);
-    x += 116.0f;
+    x += 112.0f;
 
     /* Vault switcher pill */
     const char *vname = (app->vault_cfg.n_vaults > 0) ? app->vault_cfg.vaults[0].name : "Vault";
@@ -2950,6 +2955,12 @@ void pr_app_init(PrApp *app, PrPlatform *plat, const PrAppConfig *cfg) {
     /* Build default Editor-First RAD Panel Tree */
     app_build_default_panels(app);
 
+    int lw = 0, lh = 0;
+    app->logo_img = pr_plat_load_image(app->plat, "assets/logo_mark.png", 0, &lw, &lh, NULL);
+    if (!app->logo_img) {
+        app->logo_img = pr_plat_load_image(app->plat, "../assets/logo_mark.png", 0, &lw, &lh, NULL);
+    }
+
     pr_vault_index_rebuild(&app->vault_idx, app->workspace_root);
     pr_sessions_init(&app->sessions, app->ipc.tools.workspace_real[0] ? app->ipc.tools.workspace_real : app->workspace_root);
     pr_app_refresh_dir(app);
@@ -2964,6 +2975,7 @@ void pr_app_destroy(PrApp *app) {
     pr_vault_index_free(&app->vault_idx);
     pr_ipc_destroy(&app->ipc);
     pr_panel_free(app->root_panel);
+    pr_plat_free_image(app->logo_img);
     pr_plat_free_image(app->viewer_img);
     free(app->viewer_bin);
     app_free_proj_index(app);
