@@ -371,6 +371,17 @@ bool pr_sessions_load(PrSessionStore *st, const char *id, PrIpc *ipc,
         }
     }
     st->last_saved_n_turns = ipc->n_turns;
+    ipc->kv_needs_sync = true;
+    ipc->base_initialized = false;
+    ipc->pending_restore_ckpt[0] = '\0';
+    {
+        char ckpt[1024];
+        pr_sessions_ckpt_path(st, id, ckpt, sizeof(ckpt));
+        if (access(ckpt, R_OK) == 0) {
+            snprintf(ipc->pending_restore_ckpt, sizeof(ipc->pending_restore_ckpt), "%s", ckpt);
+            if (out_ckpt_path && ckpt_cap > 0) snprintf(out_ckpt_path, ckpt_cap, "%s", ckpt);
+        }
+    }
     pthread_mutex_unlock(&ipc->mu);
 
     st->is_quick_ask = false;
@@ -378,12 +389,6 @@ bool pr_sessions_load(PrSessionStore *st, const char *id, PrIpc *ipc,
     snprintf(st->active_title, sizeof(st->active_title), "%s", (ttl.data && ttl.data[0]) ? ttl.data : id);
     pr_buf_free(&ttl);
     free(buf);
-
-    if (out_ckpt_path && ckpt_cap > 0) {
-        char ckpt[1024];
-        pr_sessions_ckpt_path(st, id, ckpt, sizeof(ckpt));
-        if (access(ckpt, R_OK) == 0) snprintf(out_ckpt_path, ckpt_cap, "%s", ckpt);
-    }
     return true;
 }
 

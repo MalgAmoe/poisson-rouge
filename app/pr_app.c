@@ -2675,14 +2675,24 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
         app->vault_idx.dirty = true;
     }
 
-    /* Auto-save active persistent thread (.json + .prckpt) right after Nano finishes a turn */
+    /* Auto-save active persistent thread (.json + .prckpt) right after Nano finishes a turn,
+     * and auto-restore any pending session checkpoint as soon as Nano wakes up! */
     bool just_finished = false;
+    char wake_ckpt[1024] = {0};
     pthread_mutex_lock(&app->ipc.mu);
     if (app->ipc.turn_finished_flag) {
         app->ipc.turn_finished_flag = false;
         just_finished = true;
     }
+    if (app->ipc.state == PR_CONN_READY && !app->ipc.agent_busy &&
+        app->ipc.kv_needs_sync && app->ipc.pending_restore_ckpt[0]) {
+        snprintf(wake_ckpt, sizeof(wake_ckpt), "%s", app->ipc.pending_restore_ckpt);
+        app->ipc.pending_restore_ckpt[0] = '\0';
+    }
     pthread_mutex_unlock(&app->ipc.mu);
+    if (wake_ckpt[0]) {
+        pr_ipc_restore(&app->ipc, wake_ckpt);
+    }
     if (just_finished) {
         app->vault_idx.dirty = true;
         if (!app->sessions.is_quick_ask) {

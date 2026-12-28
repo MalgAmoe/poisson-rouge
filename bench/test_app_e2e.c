@@ -102,7 +102,20 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    printf("[PASS] full E2E multi-turn + >8KB tokenize + >8KB history dump succeeded with 0 disconnects!\n");
+    /* Turn 3: Safe compaction (rollback ckpt + verbatim recent tail + stop_ids:[9] + turn_finished_flag) */
+    pr_ipc_compact(&ipc);
+    if (!wait_turn(&ipc, "compact")) {
+        pr_ipc_destroy(&ipc);
+        return 1;
+    }
+    if (ipc.n_turns < 2 || ipc.turns[0].role != PR_TURN_SYSTEM_NOTE || !ipc.turn_finished_flag) {
+        fprintf(stderr, "[E2E compact] FAIL: expected SYSTEM_NOTE + verbatim tail + turn_finished_flag (turns=%d role0=%d flag=%d)\n",
+                ipc.n_turns, ipc.n_turns > 0 ? (int)ipc.turns[0].role : -1, ipc.turn_finished_flag ? 1 : 0);
+        pr_ipc_destroy(&ipc);
+        return 1;
+    }
+
+    printf("[PASS] full E2E multi-turn + >8KB tokenize + >8KB history dump + safe compaction succeeded with 0 disconnects!\n");
     pr_ipc_destroy(&ipc);
     return 0;
 }

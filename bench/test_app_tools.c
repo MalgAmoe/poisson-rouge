@@ -445,6 +445,7 @@ int main(void) {
         pr_ipc_reset(&mock_ipc);
         assert(mock_ipc.n_turns == 0);
         assert(pr_sessions_load(&ss, saved_id, &mock_ipc, ckpt_p, sizeof(ckpt_p)));
+        assert(mock_ipc.kv_needs_sync && !mock_ipc.base_initialized);
         assert(mock_ipc.n_turns == 2 && strstr(mock_ipc.turns[1].text.data, "Core Idea.md") != NULL);
         assert(pr_sessions_delete(&ss, fork_id) && ss.count == 1);
 

@@ -149,6 +149,10 @@ typedef struct {
     char            pending_gc_receipt[768];
     char            active_note_rel[256]; /* currently open editor file (auto-hinted to Nano) */
     bool            turn_finished_flag;   /* set on turn completion for session auto-save */
+    bool            compact_capturing;    /* true while capturing internal compaction summary */
+    PrStr           compact_buf;          /* captured compaction summary (isolated from UI turns) */
+    bool            kv_needs_sync;        /* true after loading a saved thread until KV is synced */
+    char            pending_restore_ckpt[1024]; /* .prckpt to restore when Nano wakes / syncs */
     PrApprovalReq   approval;
 
     char            sock_path[256];
