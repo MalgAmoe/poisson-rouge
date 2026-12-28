@@ -531,6 +531,50 @@ static bool is_word_byte(unsigned char c) {
            (c >= '0' && c <= '9') || c == '_' || c >= 0x80u;
 }
 
+static size_t word_prev_offset(const char *s, size_t pos) {
+    if (!s || pos == 0) return 0;
+    size_t p = pos;
+    while (p > 0) {
+        size_t prev = p - 1;
+        while (prev > 0 && ((unsigned char)s[prev] & 0xC0u) == 0x80u) prev--;
+        if (is_word_byte((unsigned char)s[prev])) break;
+        p = prev;
+    }
+    while (p > 0) {
+        size_t prev = p - 1;
+        while (prev > 0 && ((unsigned char)s[prev] & 0xC0u) == 0x80u) prev--;
+        if (!is_word_byte((unsigned char)s[prev])) break;
+        p = prev;
+    }
+    return p;
+}
+
+static size_t word_next_offset(const char *s, size_t len, size_t pos) {
+    if (!s || pos >= len) return len;
+    size_t p = pos;
+    while (p < len && !is_word_byte((unsigned char)s[p])) {
+        p++;
+        while (p < len && ((unsigned char)s[p] & 0xC0u) == 0x80u) p++;
+    }
+    while (p < len && is_word_byte((unsigned char)s[p])) {
+        p++;
+        while (p < len && ((unsigned char)s[p] & 0xC0u) == 0x80u) p++;
+    }
+    return p;
+}
+
+static size_t para_start_offset(const char *s, size_t pos) {
+    size_t p = pos;
+    while (p > 0 && s[p - 1] != '\n') p--;
+    return p;
+}
+
+static size_t para_end_offset(const char *s, size_t len, size_t pos) {
+    size_t p = pos;
+    while (p < len && s[p] != '\n') p++;
+    return p;
+}
+
 static void expand_word_bounds(const char *s, size_t len, size_t pos, size_t *out_a, size_t *out_b) {
     if (!s || len == 0) { *out_a = 0; *out_b = 0; return; }
     if (pos >= len) pos = len - 1;
@@ -886,6 +930,8 @@ bool pr_ui_text_edit(
             } else if (e->kind == PR_EV_KEY_DOWN) {
                 bool shift = (e->mods & PR_MOD_SHIFT) != 0;
                 bool cmd   = (e->mods & PR_MOD_CMD) != 0;
+                bool alt   = (e->mods & PR_MOD_ALT) != 0;
+                bool ctrl  = (e->mods & PR_MOD_CTRL) != 0;
                 if (e->key == PR_KEY_ENTER) {
                     if (multiline && shift) {
                         text_edit_insert(ed, "\n", 1);
@@ -899,7 +945,22 @@ bool pr_ui_text_edit(
                         text_edit_delete_sel(ed);
                     } else if (ed->cursor > 0) {
                         size_t prev = ed->cursor - 1;
-                        while (prev > 0 && ((unsigned char)ed->buf[prev] & 0xC0u) == 0x80u) prev--;
+                        if (cmd) {
+                            if (multiline && inner_w > 16.0f) {
+                                PrEditRow *rows = NULL;
+                                int n_rows = text_edit_wrap_rows(ui, PR_FONT_MONO, pt, inner_w, ed->buf, ed->len, &rows);
+                                int cur_r = text_edit_cursor_row(rows, n_rows, ed->cursor, ed->buf);
+                                prev = rows[cur_r].start;
+                                if (prev == ed->cursor && cur_r > 0) prev = rows[cur_r - 1].start;
+                                free(rows);
+                            } else {
+                                prev = 0;
+                            }
+                        } else if (alt) {
+                            prev = word_prev_offset(ed->buf, ed->cursor);
+                        } else {
+                            while (prev > 0 && ((unsigned char)ed->buf[prev] & 0xC0u) == 0x80u) prev--;
+                        }
                         memmove(ed->buf + prev, ed->buf + ed->cursor, ed->len - ed->cursor + 1);
                         ed->len -= (ed->cursor - prev);
                         ed->cursor = ed->sel_anchor = prev;
@@ -911,7 +972,13 @@ bool pr_ui_text_edit(
                         text_edit_delete_sel(ed);
                     } else if (ed->cursor < ed->len) {
                         size_t nxt = ed->cursor + 1;
-                        while (nxt < ed->len && ((unsigned char)ed->buf[nxt] & 0xC0u) == 0x80u) nxt++;
+                        if (cmd) {
+                            nxt = multiline ? para_end_offset(ed->buf, ed->len, ed->cursor) : ed->len;
+                        } else if (alt) {
+                            nxt = word_next_offset(ed->buf, ed->len, ed->cursor);
+                        } else {
+                            while (nxt < ed->len && ((unsigned char)ed->buf[nxt] & 0xC0u) == 0x80u) nxt++;
+                        }
                         memmove(ed->buf + ed->cursor, ed->buf + nxt, ed->len - nxt + 1);
                         ed->len -= (nxt - ed->cursor);
                         ed->sel_anchor = ed->cursor;
@@ -919,7 +986,21 @@ bool pr_ui_text_edit(
                     caret_moved = true;
                     ui->events_taken[i] = true;
                 } else if (e->key == PR_KEY_LEFT) {
-                    if (!shift && ed->sel_anchor != ed->cursor) {
+                    if (cmd) {
+                        if (multiline && ed->len > 0 && inner_w > 16.0f) {
+                            PrEditRow *rows = NULL;
+                            int n_rows = text_edit_wrap_rows(ui, PR_FONT_MONO, pt, inner_w, ed->buf, ed->len, &rows);
+                            int cur_r = text_edit_cursor_row(rows, n_rows, ed->cursor, ed->buf);
+                            ed->cursor = rows[cur_r].start;
+                            free(rows);
+                        } else {
+                            ed->cursor = 0;
+                        }
+                        if (!shift) ed->sel_anchor = ed->cursor;
+                    } else if (alt) {
+                        ed->cursor = word_prev_offset(ed->buf, ed->cursor);
+                        if (!shift) ed->sel_anchor = ed->cursor;
+                    } else if (!shift && ed->sel_anchor != ed->cursor) {
                         ed->cursor = ed->sel_anchor = (ed->cursor < ed->sel_anchor) ? ed->cursor : ed->sel_anchor;
                     } else if (ed->cursor > 0) {
                         ed->cursor--;
@@ -929,7 +1010,21 @@ bool pr_ui_text_edit(
                     caret_moved = true;
                     ui->events_taken[i] = true;
                 } else if (e->key == PR_KEY_RIGHT) {
-                    if (!shift && ed->sel_anchor != ed->cursor) {
+                    if (cmd) {
+                        if (multiline && ed->len > 0 && inner_w > 16.0f) {
+                            PrEditRow *rows = NULL;
+                            int n_rows = text_edit_wrap_rows(ui, PR_FONT_MONO, pt, inner_w, ed->buf, ed->len, &rows);
+                            int cur_r = text_edit_cursor_row(rows, n_rows, ed->cursor, ed->buf);
+                            ed->cursor = rows[cur_r].end;
+                            free(rows);
+                        } else {
+                            ed->cursor = ed->len;
+                        }
+                        if (!shift) ed->sel_anchor = ed->cursor;
+                    } else if (alt) {
+                        ed->cursor = word_next_offset(ed->buf, ed->len, ed->cursor);
+                        if (!shift) ed->sel_anchor = ed->cursor;
+                    } else if (!shift && ed->sel_anchor != ed->cursor) {
                         ed->cursor = ed->sel_anchor = (ed->cursor > ed->sel_anchor) ? ed->cursor : ed->sel_anchor;
                     } else if (ed->cursor < ed->len) {
                         ed->cursor++;
@@ -938,26 +1033,61 @@ bool pr_ui_text_edit(
                     }
                     caret_moved = true;
                     ui->events_taken[i] = true;
-                } else if (multiline && (e->key == PR_KEY_UP || e->key == PR_KEY_DOWN) && ed->len > 0 && inner_w > 16.0f) {
-                    PrEditRow *rows = NULL;
-                    int n_rows = text_edit_wrap_rows(ui, PR_FONT_MONO, pt, inner_w, ed->buf, ed->len, &rows);
-                    int cur_r = text_edit_cursor_row(rows, n_rows, ed->cursor, ed->buf);
-                    float cur_x = pr_plat_measure_text(ui->plat, PR_FONT_MONO, pt, ed->buf + rows[cur_r].start, ed->cursor - rows[cur_r].start);
-                    int dst_r = (e->key == PR_KEY_UP) ? (cur_r - 1) : (cur_r + 1);
-                    if (dst_r < 0) ed->cursor = 0;
-                    else if (dst_r >= n_rows) ed->cursor = ed->len;
-                    else ed->cursor = text_edit_x_to_offset(ui, PR_FONT_MONO, pt, ed->buf, rows[dst_r].start, rows[dst_r].end, cur_x);
+                } else if (e->key == PR_KEY_UP) {
+                    if (cmd) {
+                        ed->cursor = 0;
+                        if (!shift) ed->sel_anchor = ed->cursor;
+                        caret_moved = true;
+                        ui->events_taken[i] = true;
+                    } else if (alt) {
+                        size_t ps = para_start_offset(ed->buf, ed->cursor);
+                        ed->cursor = (ps == ed->cursor && ps > 0) ? para_start_offset(ed->buf, ps - 1) : ps;
+                        if (!shift) ed->sel_anchor = ed->cursor;
+                        caret_moved = true;
+                        ui->events_taken[i] = true;
+                    } else if (multiline && ed->len > 0 && inner_w > 16.0f) {
+                        PrEditRow *rows = NULL;
+                        int n_rows = text_edit_wrap_rows(ui, PR_FONT_MONO, pt, inner_w, ed->buf, ed->len, &rows);
+                        int cur_r = text_edit_cursor_row(rows, n_rows, ed->cursor, ed->buf);
+                        float cur_x = pr_plat_measure_text(ui->plat, PR_FONT_MONO, pt, ed->buf + rows[cur_r].start, ed->cursor - rows[cur_r].start);
+                        int dst_r = cur_r - 1;
+                        ed->cursor = (dst_r < 0) ? 0 : text_edit_x_to_offset(ui, PR_FONT_MONO, pt, ed->buf, rows[dst_r].start, rows[dst_r].end, cur_x);
+                        if (!shift) ed->sel_anchor = ed->cursor;
+                        free(rows);
+                        caret_moved = true;
+                        ui->events_taken[i] = true;
+                    }
+                } else if (e->key == PR_KEY_DOWN) {
+                    if (cmd) {
+                        ed->cursor = ed->len;
+                        if (!shift) ed->sel_anchor = ed->cursor;
+                        caret_moved = true;
+                        ui->events_taken[i] = true;
+                    } else if (alt) {
+                        size_t pe = para_end_offset(ed->buf, ed->len, ed->cursor);
+                        ed->cursor = (pe == ed->cursor && pe < ed->len) ? para_end_offset(ed->buf, ed->len, pe + 1) : pe;
+                        if (!shift) ed->sel_anchor = ed->cursor;
+                        caret_moved = true;
+                        ui->events_taken[i] = true;
+                    } else if (multiline && ed->len > 0 && inner_w > 16.0f) {
+                        PrEditRow *rows = NULL;
+                        int n_rows = text_edit_wrap_rows(ui, PR_FONT_MONO, pt, inner_w, ed->buf, ed->len, &rows);
+                        int cur_r = text_edit_cursor_row(rows, n_rows, ed->cursor, ed->buf);
+                        float cur_x = pr_plat_measure_text(ui->plat, PR_FONT_MONO, pt, ed->buf + rows[cur_r].start, ed->cursor - rows[cur_r].start);
+                        int dst_r = cur_r + 1;
+                        ed->cursor = (dst_r >= n_rows) ? ed->len : text_edit_x_to_offset(ui, PR_FONT_MONO, pt, ed->buf, rows[dst_r].start, rows[dst_r].end, cur_x);
+                        if (!shift) ed->sel_anchor = ed->cursor;
+                        free(rows);
+                        caret_moved = true;
+                        ui->events_taken[i] = true;
+                    }
+                } else if (e->key == PR_KEY_HOME || (e->key == PR_KEY_A && ctrl)) {
+                    ed->cursor = (e->key == PR_KEY_A && multiline) ? para_start_offset(ed->buf, ed->cursor) : 0;
                     if (!shift) ed->sel_anchor = ed->cursor;
-                    free(rows);
                     caret_moved = true;
                     ui->events_taken[i] = true;
-                } else if (e->key == PR_KEY_HOME) {
-                    ed->cursor = 0;
-                    if (!shift) ed->sel_anchor = ed->cursor;
-                    caret_moved = true;
-                    ui->events_taken[i] = true;
-                } else if (e->key == PR_KEY_END) {
-                    ed->cursor = ed->len;
+                } else if (e->key == PR_KEY_END || (e->key == PR_KEY_E && ctrl)) {
+                    ed->cursor = (e->key == PR_KEY_E && multiline) ? para_end_offset(ed->buf, ed->len, ed->cursor) : ed->len;
                     if (!shift) ed->sel_anchor = ed->cursor;
                     caret_moved = true;
                     ui->events_taken[i] = true;

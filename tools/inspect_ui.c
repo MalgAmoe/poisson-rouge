@@ -500,12 +500,40 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
             ok = false;
         }
     }
-    /* For text-selection, assert that dragging across the Assistant message created a real non-empty selection! */
+    /* For text-selection, assert that dragging across the Assistant message created a real non-empty selection
+     * AND verify macOS Option+Left / Cmd+Left / Option+Shift+Left navigation works in the composer! */
     if (ok && strcmp(name, "text-selection") == 0) {
         if (app->ui.text_sel.owner_key == 0 || app->ui.text_sel.anchor == app->ui.text_sel.caret) {
             fprintf(stderr, "[inspect_ui] FAIL text-selection: expected non-empty selection in Conversation (owner=%llu, %zu..%zu)\n",
                     (unsigned long long)app->ui.text_sel.owner_key, app->ui.text_sel.anchor, app->ui.text_sel.caret);
             ok = false;
+        }
+        if (ok) {
+            app->ui.focus_key = pr_ui_hash("composer_edit");
+            app->composer.cursor = app->composer.sel_anchor = app->composer.len; /* end of "Copy selected substring from prompt composer" */
+            pr_plat_inject_event(plat, (PrEvent){ .kind = PR_EV_KEY_DOWN, .key = PR_KEY_LEFT, .mods = PR_MOD_ALT });
+            pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+            if (strcmp(app->composer.buf + app->composer.cursor, "composer") != 0) {
+                fprintf(stderr, "[inspect_ui] FAIL Option+Left in composer: got '%s'\n", app->composer.buf + app->composer.cursor);
+                ok = false;
+            }
+        }
+        if (ok) {
+            pr_plat_inject_event(plat, (PrEvent){ .kind = PR_EV_KEY_DOWN, .key = PR_KEY_LEFT, .mods = PR_MOD_CMD });
+            pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+            if (app->composer.cursor != 0) {
+                fprintf(stderr, "[inspect_ui] FAIL Cmd+Left in composer: expected 0, got %zu\n", app->composer.cursor);
+                ok = false;
+            }
+        }
+        if (ok) {
+            pr_plat_inject_event(plat, (PrEvent){ .kind = PR_EV_KEY_DOWN, .key = PR_KEY_RIGHT, .mods = PR_MOD_ALT | PR_MOD_SHIFT });
+            pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+            if (!(app->composer.sel_anchor == 0 && app->composer.cursor == 4)) {
+                fprintf(stderr, "[inspect_ui] FAIL Option+Shift+Right: expected 0..4, got %zu..%zu\n",
+                        app->composer.sel_anchor, app->composer.cursor);
+                ok = false;
+            }
         }
     }
     if (ok) {

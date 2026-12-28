@@ -211,6 +211,40 @@ static bool ci_contains(const char *s, size_t slen, const char *q, size_t qlen) 
 
 /* ---------- Source Pane Renderer & Input ---------- */
 
+static bool ed_is_word(unsigned char c) {
+    return isalnum(c) || c == '_' || c >= 0x80u;
+}
+
+static size_t ed_word_prev(const char *s, size_t pos) {
+    size_t p = pos;
+    while (p > 0) {
+        size_t prev = p - 1;
+        while (prev > 0 && ((unsigned char)s[prev] & 0xC0u) == 0x80u) prev--;
+        if (ed_is_word((unsigned char)s[prev])) break;
+        p = prev;
+    }
+    while (p > 0) {
+        size_t prev = p - 1;
+        while (prev > 0 && ((unsigned char)s[prev] & 0xC0u) == 0x80u) prev--;
+        if (!ed_is_word((unsigned char)s[prev])) break;
+        p = prev;
+    }
+    return p;
+}
+
+static size_t ed_word_next(const char *s, size_t len, size_t pos) {
+    size_t p = pos;
+    while (p < len && !ed_is_word((unsigned char)s[p])) {
+        p++;
+        while (p < len && ((unsigned char)s[p] & 0xC0u) == 0x80u) p++;
+    }
+    while (p < len && ed_is_word((unsigned char)s[p])) {
+        p++;
+        while (p < len && ((unsigned char)s[p] & 0xC0u) == 0x80u) p++;
+    }
+    return p;
+}
+
 static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrRect clip,
                              const char *find_query, PrEditorEvent *ev_out) {
     PrUiSignal sig = pr_ui_interact(ui, key, r, clip);
@@ -249,6 +283,8 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
             } else if (e->kind == PR_EV_KEY_DOWN) {
                 bool shift = (e->mods & PR_MOD_SHIFT) != 0;
                 bool cmd   = (e->mods & PR_MOD_CMD) != 0;
+                bool alt   = (e->mods & PR_MOD_ALT) != 0;
+                bool ctrl  = (e->mods & PR_MOD_CTRL) != 0;
                 if (e->key == PR_KEY_S && cmd) {
                     if (pr_editor_save(ed)) ev_out->saved = true;
                     ui->events_taken[i] = true;
@@ -313,7 +349,14 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
                     } else if (ed->cursor > 0) {
                         undo_push(ed);
                         size_t prev = ed->cursor - 1;
-                        while (prev > 0 && ((unsigned char)ed->buf[prev] & 0xC0u) == 0x80u) prev--;
+                        if (cmd) {
+                            prev = line_start_of(ed->buf, ed->cursor);
+                            if (prev == ed->cursor && prev > 0) prev--;
+                        } else if (alt) {
+                            prev = ed_word_prev(ed->buf, ed->cursor);
+                        } else {
+                            while (prev > 0 && ((unsigned char)ed->buf[prev] & 0xC0u) == 0x80u) prev--;
+                        }
                         memmove(ed->buf + prev, ed->buf + ed->cursor, ed->len - ed->cursor + 1);
                         ed->len -= (ed->cursor - prev);
                         ed->cursor = ed->sel_anchor = prev;
@@ -332,7 +375,14 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
                     } else if (ed->cursor < ed->len) {
                         undo_push(ed);
                         size_t nxt = ed->cursor + 1;
-                        while (nxt < ed->len && ((unsigned char)ed->buf[nxt] & 0xC0u) == 0x80u) nxt++;
+                        if (cmd) {
+                            nxt = line_end_of(ed->buf, ed->len, ed->cursor);
+                            if (nxt == ed->cursor && nxt < ed->len) nxt++;
+                        } else if (alt) {
+                            nxt = ed_word_next(ed->buf, ed->len, ed->cursor);
+                        } else {
+                            while (nxt < ed->len && ((unsigned char)ed->buf[nxt] & 0xC0u) == 0x80u) nxt++;
+                        }
                         memmove(ed->buf + ed->cursor, ed->buf + nxt, ed->len - nxt + 1);
                         ed->len -= (nxt - ed->cursor);
                         ed->dirty = true;
@@ -341,7 +391,13 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
                     }
                     ui->events_taken[i] = true;
                 } else if (e->key == PR_KEY_LEFT) {
-                    if (!shift && ed->sel_anchor != ed->cursor) {
+                    if (cmd) {
+                        ed->cursor = line_start_of(ed->buf, ed->cursor);
+                        if (!shift) ed->sel_anchor = ed->cursor;
+                    } else if (alt) {
+                        ed->cursor = ed_word_prev(ed->buf, ed->cursor);
+                        if (!shift) ed->sel_anchor = ed->cursor;
+                    } else if (!shift && ed->sel_anchor != ed->cursor) {
                         ed->cursor = ed->sel_anchor = (ed->cursor < ed->sel_anchor) ? ed->cursor : ed->sel_anchor;
                     } else if (ed->cursor > 0) {
                         ed->cursor--;
@@ -350,7 +406,13 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
                     }
                     ui->events_taken[i] = true;
                 } else if (e->key == PR_KEY_RIGHT) {
-                    if (!shift && ed->sel_anchor != ed->cursor) {
+                    if (cmd) {
+                        ed->cursor = line_end_of(ed->buf, ed->len, ed->cursor);
+                        if (!shift) ed->sel_anchor = ed->cursor;
+                    } else if (alt) {
+                        ed->cursor = ed_word_next(ed->buf, ed->len, ed->cursor);
+                        if (!shift) ed->sel_anchor = ed->cursor;
+                    } else if (!shift && ed->sel_anchor != ed->cursor) {
                         ed->cursor = ed->sel_anchor = (ed->cursor > ed->sel_anchor) ? ed->cursor : ed->sel_anchor;
                     } else if (ed->cursor < ed->len) {
                         ed->cursor++;
@@ -359,10 +421,20 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
                     }
                     ui->events_taken[i] = true;
                 } else if (e->key == PR_KEY_UP) {
-                    move_vertical(ed, -1, shift);
+                    if (cmd) {
+                        ed->cursor = 0;
+                        if (!shift) ed->sel_anchor = ed->cursor;
+                    } else {
+                        move_vertical(ed, -1, shift);
+                    }
                     ui->events_taken[i] = true;
                 } else if (e->key == PR_KEY_DOWN) {
-                    move_vertical(ed, 1, shift);
+                    if (cmd) {
+                        ed->cursor = ed->len;
+                        if (!shift) ed->sel_anchor = ed->cursor;
+                    } else {
+                        move_vertical(ed, 1, shift);
+                    }
                     ui->events_taken[i] = true;
                 } else if (e->key == PR_KEY_PAGE_UP) {
                     move_vertical(ed, -20, shift);
@@ -370,11 +442,11 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
                 } else if (e->key == PR_KEY_PAGE_DOWN) {
                     move_vertical(ed, 20, shift);
                     ui->events_taken[i] = true;
-                } else if (e->key == PR_KEY_HOME) {
+                } else if (e->key == PR_KEY_HOME || (e->key == PR_KEY_A && ctrl)) {
                     ed->cursor = line_start_of(ed->buf, ed->cursor);
                     if (!shift) ed->sel_anchor = ed->cursor;
                     ui->events_taken[i] = true;
-                } else if (e->key == PR_KEY_END) {
+                } else if (e->key == PR_KEY_END || (e->key == PR_KEY_E && ctrl)) {
                     ed->cursor = line_end_of(ed->buf, ed->len, ed->cursor);
                     if (!shift) ed->sel_anchor = ed->cursor;
                     ui->events_taken[i] = true;
