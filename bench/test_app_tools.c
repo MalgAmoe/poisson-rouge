@@ -1,7 +1,12 @@
+#include <arpa/inet.h>
 #include <assert.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -20,6 +25,129 @@ static PrWebDecision deny_all_cb(void *ud, const char *action, const char *targe
     (void)action;
     (void)target;
     return PR_WEB_DENY;
+}
+
+static PrWebDecision allow_once_cb(void *ud, const char *action, const char *target) {
+    (void)ud;
+    (void)action;
+    (void)target;
+    return PR_WEB_ALLOW_ONCE;
+}
+
+typedef struct {
+    int  listen_fd;
+    int  closed_tab;
+    volatile int stop;
+} MockCdp;
+
+static void mock_ws_send_text(int fd, const char *s) {
+    size_t n = strlen(s);
+    uint8_t hdr[4];
+    size_t hl = 0;
+    hdr[hl++] = 0x81u;
+    if (n < 126) {
+        hdr[hl++] = (uint8_t)n;
+    } else {
+        hdr[hl++] = 126u;
+        hdr[hl++] = (uint8_t)((n >> 8) & 0xFFu);
+        hdr[hl++] = (uint8_t)(n & 0xFFu);
+    }
+    (void)write(fd, hdr, hl);
+    (void)write(fd, s, n);
+}
+
+static bool mock_read_exact(int fd, void *buf, size_t n) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read(fd, p + got, n - got);
+        if (r <= 0) return false;
+        got += (size_t)r;
+    }
+    return true;
+}
+
+static void *mock_cdp_thread(void *arg) {
+    MockCdp *m = (MockCdp *)arg;
+    while (!m->stop) {
+        struct pollfd pfd = { .fd = m->listen_fd, .events = POLLIN };
+        if (poll(&pfd, 1, 50) <= 0) continue;
+        int cfd = accept(m->listen_fd, NULL, NULL);
+        if (cfd < 0) continue;
+
+        char req[2048];
+        size_t rlen = 0;
+        while (rlen + 1 < sizeof(req)) {
+            ssize_t r = read(cfd, req + rlen, 1);
+            if (r <= 0) break;
+            rlen += (size_t)r;
+            req[rlen] = '\0';
+            if (rlen >= 4 && strcmp(req + rlen - 4, "\r\n\r\n") == 0) break;
+        }
+
+        if (strstr(req, "GET /json/version ")) {
+            const char *res = "HTTP/1.1 200 OK\r\nContent-Length: 24\r\n\r\n{\"Browser\":\"MockChrome\"}";
+            (void)write(cfd, res, strlen(res));
+        } else if (strstr(req, "PUT /json/new?")) {
+            const char *body = "{\"id\":\"TAB_TEST_1\",\"type\":\"page\"}";
+            char res[256];
+            int rn = snprintf(res, sizeof(res), "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n\r\n%s", strlen(body), body);
+            (void)write(cfd, res, (size_t)rn);
+        } else if (strstr(req, "GET /json/list ")) {
+            /* Pretty-printed Chrome /json/list with space after colon: triggers pr_web.c:578 bug */
+            const char *body =
+                "[\n"
+                "  { \"id\": \"TAB_0\", \"type\": \"page\" },\n"
+                "  { \"id\": \"TAB_TEST_1\", \"type\": \"page\" }\n"
+                "]\n";
+            char res[512];
+            int rn = snprintf(res, sizeof(res), "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n\r\n%s", strlen(body), body);
+            (void)write(cfd, res, (size_t)rn);
+        } else if (strstr(req, "GET /json/close/TAB_TEST_1 ")) {
+            m->closed_tab++;
+            const char *res = "HTTP/1.1 200 OK\r\nContent-Length: 17\r\n\r\nTarget is closing";
+            (void)write(cfd, res, strlen(res));
+        } else if (strstr(req, "GET /devtools/page/TAB_TEST_1 ")) {
+            const char *up =
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+            (void)write(cfd, up, strlen(up));
+            for (;;) {
+                uint8_t h2[2];
+                if (!mock_read_exact(cfd, h2, 2)) break;
+                uint64_t plen = h2[1] & 0x7Fu;
+                if (plen == 126u) {
+                    uint8_t ext[2];
+                    if (!mock_read_exact(cfd, ext, 2)) break;
+                    plen = ((uint64_t)ext[0] << 8) | ext[1];
+                }
+                uint8_t mask[4] = {0};
+                if ((h2[1] & 0x80u) && !mock_read_exact(cfd, mask, 4)) break;
+                char *pay = malloc((size_t)plen + 1);
+                if (!pay || (plen > 0 && !mock_read_exact(cfd, pay, (size_t)plen))) { free(pay); break; }
+                if (h2[1] & 0x80u) {
+                    for (size_t i = 0; i < (size_t)plen; i++) pay[i] ^= (char)mask[i & 3u];
+                }
+                pay[plen] = '\0';
+                int id = 0;
+                (void)pr_json_get_int(pay, "id", &id);
+                char reply[512];
+                if (strstr(pay, "readyState")) {
+                    snprintf(reply, sizeof(reply), "{\"id\":%d,\"result\":{\"result\":{\"value\":\"complete|https://example.com\"}}}", id);
+                } else if (strstr(pay, "Runtime.evaluate")) {
+                    snprintf(reply, sizeof(reply), "{\"id\":%d,\"result\":{\"result\":{\"value\":\"# Mock Page\\nHello CDP\"}}}", id);
+                } else {
+                    snprintf(reply, sizeof(reply), "{\"id\":%d,\"result\":{}}", id);
+                }
+                mock_ws_send_text(cfd, reply);
+                free(pay);
+            }
+        }
+        close(cfd);
+    }
+    return NULL;
 }
 
 static void exec_helper(PrTools *t, const char *name, const char *args_json, PrToolResult *out) {
@@ -323,6 +451,41 @@ int main(void) {
         pr_ipc_destroy(&mock_ipc);
         unsetenv("PR_APP_DATA_DIR");
         printf("[OK] vault registry, [[wiki-link]] backlinks index, and persistent sessions (save/load/fork/delete)\n");
+    }
+
+    /* 14. Mock local Chrome CDP end-to-end visit_page (regression for pr_web.c /json/list NULL strstr SIGSEGV) */
+    {
+        int lfd = socket(AF_INET, SOCK_STREAM, 0);
+        assert(lfd >= 0);
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        assert(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+        assert(listen(lfd, 8) == 0);
+        socklen_t alen = sizeof(addr);
+        assert(getsockname(lfd, (struct sockaddr *)&addr, &alen) == 0);
+        int port = ntohs(addr.sin_port);
+
+        MockCdp mcdp = { .listen_fd = lfd, .closed_tab = 0, .stop = 0 };
+        pthread_t th;
+        assert(pthread_create(&th, NULL, mock_cdp_thread, &mcdp) == 0);
+
+        PrWebConfig mcfg = { .port = port, .approve = allow_once_cb };
+        PrWeb *mweb = pr_web_create(&mcfg);
+        assert(mweb != NULL);
+        char werr[256] = {0};
+        char *page = pr_web_visit_page(mweb, "https://example.com", werr, sizeof(werr));
+        assert(page != NULL && strstr(page, "Hello CDP") != NULL);
+        assert(mcdp.closed_tab == 1);
+        free(page);
+        pr_web_destroy(mweb);
+
+        mcdp.stop = 1;
+        pthread_join(th, NULL);
+        close(lfd);
+        printf("[OK] Chrome CDP visit_page E2E + /json/list pretty-JSON page count + tab close\n");
     }
 
     pr_tools_destroy(&tools);

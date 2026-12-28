@@ -298,6 +298,7 @@ static int ws_connect_path(const PrWeb *w, const char *ws_path, char *err, size_
 
     /* Read until \r\n\r\n */
     char hdr[4096];
+    hdr[0] = '\0';
     size_t hlen = 0;
     double deadline = web_now_ms() + 4000.0;
     while (hlen + 1 < sizeof(hdr)) {
@@ -500,6 +501,24 @@ static const char *JS_EXTRACT_PAGE =
 "return lines.join('\\n');"
 "})()";
 
+static int count_json_page_targets(const char *json) {
+    if (!json) return 0;
+    int cnt = 0;
+    const char *p = json;
+    while ((p = strstr(p, "\"type\"")) != NULL) {
+        p += 6;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (*p != ':') continue;
+        p++;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (strncmp(p, "\"page\"", 6) == 0) {
+            cnt++;
+            p += 6;
+        }
+    }
+    return cnt;
+}
+
 static char *run_page_extract(PrWeb *w, const char *action, const char *target,
                               const char *url, const char *js, char *err, size_t err_cap) {
     if (!w->session_allowed) {
@@ -572,15 +591,8 @@ static char *run_page_extract(PrWeb *w, const char *action, const char *target,
     /* Close tab if more than 1 page target remains (keep 1 alive so Chrome stays open) */
     char cerr[64] = {0};
     char *list_j = http_local_request(w, "GET", "/json/list", cerr, sizeof(cerr));
-    int page_cnt = 0;
-    if (list_j) {
-        const char *p = list_j;
-        while ((p = strstr(p, "\"type\":\"page\"")) != NULL || (p = strstr(p, "\"type\": \"page\"")) != NULL) {
-            page_cnt++;
-            p += 8;
-        }
-        free(list_j);
-    }
+    int page_cnt = count_json_page_targets(list_j);
+    free(list_j);
     if (page_cnt > 1) {
         char cpath[256];
         snprintf(cpath, sizeof(cpath), "/json/close/%s", tid.data);
