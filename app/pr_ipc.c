@@ -1778,7 +1778,8 @@ void pr_ipc_init(PrIpc *ipc, PrPlatform *plat, const char *sock_path, const char
     ipc->plat = plat;
     ipc->sock_fd = -1;
     ipc->spawned_pid = -1;
-    ipc->max_seq = 32768;
+    ipc->spawn_max_seq = 65536;
+    ipc->max_seq = 65536;
     ipc->cache_chunks = 48;
     ipc->cache_max_chunks = 56;
     ipc->gc_think = true;
@@ -1882,12 +1883,13 @@ bool pr_ipc_connect(PrIpc *ipc) {
 }
 
 typedef struct {
-    PrIpc *ipc;
-    char   binary[256];
-    char   model_dir[256];
-    char   metallib[256];
-    char   tekken[256];
-    char   profile[256];
+    PrIpc   *ipc;
+    uint32_t max_seq;
+    char     binary[256];
+    char     model_dir[256];
+    char     metallib[256];
+    char     tekken[256];
+    char     profile[256];
 } SpawnArgs;
 
 static void *spawn_wait_thread(void *arg) {
@@ -1902,6 +1904,8 @@ static void *spawn_wait_thread(void *arg) {
             dup2(devnull, STDIN_FILENO);
             close(devnull);
         }
+        char max_seq_arg[32];
+        snprintf(max_seq_arg, sizeof(max_seq_arg), "%u", sa->max_seq ? sa->max_seq : 65536u);
         const char *argv[24];
         int ac = 0;
         argv[ac++] = sa->binary;
@@ -1918,7 +1922,7 @@ static void *spawn_wait_thread(void *arg) {
         argv[ac++] = "--max-chunks";
         argv[ac++] = "56";
         argv[ac++] = "--max-seq";
-        argv[ac++] = "32768";
+        argv[ac++] = max_seq_arg;
         argv[ac++] = "--spec-draft";
         argv[ac++] = "4";
         argv[ac++] = "--mtp-depth";
@@ -1967,6 +1971,9 @@ bool pr_ipc_spawn_and_connect(PrIpc *ipc, const char *binary, const char *model_
     SpawnArgs *sa = calloc(1, sizeof(*sa));
     if (!sa) return false;
     sa->ipc = ipc;
+    pthread_mutex_lock(&ipc->mu);
+    sa->max_seq = ipc->spawn_max_seq ? ipc->spawn_max_seq : 65536u;
+    pthread_mutex_unlock(&ipc->mu);
     strncpy(sa->binary, binary, sizeof(sa->binary) - 1);
     strncpy(sa->model_dir, model_dir, sizeof(sa->model_dir) - 1);
     strncpy(sa->metallib, metallib, sizeof(sa->metallib) - 1);
@@ -1975,7 +1982,7 @@ bool pr_ipc_spawn_and_connect(PrIpc *ipc, const char *binary, const char *model_
 
     pthread_mutex_lock(&ipc->mu);
     ipc->state = PR_CONN_SPAWNING;
-    snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Spawning poisson_rouge daemon...");
+    snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Spawning Nano (%uK context)...", sa->max_seq / 1024u);
     pthread_mutex_unlock(&ipc->mu);
 
     pthread_t th;
@@ -2195,8 +2202,18 @@ void pr_ipc_sleep_engine(PrIpc *ipc) {
         send_raw_line(ipc, c, strlen(c));
         snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Nano asleep (0 MiB) — click Wake Nano when needed");
     }
+    ipc->base_initialized = false;
+    if (ipc->n_turns > 0) ipc->kv_needs_sync = true;
     pthread_mutex_unlock(&ipc->mu);
     pr_ipc_disconnect(ipc, true);
+}
+
+void pr_ipc_set_spawn_max_seq(PrIpc *ipc, uint32_t max_seq) {
+    if (!ipc || max_seq < 4096u || max_seq > 131072u) return;
+    pthread_mutex_lock(&ipc->mu);
+    ipc->spawn_max_seq = max_seq;
+    if (ipc->sock_fd < 0) ipc->max_seq = max_seq;
+    pthread_mutex_unlock(&ipc->mu);
 }
 
 void pr_ipc_set_active_note(PrIpc *ipc, const char *rel_path) {

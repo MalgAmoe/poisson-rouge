@@ -27,6 +27,8 @@ int main(int argc, char **argv) {
             cfg.auto_prompt = argv[++i];
         } else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) {
             cfg.max_tokens_override = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--max-seq") == 0 && i + 1 < argc) {
+            cfg.max_seq_override = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--smoke-exit") == 0) {
             cfg.smoke_exit = true;
         }

@@ -74,6 +74,7 @@ void pr_vault_workspace_dirs(const char *workspace_real, char *out_base, size_t 
 
 void pr_vault_config_load(PrVaultConfig *cfg) {
     memset(cfg, 0, sizeof(*cfg));
+    cfg->context_size = 65536u;
     pr_vault_get_app_data_dir(cfg->app_data_dir, sizeof(cfg->app_data_dir));
 
     char cpath[640];
@@ -95,6 +96,11 @@ void pr_vault_config_load(PrVaultConfig *cfg) {
         snprintf(cfg->last_vault, sizeof(cfg->last_vault), "%s", lv.data);
     }
     pr_buf_free(&lv);
+
+    int ctx_v = 0;
+    if (pr_json_get_int(buf, "context_size", &ctx_v) && ctx_v >= 4096 && ctx_v <= 131072) {
+        cfg->context_size = (uint32_t)ctx_v;
+    }
 
     /* Parse "vaults":[ {...}, ... ] array cleanly */
     const char *vp = pr_json_find_key(buf, "vaults");
@@ -149,7 +155,8 @@ bool pr_vault_config_save(const PrVaultConfig *cfg) {
     PrBuf sb = {0};
     pr_buf_puts(&sb, "{\n  \"last_vault\": ");
     pr_buf_json_str(&sb, cfg->last_vault, strlen(cfg->last_vault));
-    pr_buf_puts(&sb, ",\n  \"vaults\": [\n");
+    pr_buf_printf(&sb, ",\n  \"context_size\": %u,\n  \"vaults\": [\n",
+                  cfg->context_size ? cfg->context_size : 65536u);
     for (int i = 0; i < cfg->n_vaults; i++) {
         const PrVaultEntry *ve = &cfg->vaults[i];
         pr_buf_puts(&sb, "    {\"name\": ");

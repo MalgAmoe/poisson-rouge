@@ -1529,6 +1529,41 @@ static void draw_view_telemetry(PrApp *app, PrRect r, PrRect clip) {
     }
 }
 
+static void app_set_context_size(PrApp *app, uint32_t new_ctx) {
+    if (!app || new_ctx < 4096u || new_ctx > 131072u) return;
+    app->vault_cfg.context_size = new_ctx;
+    (void)pr_vault_config_save(&app->vault_cfg);
+    pr_ipc_set_spawn_max_seq(&app->ipc, new_ctx);
+
+    pthread_mutex_lock(&app->ipc.mu);
+    PrConnState st = app->ipc.state;
+    bool busy = app->ipc.agent_busy;
+    bool owned = (app->ipc.spawned_pid > 0);
+    uint32_t running_ctx = app->ipc.max_seq;
+    if (st == PR_CONN_OFFLINE) {
+        snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg),
+                 "Context set to %uK — click Wake Nano to launch", new_ctx / 1024u);
+    } else if (busy) {
+        snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg),
+                 "Saved %uK context — applies on next Sleep/Wake Nano", new_ctx / 1024u);
+    } else if (!owned && running_ctx != new_ctx) {
+        snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg),
+                 "Saved %uK (restart external daemon with --max-seq %u)", new_ctx / 1024u, new_ctx);
+    }
+    pthread_mutex_unlock(&app->ipc.mu);
+
+    /* If we own the running daemon and it is idle, restart seamlessly with the new context size */
+    if (st == PR_CONN_READY && !busy && owned && running_ctx != new_ctx) {
+        if (!app->sessions.is_quick_ask && app->ipc.n_turns > 0) {
+            (void)pr_sessions_save_active(&app->sessions, &app->ipc, NULL, 0);
+        }
+        pr_ipc_sleep_engine(&app->ipc);
+        usleep(120000);
+        pr_ipc_spawn_and_connect(&app->ipc, app->engine_bin, app->model_dir,
+                                 app->kernels_metallib, app->tekken_path, app->profile_path);
+    }
+}
+
 static void draw_view_kv_inspector(PrApp *app, PrRect r, PrRect clip) {
     PrUi *ui = &app->ui;
     float pad = 10.0f;
@@ -1537,7 +1572,9 @@ static void draw_view_kv_inspector(PrApp *app, PrRect r, PrRect clip) {
 
     pthread_mutex_lock(&app->ipc.mu);
     uint32_t pos = app->ipc.pos;
-    uint32_t mseq = app->ipc.max_seq ? app->ipc.max_seq : 32768;
+    uint32_t mseq = app->ipc.max_seq ? app->ipc.max_seq : 65536u;
+    uint32_t cfg_ctx = app->ipc.spawn_max_seq ? app->ipc.spawn_max_seq : 65536u;
+    bool is_online = (app->ipc.sock_fd >= 0);
     uint32_t sys_t = app->ipc.sys_tokens;
     uint32_t th_act = app->ipc.active_think_tokens;
     uint32_t th_gc = app->ipc.total_think_gc;
@@ -1589,7 +1626,25 @@ static void draw_view_kv_inspector(PrApp *app, PrRect r, PrRect clip) {
         app->ipc.gc_think = !app->ipc.gc_think;
         pthread_mutex_unlock(&app->ipc.mu);
     }
-    y += 30.0f;
+    y += 28.0f;
+
+    /* Context window selector row: Ctx: [32K] [64K] [128K] */
+    float lbl_w = compact_kv ? 34.0f : 56.0f;
+    pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.5f, (PrVec2){r.x0 + pad, y + 4.0f},
+                      ui->theme.text_muted, clip, compact_kv ? "Ctx:" : "Context:", compact_kv ? 4 : 8);
+    float cw = (w - lbl_w - 10.0f) / 3.0f;
+    const uint32_t ctx_vals[3] = { 32768u, 65536u, 131072u };
+    const char *ctx_lbls[3]    = { "32K", "64K", "128K" };
+    uint32_t active_ctx = is_online ? mseq : cfg_ctx;
+    for (int i = 0; i < 3; i++) {
+        float bx0 = r.x0 + pad + lbl_w + (float)i * (cw + 5.0f);
+        uint64_t ck = pr_ui_hash("kv_ctx_btn") ^ ((uint64_t)(i + 1) * 0x9E3779B97F4A7C15ULL);
+        if (pr_ui_button(ui, ck, pr_rect(bx0, y, bx0 + cw, y + 21.0f), clip,
+                         ctx_lbls[i], active_ctx == ctx_vals[i])) {
+            app_set_context_size(app, ctx_vals[i]);
+        }
+    }
+    y += 27.0f;
 
     /* Scrollable live KV token history dump */
     PrRect dump_r = pr_rect(r.x0 + pad, y, r.x1 - pad, r.y1 - pad);
@@ -2316,6 +2371,9 @@ static void draw_command_palette(PrApp *app) {
         "Set Effort: low",
         "Set Effort: high",
         "Set Effort: max",
+        "Set Context: 32K  (352 MiB KV)",
+        "Set Context: 64K  (704 MiB KV)",
+        "Set Context: 128K (1.38 GiB KV)",
     };
     const int n_cmds = (int)(sizeof(CMDS) / sizeof(CMDS[0]));
 
@@ -2422,6 +2480,9 @@ static void draw_command_palette(PrApp *app) {
             case 15: pr_ipc_set_effort(&app->ipc, "low"); break;
             case 16: pr_ipc_set_effort(&app->ipc, "high"); break;
             case 17: pr_ipc_set_effort(&app->ipc, "max"); break;
+            case 18: app_set_context_size(app, 32768u); break;
+            case 19: app_set_context_size(app, 65536u); break;
+            case 20: app_set_context_size(app, 131072u); break;
             default: break;
         }
     }
@@ -2845,6 +2906,10 @@ void pr_app_init(PrApp *app, PrPlatform *plat, const PrAppConfig *cfg) {
 
     const char *sock = (cfg && cfg->sock_path && cfg->sock_path[0]) ? cfg->sock_path : "/tmp/poisson-rouge.sock";
     pr_ipc_init(&app->ipc, app->plat, sock, app->workspace_root);
+    uint32_t init_ctx = (cfg && cfg->max_seq_override >= 4096u && cfg->max_seq_override <= 131072u)
+                            ? cfg->max_seq_override
+                            : (app->vault_cfg.context_size ? app->vault_cfg.context_size : 65536u);
+    pr_ipc_set_spawn_max_seq(&app->ipc, init_ctx);
     if (cfg && cfg->read_only) pr_ipc_set_read_only(&app->ipc, true);
     if (cfg && cfg->no_tools)  pr_ipc_set_tools_enabled(&app->ipc, false);
     if (cfg && cfg->max_tokens_override > 0) app->ipc.max_tokens = cfg->max_tokens_override;

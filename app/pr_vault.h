@@ -34,6 +34,7 @@ typedef struct {
 typedef struct {
     char         app_data_dir[512];
     char         last_vault[1024];
+    uint32_t     context_size; /* preferred daemon --max-seq (32768 / 65536 / 131072; default 65536) */
     PrVaultEntry vaults[PR_MAX_VAULTS];
     int          n_vaults;
 } PrVaultConfig;

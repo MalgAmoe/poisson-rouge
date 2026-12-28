@@ -395,8 +395,14 @@ int main(void) {
 
         PrVaultConfig vcfg;
         pr_vault_config_load(&vcfg);
+        assert(vcfg.context_size == 65536u);
         assert(pr_vault_create_new(&vcfg, vault_dir, true));
         assert(vcfg.n_vaults == 1 && strcmp(vcfg.vaults[0].name, "my_vault") == 0);
+        vcfg.context_size = 131072u;
+        assert(pr_vault_config_save(&vcfg));
+        PrVaultConfig vcfg2;
+        pr_vault_config_load(&vcfg2);
+        assert(vcfg2.context_size == 131072u);
 
         char n1_abs[512], n1_rel[128], n2_abs[512], n2_rel[128];
         assert(pr_vault_create_note(vault_dir, "ideas/Core Idea",

@@ -66,6 +66,7 @@ typedef struct {
     bool        smoke_exit;
     const char *auto_prompt;
     uint32_t    max_tokens_override;
+    uint32_t    max_seq_override;
 } PrAppConfig;
 
 typedef struct {

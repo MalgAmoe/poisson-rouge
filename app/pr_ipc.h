@@ -162,6 +162,7 @@ typedef struct {
     PrConnState     state;
     uint32_t        pos;
     uint32_t        max_seq;
+    uint32_t        spawn_max_seq; /* configured --max-seq when spawning daemon (default 65536) */
     uint32_t        sys_tokens;
     uint32_t        active_think_tokens;
     uint32_t        total_think_gc;
@@ -223,6 +224,7 @@ void pr_ipc_restore(PrIpc *ipc, const char *path);
 void pr_ipc_sleep_engine(PrIpc *ipc);
 void pr_ipc_set_active_note(PrIpc *ipc, const char *rel_path);
 void pr_ipc_set_effort(PrIpc *ipc, const char *effort);
+void pr_ipc_set_spawn_max_seq(PrIpc *ipc, uint32_t max_seq);
 void pr_ipc_resolve_approval(PrIpc *ipc, PrWebDecision decision);
 
 /* String helpers */
