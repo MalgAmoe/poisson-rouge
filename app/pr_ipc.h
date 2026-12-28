@@ -42,8 +42,26 @@ typedef struct {
     bool         is_diff;
     bool         expanded;
     double       elapsed_ms;
-    PrStr        preview; /* bounded diff/output preview for inline RAD card */
+    PrStr        args_preview; /* compact single-line args summary for Trace panel */
+    PrStr        preview;      /* bounded diff/output preview for inline/Trace card */
 } PrToolExec;
+
+typedef enum {
+    PR_TRACE_THINK = 0,
+    PR_TRACE_TOOL,
+    PR_TRACE_VISION,
+} PrTraceKind;
+
+typedef struct {
+    PrTraceKind kind;
+    int         step;        /* 1-based step index within the assistant turn */
+    int         tool_idx;    /* index into PrTurn.tool_execs[] when kind == PR_TRACE_TOOL */
+    uint32_t    tokens;      /* think tokens or encoded vision tokens */
+    double      elapsed_ms;  /* duration in ms */
+    bool        expanded;    /* collapse/expand state inside Trace panel */
+    char        label[160];  /* e.g. vision summary "welcome.png · 560x364 · 273t" */
+    PrStr       text;        /* reasoning text when kind == PR_TRACE_THINK */
+} PrTraceItem;
 
 typedef struct {
     char rel[256];
@@ -51,26 +69,32 @@ typedef struct {
 } PrTurnCite;
 
 typedef struct {
-    PrTurnRole role;
-    PrStr      text;
-    PrStr      think;
-    PrStr      streaming_tools; /* live raw [TOOL_CALLS]... during active step */
-    PrToolExec *tool_execs;
-    int         n_tool_execs;
-    int         cap_tool_execs;
-    PrTurnCite  citations[6];
-    int         n_citations;
-    size_t      citations_text_len; /* cached length so stat() never runs every frame */
-    uint32_t    kv_start;
-    uint32_t    kv_end;
-    float       tok_s;
-    float       hit_pct;
-    float       prefill_ms;
-    uint32_t    generated;
-    uint32_t    think_toks;
-    uint32_t    tool_gc_evicted;
-    uint32_t    spec_acc;
-    uint32_t    spec_prop;
+    PrTurnRole   role;
+    PrStr        text;
+    PrStr        think;
+    PrStr        streaming_tools; /* live raw [TOOL_CALLS]... during active step */
+    PrToolExec  *tool_execs;
+    int          n_tool_execs;
+    int          cap_tool_execs;
+    PrTraceItem *trace;
+    int          n_trace;
+    int          cap_trace;
+    int          cur_step;          /* active 1-based step during generation */
+    int          active_think_idx;  /* index into trace[] for live THINK, or -1 */
+    PrTurnCite   citations[6];
+    int          n_citations;
+    size_t       citations_text_len; /* cached length so stat() never runs every frame */
+    uint32_t     kv_start;
+    uint32_t     kv_end;
+    float        tok_s;
+    float        hit_pct;
+    float        prefill_ms;
+    uint32_t     generated;
+    uint32_t     think_toks;
+    uint32_t     think_gc_evicted;
+    uint32_t     tool_gc_evicted;
+    uint32_t     spec_acc;
+    uint32_t     spec_prop;
 } PrTurn;
 
 typedef enum {

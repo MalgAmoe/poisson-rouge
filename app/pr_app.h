@@ -16,9 +16,16 @@ typedef enum {
     VIEW_CONVERSATION,
     VIEW_FILE_VIEWER,
     VIEW_TELEMETRY,
+    VIEW_TRACE,
     VIEW_KV_INSPECTOR,
     VIEW_COUNT
 } PrViewId;
+
+typedef enum {
+    PR_TRACE_FILTER_ALL = 0,
+    PR_TRACE_FILTER_THINK,
+    PR_TRACE_FILTER_TOOLS,
+} PrTraceFilter;
 
 typedef enum {
     PR_VIEWER_TEXT = 0,
@@ -116,9 +123,12 @@ typedef struct {
     int          n_notes;
 
     /* Composer & options */
-    PrTextEdit   composer;
-    bool         show_think;
-    bool         palette_open;
+    PrTextEdit    composer;
+    bool          show_think;
+    bool          trace_live;
+    int           trace_turn_idx;
+    PrTraceFilter trace_filter;
+    bool          palette_open;
     PrTextEdit   palette_input;
     int          palette_sel;
     bool         smoke_exit;

@@ -66,9 +66,14 @@ static void turn_free(PrTurn *t) {
     pr_str_free(&t->think);
     pr_str_free(&t->streaming_tools);
     for (int i = 0; i < t->n_tool_execs; i++) {
+        pr_str_free(&t->tool_execs[i].args_preview);
         pr_str_free(&t->tool_execs[i].preview);
     }
     free(t->tool_execs);
+    for (int i = 0; i < t->n_trace; i++) {
+        pr_str_free(&t->trace[i].text);
+    }
+    free(t->trace);
     memset(t, 0, sizeof(*t));
 }
 
@@ -84,6 +89,39 @@ static PrToolExec *turn_add_tool_exec(PrTurn *t) {
     PrToolExec *e = &t->tool_execs[t->n_tool_execs++];
     memset(e, 0, sizeof(*e));
     return e;
+}
+
+static PrTraceItem *turn_add_trace_item(PrTurn *t, PrTraceKind kind, int step) {
+    if (t->n_trace >= 256) return NULL;
+    if (t->n_trace >= t->cap_trace) {
+        int ncap = t->cap_trace ? t->cap_trace * 2 : 16;
+        PrTraceItem *ni = realloc(t->trace, (size_t)ncap * sizeof(PrTraceItem));
+        if (!ni) return NULL;
+        t->trace = ni;
+        t->cap_trace = ncap;
+    }
+    PrTraceItem *it = &t->trace[t->n_trace++];
+    memset(it, 0, sizeof(*it));
+    it->kind = kind;
+    it->step = step > 0 ? step : 1;
+    it->tool_idx = -1;
+    it->expanded = (kind == PR_TRACE_THINK);
+    return it;
+}
+
+static void format_compact_args(const char *raw, size_t len, PrStr *out) {
+    pr_str_clear(out);
+    if (!raw || len == 0) return;
+    size_t lim = len < 220 ? len : 220;
+    char prev = 0;
+    for (size_t i = 0; i < lim; i++) {
+        char c = raw[i];
+        if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+        if (c == ' ' && prev == ' ') continue;
+        pr_str_append(out, &c, 1);
+        prev = c;
+    }
+    if (len > lim) pr_str_append(out, "...", 3);
 }
 
 /* ---------- Minimal JSON Helpers for NDJSON ---------- */
@@ -556,6 +594,17 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
             if (cls.data && strcmp(cls.data, "think") == 0) {
                 ipc->active_think_tokens++;
                 t->think_toks++;
+                if (t->active_think_idx < 0 || t->active_think_idx >= t->n_trace) {
+                    PrTraceItem *ti = turn_add_trace_item(t, PR_TRACE_THINK, t->cur_step > 0 ? t->cur_step : 1);
+                    if (ti) t->active_think_idx = t->n_trace - 1;
+                    if (t->think.len > 0) pr_str_append(&t->think, "\n", 1);
+                }
+                if (t->active_think_idx >= 0 && t->active_think_idx < t->n_trace) {
+                    t->trace[t->active_think_idx].tokens++;
+                    if (!is_special && s.data) {
+                        pr_str_append(&t->trace[t->active_think_idx].text, s.data, s.len);
+                    }
+                }
                 if (!is_special && s.data) pr_str_append(&t->think, s.data, s.len);
             } else if (cls.data && strcmp(cls.data, "tool") == 0) {
                 if (s.data) pr_str_append(&t->streaming_tools, s.data, s.len);
@@ -604,10 +653,12 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
             t->kv_end = ipc->pos;
             t->tok_s = (float)tok_s;
             t->hit_pct = hit_pct;
-            t->generated += gen;
-            t->think_toks += th_toks;
+            if (t->generated == 0) t->generated = gen;
+            if (t->think_toks == 0) t->think_toks = th_toks;
+            t->think_gc_evicted += th_gc;
             t->spec_acc += sp_acc;
             t->spec_prop += sp_prop;
+            t->active_think_idx = -1;
         }
         snprintf(ipc->status_msg, sizeof(ipc->status_msg),
                  "Ready | %.1f tok/s | hit %.0f%% | pos %u/%u",
@@ -803,6 +854,16 @@ static bool rpc_append_image(PrIpc *ipc, const char *path, int page, uint32_t ma
         pthread_mutex_lock(&ipc->mu);
         snprintf(ipc->status_msg, sizeof(ipc->status_msg),
                  "Vision %ux%u (%u toks, %.1fs)", iw, ih, added, ems * 0.001);
+        if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
+            PrTurn *t = &ipc->turns[ipc->n_turns - 1];
+            PrTraceItem *vi = turn_add_trace_item(t, PR_TRACE_VISION, t->cur_step > 0 ? t->cur_step : 1);
+            if (vi) {
+                vi->tokens = added;
+                vi->elapsed_ms = ems;
+                snprintf(vi->label, sizeof(vi->label), "%s  %ux%u (%u toks, %.1fs)",
+                         bn ? bn + 1 : path, iw, ih, added, ems * 0.001);
+            }
+        }
         pthread_mutex_unlock(&ipc->mu);
         pr_plat_wakeup(ipc->plat);
     }
@@ -1010,7 +1071,10 @@ static void *agent_worker_main(void *arg) {
         uint32_t rem = (mseq > cur_pos + 64u) ? (mseq - cur_pos - 64u) : 64u;
         uint32_t step_max = (max_toks < rem) ? max_toks : rem;
         if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
-            pr_str_clear(&ipc->turns[ipc->n_turns - 1].streaming_tools);
+            PrTurn *at = &ipc->turns[ipc->n_turns - 1];
+            pr_str_clear(&at->streaming_tools);
+            at->cur_step = step + 1;
+            at->active_think_idx = -1;
         }
         pthread_mutex_unlock(&ipc->mu);
 
@@ -1056,12 +1120,18 @@ static void *agent_worker_main(void *arg) {
             int exec_idx = -1;
             pthread_mutex_lock(&ipc->mu);
             if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
-                PrToolExec *te = turn_add_tool_exec(&ipc->turns[ipc->n_turns - 1]);
+                PrTurn *at = &ipc->turns[ipc->n_turns - 1];
+                PrToolExec *te = turn_add_tool_exec(at);
                 if (te) {
-                    exec_idx = ipc->turns[ipc->n_turns - 1].n_tool_execs - 1;
+                    exec_idx = at->n_tool_execs - 1;
                     snprintf(te->name, sizeof(te->name), "%s", calls[ci].name);
                     snprintf(te->summary, sizeof(te->summary), "running %s...", calls[ci].name);
                     te->status = PR_TOOL_RUNNING;
+                    if (calls[ci].args_json.data && calls[ci].args_json.len > 0) {
+                        format_compact_args(calls[ci].args_json.data, calls[ci].args_json.len, &te->args_preview);
+                    }
+                    PrTraceItem *ti = turn_add_trace_item(at, PR_TRACE_TOOL, step + 1);
+                    if (ti) ti->tool_idx = exec_idx;
                 }
             }
             pthread_mutex_unlock(&ipc->mu);
@@ -1479,6 +1549,8 @@ void pr_ipc_send_user_message_ex(PrIpc *ipc, const char *text, const char *image
     PrTurn *at = &ipc->turns[ipc->n_turns++];
     memset(at, 0, sizeof(*at));
     at->role = PR_TURN_ASSISTANT;
+    at->cur_step = 1;
+    at->active_think_idx = -1;
 
     ipc->agent_busy = true;
     ipc->cancel_requested = false;

@@ -18,6 +18,7 @@ static const char *VIEW_LABELS[VIEW_COUNT] = {
     "Conversation",
     "File Viewer",
     "Telemetry",
+    "Trace",
     "KV & Context",
 };
 
@@ -217,12 +218,12 @@ static void app_build_default_panels(PrApp *app) {
     int left_tabs[3]   = { VIEW_FILES, VIEW_NOTES, VIEW_SEARCH };
     int center_tabs[2] = { VIEW_CONVERSATION, VIEW_FILE_VIEWER };
     int rtop_tabs[1]   = { VIEW_TELEMETRY };
-    int rbot_tabs[1]   = { VIEW_KV_INSPECTOR };
+    int rbot_tabs[2]   = { VIEW_TRACE, VIEW_KV_INSPECTOR };
 
     PrPanel *left_p   = pr_panel_leaf(pr_ui_hash("panel_left"), left_tabs, 3);
     PrPanel *center_p = pr_panel_leaf(pr_ui_hash("panel_center"), center_tabs, 2);
     PrPanel *rtop_p   = pr_panel_leaf(pr_ui_hash("panel_rtop"), rtop_tabs, 1);
-    PrPanel *rbot_p   = pr_panel_leaf(pr_ui_hash("panel_rbot"), rbot_tabs, 1);
+    PrPanel *rbot_p   = pr_panel_leaf(pr_ui_hash("panel_rbot"), rbot_tabs, 2);
     PrPanel *right_p  = pr_panel_split(pr_ui_hash("split_right"), PR_SPLIT_Y, 0.46f, rtop_p, rbot_p);
     PrPanel *mid_r    = pr_panel_split(pr_ui_hash("split_mid_r"), PR_SPLIT_X, 0.67f, center_p, right_p);
     app->root_panel   = pr_panel_split(pr_ui_hash("split_root"), PR_SPLIT_X, 0.21f, left_p, mid_r);
@@ -638,9 +639,10 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
     PrRect appr_r = pr_rect(r.x0, r.y1 - composer_h - appr_h, r.x1, r.y1 - composer_h);
     PrRect comp_bar = pr_rect(r.x0, r.y1 - composer_h, r.x1, r.y1);
 
-    /* Pending file jump / clipboard copy (deferred until mutex released) */
+    /* Pending file jump / trace inspect / clipboard copy (deferred until mutex released) */
     char jump_abs[1280] = {0}, jump_ttl[512] = {0};
     int  jump_line = 0;
+    int  inspect_turn = -1;
     char *copy_buf = NULL;
     size_t copy_len = 0;
 
@@ -690,7 +692,135 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
             }
             y += pr_rect_h(card) + 12.0f;
         } else {
-            /* 1. Optional [THINK] block */
+            bool is_active_turn = (is_busy && i == app->ipc.n_turns - 1);
+
+            /* 1. Compact live activity strip (active turn) OR quiet collapsible trace summary pill (finished turn) */
+            if (is_active_turn) {
+                char live_hdr[192] = "Thinking...";
+                const char *preview_txt = NULL;
+                size_t preview_len = 0;
+                PrColor stripe = ui->theme.amber;
+
+                int step_no = t->cur_step > 0 ? t->cur_step : 1;
+                char args_buf[180] = {0};
+                if (t->streaming_tools.len > 0) {
+                    stripe = ui->theme.purple;
+                    PrToolCall scalls[2];
+                    int nsc = pr_parse_tool_calls(t->streaming_tools.data, scalls, 2);
+                    if (nsc > 0) {
+                        snprintf(live_hdr, sizeof(live_hdr), "STEP %d  STREAMING TOOL: %s%s",
+                                 step_no, scalls[0].name, scalls[0].complete ? "" : "...");
+                        if (scalls[0].args_json.data && scalls[0].args_json.len > 0) {
+                            size_t ncopy = scalls[0].args_json.len < sizeof(args_buf) - 1
+                                               ? scalls[0].args_json.len : sizeof(args_buf) - 1;
+                            memcpy(args_buf, scalls[0].args_json.data, ncopy);
+                            args_buf[ncopy] = '\0';
+                            preview_txt = args_buf;
+                            preview_len = ncopy;
+                        }
+                    } else {
+                        snprintf(live_hdr, sizeof(live_hdr), "STEP %d  STREAMING TOOL...", step_no);
+                    }
+                    for (int si = 0; si < nsc; si++) pr_tool_call_free(&scalls[si]);
+                } else if (app->ipc.state == PR_CONN_TOOL_EXEC && t->n_tool_execs > 0) {
+                    stripe = ui->theme.purple;
+                    PrToolExec *last_te = &t->tool_execs[t->n_tool_execs - 1];
+                    snprintf(live_hdr, sizeof(live_hdr), "STEP %d  RUNNING %s (%s)",
+                             step_no, last_te->name, last_te->summary);
+                } else if (t->active_think_idx >= 0 && t->active_think_idx < t->n_trace) {
+                    PrTraceItem *ti = &t->trace[t->active_think_idx];
+                    snprintf(live_hdr, sizeof(live_hdr), "STEP %d  THINKING (%u tok)...", step_no, ti->tokens);
+                    preview_txt = ti->text.data;
+                    preview_len = ti->text.len;
+                } else if (app->ipc.state == PR_CONN_PREFILLING) {
+                    stripe = ui->theme.blue;
+                    snprintf(live_hdr, sizeof(live_hdr), "%s", app->ipc.status_msg);
+                }
+
+                /* Show compact tail of live thought / tool args (max ~150 chars so chat stays steady) */
+                char tail_buf[180] = {0};
+                if (preview_txt && preview_len > 0) {
+                    size_t start = (preview_len > 150) ? (preview_len - 150) : 0;
+                    while (start > 0 && start < preview_len && ((unsigned char)preview_txt[start] & 0xC0u) == 0x80u) start++;
+                    size_t out_i = 0;
+                    if (start > 0) { tail_buf[out_i++] = '.'; tail_buf[out_i++] = '.'; tail_buf[out_i++] = '.'; }
+                    for (size_t k = start; k < preview_len && out_i + 1 < sizeof(tail_buf); k++) {
+                        char ch = preview_txt[k];
+                        tail_buf[out_i++] = (ch == '\n' || ch == '\r' || ch == '\t') ? ' ' : ch;
+                    }
+                    tail_buf[out_i] = '\0';
+                }
+
+                float card_h = tail_buf[0] ? 48.0f : 28.0f;
+                PrRect lc = pr_rect(log_r.x0 + pad, y, log_r.x1 - pad - 8.0f, y + card_h);
+                if (lc.y1 >= sc.clip.y0 && lc.y0 <= sc.clip.y1) {
+                    pr_plat_push_rect(ui->plat, lc, pr_rgb(0x161922), sc.clip, 4.0f, 0.0f, 0.5f);
+                    pr_plat_push_rect(ui->plat, pr_rect(lc.x0, lc.y0, lc.x0 + 3.0f, lc.y1), stripe, sc.clip, 1.0f, 0.0f, 0.5f);
+                    pr_plat_push_rect(ui->plat, lc, ui->theme.border, sc.clip, 4.0f, 1.0f, 0.5f);
+                    PrRect hclip = pr_rect_intersect(pr_rect(lc.x0 + 10.0f, lc.y0, lc.x1 - 68.0f, lc.y0 + 24.0f), sc.clip);
+                    pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 11.0f, (PrVec2){lc.x0 + 10.0f, lc.y0 + 6.0f},
+                                      stripe, hclip, live_hdr, strlen(live_hdr));
+                    PrRect tr_btn = pr_rect(lc.x1 - 60.0f, lc.y0 + 4.0f, lc.x1 - 6.0f, lc.y0 + 22.0f);
+                    if (pr_ui_button(ui, pr_ui_hash("live_trace") ^ (uint64_t)i, tr_btn, sc.clip, "Trace", false)) {
+                        inspect_turn = i;
+                    }
+                    if (tail_buf[0]) {
+                        PrRect tclip = pr_rect_intersect(pr_rect(lc.x0 + 10.0f, lc.y0 + 24.0f, lc.x1 - 10.0f, lc.y1 - 4.0f), sc.clip);
+                        pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.5f, (PrVec2){lc.x0 + 10.0f, lc.y0 + 26.0f},
+                                          ui->theme.text_muted, tclip, tail_buf, strlen(tail_buf));
+                    }
+                }
+                y += card_h + 6.0f;
+            } else if (t->n_trace > 0 || t->think_toks > 0 || t->n_tool_execs > 0) {
+                /* Quiet 1-line summary pill above finished answer (click to open full step-by-step Trace) */
+                int max_step = 1;
+                for (int k = 0; k < t->n_trace; k++) {
+                    if (t->trace[k].step > max_step) max_step = t->trace[k].step;
+                }
+                char tools_list[128] = {0};
+                int shown_tools = 0;
+                for (int ti = 0; ti < t->n_tool_execs && shown_tools < 4; ti++) {
+                    if (shown_tools > 0) strncat(tools_list, ", ", sizeof(tools_list) - strlen(tools_list) - 1);
+                    strncat(tools_list, t->tool_execs[ti].name, sizeof(tools_list) - strlen(tools_list) - 1);
+                    shown_tools++;
+                }
+                if (t->n_tool_execs > 4) {
+                    char more_s[24];
+                    snprintf(more_s, sizeof(more_s), " +%d", t->n_tool_execs - 4);
+                    strncat(tools_list, more_s, sizeof(tools_list) - strlen(tools_list) - 1);
+                }
+
+                char sum_line[256];
+                if (t->n_tool_execs > 0 && t->think_toks > 0) {
+                    snprintf(sum_line, sizeof(sum_line), "%d step%s  |  %s  |  %u think tok",
+                             max_step, max_step > 1 ? "s" : "", tools_list, t->think_toks);
+                } else if (t->n_tool_execs > 0) {
+                    snprintf(sum_line, sizeof(sum_line), "%d step%s  |  %s",
+                             max_step, max_step > 1 ? "s" : "", tools_list);
+                } else {
+                    snprintf(sum_line, sizeof(sum_line), "Reasoned (%u think tok)", t->think_toks);
+                }
+
+                PrRect bar = pr_rect(log_r.x0 + pad, y, log_r.x1 - pad - 8.0f, y + 24.0f);
+                if (bar.y1 >= sc.clip.y0 && bar.y0 <= sc.clip.y1) {
+                    uint64_t bk = pr_ui_hash("turn_trace_bar") ^ ((uint64_t)(i + 1) * 0x9E3779B97F4A7C15ULL);
+                    PrUiSignal bsig = pr_ui_interact(ui, bk, bar, sc.clip);
+                    if (bsig.hovered) pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
+                    if (bsig.clicked) inspect_turn = i;
+
+                    pr_plat_push_rect(ui->plat, bar, bsig.hovered ? ui->theme.bg_hover : pr_rgb(0x141820), sc.clip, 4.0f, 0.0f, 0.5f);
+                    pr_plat_push_rect(ui->plat, pr_rect(bar.x0, bar.y0, bar.x0 + 2.5f, bar.y1), ui->theme.amber, sc.clip, 0.0f, 0.0f, 0.5f);
+                    pr_plat_push_rect(ui->plat, bar, ui->theme.border, sc.clip, 4.0f, 1.0f, 0.5f);
+                    PrRect sclip = pr_rect_intersect(pr_rect(bar.x0 + 10.0f, bar.y0, bar.x1 - 66.0f, bar.y1), sc.clip);
+                    pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.5f, (PrVec2){bar.x0 + 10.0f, bar.y0 + 5.0f},
+                                      ui->theme.text_muted, sclip, sum_line, strlen(sum_line));
+                    pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 10.5f, (PrVec2){bar.x1 - 52.0f, bar.y0 + 5.0f},
+                                      bsig.hovered ? ui->theme.text : ui->theme.blue, sc.clip, "Trace >", 7);
+                }
+                y += 30.0f;
+            }
+
+            /* Optional inline [THINK] block ONLY if user explicitly enabled Inline THINK toggle */
             if (app->show_think && t->think.len > 0) {
                 float th = pr_ui_measure_wrapped(ui, PR_FONT_MONO, 11.5f, max_w - 20.0f, t->think.data, t->think.len);
                 PrRect tc = pr_rect(log_r.x0 + pad, y, log_r.x1 - pad - 8.0f, y + th + 26.0f);
@@ -707,29 +837,28 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
                 y += pr_rect_h(tc) + 8.0f;
             }
 
-            /* 2. Completed & Running Tool Execution Cards */
+            /* 2. Actionable Inline Diff Cards (edit_file diffs stay directly reviewable in Conversation;
+             *    all non-diff read/grep/bash/python/vision traces live cleanly in the dockable Trace panel!) */
             for (int ti = 0; ti < t->n_tool_execs; ti++) {
                 PrToolExec *te = &t->tool_execs[ti];
+                if (!te->is_diff) continue;
                 float prev_h = (te->expanded && te->preview.len > 0)
                                    ? (measure_tool_preview_lines(ui, max_w - 24.0f, te->preview.data, te->preview.len) + 12.0f)
                                    : 0.0f;
                 float card_h = 26.0f + prev_h;
                 PrRect tc = pr_rect(log_r.x0 + pad, y, log_r.x1 - pad - 8.0f, y + card_h);
                 if (tc.y1 >= sc.clip.y0 && tc.y0 <= sc.clip.y1) {
-                    PrColor stripe = (te->status == PR_TOOL_DONE) ? ui->theme.green
-                                   : (te->status == PR_TOOL_ERROR ? ui->theme.red : ui->theme.purple);
+                    PrColor stripe = (te->status == PR_TOOL_DONE) ? ui->theme.green : ui->theme.red;
                     pr_plat_push_rect(ui->plat, tc, pr_rgb(0x161B23), sc.clip, 4.0f, 0.0f, 0.5f);
                     pr_plat_push_rect(ui->plat, pr_rect(tc.x0, tc.y0, tc.x0 + 3.0f, tc.y1), stripe, sc.clip, 1.0f, 0.0f, 0.5f);
                     pr_plat_push_rect(ui->plat, tc, ui->theme.border, sc.clip, 4.0f, 1.0f, 0.5f);
 
-                    /* Header click toggles expand/collapse */
                     PrRect hdr_hit = pr_rect(tc.x0, tc.y0, tc.x1 - (te->jump_path[0] ? 58.0f : 0.0f), tc.y0 + 26.0f);
                     uint64_t hk = pr_ui_hash("tcard") ^ ((uint64_t)(i * 100 + ti + 1) * 0x9E3779B97F4A7C15ULL);
                     PrUiSignal hsig = pr_ui_interact(ui, hk, hdr_hit, sc.clip);
                     if (hsig.hovered) pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
                     if (hsig.clicked) te->expanded = !te->expanded;
 
-                    /* Tool name pill + summary + ms */
                     char badge[80];
                     snprintf(badge, sizeof(badge), "%s %s", te->expanded ? "v" : ">", te->name);
                     pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 11.0f, (PrVec2){tc.x0 + 9.0f, tc.y0 + 6.0f},
@@ -737,8 +866,7 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
                     float bw = pr_plat_measure_text(ui->plat, PR_FONT_MONO_BOLD, 11.0f, badge, strlen(badge));
 
                     char dur[32] = "";
-                    if (te->status != PR_TOOL_RUNNING) snprintf(dur, sizeof(dur), "%.0fms", te->elapsed_ms);
-                    else snprintf(dur, sizeof(dur), "...");
+                    snprintf(dur, sizeof(dur), "%.0fms", te->elapsed_ms);
                     float dw = pr_plat_measure_text(ui->plat, PR_FONT_MONO, 10.0f, dur, strlen(dur));
                     float right_edge = tc.x1 - (te->jump_path[0] ? 60.0f : 10.0f);
 
@@ -762,50 +890,17 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
                         pr_plat_push_rect(ui->plat, pr_rect(tc.x0 + 4.0f, tc.y0 + 26.0f, tc.x1 - 4.0f, tc.y0 + 27.0f),
                                           ui->theme.border, sc.clip, 0.0f, 0.0f, 0.5f);
                         draw_tool_preview_lines(ui, (PrVec2){tc.x0 + 10.0f, tc.y0 + 31.0f},
-                                                max_w - 24.0f, sc.clip, te->preview.data, te->preview.len, te->is_diff);
+                                                max_w - 24.0f, sc.clip, te->preview.data, te->preview.len, true);
                     }
                 }
                 y += card_h + 6.0f;
             }
 
-            /* 3. ds4-style Live Streaming Tool Call Visualizer (while [TOOL_CALLS] streams!) */
-            if (t->streaming_tools.len > 0) {
-                PrToolCall scalls[4];
-                int nsc = pr_parse_tool_calls(t->streaming_tools.data, scalls, 4);
-                for (int si = 0; si < nsc; si++) {
-                    const char *args_s = scalls[si].args_json.data ? scalls[si].args_json.data : "";
-                    size_t show_len = scalls[si].args_json.len;
-                    if (show_len > 420) show_len = 420;
-                    float ah = show_len > 0 ? pr_ui_measure_wrapped(ui, PR_FONT_MONO, 11.0f, max_w - 24.0f, args_s, show_len) : 0.0f;
-                    PrRect lc = pr_rect(log_r.x0 + pad, y, log_r.x1 - pad - 8.0f, y + 26.0f + ah + (ah > 0 ? 10.0f : 0.0f));
-                    if (lc.y1 >= sc.clip.y0 && lc.y0 <= sc.clip.y1) {
-                        pr_plat_push_rect(ui->plat, lc, pr_rgb(0x1B1722), sc.clip, 4.0f, 0.0f, 0.5f);
-                        pr_plat_push_rect(ui->plat, pr_rect(lc.x0, lc.y0, lc.x0 + 3.0f, lc.y1), ui->theme.purple, sc.clip, 1.0f, 0.0f, 0.5f);
-                        char lhdr[128];
-                        snprintf(lhdr, sizeof(lhdr), "STREAMING TOOL: %s%s", scalls[si].name, scalls[si].complete ? "" : " ...");
-                        pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 11.0f, (PrVec2){lc.x0 + 10.0f, lc.y0 + 6.0f},
-                                          ui->theme.purple, sc.clip, lhdr, strlen(lhdr));
-                        if (show_len > 0) {
-                            pr_ui_draw_wrapped(ui, PR_FONT_MONO, 11.0f, (PrVec2){lc.x0 + 10.0f, lc.y0 + 24.0f},
-                                               max_w - 24.0f, ui->theme.text_muted, sc.clip, args_s, show_len);
-                        }
-                    }
-                    y += pr_rect_h(lc) + 6.0f;
-                    pr_tool_call_free(&scalls[si]);
-                }
-            }
-
-            /* 4. Assistant answer */
+            /* 3. Assistant answer */
             if (t->text.len > 0) {
                 float ah = pr_ui_draw_wrapped(ui, PR_FONT_MONO, 13.0f, (PrVec2){log_r.x0 + pad + 4.0f, y},
                                               max_w - 8.0f, ui->theme.text, sc.clip, t->text.data, t->text.len);
                 y += ah + 6.0f;
-            } else if (is_busy && i == app->ipc.n_turns - 1 && t->streaming_tools.len == 0) {
-                const char *st_s = (app->ipc.state == PR_CONN_PREFILLING) ? "Prefilling..."
-                                 : (app->ipc.state == PR_CONN_TOOL_EXEC ? "Executing tools..." : "Thinking...");
-                pr_plat_draw_text(ui->plat, PR_FONT_MONO, 12.0f, (PrVec2){log_r.x0 + pad + 4.0f, y},
-                                  ui->theme.accent, sc.clip, st_s, strlen(st_s));
-                y += 22.0f;
             }
 
             /* 5. Clickable verified `path:line` citation chips (cached per turn -> 0 stat() in steady frames!) + Copy button */
@@ -876,6 +971,12 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
     pr_ui_scroll_end(ui, &sc, (y + sc.scroll_y) - log_r.y0 + 18.0f);
 
     if (jump_abs[0]) pr_app_open_file_at(app, jump_abs, jump_ttl, jump_line);
+    if (inspect_turn >= 0) {
+        app->trace_live = false;
+        app->trace_turn_idx = inspect_turn;
+        app->hide_right = false;
+        app_focus_view(app, VIEW_TRACE);
+    }
     if (copy_buf) {
         pr_plat_clipboard_set(copy_buf, copy_len);
         free(copy_buf);
@@ -1440,6 +1541,272 @@ static void draw_view_kv_inspector(PrApp *app, PrRect r, PrRect clip) {
     pr_ui_scroll_end(ui, &sc, dh + 16.0f);
 }
 
+static void draw_view_trace(PrApp *app, PrRect r, PrRect clip) {
+    PrUi *ui = &app->ui;
+    PrRect hdr = pr_rect(r.x0, r.y0, r.x1, r.y0 + 28.0f);
+    pr_plat_push_rect(ui->plat, hdr, ui->theme.bg_input, clip, 0.0f, 0.0f, 0.5f);
+    pr_plat_push_rect(ui->plat, pr_rect(hdr.x0, hdr.y1 - 1.0f, hdr.x1, hdr.y1), ui->theme.border, clip, 0.0f, 0.0f, 0.5f);
+
+    char jump_abs[1280] = {0}, jump_ttl[512] = {0};
+    int  jump_line = 0;
+
+    pthread_mutex_lock(&app->ipc.mu);
+    /* Collect assistant turn indices */
+    int asst_idx[PR_MAX_TURNS];
+    int n_asst = 0;
+    for (int i = 0; i < app->ipc.n_turns; i++) {
+        if (app->ipc.turns[i].role == PR_TURN_ASSISTANT) asst_idx[n_asst++] = i;
+    }
+
+    int sel_ord = n_asst - 1;
+    if (!app->trace_live && n_asst > 0) {
+        for (int k = 0; k < n_asst; k++) {
+            if (asst_idx[k] == app->trace_turn_idx) { sel_ord = k; break; }
+        }
+    }
+    int cur_turn = (n_asst > 0 && sel_ord >= 0) ? asst_idx[sel_ord] : -1;
+    bool is_busy = app->ipc.agent_busy;
+
+    /* Header left: < T2/2 > + Live toggle */
+    float lx = hdr.x0 + 6.0f;
+    if (pr_ui_button(ui, pr_ui_hash("tr_prev"), pr_rect(lx, hdr.y0 + 4.0f, lx + 20.0f, hdr.y1 - 4.0f), clip, "<", false)) {
+        if (n_asst > 0 && sel_ord > 0) {
+            app->trace_live = false;
+            app->trace_turn_idx = asst_idx[sel_ord - 1];
+            sel_ord--;
+            cur_turn = asst_idx[sel_ord];
+        }
+    }
+    lx += 23.0f;
+    char tlbl[32];
+    if (n_asst > 0) snprintf(tlbl, sizeof(tlbl), "T%d/%d", sel_ord + 1, n_asst);
+    else            snprintf(tlbl, sizeof(tlbl), "T0/0");
+    float tw = pr_plat_measure_text(ui->plat, PR_FONT_MONO_BOLD, 10.5f, tlbl, strlen(tlbl));
+    pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 10.5f, (PrVec2){lx + 2.0f, hdr.y0 + 7.0f},
+                      ui->theme.text, clip, tlbl, strlen(tlbl));
+    lx += tw + 6.0f;
+    if (pr_ui_button(ui, pr_ui_hash("tr_next"), pr_rect(lx, hdr.y0 + 4.0f, lx + 20.0f, hdr.y1 - 4.0f), clip, ">", false)) {
+        if (n_asst > 0 && sel_ord + 1 < n_asst) {
+            app->trace_live = false;
+            app->trace_turn_idx = asst_idx[sel_ord + 1];
+            sel_ord++;
+            cur_turn = asst_idx[sel_ord];
+        }
+    }
+    lx += 24.0f;
+    if (pr_ui_button(ui, pr_ui_hash("tr_live"), pr_rect(lx, hdr.y0 + 4.0f, lx + 38.0f, hdr.y1 - 4.0f), clip, "Live", app->trace_live)) {
+        app->trace_live = !app->trace_live;
+        if (app->trace_live && n_asst > 0) {
+            sel_ord = n_asst - 1;
+            cur_turn = asst_idx[sel_ord];
+        }
+    }
+
+    /* Header right: All | Think | Tools filter pills */
+    float rx = hdr.x1 - 6.0f;
+    if (pr_ui_button(ui, pr_ui_hash("tr_ftools"), pr_rect(rx - 42.0f, hdr.y0 + 4.0f, rx, hdr.y1 - 4.0f),
+                     clip, "Tools", app->trace_filter == PR_TRACE_FILTER_TOOLS)) {
+        app->trace_filter = PR_TRACE_FILTER_TOOLS;
+    }
+    rx -= 45.0f;
+    if (pr_ui_button(ui, pr_ui_hash("tr_fthink"), pr_rect(rx - 44.0f, hdr.y0 + 4.0f, rx, hdr.y1 - 4.0f),
+                     clip, "Think", app->trace_filter == PR_TRACE_FILTER_THINK)) {
+        app->trace_filter = PR_TRACE_FILTER_THINK;
+    }
+    rx -= 47.0f;
+    if (pr_ui_button(ui, pr_ui_hash("tr_fall"), pr_rect(rx - 30.0f, hdr.y0 + 4.0f, rx, hdr.y1 - 4.0f),
+                     clip, "All", app->trace_filter == PR_TRACE_FILTER_ALL)) {
+        app->trace_filter = PR_TRACE_FILTER_ALL;
+    }
+
+    PrRect body = pr_rect(r.x0, hdr.y1, r.x1, r.y1);
+    PrScrollCtx sc = pr_ui_scroll_begin(ui, pr_ui_hash("scroll_trace"), body, clip, app->trace_live && is_busy);
+    float pad = 8.0f;
+    float max_w = pr_rect_w(body) - 2.0f * pad - 8.0f;
+    float y = body.y0 + 8.0f - sc.scroll_y;
+
+    if (cur_turn < 0) {
+        const char *empty_msg = "Live reasoning, tool calls, and vision traces appear here.";
+        y += pr_ui_draw_wrapped(ui, PR_FONT_UI, 11.5f, (PrVec2){body.x0 + pad, y + 4.0f},
+                                max_w, ui->theme.text_dim, sc.clip, empty_msg, strlen(empty_msg)) + 8.0f;
+    } else {
+        PrTurn *t = &app->ipc.turns[cur_turn];
+        int last_step = 0;
+
+        /* Render true chronological step-by-step trace items */
+        for (int k = 0; k < t->n_trace; k++) {
+            PrTraceItem *it = &t->trace[k];
+            if (app->trace_filter == PR_TRACE_FILTER_THINK && it->kind != PR_TRACE_THINK) continue;
+            if (app->trace_filter == PR_TRACE_FILTER_TOOLS && it->kind == PR_TRACE_THINK) continue;
+
+            if (it->step != last_step) {
+                last_step = it->step;
+                char shdr[48];
+                snprintf(shdr, sizeof(shdr), "STEP %d", it->step);
+                if (y + 18.0f >= sc.clip.y0 && y <= sc.clip.y1) {
+                    pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 9.5f, (PrVec2){body.x0 + pad, y + 2.0f},
+                                      ui->theme.text_dim, sc.clip, shdr, strlen(shdr));
+                    float sw = pr_plat_measure_text(ui->plat, PR_FONT_UI_BOLD, 9.5f, shdr, strlen(shdr));
+                    pr_plat_push_rect(ui->plat, pr_rect(body.x0 + pad + sw + 8.0f, y + 8.0f, body.x1 - pad - 8.0f, y + 9.0f),
+                                      ui->theme.border, sc.clip, 0.0f, 0.0f, 0.5f);
+                }
+                y += 18.0f;
+            }
+
+            if (it->kind == PR_TRACE_THINK) {
+                float body_h = (it->expanded && it->text.len > 0)
+                                   ? (pr_ui_measure_wrapped(ui, PR_FONT_MONO, 10.5f, max_w - 16.0f, it->text.data, it->text.len) + 8.0f)
+                                   : 0.0f;
+                float ch = 22.0f + body_h;
+                PrRect tc = pr_rect(body.x0 + pad, y, body.x1 - pad - 6.0f, y + ch);
+                if (tc.y1 >= sc.clip.y0 && tc.y0 <= sc.clip.y1) {
+                    pr_plat_push_rect(ui->plat, tc, pr_rgb(0x14171D), sc.clip, 4.0f, 0.0f, 0.5f);
+                    pr_plat_push_rect(ui->plat, pr_rect(tc.x0, tc.y0, tc.x0 + 2.5f, tc.y1), ui->theme.amber, sc.clip, 0.0f, 0.0f, 0.5f);
+                    PrRect hhit = pr_rect(tc.x0, tc.y0, tc.x1, tc.y0 + 22.0f);
+                    uint64_t hk = pr_ui_hash("tr_th") ^ ((uint64_t)(cur_turn * 300 + k + 1) * 0x9E3779B97F4A7C15ULL);
+                    PrUiSignal hsig = pr_ui_interact(ui, hk, hhit, sc.clip);
+                    if (hsig.hovered) pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
+                    if (hsig.clicked) it->expanded = !it->expanded;
+                    char th_hdr[64];
+                    snprintf(th_hdr, sizeof(th_hdr), "%s THINK (%ut)", it->expanded ? "v" : ">", it->tokens);
+                    pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 10.0f, (PrVec2){tc.x0 + 8.0f, tc.y0 + 4.0f},
+                                      ui->theme.amber, sc.clip, th_hdr, strlen(th_hdr));
+                    if (it->expanded && it->text.len > 0) {
+                        pr_ui_draw_wrapped(ui, PR_FONT_MONO, 10.5f, (PrVec2){tc.x0 + 8.0f, tc.y0 + 20.0f},
+                                           max_w - 16.0f, ui->theme.text_muted, sc.clip, it->text.data, it->text.len);
+                    }
+                }
+                y += ch + 5.0f;
+            } else if (it->kind == PR_TRACE_TOOL && it->tool_idx >= 0 && it->tool_idx < t->n_tool_execs) {
+                PrToolExec *te = &t->tool_execs[it->tool_idx];
+                float args_h = (te->expanded && te->args_preview.len > 0)
+                                   ? (pr_ui_measure_wrapped(ui, PR_FONT_MONO, 10.0f, max_w - 18.0f, te->args_preview.data, te->args_preview.len) + 4.0f)
+                                   : 0.0f;
+                float prev_h = (te->expanded && te->preview.len > 0)
+                                   ? (measure_tool_preview_lines(ui, max_w - 18.0f, te->preview.data, te->preview.len) + 8.0f)
+                                   : 0.0f;
+                float ch = 24.0f + args_h + prev_h;
+                PrRect tc = pr_rect(body.x0 + pad, y, body.x1 - pad - 6.0f, y + ch);
+                if (tc.y1 >= sc.clip.y0 && tc.y0 <= sc.clip.y1) {
+                    PrColor stripe = (te->status == PR_TOOL_DONE) ? ui->theme.green
+                                   : (te->status == PR_TOOL_ERROR ? ui->theme.red : ui->theme.purple);
+                    pr_plat_push_rect(ui->plat, tc, pr_rgb(0x161B23), sc.clip, 4.0f, 0.0f, 0.5f);
+                    pr_plat_push_rect(ui->plat, pr_rect(tc.x0, tc.y0, tc.x0 + 2.5f, tc.y1), stripe, sc.clip, 0.0f, 0.0f, 0.5f);
+                    pr_plat_push_rect(ui->plat, tc, ui->theme.border, sc.clip, 4.0f, 1.0f, 0.5f);
+
+                    float open_w = te->jump_path[0] ? 44.0f : 0.0f;
+                    PrRect hhit = pr_rect(tc.x0, tc.y0, tc.x1 - open_w - 4.0f, tc.y0 + 24.0f);
+                    uint64_t hk = pr_ui_hash("tr_tl") ^ ((uint64_t)(cur_turn * 300 + k + 1) * 0x9E3779B97F4A7C15ULL);
+                    PrUiSignal hsig = pr_ui_interact(ui, hk, hhit, sc.clip);
+                    if (hsig.hovered) pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
+                    if (hsig.clicked) te->expanded = !te->expanded;
+
+                    char badge[80];
+                    snprintf(badge, sizeof(badge), "%s %s", te->expanded ? "v" : ">", te->name);
+                    pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 10.5f, (PrVec2){tc.x0 + 8.0f, tc.y0 + 5.0f},
+                                      stripe, sc.clip, badge, strlen(badge));
+                    float bw = pr_plat_measure_text(ui->plat, PR_FONT_MONO_BOLD, 10.5f, badge, strlen(badge));
+
+                    char dur[24];
+                    if (te->status != PR_TOOL_RUNNING) snprintf(dur, sizeof(dur), "%.0fms", te->elapsed_ms);
+                    else snprintf(dur, sizeof(dur), "...");
+                    float dw = pr_plat_measure_text(ui->plat, PR_FONT_MONO, 9.5f, dur, strlen(dur));
+                    float rlim = tc.x1 - (te->jump_path[0] ? 48.0f : 6.0f);
+
+                    PrRect sclip = pr_rect_intersect(pr_rect(tc.x0 + 12.0f + bw, tc.y0, rlim - dw - 6.0f, tc.y0 + 24.0f), sc.clip);
+                    pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.0f, (PrVec2){tc.x0 + 12.0f + bw, tc.y0 + 5.0f},
+                                      ui->theme.text, sclip, te->summary, strlen(te->summary));
+                    pr_plat_draw_text(ui->plat, PR_FONT_MONO, 9.5f, (PrVec2){rlim - dw, tc.y0 + 6.0f},
+                                      ui->theme.text_dim, sc.clip, dur, strlen(dur));
+
+                    if (te->jump_path[0]) {
+                        PrRect jr = pr_rect(tc.x1 - 44.0f, tc.y0 + 3.0f, tc.x1 - 4.0f, tc.y0 + 20.0f);
+                        if (pr_ui_button(ui, hk ^ 0x55AAULL, jr, sc.clip, "Open", false)) {
+                            snprintf(jump_abs, sizeof(jump_abs), "%s/%s", app->workspace_root, te->jump_path);
+                            snprintf(jump_ttl, sizeof(jump_ttl), "%s", te->jump_path);
+                            jump_line = te->jump_line;
+                        }
+                    }
+
+                    if (te->expanded) {
+                        float cy = tc.y0 + 24.0f;
+                        if (te->args_preview.len > 0) {
+                            cy += pr_ui_draw_wrapped(ui, PR_FONT_MONO, 10.0f, (PrVec2){tc.x0 + 8.0f, cy},
+                                                     max_w - 18.0f, ui->theme.text_dim, sc.clip,
+                                                     te->args_preview.data, te->args_preview.len) + 4.0f;
+                        }
+                        if (te->preview.len > 0) {
+                            pr_plat_push_rect(ui->plat, pr_rect(tc.x0 + 4.0f, cy, tc.x1 - 4.0f, cy + 1.0f),
+                                              ui->theme.border, sc.clip, 0.0f, 0.0f, 0.5f);
+                            draw_tool_preview_lines(ui, (PrVec2){tc.x0 + 8.0f, cy + 4.0f},
+                                                    max_w - 18.0f, sc.clip, te->preview.data, te->preview.len, te->is_diff);
+                        }
+                    }
+                }
+                y += ch + 5.0f;
+            } else if (it->kind == PR_TRACE_VISION) {
+                PrRect vc = pr_rect(body.x0 + pad, y, body.x1 - pad - 6.0f, y + 22.0f);
+                if (vc.y1 >= sc.clip.y0 && vc.y0 <= sc.clip.y1) {
+                    pr_plat_push_rect(ui->plat, vc, pr_rgb(0x1B1722), sc.clip, 4.0f, 0.0f, 0.5f);
+                    pr_plat_push_rect(ui->plat, pr_rect(vc.x0, vc.y0, vc.x0 + 2.5f, vc.y1), ui->theme.purple, sc.clip, 0.0f, 0.0f, 0.5f);
+                    char vl[200];
+                    snprintf(vl, sizeof(vl), "IMG  %s", it->label);
+                    PrRect vclip = pr_rect_intersect(pr_rect(vc.x0 + 8.0f, vc.y0, vc.x1 - 6.0f, vc.y1), sc.clip);
+                    pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.0f, (PrVec2){vc.x0 + 8.0f, vc.y0 + 5.0f},
+                                      ui->theme.purple, vclip, vl, strlen(vl));
+                }
+                y += 27.0f;
+            }
+        }
+
+        /* Live Streaming [TOOL_CALLS] visualizer at the bottom of the active turn's Trace */
+        if (t->streaming_tools.len > 0 && app->trace_filter != PR_TRACE_FILTER_THINK) {
+            PrToolCall scalls[4];
+            int nsc = pr_parse_tool_calls(t->streaming_tools.data, scalls, 4);
+            for (int si = 0; si < nsc; si++) {
+                const char *args_s = scalls[si].args_json.data ? scalls[si].args_json.data : "";
+                size_t show_len = scalls[si].args_json.len;
+                if (show_len > 360) show_len = 360;
+                float ah = show_len > 0 ? pr_ui_measure_wrapped(ui, PR_FONT_MONO, 10.0f, max_w - 18.0f, args_s, show_len) : 0.0f;
+                float ch = 22.0f + ah + (ah > 0 ? 8.0f : 0.0f);
+                PrRect lc = pr_rect(body.x0 + pad, y, body.x1 - pad - 6.0f, y + ch);
+                if (lc.y1 >= sc.clip.y0 && lc.y0 <= sc.clip.y1) {
+                    pr_plat_push_rect(ui->plat, lc, pr_rgb(0x1B1722), sc.clip, 4.0f, 0.0f, 0.5f);
+                    pr_plat_push_rect(ui->plat, pr_rect(lc.x0, lc.y0, lc.x0 + 2.5f, lc.y1), ui->theme.purple, sc.clip, 0.0f, 0.0f, 0.5f);
+                    char lhdr[128];
+                    snprintf(lhdr, sizeof(lhdr), "STREAMING: %s%s", scalls[si].name, scalls[si].complete ? "" : " ...");
+                    pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 10.0f, (PrVec2){lc.x0 + 8.0f, lc.y0 + 4.0f},
+                                      ui->theme.purple, sc.clip, lhdr, strlen(lhdr));
+                    if (show_len > 0) {
+                        pr_ui_draw_wrapped(ui, PR_FONT_MONO, 10.0f, (PrVec2){lc.x0 + 8.0f, lc.y0 + 20.0f},
+                                           max_w - 18.0f, ui->theme.text_muted, sc.clip, args_s, show_len);
+                    }
+                }
+                y += ch + 5.0f;
+                pr_tool_call_free(&scalls[si]);
+            }
+        }
+
+        /* Turn KV hygiene summary footer */
+        if (t->n_trace == 0 && t->streaming_tools.len == 0) {
+            pr_plat_draw_text(ui->plat, PR_FONT_UI, 11.0f, (PrVec2){body.x0 + pad, y + 4.0f},
+                              ui->theme.text_dim, sc.clip, "No thinking or tool calls in this turn.", 39);
+            y += 24.0f;
+        } else if (t->generated > 0 || t->tool_gc_evicted > 0 || t->think_gc_evicted > 0) {
+            char foot[192];
+            snprintf(foot, sizeof(foot), "KV [%u..%u]  |  think_gc -%ut  |  tool_gc -%ut",
+                     t->kv_start, t->kv_end, t->think_gc_evicted, t->tool_gc_evicted);
+            pr_plat_draw_text(ui->plat, PR_FONT_MONO, 9.5f, (PrVec2){body.x0 + pad, y + 4.0f},
+                              ui->theme.text_dim, sc.clip, foot, strlen(foot));
+            y += 20.0f;
+        }
+    }
+    pthread_mutex_unlock(&app->ipc.mu);
+
+    pr_ui_scroll_end(ui, &sc, (y + sc.scroll_y) - body.y0 + 16.0f);
+    if (jump_abs[0]) pr_app_open_file_at(app, jump_abs, jump_ttl, jump_line);
+}
+
 static void render_panel_tree(PrApp *app, PrPanel *p, PrRect clip) {
     if (!p) return;
     if (p->split_axis != PR_SPLIT_NONE) {
@@ -1470,6 +1837,7 @@ static void render_panel_tree(PrApp *app, PrPanel *p, PrRect clip) {
         case VIEW_CONVERSATION: draw_view_conversation(app, body, bclip); break;
         case VIEW_FILE_VIEWER:  draw_view_file_viewer(app, body, bclip); break;
         case VIEW_TELEMETRY:    draw_view_telemetry(app, body, bclip); break;
+        case VIEW_TRACE:        draw_view_trace(app, body, bclip); break;
         case VIEW_KV_INSPECTOR: draw_view_kv_inspector(app, body, bclip); break;
         default: break;
     }
@@ -1953,7 +2321,9 @@ void pr_app_init(PrApp *app, PrPlatform *plat, const PrAppConfig *cfg) {
 
     pr_ui_init(&app->ui, app->plat);
     app->ui.focus_key = pr_ui_hash("composer_edit");
-    app->show_think = true;
+    app->show_think = false;
+    app->trace_live = true;
+    app->trace_turn_idx = -1;
     pr_text_edit_init(&app->composer, 4096);
     pr_text_edit_init(&app->palette_input, 256);
     pr_text_edit_init(&app->quick_open_input, 256);

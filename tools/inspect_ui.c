@@ -139,8 +139,11 @@ static void populate_rich_conversation(PrIpc *ipc) {
     a->spec_acc = 28;
     a->spec_prop = 36;
     a->tool_gc_evicted = 4920;
+    a->think_gc_evicted = 140;
     a->kv_start = 2940;
     a->kv_end = 7420;
+    a->cur_step = 2;
+    a->active_think_idx = -1;
     pr_str_append(&a->think,
                   "Accepted AF_UNIX sockets use O_NONBLOCK. If write_all_fd returns false on EAGAIN, "
                   "client_send closes the socket whenever tokenize/history exceeds 8 KiB SO_SNDBUF.", 162);
@@ -156,6 +159,7 @@ static void populate_rich_conversation(PrIpc *ipc) {
     t0->jump_line = 720;
     t0->status = PR_TOOL_DONE;
     t0->elapsed_ms = 2.4;
+    pr_str_append(&t0->args_preview, "{\"path\":\"src/server.c\",\"start_line\":720,\"end_line\":760}", 55);
 
     PrToolExec *t1 = &a->tool_execs[1];
     snprintf(t1->name, sizeof(t1->name), "edit_file");
@@ -166,6 +170,28 @@ static void populate_rich_conversation(PrIpc *ipc) {
     t1->is_diff = true;
     t1->expanded = true;
     t1->elapsed_ms = 4.1;
+    pr_str_append(&t1->args_preview, "{\"path\":\"src/server.c\",\"old\":\"...\",\"new\":\"...\"}", 47);
+
+    /* Chronological step-by-step Trace items for the dockable Trace panel */
+    a->cap_trace = 8;
+    a->trace = calloc(8, sizeof(PrTraceItem));
+    a->n_trace = 4;
+    a->trace[0].kind = PR_TRACE_THINK;
+    a->trace[0].step = 1;
+    a->trace[0].tokens = 54;
+    a->trace[0].expanded = true;
+    pr_str_append(&a->trace[0].text, "Need to inspect write_all_fd in src/server.c around line 720 for O_NONBLOCK EAGAIN handling.", 92);
+    a->trace[1].kind = PR_TRACE_TOOL;
+    a->trace[1].step = 1;
+    a->trace[1].tool_idx = 0;
+    a->trace[2].kind = PR_TRACE_THINK;
+    a->trace[2].step = 2;
+    a->trace[2].tokens = 38;
+    a->trace[2].expanded = true;
+    pr_str_append(&a->trace[2].text, "Confirmed: write_all_fd returns false on EAGAIN >8KB. Patching with poll(POLLOUT) retry.", 88);
+    a->trace[3].kind = PR_TRACE_TOOL;
+    a->trace[3].step = 2;
+    a->trace[3].tool_idx = 1;
     const char *diff =
         "--- a/src/server.c\n"
         "+++ b/src/server.c\n"
@@ -318,6 +344,9 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         pr_plat_inject_event(plat, ki);
     } else if (strcmp(name, "kv-inspector") == 0) {
         populate_telemetry(&app->ipc);
+        int kti = 0;
+        PrPanel *kp = pr_panel_find_view(app->root_panel, VIEW_KV_INSPECTOR, &kti);
+        if (kp) kp->active_tab = kti;
         const char *dump =
             "[SYSTEM_PROMPT]You are Poisson Rouge, a concise, technically rigorous local coding & research companion...\n"
             "[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS]\n"
