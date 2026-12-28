@@ -28,8 +28,7 @@
 #define TOK_MODEL_SETTINGS     36u
 #define TOK_MODEL_SETTINGS_END 37u
 
-#define PR_WARN_CTX_POS        20000u
-#define PR_MAX_SAFE_PREFILL    26500u
+#define PR_WARN_CTX_POS        22000u
 #define PR_MAX_AGENT_STEPS     25
 
 /* ---------- Growable String ---------- */
@@ -1238,13 +1237,54 @@ static void *agent_worker_main(void *arg) {
             break;
         }
 
-        /* Respect MAX_SAFE_PREFILL headroom */
+        /* Dynamic KV headroom check (NEVER emit an orphan [/TOOL_RESULTS] when pos is high!) */
         if (res_ids.len > 0) {
-            if (ipc->pos + res_ids.len > PR_MAX_SAFE_PREFILL) {
-                size_t allow = (PR_MAX_SAFE_PREFILL > ipc->pos + 16u) ? (PR_MAX_SAFE_PREFILL - ipc->pos - 16u) : 0;
-                if (allow < res_ids.len) {
+            pthread_mutex_lock(&ipc->mu);
+            uint32_t cur_pos = ipc->pos;
+            uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
+            pthread_mutex_unlock(&ipc->mu);
+            uint32_t safe_prefill = (mseq > 1536u) ? (mseq - 1536u) : mseq;
+
+            /* If earlier tool steps in THIS turn fill KV, evict them mid-turn to make room! */
+            if (cur_pos + res_ids.len > safe_prefill && gc_tools && tool_steps > 1 && last_step_end > tool_trace_start) {
+                uint32_t evicted = 0;
+                if (rpc_kv_evict(ipc, tool_trace_start, last_step_end, &evicted) && evicted > 0) {
+                    pthread_mutex_lock(&ipc->mu);
+                    ipc->total_tool_gc += evicted;
+                    cur_pos = ipc->pos;
+                    if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
+                        ipc->turns[ipc->n_turns - 1].tool_gc_evicted += evicted;
+                        ipc->turns[ipc->n_turns - 1].kv_end = ipc->pos;
+                    }
+                    pthread_mutex_unlock(&ipc->mu);
+                    last_step_end = tool_trace_start;
+                }
+            }
+
+            if (cur_pos + res_ids.len > safe_prefill) {
+                size_t allow = (safe_prefill > cur_pos + 32u) ? (safe_prefill - cur_pos - 32u) : 0;
+                if (allow >= 96u) {
+                    /* Keep opening TOK_TOOL_RES + prefix intact and close cleanly with TOK_TOOL_RES_END */
                     res_ids.len = allow;
                     tokvec_push(&res_ids, TOK_TOOL_RES_END);
+                } else {
+                    /* KV window is genuinely full — do NOT append corrupt orphan [/TOOL_RESULTS]! */
+                    tokvec_free(&res_ids);
+                    pthread_mutex_lock(&ipc->mu);
+                    if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
+                        PrTurn *at = &ipc->turns[ipc->n_turns - 1];
+                        char warn[320];
+                        snprintf(warn, sizeof(warn),
+                                 "\n[Context window full (%u / %u tokens) — cannot feed tool results back to Nano. "
+                                 "Click Compact Now below (or type /compact) to free space and continue.]",
+                                 cur_pos, mseq);
+                        pr_str_append(&at->text, warn, strlen(warn));
+                    }
+                    snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+                             "Context full (%u/%u) — click Compact Now", cur_pos, mseq);
+                    pthread_mutex_unlock(&ipc->mu);
+                    pr_plat_wakeup(ipc->plat);
+                    break;
                 }
             }
             bool app_ok = rpc_append_ids(ipc, res_ids.data, res_ids.len, false);
@@ -1338,7 +1378,26 @@ static void *agent_worker_main(void *arg) {
 finish:
     pthread_mutex_lock(&ipc->mu);
     if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
-        pr_str_clear(&ipc->turns[ipc->n_turns - 1].streaming_tools);
+        PrTurn *at = &ipc->turns[ipc->n_turns - 1];
+        pr_str_clear(&at->streaming_tools);
+        if (at->text.len == 0 && !ipc->cancel_requested) {
+            uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
+            char diag[320];
+            if (ipc->pos >= (mseq > 3072u ? mseq - 3072u : mseq)) {
+                snprintf(diag, sizeof(diag),
+                         "[Turn stopped with no output — KV context is nearly full (%u / %u tokens). "
+                         "Click Compact Now (or type /compact) to free space and continue.]",
+                         ipc->pos, mseq);
+            } else if (ipc->sock_fd < 0) {
+                snprintf(diag, sizeof(diag), "[Turn stopped: disconnected from engine.]");
+            } else {
+                snprintf(diag, sizeof(diag),
+                         "[Model ended turn without a text reply (pos %u / %u; status: %s). "
+                         "Inspect Trace or run /compact.]",
+                         ipc->pos, mseq, ipc->status_msg);
+            }
+            pr_str_append(&at->text, diag, strlen(diag));
+        }
     }
     ipc->agent_busy = false;
     ipc->cancel_requested = false;

@@ -669,7 +669,7 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
     float ed_pref_h = pr_ui_text_edit_preferred_height(ui, &app->composer, ed_w, 48.0f, max_comp_h - 20.0f);
     float composer_h = ed_pref_h + 20.0f;
 
-    /* Check if a browser approval banner is pending */
+    /* Check if a browser approval banner is pending or KV context is nearly full */
     pthread_mutex_lock(&app->ipc.mu);
     bool appr_pending = app->ipc.approval.pending;
     char appr_act[32], appr_tgt[512];
@@ -679,6 +679,9 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
                    app->ipc.state == PR_CONN_STREAMING ||
                    app->ipc.state == PR_CONN_PREFILLING ||
                    app->ipc.state == PR_CONN_TOOL_EXEC;
+    uint32_t cur_pos = app->ipc.pos;
+    uint32_t max_seq = app->ipc.max_seq ? app->ipc.max_seq : 32768u;
+    bool kv_high = (app->ipc.sock_fd >= 0 && cur_pos >= (max_seq * 78u / 100u));
     bool notes_dirty = app->ipc.tools.notes_dirty;
     if (notes_dirty) app->ipc.tools.notes_dirty = false;
     pthread_mutex_unlock(&app->ipc.mu);
@@ -686,8 +689,10 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
     if (notes_dirty) pr_app_refresh_notes(app);
 
     float appr_h = appr_pending ? 58.0f : 0.0f;
-    PrRect log_r = pr_rect(r.x0, r.y0, r.x1, r.y1 - composer_h - appr_h - 1.0f);
+    float warn_h = (!appr_pending && kv_high) ? 32.0f : 0.0f;
+    PrRect log_r = pr_rect(r.x0, r.y0, r.x1, r.y1 - composer_h - appr_h - warn_h - 1.0f);
     PrRect appr_r = pr_rect(r.x0, r.y1 - composer_h - appr_h, r.x1, r.y1 - composer_h);
+    PrRect warn_r = pr_rect(r.x0, r.y1 - composer_h - warn_h, r.x1, r.y1 - composer_h);
     PrRect comp_bar = pr_rect(r.x0, r.y1 - composer_h, r.x1, r.y1);
 
     /* Pending file jump / trace inspect / clipboard copy (deferred until mutex released) */
@@ -1034,6 +1039,28 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
     if (copy_buf) {
         pr_plat_clipboard_set(copy_buf, copy_len);
         free(copy_buf);
+    }
+
+    /* Inline Context-Nearly-Full Warning Banner with 1-click Compact Now */
+    if (!appr_pending && kv_high) {
+        pr_plat_push_rect(ui->plat, warn_r, pr_rgb(0x241D14), clip, 0.0f, 0.0f, 0.5f);
+        pr_plat_push_rect(ui->plat, pr_rect(warn_r.x0, warn_r.y0, warn_r.x1, warn_r.y0 + 1.5f), ui->theme.amber, clip, 0.0f, 0.0f, 0.5f);
+        char wmsg[160];
+        snprintf(wmsg, sizeof(wmsg), "Context %u / %u (%.0f%%) — compact to keep tools running",
+                 cur_pos, max_seq, 100.0f * (float)cur_pos / (float)max_seq);
+        PrRect wclip = pr_rect_intersect(pr_rect(warn_r.x0 + 10.0f, warn_r.y0, warn_r.x1 - 178.0f, warn_r.y1), clip);
+        pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 11.0f, (PrVec2){warn_r.x0 + 10.0f, warn_r.y0 + 8.0f},
+                          ui->theme.amber, wclip, wmsg, strlen(wmsg));
+        if (!is_busy) {
+            if (pr_ui_button(ui, pr_ui_hash("chat_compact_now"), pr_rect(warn_r.x1 - 170.0f, warn_r.y0 + 4.0f, warn_r.x1 - 74.0f, warn_r.y1 - 4.0f),
+                             clip, "Compact Now", true)) {
+                pr_ipc_compact(&app->ipc);
+            }
+            if (pr_ui_button(ui, pr_ui_hash("chat_reset_kv"), pr_rect(warn_r.x1 - 68.0f, warn_r.y0 + 4.0f, warn_r.x1 - 10.0f, warn_r.y1 - 4.0f),
+                             clip, "Reset", false)) {
+                pr_ipc_reset(&app->ipc);
+            }
+        }
     }
 
     /* Inline Browser Approval Bar (when google_search / visit_page awaits user consent) */

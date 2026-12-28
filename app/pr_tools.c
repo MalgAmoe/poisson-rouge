@@ -1088,7 +1088,7 @@ static void exec_grep(PrTools *t, const char *args_json, PrToolResult *res) {
         goto done;
     }
 
-    /* Try ripgrep first if installed, else native C recursive walker */
+    /* Try ripgrep first, else macOS /usr/bin/grep -rnE (supports full regex like a|b), else native walker */
     const char *rg_bin = NULL;
     if (access("/opt/homebrew/bin/rg", X_OK) == 0) rg_bin = "/opt/homebrew/bin/rg";
     else if (access("/usr/local/bin/rg", X_OK) == 0) rg_bin = "/usr/local/bin/rg";
@@ -1101,6 +1101,30 @@ static void exec_grep(PrTools *t, const char *args_json, PrToolResult *res) {
         argv[ac++] = "--line-number";
         argv[ac++] = "--color=never";
         argv[ac++] = "--max-count=120";
+        if (ignore_case) argv[ac++] = "-i";
+        argv[ac++] = "--";
+        argv[ac++] = pat.data;
+        argv[ac++] = norm_rel[0] ? norm_rel : ".";
+        argv[ac] = NULL;
+
+        int ec = 0;
+        run_capture_argv(argv, t->workspace_real, 12, t->is_cancelled, t->cancel_ud, &res->output, &ec);
+        res->ok = true;
+        if (res->output.len == 0) pr_buf_printf(&res->output, "No matches for '%s'.", pat.data);
+    } else if (access("/usr/bin/grep", X_OK) == 0) {
+        struct stat st;
+        bool is_dir = (stat(abs_p, &st) == 0 && S_ISDIR(st.st_mode));
+        const char *argv[14];
+        int ac = 0;
+        argv[ac++] = "/usr/bin/grep";
+        argv[ac++] = is_dir ? "-rnEI" : "-nEI";
+        argv[ac++] = "-m";
+        argv[ac++] = "120";
+        if (is_dir) {
+            argv[ac++] = "--exclude-dir=.git";
+            argv[ac++] = "--exclude-dir=build";
+            argv[ac++] = "--exclude-dir=weights";
+        }
         if (ignore_case) argv[ac++] = "-i";
         argv[ac++] = "--";
         argv[ac++] = pat.data;

@@ -529,7 +529,12 @@ int main(void) {
         assert(r.ok && strstr(r.output.data, "GIANT_LINE_START") != NULL);
         assert(strstr(r.output.data, "line 81 truncated") != NULL);
         pr_tool_result_free(&r);
-        printf("[OK] large dense Markdown read_file + lossless more() pagination + giant single-line handling\n");
+
+        /* Regex alternation in grep() works natively (e.g. Strat|Fender) */
+        exec_helper(&tools, "grep", "{\"pattern\":\"END_LINE_05|GIANT_LINE_START\",\"path\":\"chatgpt_long.md\"}", &r);
+        assert(r.ok && strstr(r.output.data, "END_LINE_05") != NULL && strstr(r.output.data, "GIANT_LINE_START") != NULL);
+        pr_tool_result_free(&r);
+        printf("[OK] large dense Markdown read_file + lossless more() pagination + giant single-line + regex grep\n");
     }
 
     pr_tools_destroy(&tools);
