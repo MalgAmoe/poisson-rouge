@@ -671,6 +671,23 @@ static void render_frame(PrPlatform *p) {
     [self setNeedsDisplay:YES];
 }
 
+- (BOOL)performKeyEquivalent:(NSEvent *)e {
+    NSEventModifierFlags flags = e.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+    if (flags & NSEventModifierFlagCommand) {
+        NSString *ch = e.charactersIgnoringModifiers.lowercaseString;
+        /* Keep standard macOS app/window shortcuts handled by AppKit/menu bar */
+        if ([ch isEqualToString:@"q"] || [ch isEqualToString:@"h"] ||
+            [ch isEqualToString:@"m"] || [ch isEqualToString:@"w"]) {
+            return [super performKeyEquivalent:e];
+        }
+        if (self.window.isKeyWindow) {
+            [self keyDown:e];
+            return YES;
+        }
+    }
+    return [super performKeyEquivalent:e];
+}
+
 - (void)keyDown:(NSEvent *)e {
     PrPlatform *p = self.plat;
     p->mods = translate_mods(e.modifierFlags);

@@ -428,10 +428,32 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         app->composer.len = lplen - 1;
         app->composer.buf[app->composer.len] = '\0';
         app->composer.cursor = app->composer.len;
+        app->composer.sel_anchor = app->composer.len;
         PrEvent ev = { .kind = PR_EV_TEXT };
         ev.text[0] = long_prompt[lplen - 1];
         ev.text[1] = '\0';
         pr_plat_inject_event(plat, ev);
+    } else if (strcmp(name, "text-selection") == 0) {
+        populate_telemetry(&app->ipc);
+        populate_rich_conversation(&app->ipc);
+        focus_panel_view(app, VIEW_CONVERSATION);
+        /* Also put text in composer with a selected word */
+        const char *cp = "Copy selected substring from prompt composer";
+        size_t cplen = strlen(cp);
+        memcpy(app->composer.buf, cp, cplen + 1);
+        app->composer.len = cplen;
+        app->composer.sel_anchor = 5;
+        app->composer.cursor = 23; /* "selected substring" */
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+        /* Drag-select across the Assistant answer ("Fixed in src/server.c:722. write_all_fd()...") */
+        PrEvent md = { .kind = PR_EV_MOUSE_DOWN, .pos = { 410.0f, 360.0f }, .button = 0, .clicks = 1 };
+        pr_plat_inject_event(plat, md);
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+        PrEvent mm = { .kind = PR_EV_MOUSE_MOVE, .pos = { 760.0f, 382.0f } };
+        pr_plat_inject_event(plat, mm);
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+        PrEvent mu = { .kind = PR_EV_MOUSE_UP, .pos = { 760.0f, 382.0f }, .button = 0 };
+        pr_plat_inject_event(plat, mu);
     } else if (strcmp(name, "kv-inspector") == 0) {
         populate_telemetry(&app->ipc);
         int kti = 0;
@@ -478,6 +500,14 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
             ok = false;
         }
     }
+    /* For text-selection, assert that dragging across the Assistant message created a real non-empty selection! */
+    if (ok && strcmp(name, "text-selection") == 0) {
+        if (app->ui.text_sel.owner_key == 0 || app->ui.text_sel.anchor == app->ui.text_sel.caret) {
+            fprintf(stderr, "[inspect_ui] FAIL text-selection: expected non-empty selection in Conversation (owner=%llu, %zu..%zu)\n",
+                    (unsigned long long)app->ui.text_sel.owner_key, app->ui.text_sel.anchor, app->ui.text_sel.caret);
+            ok = false;
+        }
+    }
     if (ok) {
         printf("[inspect_ui] PASS %-24s (%dx%d @ %.0fx, %d widgets) -> %s\n",
                name, w, h, (double)scale, obs->count, png_path);
@@ -509,6 +539,7 @@ int main(int argc, char **argv) {
         "sessions-panel",
         "conversation-tools-diff",
         "composer-multiline",
+        "text-selection",
         "streaming-tool-viz",
         "browser-approval",
         "command-palette",

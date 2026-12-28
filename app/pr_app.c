@@ -722,24 +722,26 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
         if (t->role == PR_TURN_USER) {
             float th = pr_ui_measure_wrapped(ui, PR_FONT_UI, 13.0f, max_w - 20.0f, t->text.data, t->text.len);
             PrRect card = pr_rect(log_r.x0 + pad, y, log_r.x1 - pad - 8.0f, y + th + 20.0f);
-            if (card.y1 >= sc.clip.y0 && card.y0 <= sc.clip.y1) {
+            uint64_t uk = pr_ui_hash("sel_user") ^ ((uint64_t)(i + 1) * 0x9E3779B97F4A7C15ULL);
+            if ((card.y1 >= sc.clip.y0 && card.y0 <= sc.clip.y1) || ui->text_sel.owner_key == uk) {
                 pr_plat_push_rect(ui->plat, card, pr_rgb(0x1C222D), sc.clip, 5.0f, 0.0f, 0.5f);
                 pr_plat_push_rect(ui->plat, pr_rect(card.x0, card.y0, card.x0 + 3.0f, card.y1), ui->theme.blue, sc.clip, 1.0f, 0.0f, 0.5f);
                 pr_plat_push_rect(ui->plat, card, ui->theme.border, sc.clip, 5.0f, 1.0f, 0.5f);
-                pr_ui_draw_wrapped(ui, PR_FONT_UI, 13.0f, (PrVec2){card.x0 + 12.0f, card.y0 + 9.0f},
-                                   max_w - 20.0f, ui->theme.text, sc.clip, t->text.data, t->text.len);
+                pr_ui_draw_selectable_wrapped(ui, uk, PR_FONT_UI, 13.0f, (PrVec2){card.x0 + 12.0f, card.y0 + 9.0f},
+                                              max_w - 20.0f, ui->theme.text, sc.clip, t->text.data, t->text.len);
             }
             y += pr_rect_h(card) + 10.0f;
         } else if (t->role == PR_TURN_SYSTEM_NOTE) {
             float th = pr_ui_measure_wrapped(ui, PR_FONT_MONO, 12.0f, max_w - 20.0f, t->text.data, t->text.len);
             PrRect card = pr_rect(log_r.x0 + pad, y, log_r.x1 - pad - 8.0f, y + th + 26.0f);
-            if (card.y1 >= sc.clip.y0 && card.y0 <= sc.clip.y1) {
+            uint64_t nk = pr_ui_hash("sel_sys") ^ ((uint64_t)(i + 1) * 0x9E3779B97F4A7C15ULL);
+            if ((card.y1 >= sc.clip.y0 && card.y0 <= sc.clip.y1) || ui->text_sel.owner_key == nk) {
                 pr_plat_push_rect(ui->plat, card, pr_rgb(0x13201D), sc.clip, 5.0f, 0.0f, 0.5f);
                 pr_plat_push_rect(ui->plat, pr_rect(card.x0, card.y0, card.x0 + 3.0f, card.y1), ui->theme.green, sc.clip, 1.0f, 0.0f, 0.5f);
                 pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 10.0f, (PrVec2){card.x0 + 10.0f, card.y0 + 5.0f},
                                   ui->theme.green, sc.clip, "COMPACTED HANDOFF", 17);
-                pr_ui_draw_wrapped(ui, PR_FONT_MONO, 12.0f, (PrVec2){card.x0 + 10.0f, card.y0 + 20.0f},
-                                   max_w - 20.0f, ui->theme.text, sc.clip, t->text.data, t->text.len);
+                pr_ui_draw_selectable_wrapped(ui, nk, PR_FONT_MONO, 12.0f, (PrVec2){card.x0 + 10.0f, card.y0 + 20.0f},
+                                              max_w - 20.0f, ui->theme.text, sc.clip, t->text.data, t->text.len);
             }
             y += pr_rect_h(card) + 12.0f;
         } else {
@@ -947,10 +949,11 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
                 y += card_h + 6.0f;
             }
 
-            /* 3. Assistant answer */
+            /* 3. Assistant answer (selectable + Cmd+C) */
             if (t->text.len > 0) {
-                float ah = pr_ui_draw_wrapped(ui, PR_FONT_MONO, 13.0f, (PrVec2){log_r.x0 + pad + 4.0f, y},
-                                              max_w - 8.0f, ui->theme.text, sc.clip, t->text.data, t->text.len);
+                uint64_t ak = pr_ui_hash("sel_asst") ^ ((uint64_t)(i + 1) * 0x517CC1B727220A95ULL);
+                float ah = pr_ui_draw_selectable_wrapped(ui, ak, PR_FONT_MONO, 13.0f, (PrVec2){log_r.x0 + pad + 4.0f, y},
+                                                         max_w - 8.0f, ui->theme.text, sc.clip, t->text.data, t->text.len);
                 y += ah + 6.0f;
             }
 
@@ -1632,9 +1635,10 @@ static void draw_view_kv_inspector(PrApp *app, PrRect r, PrRect clip) {
     pthread_mutex_lock(&app->ipc.mu);
     float dh = 0.0f;
     if (app->ipc.kv_history_dump.len > 0) {
-        dh = pr_ui_draw_wrapped(ui, PR_FONT_MONO, 10.5f, (PrVec2){dump_r.x0 + 6.0f, dump_r.y0 + 6.0f - sc.scroll_y},
-                                pr_rect_w(dump_r) - 16.0f, ui->theme.text_muted, sc.clip,
-                                app->ipc.kv_history_dump.data, app->ipc.kv_history_dump.len);
+        dh = pr_ui_draw_selectable_wrapped(ui, pr_ui_hash("sel_kv_dump"), PR_FONT_MONO, 10.5f,
+                                           (PrVec2){dump_r.x0 + 6.0f, dump_r.y0 + 6.0f - sc.scroll_y},
+                                           pr_rect_w(dump_r) - 16.0f, ui->theme.text_muted, sc.clip,
+                                           app->ipc.kv_history_dump.data, app->ipc.kv_history_dump.len);
     } else {
         pr_plat_draw_text(ui->plat, PR_FONT_UI, 11.0f, (PrVec2){dump_r.x0 + 8.0f, dump_r.y0 + 8.0f},
                           ui->theme.text_dim, sc.clip, "Click [Dump KV] to inspect exact live tokens.", 45);
@@ -1775,8 +1779,10 @@ static void draw_view_trace(PrApp *app, PrRect r, PrRect clip) {
                     pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 10.0f, (PrVec2){tc.x0 + 8.0f, tc.y0 + 4.0f},
                                       ui->theme.amber, sc.clip, th_hdr, strlen(th_hdr));
                     if (it->expanded && it->text.len > 0) {
-                        pr_ui_draw_wrapped(ui, PR_FONT_MONO, 10.5f, (PrVec2){tc.x0 + 8.0f, tc.y0 + 20.0f},
-                                           max_w - 16.0f, ui->theme.text_muted, sc.clip, it->text.data, it->text.len);
+                        pr_ui_draw_selectable_wrapped(ui, hk ^ 0x7171ULL, PR_FONT_MONO, 10.5f,
+                                                      (PrVec2){tc.x0 + 8.0f, tc.y0 + 20.0f},
+                                                      max_w - 16.0f, ui->theme.text_muted, sc.clip,
+                                                      it->text.data, it->text.len);
                     }
                 }
                 y += ch + 5.0f;
@@ -1834,15 +1840,23 @@ static void draw_view_trace(PrApp *app, PrRect r, PrRect clip) {
                     if (te->expanded) {
                         float cy = tc.y0 + 24.0f;
                         if (te->args_preview.len > 0) {
-                            cy += pr_ui_draw_wrapped(ui, PR_FONT_MONO, 10.0f, (PrVec2){tc.x0 + 8.0f, cy},
-                                                     max_w - 18.0f, ui->theme.text_dim, sc.clip,
-                                                     te->args_preview.data, te->args_preview.len) + 4.0f;
+                            cy += pr_ui_draw_selectable_wrapped(ui, hk ^ 0xA465ULL, PR_FONT_MONO, 10.0f,
+                                                                (PrVec2){tc.x0 + 8.0f, cy},
+                                                                max_w - 18.0f, ui->theme.text_dim, sc.clip,
+                                                                te->args_preview.data, te->args_preview.len) + 4.0f;
                         }
                         if (te->preview.len > 0) {
                             pr_plat_push_rect(ui->plat, pr_rect(tc.x0 + 4.0f, cy, tc.x1 - 4.0f, cy + 1.0f),
                                               ui->theme.border, sc.clip, 0.0f, 0.0f, 0.5f);
-                            draw_tool_preview_lines(ui, (PrVec2){tc.x0 + 8.0f, cy + 4.0f},
-                                                    max_w - 18.0f, sc.clip, te->preview.data, te->preview.len, te->is_diff);
+                            if (te->is_diff) {
+                                draw_tool_preview_lines(ui, (PrVec2){tc.x0 + 8.0f, cy + 4.0f},
+                                                        max_w - 18.0f, sc.clip, te->preview.data, te->preview.len, true);
+                            } else {
+                                pr_ui_draw_selectable_wrapped(ui, hk ^ 0xB770ULL, PR_FONT_MONO, 11.0f,
+                                                              (PrVec2){tc.x0 + 8.0f, cy + 4.0f},
+                                                              max_w - 18.0f, ui->theme.text_muted, sc.clip,
+                                                              te->preview.data, te->preview.len);
+                            }
                         }
                     }
                 }

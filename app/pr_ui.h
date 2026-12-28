@@ -82,10 +82,16 @@ typedef struct {
     size_t len;
     size_t cap;
     size_t cursor;
-    bool   select_all;
+    size_t sel_anchor;
     float  scroll_x;
     float  scroll_y;
 } PrTextEdit;
+
+typedef struct {
+    uint64_t owner_key;
+    size_t   anchor;
+    size_t   caret;
+} PrUiTextSel;
 
 typedef struct {
     PrPlatform  *plat;
@@ -96,6 +102,8 @@ typedef struct {
     bool         mouse_down;
     bool         mouse_pressed;
     bool         mouse_released;
+    int          mouse_clicks;
+    uint32_t     mouse_mods;
     PrVec2       scroll_delta;
     PrEvent      events[64];
     bool         events_taken[64];
@@ -106,6 +114,7 @@ typedef struct {
     uint64_t     active_key;
     uint64_t     focus_key;
     PrTabDrag    tab_drag;
+    PrUiTextSel  text_sel;
 
     PrWidgetSlot slots[PR_UI_STATE_CAP];
     PrUiObs     *obs; /* Optional headless inspection recorder (NULL in normal mode) */
@@ -164,6 +173,11 @@ void        pr_ui_scroll_end(PrUi *ui, PrScrollCtx *sc, float total_content_h);
 /* Wrapped text measurement & rendering (returns total height used in logical points) */
 float pr_ui_measure_wrapped(PrUi *ui, PrFontKind font, float pt, float max_w, const char *text, size_t len);
 float pr_ui_draw_wrapped(PrUi *ui, PrFontKind font, float pt, PrVec2 pos, float max_w, PrColor col, PrRect clip, const char *text, size_t len);
+/* Selectable read-only wrapped text (click/drag/double-click/triple-click + Cmd+C / Cmd+A) */
+float pr_ui_draw_selectable_wrapped(
+    PrUi *ui, uint64_t key, PrFontKind font, float pt, PrVec2 pos, float max_w,
+    PrColor col, PrRect clip, const char *text, size_t len
+);
 
 /* Sparkline bar graph (RAD telemetry panel) */
 void pr_ui_sparkline(

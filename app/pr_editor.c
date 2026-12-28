@@ -383,8 +383,9 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
         }
     }
 
-    /* Click-to-place caret (and drag selection) on any visible line */
+    /* Click-to-place caret (and drag / double-click word / triple-click line selection) on any visible line */
     if (sig.pressed || sig.dragging) {
+        if (sig.pressed) ui->text_sel.owner_key = 0;
         int target_ln = (int)floorf((ui->mouse.y - (r.y0 + 10.0f - sc.scroll_y)) / lh) + 1;
         if (target_ln < 1) target_ln = 1;
         size_t p = 0;
@@ -407,8 +408,24 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
                 scan = nxt;
             }
         }
-        ed->cursor = best;
-        if (sig.pressed) ed->sel_anchor = best;
+        if (sig.pressed) {
+            if (ui->mouse_clicks >= 3) {
+                ed->sel_anchor = p;
+                ed->cursor = le;
+            } else if (ui->mouse_clicks == 2 && p < le) {
+                size_t wa = best, wb = best;
+                if (wa >= le && wa > p) wa--;
+                while (wa > p && (isalnum((unsigned char)ed->buf[wa - 1]) || ed->buf[wa - 1] == '_')) wa--;
+                while (wb < le && (isalnum((unsigned char)ed->buf[wb]) || ed->buf[wb] == '_')) wb++;
+                ed->sel_anchor = wa;
+                ed->cursor = wb;
+            } else {
+                ed->cursor = best;
+                if (!(ui->mouse_mods & PR_MOD_SHIFT)) ed->sel_anchor = best;
+            }
+        } else if (sig.dragging && ui->mouse_clicks <= 1) {
+            ed->cursor = best;
+        }
     }
 
     /* Gutter background */
@@ -534,12 +551,13 @@ static void draw_preview_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, Pr
             float ch = pr_ui_measure_wrapped(ui, PR_FONT_MONO, 11.5f, max_w - 20.0f, ls, ll);
             if (ch < 16.0f) ch = 16.0f;
             PrRect cr = pr_rect(r.x0 + pad, y, r.x1 - pad - 8.0f, y + ch + 4.0f);
-            if (cr.y1 >= sc.clip.y0 && cr.y0 <= sc.clip.y1) {
+            uint64_t pk = key ^ ((uint64_t)lno * 0x517CC1B727220A95ULL);
+            if ((cr.y1 >= sc.clip.y0 && cr.y0 <= sc.clip.y1) || ui->text_sel.owner_key == pk) {
                 pr_plat_push_rect(ui->plat, cr, pr_rgb(0x0E1117), sc.clip, 2.0f, 0.0f, 0.5f);
                 pr_plat_push_rect(ui->plat, pr_rect(cr.x0, cr.y0, cr.x0 + 2.5f, cr.y1), ui->theme.purple, sc.clip, 0.0f, 0.0f, 0.5f);
                 if (ll > 0) {
-                    pr_ui_draw_wrapped(ui, PR_FONT_MONO, 11.5f, (PrVec2){cr.x0 + 10.0f, cr.y0 + 2.0f},
-                                       max_w - 20.0f, pr_rgb(0xC9D1D9), sc.clip, ls, ll);
+                    pr_ui_draw_selectable_wrapped(ui, pk, PR_FONT_MONO, 11.5f, (PrVec2){cr.x0 + 10.0f, cr.y0 + 2.0f},
+                                                  max_w - 20.0f, pr_rgb(0xC9D1D9), sc.clip, ls, ll);
                 }
             }
             y += ch + 4.0f;
@@ -561,8 +579,9 @@ static void draw_preview_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, Pr
             float hpt = (lvl == 1) ? 19.0f : (lvl == 2 ? 15.5f : 13.5f);
             PrColor hcol = (lvl == 1) ? ui->theme.text : (lvl == 2 ? ui->theme.blue : ui->theme.amber);
             y += (lvl == 1) ? 6.0f : 4.0f;
-            float hh = pr_ui_draw_wrapped(ui, PR_FONT_UI_BOLD, hpt, (PrVec2){r.x0 + pad, y},
-                                          max_w, hcol, sc.clip, txt, tlen);
+            uint64_t pk = key ^ ((uint64_t)lno * 0x517CC1B727220A95ULL);
+            float hh = pr_ui_draw_selectable_wrapped(ui, pk, PR_FONT_UI_BOLD, hpt, (PrVec2){r.x0 + pad, y},
+                                                     max_w, hcol, sc.clip, txt, tlen);
             y += hh + 4.0f;
             if (lvl == 1 && y >= sc.clip.y0 && y <= sc.clip.y1) {
                 pr_plat_push_rect(ui->plat, pr_rect(r.x0 + pad, y, r.x1 - pad - 8.0f, y + 1.0f),
@@ -577,11 +596,12 @@ static void draw_preview_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, Pr
             strip_md_inline(txt, tlen, clean, sizeof(clean));
             float qh = pr_ui_measure_wrapped(ui, PR_FONT_UI, 12.5f, max_w - 20.0f, clean, strlen(clean));
             PrRect qr = pr_rect(r.x0 + pad, y, r.x1 - pad - 8.0f, y + qh + 10.0f);
-            if (qr.y1 >= sc.clip.y0 && qr.y0 <= sc.clip.y1) {
+            uint64_t pk = key ^ ((uint64_t)lno * 0x517CC1B727220A95ULL);
+            if ((qr.y1 >= sc.clip.y0 && qr.y0 <= sc.clip.y1) || ui->text_sel.owner_key == pk) {
                 pr_plat_push_rect(ui->plat, qr, pr_rgba(0x58A6FF, 0.07f), sc.clip, 3.0f, 0.0f, 0.5f);
                 pr_plat_push_rect(ui->plat, pr_rect(qr.x0, qr.y0, qr.x0 + 3.0f, qr.y1), ui->theme.blue, sc.clip, 0.0f, 0.0f, 0.5f);
-                pr_ui_draw_wrapped(ui, PR_FONT_UI, 12.5f, (PrVec2){qr.x0 + 12.0f, qr.y0 + 5.0f},
-                                   max_w - 20.0f, ui->theme.text_muted, sc.clip, clean, strlen(clean));
+                pr_ui_draw_selectable_wrapped(ui, pk, PR_FONT_UI, 12.5f, (PrVec2){qr.x0 + 12.0f, qr.y0 + 5.0f},
+                                              max_w - 20.0f, ui->theme.text_muted, sc.clip, clean, strlen(clean));
             }
             y += pr_rect_h(qr) + 6.0f;
         } else if (ll >= 6 && (ls[0] == '-' || ls[0] == '*') && ls[1] == ' ' && ls[2] == '[' &&
@@ -610,9 +630,10 @@ static void draw_preview_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, Pr
                                       ui->theme.green, sc.clip, "v", 1);
                 }
             }
-            float th = pr_ui_draw_wrapped(ui, PR_FONT_UI, 13.0f, (PrVec2){r.x0 + pad + 24.0f, y},
-                                          max_w - 24.0f, checked ? ui->theme.text_dim : ui->theme.text,
-                                          sc.clip, clean, strlen(clean));
+            uint64_t pk = key ^ ((uint64_t)lno * 0x517CC1B727220A95ULL);
+            float th = pr_ui_draw_selectable_wrapped(ui, pk, PR_FONT_UI, 13.0f, (PrVec2){r.x0 + pad + 24.0f, y},
+                                                     max_w - 24.0f, checked ? ui->theme.text_dim : ui->theme.text,
+                                                     sc.clip, clean, strlen(clean));
             y += th + 5.0f;
         } else {
             /* Normal paragraph or bullet item */
@@ -630,8 +651,9 @@ static void draw_preview_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, Pr
             }
             char clean[1024];
             strip_md_inline(txt, tlen, clean, sizeof(clean));
-            float th = pr_ui_draw_wrapped(ui, PR_FONT_UI, 13.0f, (PrVec2){r.x0 + pad + indent, y},
-                                          max_w - indent, ui->theme.text, sc.clip, clean, strlen(clean));
+            uint64_t pk = key ^ ((uint64_t)lno * 0x517CC1B727220A95ULL);
+            float th = pr_ui_draw_selectable_wrapped(ui, pk, PR_FONT_UI, 13.0f, (PrVec2){r.x0 + pad + indent, y},
+                                                     max_w - indent, ui->theme.text, sc.clip, clean, strlen(clean));
             y += th + 4.0f;
 
             /* Render clickable [[Wiki Link]] pills right below any line containing [[...]] */
