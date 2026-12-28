@@ -1,6 +1,6 @@
 # Poisson Rouge — Native App, UI & Agent Harness Design Notes
 
-*Status: Living design note capturing empirical learnings from real 95.2B experiments and the target vision for a native desktop app. No UI stack or implementation is locked in yet.*
+*Status: Implemented on `app/rad-ui` as a zero-dependency native C11 + ARC Objective-C + Metal + CoreText RAD-style Markdown Vault & Research Workbench (`make app`, `./build/poisson_rouge_app`, `./verify_app.sh`). Original design notes & empirical laws preserved below.*
 
 ---
 

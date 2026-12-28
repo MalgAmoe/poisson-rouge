@@ -47,12 +47,4 @@ int64_t pr_tok_encode_chat_turn_ex(
     size_t             max_ids
 );
 
-int64_t pr_tok_encode_chat_turn(
-    const PrTokenizer *tok,
-    const char        *system_prompt, /* may be NULL */
-    const char        *user_prompt,
-    uint32_t          *out_ids,
-    size_t             max_ids
-);
-
 #endif /* POISSON_ROUGE_TOKENIZER_H */

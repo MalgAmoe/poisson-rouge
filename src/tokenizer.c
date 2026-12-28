@@ -666,13 +666,3 @@ int64_t pr_tok_encode_chat_turn_ex(
     if (inst_close >= 0 && n < max_ids) out_ids[n++] = (uint32_t)inst_close;
     return (int64_t)n;
 }
-
-int64_t pr_tok_encode_chat_turn(
-    const PrTokenizer *tok,
-    const char        *system_prompt,
-    const char        *user_prompt,
-    uint32_t          *out_ids,
-    size_t             max_ids
-) {
-    return pr_tok_encode_chat_turn_ex(tok, system_prompt, NULL, user_prompt, out_ids, max_ids);
-}

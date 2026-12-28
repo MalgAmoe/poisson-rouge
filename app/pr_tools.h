@@ -133,7 +133,6 @@ int pr_tools_active_jobs(PrTools *t);
 void pr_tools_execute(PrTools *t, const PrToolCall *call, PrToolResult *out);
 
 /* Utility: cleanly trim text on a line boundary (with optional spill artifact id) */
-void pr_trim_line_boundary(PrBuf *b, size_t max_chars);
 void pr_trim_line_boundary_id(PrBuf *b, size_t max_chars, int output_id, size_t orig_bytes);
 
 #ifdef __cplusplus

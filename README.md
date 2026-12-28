@@ -9,6 +9,7 @@
 ## Documentation & Results
 
 - [SPEC.md](SPEC.md) — Current-state architecture specification (hardware baseline, exact model geometry, 4-tier memory & binary formats, Metal 4.0 pipeline, and 128K performance baseline).
+- [docs/APP_AND_UI_DESIGN.md](docs/APP_AND_UI_DESIGN.md) — Native RAD-style desktop workbench & agent harness design notes.
 - [docs/DECISIONS.md](docs/DECISIONS.md) — Measured architecture decisions, tradeoffs, and reproduction fingerprints.
 - [docs/LOG.md](docs/LOG.md) — Full chronological M0–M9 experiment & benchmark journal.
 - [docs/HARNESS_AND_MEMORY_IDEAS.md](docs/HARNESS_AND_MEMORY_IDEAS.md) — Native harness, observability, and layered working-memory design notes.
@@ -27,6 +28,12 @@ make repack              # Lossless BF16 trunk (7.85 GiB) + native MXFP4 experts
 make repack-mxfp8        # Optional: Mixed BF16/MXFP8 trunk (4.77 GiB)
 make repack-fp4-trunk    # Daily driver: Surgical FP4-F16 trunk (2.85 GiB, +48 cached chunks, 128K ready)
 make repack-mtp          # Optional native MTP sidecars (80 MiB trunk + 1.6 GiB experts -> +22-49% decode speedup)
+make repack-vision       # Optional native Pixtral vision encoder (on-demand ~400 MiB, 0 MiB when idle)
+
+# Native macOS RAD-style Workbench App (Vault Editor, Backlinks, Sessions, Wake/Sleep Nano, Trace & KV X-Ray)
+make app                 # Build native C11 + ObjC ARC + Metal desktop app (build/poisson_rouge_app)
+./build/poisson_rouge_app
+./verify_app.sh          # Full 6-gate app & engine verification (unit tests, server, live E2E, Retina UI, vision parity)
 
 # Exact full-vocabulary NLL/KL + fresh-process speed & C11/tool-call gate
 uv run --no-project --with numpy --with mistral-common python3 tools/eval_precision.py \

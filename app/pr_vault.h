@@ -24,7 +24,6 @@ extern "C" {
 #define PR_MAX_VAULTS         32
 #define PR_MAX_VAULT_NOTES    2048
 #define PR_MAX_NOTE_LINKS     64
-#define PR_MAX_BACKLINKS      128
 
 typedef struct {
     char   name[128];

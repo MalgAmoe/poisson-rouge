@@ -198,10 +198,6 @@ void pr_trim_line_boundary_id(PrBuf *b, size_t max_chars, int output_id, size_t 
     }
 }
 
-void pr_trim_line_boundary(PrBuf *b, size_t max_chars) {
-    pr_trim_line_boundary_id(b, max_chars, 0, b ? b->len : 0);
-}
-
 /* ---------- Minimal JSON Argument Parser ---------- */
 
 const char *pr_json_find_key(const char *json, const char *key) {
@@ -2628,7 +2624,7 @@ static void exec_read_tool_output(PrTools *t, const char *args_json, PrToolResul
         p = nl + 1;
     }
     free(txt);
-    pr_trim_line_boundary(&res->output, PR_MAX_TOOL_CHARS);
+    pr_trim_line_boundary_id(&res->output, PR_MAX_TOOL_CHARS, 0, res->output.len);
 }
 
 /* ---------- Main Dispatch ---------- */

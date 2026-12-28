@@ -249,8 +249,6 @@ void pr_app_open_file_at(PrApp *app, const char *abs_path, const char *display_t
     if (!abs_path || !abs_path[0]) return;
     strncpy(app->viewer_abs_path, abs_path, sizeof(app->viewer_abs_path) - 1);
     strncpy(app->viewer_title, display_title ? display_title : abs_path, sizeof(app->viewer_title) - 1);
-    app->viewer_highlight_line = (target_line > 0) ? target_line : 0;
-    app->viewer_pending_scroll_line = (target_line > 0) ? target_line : 1;
     app->viewer_find_open = false;
     pr_str_clear(&app->viewer_diff_text);
 
@@ -308,11 +306,12 @@ void pr_app_open_file_at(PrApp *app, const char *abs_path, const char *display_t
     }
 
     /* 3. CSV / TSV -> Table Inspector, else Native Editable Markdown / Code Editor */
-    pr_str_append(&app->viewer_text, (const char *)raw, got);
-    free(raw);
     if (has_ext_ci(abs_path, ".csv") || has_ext_ci(abs_path, ".tsv")) {
+        pr_str_append(&app->viewer_text, (const char *)raw, got);
+        free(raw);
         app->viewer_mode = PR_VIEWER_TABLE;
     } else {
+        free(raw);
         app->viewer_mode = PR_VIEWER_TEXT;
         (void)pr_editor_load_file(&app->editor, abs_path, app->viewer_title, target_line);
         pr_ipc_set_active_note(&app->ipc, app->viewer_title);
@@ -713,10 +712,10 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
     if (app->ipc.n_turns == 0) {
         const char *welcome =
             "POISSON ROUGE — Native Metal RAD-Style Local Workbench\n\n"
-            "  • Engine: 95.2B NemoChonk-Nano (40 GDN + 8 SparseMQA, hybrid ngram+MTP)\n"
-            "  • Tools:  list_dir, grep, read_file + more(), edit_file ([upto]), bash, run_python,\n"
-            "            persistent notes, and isolated Chromium browser (google_search / visit_page)\n"
-            "  • Keys:   Cmd+K Command Palette  |  Cmd+O Open Folder  |  Esc Cancel  |  /compact";
+            "  • Engine: 95.2B NemoChonk-Nano (40 GDN + 8 SparseMQA, hybrid ngram+MTP, Pixtral vision)\n"
+            "  • Tools:  list_dir, file_map, grep, read_file + more(), edit_file ([upto]), view_image,\n"
+            "            bash, run_python (sandbox), read_tool_output, and isolated Chromium browser\n"
+            "  • Keys:   Cmd+N Note | Cmd+P Open | Cmd+E Preview | Cmd+K Menu | Esc Cancel | /compact";
         pr_ui_draw_wrapped(ui, PR_FONT_MONO, 12.0f, (PrVec2){log_r.x0 + pad, y + 6.0f}, max_w,
                            ui->theme.text_muted, sc.clip, welcome, strlen(welcome));
         y += 148.0f;
@@ -876,23 +875,6 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
                                       bsig.hovered ? ui->theme.text : ui->theme.blue, sc.clip, "Trace >", 7);
                 }
                 y += 30.0f;
-            }
-
-            /* Optional inline [THINK] block ONLY if user explicitly enabled Inline THINK toggle */
-            if (app->show_think && t->think.len > 0) {
-                float th = pr_ui_measure_wrapped(ui, PR_FONT_MONO, 11.5f, max_w - 20.0f, t->think.data, t->think.len);
-                PrRect tc = pr_rect(log_r.x0 + pad, y, log_r.x1 - pad - 8.0f, y + th + 26.0f);
-                if (tc.y1 >= sc.clip.y0 && tc.y0 <= sc.clip.y1) {
-                    pr_plat_push_rect(ui->plat, tc, pr_rgb(0x14171D), sc.clip, 4.0f, 0.0f, 0.5f);
-                    pr_plat_push_rect(ui->plat, pr_rect(tc.x0, tc.y0, tc.x0 + 2.5f, tc.y1), ui->theme.amber, sc.clip, 0.0f, 0.0f, 0.5f);
-                    char th_hdr[64];
-                    snprintf(th_hdr, sizeof(th_hdr), "THINK (%u tokens)", t->think_toks);
-                    pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 10.0f, (PrVec2){tc.x0 + 10.0f, tc.y0 + 5.0f},
-                                      ui->theme.amber, sc.clip, th_hdr, strlen(th_hdr));
-                    pr_ui_draw_wrapped(ui, PR_FONT_MONO, 11.5f, (PrVec2){tc.x0 + 10.0f, tc.y0 + 20.0f},
-                                       max_w - 20.0f, ui->theme.text_muted, sc.clip, t->think.data, t->think.len);
-                }
-                y += pr_rect_h(tc) + 8.0f;
             }
 
             /* 2. Actionable Inline Diff Cards (edit_file diffs stay directly reviewable in Conversation;
@@ -1193,7 +1175,15 @@ static void draw_view_file_viewer(PrApp *app, PrRect r, PrRect clip) {
         if (has_ext_ci(app->viewer_title, ".csv") || has_ext_ci(app->viewer_title, ".tsv")) {
             if (pr_ui_button(ui, pr_ui_hash("fv_tbl"), pr_rect(rx - 52.0f, hdr.y0 + 3.0f, rx, hdr.y1 - 4.0f), clip,
                              app->viewer_mode == PR_VIEWER_TABLE ? "Raw" : "Table", app->viewer_mode == PR_VIEWER_TABLE)) {
-                app->viewer_mode = (app->viewer_mode == PR_VIEWER_TABLE) ? PR_VIEWER_TEXT : PR_VIEWER_TABLE;
+                if (app->viewer_mode == PR_VIEWER_TABLE) {
+                    app->viewer_mode = PR_VIEWER_TEXT;
+                    if (strcmp(app->editor.abs_path, app->viewer_abs_path) != 0) {
+                        (void)pr_editor_load_file(&app->editor, app->viewer_abs_path, app->viewer_title, 0);
+                        pr_ipc_set_active_note(&app->ipc, app->viewer_title);
+                    }
+                } else {
+                    app->viewer_mode = PR_VIEWER_TABLE;
+                }
             }
             rx -= 58.0f;
         }
@@ -1242,8 +1232,6 @@ static void draw_view_file_viewer(PrApp *app, PrRect r, PrRect clip) {
         snprintf(ttl_buf, sizeof(ttl_buf), "%s  [HEX %zu bytes]", app->viewer_title, app->viewer_bin_len);
     } else if (app->viewer_title[0] && app->viewer_mode == PR_VIEWER_TEXT) {
         snprintf(ttl_buf, sizeof(ttl_buf), "%s%s", app->viewer_title, app->editor.dirty ? " *" : "");
-    } else if (app->viewer_title[0] && app->viewer_highlight_line > 0) {
-        snprintf(ttl_buf, sizeof(ttl_buf), "%s : L%d", app->viewer_title, app->viewer_highlight_line);
     } else if (app->viewer_title[0]) {
         snprintf(ttl_buf, sizeof(ttl_buf), "%s", app->viewer_title);
     } else {
@@ -1260,11 +1248,11 @@ static void draw_view_file_viewer(PrApp *app, PrRect r, PrRect clip) {
         pr_plat_push_rect(ui->plat, pr_rect(fr.x0, fr.y1 - 1.0f, fr.x1, fr.y1), ui->theme.border, clip, 0.0f, 0.0f, 0.5f);
         PrRect fe = pr_rect(fr.x0 + 8.0f, fr.y0 + 3.0f, fr.x0 + 260.0f, fr.y1 - 4.0f);
         bool fenter = pr_ui_text_edit(ui, pr_ui_hash("fv_find_edit"), fe, clip, &app->viewer_find_input, "Find in file...", false);
-        /* Count matches & jump on Next/Enter */
+        /* Count matches against live editor buffer & jump on Next/Enter */
         int n_matches = 0;
         int jump_to = 0;
-        if (app->viewer_find_input.len > 0 && app->viewer_text.data) {
-            const char *p = app->viewer_text.data, *end = p + app->viewer_text.len;
+        if (app->viewer_find_input.len > 0 && app->editor.buf && app->editor.len > 0) {
+            const char *p = app->editor.buf, *end = p + app->editor.len;
             int ln = 1;
             while (p < end) {
                 const char *nl = memchr(p, '\n', (size_t)(end - p));
@@ -1283,8 +1271,8 @@ static void draw_view_file_viewer(PrApp *app, PrRect r, PrRect clip) {
         if ((fenter || next_c) && n_matches > 0) {
             app->viewer_find_idx = (app->viewer_find_idx + 1) % n_matches;
             if (jump_to > 0) {
-                app->viewer_highlight_line = jump_to;
-                app->viewer_pending_scroll_line = jump_to;
+                app->editor.highlight_line = jump_to;
+                app->editor.pending_scroll_line = jump_to;
             }
         }
         char mb[48];
@@ -1392,29 +1380,7 @@ static void draw_view_file_viewer(PrApp *app, PrRect r, PrRect clip) {
         return;
     }
 
-    /* Mode D: Code / Text / Git Diff Viewer with gutter, syntax tinting, line highlight & Cmd+F match tint */
-    const PrStr *src_str = (app->viewer_mode == PR_VIEWER_DIFF) ? &app->viewer_diff_text : &app->viewer_text;
-    bool is_diff = (app->viewer_mode == PR_VIEWER_DIFF);
-    float gutter_w = 46.0f;
-    pr_plat_push_rect(ui->plat, pr_rect(body.x0, body.y0, body.x0 + gutter_w, body.y1), pr_rgb(0x13161C), clip, 0.0f, 0.0f, 0.5f);
-    pr_plat_push_rect(ui->plat, pr_rect(body.x0 + gutter_w, body.y0, body.x0 + gutter_w + 1.0f, body.y1), ui->theme.border, clip, 0.0f, 0.0f, 0.5f);
-
-    PrFontMetrics fm = pr_plat_font_metrics(ui->plat, PR_FONT_MONO, 11.5f);
-    uint64_t sc_key = pr_ui_hash("scroll_viewer");
-    if (app->viewer_pending_scroll_line > 0) {
-        PrWidgetSlot *sl = pr_ui_slot(ui, sc_key);
-        float target_y = (float)(app->viewer_pending_scroll_line - 1) * fm.line_height - pr_rect_h(body) * 0.25f;
-        if (target_y < 0.0f) target_y = 0.0f;
-        sl->scroll_y = target_y;
-        sl->scroll_target_y = target_y;
-        app->viewer_pending_scroll_line = 0;
-    }
-
-    bool is_md = has_ext_ci(app->viewer_title, ".md");
-    bool is_c  = has_ext_ci(app->viewer_title, ".c") || has_ext_ci(app->viewer_title, ".h") ||
-                 has_ext_ci(app->viewer_title, ".m") || has_ext_ci(app->viewer_title, ".metal");
-
-    /* Mode 4: Native Editable Markdown / Code Editor (when PR_VIEWER_TEXT) */
+    /* Mode D: Native Editable Markdown / Code Editor */
     if (app->viewer_mode == PR_VIEWER_TEXT) {
         if (!app->viewer_title[0]) {
             const char *empty = "No note open.\n\nPress Cmd+N (or click + Note) to create a Markdown note,\nCmd+P to quick-open any file, or Wake Nano for local 95B AI help.";
@@ -1440,16 +1406,21 @@ static void draw_view_file_viewer(PrApp *app, PrRect r, PrRect clip) {
         return;
     }
 
-    /* Mode 5: Git Diff viewer */
-    PrScrollCtx sc = pr_ui_scroll_begin(ui, sc_key, body, clip, false);
+    /* Mode E: Git Diff Viewer */
+    float gutter_w = 46.0f;
+    pr_plat_push_rect(ui->plat, pr_rect(body.x0, body.y0, body.x0 + gutter_w, body.y1), pr_rgb(0x13161C), clip, 0.0f, 0.0f, 0.5f);
+    pr_plat_push_rect(ui->plat, pr_rect(body.x0 + gutter_w, body.y0, body.x0 + gutter_w + 1.0f, body.y1), ui->theme.border, clip, 0.0f, 0.0f, 0.5f);
+
+    PrFontMetrics fm = pr_plat_font_metrics(ui->plat, PR_FONT_MONO, 11.5f);
+    PrScrollCtx sc = pr_ui_scroll_begin(ui, pr_ui_hash("scroll_viewer"), body, clip, false);
     float y = body.y0 + 8.0f - sc.scroll_y;
-    if (src_str->len > 0) {
+    if (app->viewer_diff_text.len > 0) {
         float code_x = body.x0 + gutter_w + 10.0f;
         float code_w = pr_rect_w(body) - gutter_w - 24.0f;
         if (code_w < 80.0f) code_w = 80.0f;
 
-        const char *p = src_str->data;
-        const char *end = p + src_str->len;
+        const char *p = app->viewer_diff_text.data;
+        const char *end = p + app->viewer_diff_text.len;
         int lno = 1;
         while (p < end) {
             const char *nl = memchr(p, '\n', (size_t)(end - p));
@@ -1458,46 +1429,18 @@ static void draw_view_file_viewer(PrApp *app, PrRect r, PrRect clip) {
             if (lh < fm.line_height) lh = fm.line_height;
 
             if (y + lh >= sc.clip.y0 && y <= sc.clip.y1) {
-                bool is_hl = (!is_diff && app->viewer_highlight_line > 0 && lno == app->viewer_highlight_line);
-                bool is_match = (!is_diff && app->viewer_find_open && app->viewer_find_input.len > 0 &&
-                                 line_contains_ci(p, ll, app->viewer_find_input.buf, app->viewer_find_input.len));
-                if (is_hl) {
-                    pr_plat_push_rect(ui->plat, pr_rect(body.x0, y - 1.0f, body.x1 - 8.0f, y + lh + 1.0f),
-                                      pr_rgba(0xE06C50, 0.16f), sc.clip, 0.0f, 0.0f, 0.5f);
-                    pr_plat_push_rect(ui->plat, pr_rect(body.x0, y - 1.0f, body.x0 + 3.0f, y + lh + 1.0f),
-                                      ui->theme.accent, sc.clip, 0.0f, 0.0f, 0.5f);
-                } else if (is_match) {
-                    pr_plat_push_rect(ui->plat, pr_rect(body.x0 + gutter_w + 2.0f, y - 1.0f, body.x1 - 8.0f, y + lh + 1.0f),
-                                      pr_rgba(0xE5C07B, 0.16f), sc.clip, 0.0f, 0.0f, 0.5f);
-                }
-
                 char lbuf[16];
                 int ln = snprintf(lbuf, sizeof(lbuf), "%4d", lno);
                 pr_plat_draw_text(ui->plat, PR_FONT_MONO, 11.0f, (PrVec2){body.x0 + 6.0f, y},
-                                  is_hl ? ui->theme.accent : ui->theme.text_dim, sc.clip, lbuf, (size_t)ln);
+                                  ui->theme.text_dim, sc.clip, lbuf, (size_t)ln);
 
                 if (ll > 0) {
-                    const char *t = p;
-                    while (t < p + ll && (*t == ' ' || *t == '\t')) t++;
-                    PrFontKind fk = PR_FONT_MONO;
                     PrColor col = ui->theme.text;
-                    if (is_diff) {
-                        if (p[0] == '+' && (ll < 3 || p[1] != '+'))      col = ui->theme.green;
-                        else if (p[0] == '-' && (ll < 3 || p[1] != '-')) col = ui->theme.red;
-                        else if (p[0] == '@')                            col = ui->theme.blue;
-                        else if (p[0] == '-' || p[0] == '+')             col = ui->theme.amber;
-                    } else if (is_md && t < p + ll && *t == '#') {
-                        fk = PR_FONT_MONO_BOLD;
-                        col = ui->theme.blue;
-                    } else if (is_c && t < p + ll && *t == '#') {
-                        col = ui->theme.purple;
-                    } else if (t < p + ll && (*t == '#' || (t + 1 < p + ll && t[0] == '/' && (t[1] == '/' || t[1] == '*')))) {
-                        col = pr_rgb(0x6E8B74);
-                    } else if (is_c && (strncmp(t, "static ", 7) == 0 || strncmp(t, "typedef ", 8) == 0 ||
-                                        strncmp(t, "struct ", 7) == 0 || strncmp(t, "return ", 7) == 0)) {
-                        col = pr_rgb(0xD8E4F8);
-                    }
-                    pr_ui_draw_wrapped(ui, fk, 11.5f, (PrVec2){code_x, y}, code_w, col, sc.clip, p, ll);
+                    if (p[0] == '+' && (ll < 3 || p[1] != '+'))      col = ui->theme.green;
+                    else if (p[0] == '-' && (ll < 3 || p[1] != '-')) col = ui->theme.red;
+                    else if (p[0] == '@')                            col = ui->theme.blue;
+                    else if (p[0] == '-' || p[0] == '+')             col = ui->theme.amber;
+                    pr_ui_draw_wrapped(ui, PR_FONT_MONO, 11.5f, (PrVec2){code_x, y}, code_w, col, sc.clip, p, ll);
                 }
             }
             y += lh;
@@ -1624,7 +1567,7 @@ static void draw_view_kv_inspector(PrApp *app, PrRect r, PrRect clip) {
     pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.5f, (PrVec2){r.x0 + pad, y}, ui->theme.text_muted, clip, leg, strlen(leg));
     y += 22.0f;
 
-    /* Action buttons row */
+    /* Action buttons row: Dump | Compact | Reset | gc_think */
     float bw = (w - 18.0f) / 4.0f;
     if (pr_ui_button(ui, pr_ui_hash("kv_dump"), pr_rect(r.x0 + pad, y, r.x0 + pad + bw, y + 24.0f), clip, "Dump", false)) {
         pr_ipc_request_history(&app->ipc);
@@ -1632,22 +1575,11 @@ static void draw_view_kv_inspector(PrApp *app, PrRect r, PrRect clip) {
     if (pr_ui_button(ui, pr_ui_hash("kv_compact"), pr_rect(r.x0 + pad + (bw + 6.0f), y, r.x0 + pad + 2.0f * bw + 6.0f, y + 24.0f), clip, "Compact", false)) {
         pr_ipc_compact(&app->ipc);
     }
-    if (pr_ui_button(ui, pr_ui_hash("kv_ckpt"), pr_rect(r.x0 + pad + 2.0f * (bw + 6.0f), y, r.x0 + pad + 3.0f * bw + 12.0f, y + 24.0f), clip, "Ckpt", false)) {
-        pr_ipc_checkpoint(&app->ipc, "/tmp/pr_app_session.prckpt");
-    }
-    if (pr_ui_button(ui, pr_ui_hash("kv_reset"), pr_rect(r.x0 + pad + 3.0f * (bw + 6.0f), y, r.x1 - pad, y + 24.0f), clip, "Reset", false)) {
+    if (pr_ui_button(ui, pr_ui_hash("kv_reset"), pr_rect(r.x0 + pad + 2.0f * (bw + 6.0f), y, r.x0 + pad + 3.0f * bw + 12.0f, y + 24.0f), clip, "Reset", false)) {
         pr_ipc_reset(&app->ipc);
     }
-    y += 30.0f;
-
-    /* Toggles row */
-    float tw = (w - 6.0f) / 2.0f;
-    if (pr_ui_button(ui, pr_ui_hash("kv_show_th"), pr_rect(r.x0 + pad, y, r.x0 + pad + tw, y + 22.0f), clip,
-                     app->show_think ? "THINK: Show" : "THINK: Hide", app->show_think)) {
-        app->show_think = !app->show_think;
-    }
-    if (pr_ui_button(ui, pr_ui_hash("kv_gc_th"), pr_rect(r.x0 + pad + tw + 6.0f, y, r.x1 - pad, y + 22.0f), clip,
-                     gc_on ? "gc_think: ON" : "gc_think: OFF", gc_on)) {
+    if (pr_ui_button(ui, pr_ui_hash("kv_gc_th"), pr_rect(r.x0 + pad + 3.0f * (bw + 6.0f), y, r.x1 - pad, y + 24.0f), clip,
+                     gc_on ? "GC: ON" : "GC: OFF", gc_on)) {
         pthread_mutex_lock(&app->ipc.mu);
         app->ipc.gc_think = !app->ipc.gc_think;
         pthread_mutex_unlock(&app->ipc.mu);
@@ -1668,7 +1600,7 @@ static void draw_view_kv_inspector(PrApp *app, PrRect r, PrRect clip) {
                                            app->ipc.kv_history_dump.data, app->ipc.kv_history_dump.len);
     } else {
         pr_plat_draw_text(ui->plat, PR_FONT_UI, 11.0f, (PrVec2){dump_r.x0 + 8.0f, dump_r.y0 + 8.0f},
-                          ui->theme.text_dim, sc.clip, "Click [Dump KV] to inspect exact live tokens.", 45);
+                          ui->theme.text_dim, sc.clip, "Click [Dump] to inspect exact live tokens.", 42);
         dh = 24.0f;
     }
     pthread_mutex_unlock(&app->ipc.mu);
@@ -2379,7 +2311,6 @@ static void draw_command_palette(PrApp *app) {
         "Set Effort: low",
         "Set Effort: high",
         "Set Effort: max",
-        "Toggle [THINK] Display",
     };
     const int n_cmds = (int)(sizeof(CMDS) / sizeof(CMDS[0]));
 
@@ -2486,7 +2417,6 @@ static void draw_command_palette(PrApp *app) {
             case 15: pr_ipc_set_effort(&app->ipc, "low"); break;
             case 16: pr_ipc_set_effort(&app->ipc, "high"); break;
             case 17: pr_ipc_set_effort(&app->ipc, "max"); break;
-            case 18: app->show_think = !app->show_think; break;
             default: break;
         }
     }
@@ -2896,7 +2826,6 @@ void pr_app_init(PrApp *app, PrPlatform *plat, const PrAppConfig *cfg) {
 
     pr_ui_init(&app->ui, app->plat);
     app->ui.focus_key = pr_ui_hash("md_editor");
-    app->show_think = false;
     app->trace_live = true;
     app->trace_turn_idx = -1;
     pr_text_edit_init(&app->composer, 4096);

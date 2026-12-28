@@ -1819,7 +1819,7 @@ bool pr_ipc_connect(PrIpc *ipc) {
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         close(fd);
         pthread_mutex_lock(&ipc->mu);
-        snprintf(ipc->status_msg, sizeof(ipc->status_msg), "No daemon at %s (click Spawn 95B)", ipc->sock_path);
+        snprintf(ipc->status_msg, sizeof(ipc->status_msg), "No daemon at %s (click Wake Nano)", ipc->sock_path);
         pthread_mutex_unlock(&ipc->mu);
         return false;
     }

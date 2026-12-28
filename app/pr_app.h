@@ -103,8 +103,6 @@ typedef struct {
     int          viewer_pdf_page;
     int          viewer_pdf_total;
     float        viewer_zoom;
-    int          viewer_highlight_line;
-    int          viewer_pending_scroll_line;
     bool         viewer_find_open;
     PrTextEdit   viewer_find_input;
     int          viewer_find_idx;
@@ -132,9 +130,8 @@ typedef struct {
     PrDirEntry   notes[64];
     int          n_notes;
 
-    /* Composer & options */
+    /* Composer & trace options */
     PrTextEdit    composer;
-    bool          show_think;
     bool          trace_live;
     int           trace_turn_idx;
     PrTraceFilter trace_filter;
