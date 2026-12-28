@@ -943,6 +943,8 @@ static bool sync_session_kv(PrIpc *ipc, int replay_limit) {
         if (used_chars + tl > char_budget && start_idx < lim) break;
         used_chars += tl;
         start_idx = i;
+        /* Stop at the latest compaction handoff card — everything before it is already summarized */
+        if (ipc->turns[i].role == PR_TURN_SYSTEM_NOTE) break;
     }
     while (start_idx < lim && ipc->turns[start_idx].role == PR_TURN_ASSISTANT) start_idx++;
 
@@ -1169,42 +1171,32 @@ static bool perform_compaction(PrIpc *ipc, const char *reason, bool is_manual, i
     }
     if (has_rollback) unlink(rollback_ckpt);
 
-    /* 6. Update UI turns cleanly */
+    /* 6. Update UI turns cleanly: NEVER wipe visible chat history — insert an inline compaction divider! */
     pthread_mutex_lock(&ipc->mu);
-    if (is_manual) {
-        for (int i = 0; i < ipc->n_turns; i++) turn_free(&ipc->turns[i]);
-        ipc->n_turns = 0;
-        PrTurn *nt = &ipc->turns[ipc->n_turns++];
-        memset(nt, 0, sizeof(*nt));
-        nt->role = PR_TURN_SYSTEM_NOTE;
-        char hdr[160];
-        snprintf(hdr, sizeof(hdr), "Compacted %u -> %u tok (kept %d recent message%s verbatim):\n\n",
-                 old_pos, ipc->pos, n_tail, n_tail == 1 ? "" : "s");
-        pr_str_append(&nt->text, hdr, strlen(hdr));
-        pr_str_append(&nt->text, summary.data, summary.len);
-        for (int i = 0; i < n_tail && ipc->n_turns < PR_MAX_TURNS; i++) {
-            PrTurn *rt = &ipc->turns[ipc->n_turns++];
-            memset(rt, 0, sizeof(*rt));
-            rt->role = tail[i].role;
-            pr_str_append(&rt->text, tail[i].text, tail[i].len);
-        }
-        ipc->turn_finished_flag = true;
-    } else if (ipc->n_turns < PR_MAX_TURNS) {
-        int insert_at = ipc->n_turns - skip_tail_turns;
+    if (ipc->n_turns < PR_MAX_TURNS) {
+        int insert_at = is_manual ? ipc->n_turns : (ipc->n_turns - skip_tail_turns);
         if (insert_at < 0) insert_at = 0;
         if (insert_at > ipc->n_turns) insert_at = ipc->n_turns;
-        memmove(&ipc->turns[insert_at + 1], &ipc->turns[insert_at],
-                (size_t)(ipc->n_turns - insert_at) * sizeof(PrTurn));
+        if (insert_at < ipc->n_turns) {
+            memmove(&ipc->turns[insert_at + 1], &ipc->turns[insert_at],
+                    (size_t)(ipc->n_turns - insert_at) * sizeof(PrTurn));
+        }
         ipc->n_turns++;
         PrTurn *nt = &ipc->turns[insert_at];
         memset(nt, 0, sizeof(*nt));
         nt->role = PR_TURN_SYSTEM_NOTE;
         char hdr[192];
-        snprintf(hdr, sizeof(hdr), "Auto-compacted (%s): %u -> %u tok (kept %d recent message%s verbatim):\n\n",
-                 reason ? reason : "context", old_pos, ipc->pos, n_tail, n_tail == 1 ? "" : "s");
+        if (is_manual) {
+            snprintf(hdr, sizeof(hdr), "Compacted KV %u -> %u tok (earlier messages kept above; last %d kept verbatim in KV):\n\n",
+                     old_pos, ipc->pos, n_tail);
+        } else {
+            snprintf(hdr, sizeof(hdr), "Auto-compacted (%s): KV %u -> %u tok (last %d kept verbatim in KV):\n\n",
+                     reason ? reason : "context", old_pos, ipc->pos, n_tail);
+        }
         pr_str_append(&nt->text, hdr, strlen(hdr));
         pr_str_append(&nt->text, summary.data, summary.len);
     }
+    if (is_manual) ipc->turn_finished_flag = true;
     ipc->last_tool_receipt[0] = '\0';
     ipc->has_pending_gc = false;
     ipc->pending_gc_receipt[0] = '\0';
