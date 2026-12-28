@@ -936,11 +936,12 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
                 y += card_h + 6.0f;
             }
 
-            /* 3. Assistant answer (selectable + Cmd+C) */
+            /* 3. Assistant answer (shared native Markdown renderer with drag-select + Cmd+C + code Copy) */
             if (t->text.len > 0) {
                 uint64_t ak = pr_ui_hash("sel_asst") ^ ((uint64_t)(i + 1) * 0x517CC1B727220A95ULL);
-                float ah = pr_ui_draw_selectable_wrapped(ui, ak, PR_FONT_MONO, 13.0f, (PrVec2){log_r.x0 + pad + 4.0f, y},
-                                                         max_w - 8.0f, ui->theme.text, sc.clip, t->text.data, t->text.len);
+                PrMdState mds = { .enable_code_copy = true };
+                float ah = pr_ui_draw_markdown(ui, ak, (PrVec2){log_r.x0 + pad + 4.0f, y},
+                                               max_w - 8.0f, sc.clip, t->text.data, t->text.len, &mds);
                 y += ah + 6.0f;
             }
 

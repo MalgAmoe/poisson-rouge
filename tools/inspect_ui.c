@@ -454,6 +454,45 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
         PrEvent mu = { .kind = PR_EV_MOUSE_UP, .pos = { 760.0f, 382.0f }, .button = 0 };
         pr_plat_inject_event(plat, mu);
+    } else if (strcmp(name, "markdown-chat") == 0) {
+        populate_telemetry(&app->ipc);
+        focus_panel_view(app, VIEW_CONVERSATION);
+        app->ipc.n_turns = 2;
+        app->ipc.turns[0].role = PR_TURN_USER;
+        const char *u0 = "Summarize the Tier-2 cache design and show the key struct.";
+        pr_str_append(&app->ipc.turns[0].text, u0, strlen(u0));
+        PrTurn *a = &app->ipc.turns[1];
+        a->role = PR_TURN_ASSISTANT;
+        a->generated = 198;
+        a->tok_s = 18.4f;
+        a->prefill_ms = 240.0f;
+        a->hit_pct = 96.0f;
+        a->spec_acc = 42;
+        a->spec_prop = 50;
+        a->kv_start = 2300;
+        a->kv_end = 2560;
+        const char *md_ans =
+            "## Tier-2 Expert Cache Summary\n\n"
+            "Poisson Rouge uses **Mach VM slabs** (`255 MiB` chunks) with *Clock-LFU* eviction:\n\n"
+            "- **Zero-copy mapping:** `vm_allocate` + `newBufferWithBytesNoCopy`\n"
+            "  - Async SSD loads via `MTLIOCommandQueue` (`7.54 GB/s`)\n"
+            "- **Memory politeness:** shrinks in `5 ms` on macOS pressure\n\n"
+            "1. Pre-mixer router selects top-10 experts.\n"
+            "2. Misses stream in parallel with the GDP/SparseMQA mixer.\n\n"
+            "> Tip: Keep `chunks=48` on a 32 GiB M5 for normal OS pressure.\n\n"
+            "| Tier | Size | Strategy |\n"
+            "| --- | --- | --- |\n"
+            "| **Tier 1** | `2.85 GiB` | Pinned FP4-F16 trunk |\n"
+            "| **Tier 2** | `11.95 GiB` | 48 chunks, Clock-LFU |\n"
+            "| **Tier 4** | `1.28 GiB` | GDP FP32 + FP16 KV |\n\n"
+            "```c\n"
+            "typedef struct {\n"
+            "    uint64_t gpu_addr;\n"
+            "    uint32_t expert_id;\n"
+            "    uint16_t freq;\n"
+            "} PrCacheSlot;\n"
+            "```\n";
+        pr_str_append(&a->text, md_ans, strlen(md_ans));
     } else if (strcmp(name, "kv-inspector") == 0) {
         populate_telemetry(&app->ipc);
         int kti = 0;
@@ -568,6 +607,7 @@ int main(int argc, char **argv) {
         "conversation-tools-diff",
         "composer-multiline",
         "text-selection",
+        "markdown-chat",
         "streaming-tool-viz",
         "browser-approval",
         "command-palette",

@@ -1,5 +1,6 @@
 #include "pr_ui.h"
 
+#include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1455,4 +1456,876 @@ bool pr_panel_handle_tab_drag(PrUi *ui, PrPanel **io_root, PrRect clip) {
         memset(td, 0, sizeof(*td));
     }
     return changed;
+}
+
+/* ---------- Shared Native Markdown Renderer (Chat + Editor Preview) ---------- */
+
+enum {
+    MD_STY_NORMAL = 0,
+    MD_STY_BOLD   = 1,
+    MD_STY_ITALIC = 2,
+    MD_STY_CODE   = 3,
+    MD_STY_LINK   = 4,
+};
+
+static bool md_find_marker(const char *s, size_t len, size_t from, const char *m, size_t mlen, size_t *out_pos) {
+    for (size_t i = from; i + mlen <= len; i++) {
+        if (s[i] == '\\' && i + 1 < len) { i++; continue; }
+        if (memcmp(s + i, m, mlen) == 0) {
+            if (out_pos) *out_pos = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Parse inline Markdown (**bold**, __bold__, *italic*, `code`, [label](url)) into
+ * parallel visible text + style bytes. Preserves [[Wiki Links]] verbatim. */
+static size_t md_parse_inline(const char *src, size_t len, char **out_plain, uint8_t **out_sty) {
+    size_t cap = len + 16;
+    char *p = malloc(cap);
+    uint8_t *st = malloc(cap);
+    if (!p || !st) { free(p); free(st); *out_plain = NULL; *out_sty = NULL; return 0; }
+
+    size_t w = 0;
+    size_t i = 0;
+    bool bold = false;
+    while (i < len) {
+        /* Backslash escape for Markdown punctuation */
+        if (src[i] == '\\' && i + 1 < len &&
+            (src[i + 1] == '*' || src[i + 1] == '_' || src[i + 1] == '`' ||
+             src[i + 1] == '[' || src[i + 1] == ']' || src[i + 1] == '\\')) {
+            p[w] = src[i + 1];
+            st[w] = bold ? MD_STY_BOLD : MD_STY_NORMAL;
+            w++;
+            i += 2;
+            continue;
+        }
+        /* Inline code span `...` */
+        if (src[i] == '`') {
+            size_t end_tick = 0;
+            if (md_find_marker(src, len, i + 1, "`", 1, &end_tick) && end_tick > i + 1) {
+                for (size_t k = i + 1; k < end_tick; k++) {
+                    p[w] = src[k];
+                    st[w] = MD_STY_CODE;
+                    w++;
+                }
+                i = end_tick + 1;
+                continue;
+            }
+        }
+        /* Bold **...** or __...__ (streams cleanly even before closing marker arrives) */
+        if (i + 1 < len && ((src[i] == '*' && src[i + 1] == '*') || (src[i] == '_' && src[i + 1] == '_'))) {
+            if (bold) {
+                bold = false;
+                i += 2;
+                continue;
+            }
+            /* Avoid swallowing bare `**` at end of line */
+            if (i + 2 < len && src[i + 2] != ' ') {
+                bold = true;
+                i += 2;
+                continue;
+            }
+        }
+        /* Italic *...* (only when closed on same line and not surrounding spaces) */
+        if (src[i] == '*' && !bold && i + 1 < len && src[i + 1] != ' ' && src[i + 1] != '*') {
+            size_t close_it = 0;
+            if (md_find_marker(src, len, i + 1, "*", 1, &close_it) && close_it > i + 1 && src[close_it - 1] != ' ') {
+                for (size_t k = i + 1; k < close_it; k++) {
+                    p[w] = src[k];
+                    st[w] = MD_STY_ITALIC;
+                    w++;
+                }
+                i = close_it + 1;
+                continue;
+            }
+        }
+        /* Standard Markdown link [label](url) — skip [[Wiki Links]] */
+        if (src[i] == '[' && !(i + 1 < len && src[i + 1] == '[')) {
+            size_t rb = i + 1;
+            while (rb < len && src[rb] != ']' && src[rb] != '\n') rb++;
+            if (rb < len && src[rb] == ']' && rb + 2 < len && src[rb + 1] == '(') {
+                size_t rp = rb + 2;
+                while (rp < len && src[rp] != ')' && src[rp] != '\n') rp++;
+                if (rp < len && src[rp] == ')' && rb > i + 1) {
+                    for (size_t k = i + 1; k < rb; k++) {
+                        p[w] = src[k];
+                        st[w] = MD_STY_LINK;
+                        w++;
+                    }
+                    i = rp + 1;
+                    continue;
+                }
+            }
+        }
+        p[w] = src[i];
+        st[w] = bold ? MD_STY_BOLD : MD_STY_NORMAL;
+        w++;
+        i++;
+    }
+    p[w] = '\0';
+    *out_plain = p;
+    *out_sty = st;
+    return w;
+}
+
+static PrFontKind md_style_font(uint8_t sty, PrFontKind base_font) {
+    if (sty == MD_STY_CODE) return PR_FONT_MONO;
+    if (sty == MD_STY_BOLD) return (base_font == PR_FONT_MONO || base_font == PR_FONT_MONO_BOLD)
+                                       ? PR_FONT_MONO_BOLD : PR_FONT_UI_BOLD;
+    return base_font;
+}
+
+static float md_style_pt(uint8_t sty, float base_pt) {
+    if (sty == MD_STY_CODE) return (base_pt > 11.5f) ? (base_pt - 1.0f) : base_pt;
+    return base_pt;
+}
+
+static PrColor md_style_color(const PrUi *ui, uint8_t sty, PrColor base_col) {
+    if (sty == MD_STY_CODE)   return pr_rgb(0xE6EDF3);
+    if (sty == MD_STY_BOLD)   return ui->theme.text;
+    if (sty == MD_STY_ITALIC) return pr_rgb(0xC2D0E4);
+    if (sty == MD_STY_LINK)   return ui->theme.blue;
+    return base_col;
+}
+
+static float md_measure_rich_span(
+    PrUi *ui, const char *plain, const uint8_t *sty, size_t a, size_t b,
+    PrFontKind base_font, float base_pt
+) {
+    if (b <= a) return 0.0f;
+    float w = 0.0f;
+    size_t i = a;
+    while (i < b) {
+        uint8_t s = sty[i];
+        size_t j = i + 1;
+        while (j < b && sty[j] == s) j++;
+        w += pr_plat_measure_text(ui->plat, md_style_font(s, base_font), md_style_pt(s, base_pt), plain + i, j - i);
+        if (s == MD_STY_CODE) w += 6.0f; /* 3px left + 3px right pill padding */
+        i = j;
+    }
+    return w;
+}
+
+static int md_wrap_rich_rows(
+    PrUi *ui, const char *plain, const uint8_t *sty, size_t len,
+    PrFontKind base_font, float base_pt, float max_w, PrEditRow **out_rows
+) {
+    int cap = 8, n = 0;
+    PrEditRow *rows = malloc((size_t)cap * sizeof(PrEditRow));
+    if (!rows) { *out_rows = NULL; return 0; }
+    if (len == 0 || max_w < 16.0f) {
+        rows[0] = (PrEditRow){0, len};
+        *out_rows = rows;
+        return 1;
+    }
+
+    size_t i = 0;
+    while (i <= len) {
+        size_t nl = i;
+        while (nl < len && plain[nl] != '\n') nl++;
+        if (nl == i) {
+            if (n >= cap) { cap *= 2; rows = realloc(rows, (size_t)cap * sizeof(PrEditRow)); }
+            rows[n++] = (PrEditRow){i, i};
+            if (nl >= len) break;
+            i = nl + 1;
+            continue;
+        }
+        size_t cur = i;
+        while (cur < nl) {
+            size_t end = cur;
+            if (md_measure_rich_span(ui, plain, sty, cur, nl, base_font, base_pt) <= max_w) {
+                end = nl;
+            } else {
+                size_t p = cur, last_br = cur;
+                while (p < nl) {
+                    size_t next_p = p + 1;
+                    while (next_p < nl && ((unsigned char)plain[next_p] & 0xC0u) == 0x80u) next_p++;
+                    float w = md_measure_rich_span(ui, plain, sty, cur, next_p, base_font, base_pt);
+                    if (w > max_w && p > cur) break;
+                    if (plain[p] == ' ' || plain[p] == '\t' || plain[p] == '-' || plain[p] == '/') {
+                        last_br = next_p;
+                    }
+                    p = next_p;
+                }
+                end = (last_br > cur && last_br < nl && (p - last_br) < 28) ? last_br : p;
+                if (end == cur) {
+                    end = cur + 1;
+                    while (end < nl && ((unsigned char)plain[end] & 0xC0u) == 0x80u) end++;
+                }
+            }
+            if (n >= cap) { cap *= 2; rows = realloc(rows, (size_t)cap * sizeof(PrEditRow)); }
+            rows[n++] = (PrEditRow){cur, end};
+            cur = end;
+            while (cur < nl && plain[cur] == ' ') cur++;
+        }
+        if (nl >= len) break;
+        i = nl + 1;
+    }
+    *out_rows = rows;
+    return n;
+}
+
+static size_t md_rich_x_to_offset(
+    PrUi *ui, const char *plain, const uint8_t *sty, size_t rs, size_t re,
+    PrFontKind base_font, float base_pt, float rel_x
+) {
+    if (rel_x <= 0.0f || rs >= re) return rs;
+    size_t best = rs;
+    float prev_w = 0.0f;
+    size_t p = rs;
+    while (p < re) {
+        size_t next_p = p + 1;
+        while (next_p < re && ((unsigned char)plain[next_p] & 0xC0u) == 0x80u) next_p++;
+        float w = md_measure_rich_span(ui, plain, sty, rs, next_p, base_font, base_pt);
+        if (rel_x < 0.5f * (prev_w + w)) return best;
+        prev_w = w;
+        best = next_p;
+        p = next_p;
+    }
+    return re;
+}
+
+/* Draw inline-styled Markdown text with drag/double-click/triple-click + Cmd+C selection */
+static float md_draw_rich_text(
+    PrUi *ui, uint64_t key, PrFontKind base_font, float base_pt, PrVec2 pos, float max_w,
+    PrColor base_col, PrRect clip, const char *md_text, size_t md_len
+) {
+    if (!md_text || md_len == 0 || max_w < 16.0f) return 0.0f;
+
+    char *plain = NULL;
+    uint8_t *sty = NULL;
+    size_t plen = md_parse_inline(md_text, md_len, &plain, &sty);
+    if (!plain || plen == 0) { free(plain); free(sty); return 0.0f; }
+
+    PrFontMetrics fm = pr_plat_font_metrics(ui->plat, base_font, base_pt);
+    float lh = fm.line_height + 1.0f;
+
+    PrEditRow *rows = NULL;
+    int n_rows = md_wrap_rich_rows(ui, plain, sty, plen, base_font, base_pt, max_w, &rows);
+    float total_h = (float)n_rows * lh;
+    PrRect br = pr_rect(pos.x, pos.y, pos.x + max_w, pos.y + total_h);
+
+    bool is_owner = (ui->text_sel.owner_key == key && key != 0);
+    if ((br.y1 < clip.y0 || br.y0 > clip.y1) && !is_owner) {
+        free(rows); free(plain); free(sty);
+        return total_h;
+    }
+
+    PrUiSignal sig = pr_ui_interact(ui, key, br, clip);
+    if (sig.hovered || sig.dragging) pr_plat_set_cursor(ui->plat, PR_CURSOR_IBEAM);
+
+    if (sig.pressed) {
+        ui->focus_key = key;
+        ui->text_sel.owner_key = key;
+        is_owner = true;
+        int row = (int)floorf((ui->mouse.y - pos.y) / lh);
+        if (row < 0) row = 0;
+        if (row >= n_rows) row = n_rows - 1;
+        size_t off = md_rich_x_to_offset(ui, plain, sty, rows[row].start, rows[row].end,
+                                         base_font, base_pt, ui->mouse.x - pos.x);
+        if (ui->mouse_clicks >= 3) {
+            ui->text_sel.anchor = 0;
+            ui->text_sel.caret = plen;
+        } else if (ui->mouse_clicks == 2) {
+            expand_word_bounds(plain, plen, off, &ui->text_sel.anchor, &ui->text_sel.caret);
+        } else {
+            ui->text_sel.anchor = off;
+            ui->text_sel.caret = off;
+        }
+    } else if (sig.dragging && is_owner && ui->mouse_clicks <= 1) {
+        int row = (int)floorf((ui->mouse.y - pos.y) / lh);
+        size_t off;
+        if (row < 0) off = 0;
+        else if (row >= n_rows) off = plen;
+        else off = md_rich_x_to_offset(ui, plain, sty, rows[row].start, rows[row].end,
+                                       base_font, base_pt, ui->mouse.x - pos.x);
+        ui->text_sel.caret = off;
+    }
+
+    if (is_owner) {
+        if (ui->focus_key != key) {
+            ui->text_sel.owner_key = 0;
+            is_owner = false;
+        } else {
+            if (ui->text_sel.anchor > plen) ui->text_sel.anchor = plen;
+            if (ui->text_sel.caret > plen)  ui->text_sel.caret = plen;
+            for (size_t i = 0; i < ui->n_events; i++) {
+                if (ui->events_taken[i]) continue;
+                PrEvent *e = &ui->events[i];
+                if (e->kind == PR_EV_KEY_DOWN && (e->mods & PR_MOD_CMD)) {
+                    if (e->key == PR_KEY_C && ui->text_sel.anchor != ui->text_sel.caret) {
+                        size_t sa = ui->text_sel.anchor < ui->text_sel.caret ? ui->text_sel.anchor : ui->text_sel.caret;
+                        size_t sb = ui->text_sel.anchor > ui->text_sel.caret ? ui->text_sel.anchor : ui->text_sel.caret;
+                        pr_plat_clipboard_set(plain + sa, sb - sa);
+                        ui->events_taken[i] = true;
+                    } else if (e->key == PR_KEY_A) {
+                        ui->text_sel.anchor = 0;
+                        ui->text_sel.caret = plen;
+                        ui->events_taken[i] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    size_t sa = 0, sb = 0;
+    if (is_owner && ui->text_sel.anchor != ui->text_sel.caret) {
+        sa = ui->text_sel.anchor < ui->text_sel.caret ? ui->text_sel.anchor : ui->text_sel.caret;
+        sb = ui->text_sel.anchor > ui->text_sel.caret ? ui->text_sel.anchor : ui->text_sel.caret;
+    }
+
+    for (int ri = 0; ri < n_rows; ri++) {
+        float ry = pos.y + (float)ri * lh;
+        if (ry + lh < clip.y0 || ry > clip.y1) continue;
+        size_t rs = rows[ri].start, re = rows[ri].end;
+
+        if (sb > sa && sb > rs && sa <= re && (sa < re || (rs == re && sb > rs))) {
+            size_t ha = (sa > rs) ? sa : rs;
+            size_t hb = (sb < re) ? sb : re;
+            float sx0 = pos.x + md_measure_rich_span(ui, plain, sty, rs, ha, base_font, base_pt);
+            float sx1 = pos.x + md_measure_rich_span(ui, plain, sty, rs, hb, base_font, base_pt);
+            if (sb > re) sx1 += fm.mono_advance * 0.5f;
+            if (sx1 <= sx0 + 2.0f) sx1 = sx0 + 4.0f;
+            pr_plat_push_rect(ui->plat, pr_rect(sx0, ry, sx1, ry + lh - 1.0f),
+                              pr_rgba(0x58A6FF, 0.30f), clip, 2.0f, 0.0f, 0.5f);
+        }
+
+        float rx = pos.x;
+        size_t p = rs;
+        while (p < re) {
+            uint8_t s = sty[p];
+            size_t q = p + 1;
+            while (q < re && sty[q] == s) q++;
+            PrFontKind fk = md_style_font(s, base_font);
+            float fpt = md_style_pt(s, base_pt);
+            PrColor fc = md_style_color(ui, s, base_col);
+            float rw = pr_plat_measure_text(ui->plat, fk, fpt, plain + p, q - p);
+            if (s == MD_STY_CODE) {
+                PrRect pill = pr_rect(rx, ry, rx + rw + 6.0f, ry + lh - 1.5f);
+                pr_plat_push_rect(ui->plat, pill, pr_rgba(0x58A6FF, 0.13f), clip, 3.0f, 0.0f, 0.5f);
+                pr_plat_push_rect(ui->plat, pill, pr_rgba(0x58A6FF, 0.22f), clip, 3.0f, 1.0f, 0.5f);
+                pr_plat_draw_text(ui->plat, fk, fpt, (PrVec2){rx + 3.0f, ry + 0.5f}, fc, clip, plain + p, q - p);
+                rx += rw + 6.0f;
+            } else {
+                pr_plat_draw_text(ui->plat, fk, fpt, (PrVec2){rx, ry}, fc, clip, plain + p, q - p);
+                rx += rw;
+            }
+            p = q;
+        }
+    }
+
+    free(rows);
+    free(plain);
+    free(sty);
+    return total_h;
+}
+
+static size_t md_line_end(const char *s, size_t len, size_t off) {
+    while (off < len && s[off] != '\n') off++;
+    return off;
+}
+
+static bool md_is_hr(const char *s, size_t len) {
+    while (len > 0 && (*s == ' ' || *s == '\t')) { s++; len--; }
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) len--;
+    if (len < 3) return false;
+    char ch = s[0];
+    if (ch != '-' && ch != '*' && ch != '_') return false;
+    int cnt = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] == ch) cnt++;
+        else if (s[i] != ' ') return false;
+    }
+    return cnt >= 3;
+}
+
+static bool md_is_table_sep(const char *s, size_t len) {
+    while (len > 0 && (*s == ' ' || *s == '\t')) { s++; len--; }
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) len--;
+    if (len < 3 || memchr(s, '|', len) == NULL) return false;
+    int dashes = 0;
+    for (size_t i = 0; i < len; i++) {
+        char c = s[i];
+        if (c == '-') dashes++;
+        else if (c != '|' && c != ':' && c != ' ' && c != '\t') return false;
+    }
+    return dashes >= 2;
+}
+
+typedef struct {
+    const char *ptr;
+    size_t      len;
+} MdCell;
+
+static int md_split_table_row(const char *s, size_t len, MdCell out[8]) {
+    while (len > 0 && (*s == ' ' || *s == '\t')) { s++; len--; }
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) len--;
+    if (len > 0 && s[0] == '|') { s++; len--; }
+    if (len > 0 && s[len - 1] == '|') len--;
+    int n = 0;
+    size_t i = 0;
+    while (i <= len && n < 8) {
+        size_t bar = i;
+        while (bar < len && s[bar] != '|') bar++;
+        const char *cs = s + i;
+        size_t cl = bar - i;
+        while (cl > 0 && (*cs == ' ' || *cs == '\t')) { cs++; cl--; }
+        while (cl > 0 && (cs[cl - 1] == ' ' || cs[cl - 1] == '\t')) cl--;
+        out[n++] = (MdCell){ cs, cl };
+        if (bar >= len) break;
+        i = bar + 1;
+    }
+    return n;
+}
+
+static bool md_parse_ordered_list(const char *s, size_t len, size_t *out_indent, size_t *out_num_len, size_t *out_text_off) {
+    size_t ind = 0;
+    while (ind < len && s[ind] == ' ') ind++;
+    size_t p = ind;
+    while (p < len && s[p] >= '0' && s[p] <= '9' && (p - ind) < 4) p++;
+    if (p == ind || p + 1 >= len) return false;
+    if ((s[p] != '.' && s[p] != ')') || s[p + 1] != ' ') return false;
+    *out_indent = ind;
+    *out_num_len = (p - ind) + 1;
+    *out_text_off = p + 2;
+    return true;
+}
+
+float pr_ui_draw_markdown(
+    PrUi *ui, uint64_t key, PrVec2 pos, float max_w, PrRect clip,
+    const char *text, size_t len, PrMdState *io_state
+) {
+    if (io_state) {
+        io_state->toggled_check_off = -1;
+        io_state->clicked_wikilink[0] = '\0';
+    }
+    if (!text || len == 0 || max_w < 24.0f) return 0.0f;
+
+    bool allow_cb   = io_state && io_state->enable_checkboxes;
+    bool allow_wl   = io_state && io_state->enable_wikilinks;
+    bool allow_copy = !io_state || io_state->enable_code_copy;
+
+    float y = pos.y;
+    size_t off = 0;
+    int block_idx = 1;
+
+    while (off < len) {
+        size_t le = md_line_end(text, len, off);
+        size_t ll = le - off;
+        const char *ls = text + off;
+        while (ll > 0 && ls[ll - 1] == '\r') ll--;
+
+        /* Trim leading spaces for fence detection */
+        size_t lead = 0;
+        while (lead < ll && ls[lead] == ' ') lead++;
+
+        /* 1. Fenced code block (```lang ... ``` or EOF while streaming) */
+        if (ll - lead >= 3 && ls[lead] == '`' && ls[lead + 1] == '`' && ls[lead + 2] == '`') {
+            char lang[32] = {0};
+            const char *lp = ls + lead + 3;
+            size_t lrem = ll - lead - 3;
+            while (lrem > 0 && *lp == ' ') { lp++; lrem--; }
+            size_t lc = 0;
+            while (lc < lrem && lc + 1 < sizeof(lang) && !isspace((unsigned char)lp[lc])) {
+                lang[lc] = lp[lc];
+                lc++;
+            }
+            lang[lc] = '\0';
+
+            size_t code_start = (le < len) ? (le + 1) : len;
+            size_t cur = code_start;
+            size_t code_end = len;
+            size_t next_off = len;
+            while (cur < len) {
+                size_t cle = md_line_end(text, len, cur);
+                size_t cll = cle - cur;
+                const char *cls = text + cur;
+                while (cll > 0 && cls[cll - 1] == '\r') cll--;
+                size_t cld = 0;
+                while (cld < cll && cls[cld] == ' ') cld++;
+                if (cll - cld >= 3 && cls[cld] == '`' && cls[cld + 1] == '`' && cls[cld + 2] == '`') {
+                    code_end = cur;
+                    next_off = (cle < len) ? (cle + 1) : len;
+                    break;
+                }
+                if (cle >= len) { code_end = len; next_off = len; break; }
+                cur = cle + 1;
+            }
+            while (code_end > code_start && (text[code_end - 1] == '\n' || text[code_end - 1] == '\r')) code_end--;
+            size_t code_len = (code_end > code_start) ? (code_end - code_start) : 0;
+
+            float code_w = max_w - 22.0f;
+            if (code_w < 60.0f) code_w = 60.0f;
+            float body_h = (code_len > 0)
+                ? pr_ui_measure_wrapped(ui, PR_FONT_MONO, 11.5f, code_w, text + code_start, code_len)
+                : 16.0f;
+            float hdr_h = 22.0f;
+            float card_h = hdr_h + body_h + 14.0f;
+            PrRect card = pr_rect(pos.x, y + 3.0f, pos.x + max_w, y + 3.0f + card_h);
+            uint64_t ck = key ^ ((uint64_t)block_idx * 0x517CC1B727220A95ULL);
+
+            if ((card.y1 >= clip.y0 && card.y0 <= clip.y1) || ui->text_sel.owner_key == ck) {
+                pr_plat_push_rect(ui->plat, card, pr_rgb(0x0E1117), clip, 5.0f, 0.0f, 0.5f);
+                pr_plat_push_rect(ui->plat, pr_rect(card.x0, card.y0, card.x1, card.y0 + hdr_h),
+                                  pr_rgb(0x161B23), clip, 4.0f, 0.0f, 0.5f);
+                pr_plat_push_rect(ui->plat, pr_rect(card.x0, card.y0, card.x0 + 2.5f, card.y1),
+                                  ui->theme.purple, clip, 1.0f, 0.0f, 0.5f);
+                pr_plat_push_rect(ui->plat, card, ui->theme.border, clip, 5.0f, 1.0f, 0.5f);
+
+                const char *lbl = lang[0] ? lang : "code";
+                pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 10.0f, (PrVec2){card.x0 + 10.0f, card.y0 + 5.0f},
+                                  ui->theme.purple, clip, lbl, strlen(lbl));
+
+                if (allow_copy && code_len > 0) {
+                    PrRect cp_r = pr_rect(card.x1 - 50.0f, card.y0 + 2.5f, card.x1 - 6.0f, card.y0 + hdr_h - 2.5f);
+                    if (pr_ui_button(ui, ck ^ 0xC091ULL, cp_r, clip, "Copy", false)) {
+                        pr_plat_clipboard_set(text + code_start, code_len);
+                    }
+                }
+                if (code_len > 0) {
+                    pr_ui_draw_selectable_wrapped(ui, ck, PR_FONT_MONO, 11.5f,
+                                                  (PrVec2){card.x0 + 11.0f, card.y0 + hdr_h + 6.0f},
+                                                  code_w, pr_rgb(0xC9D1D9), clip, text + code_start, code_len);
+                }
+            }
+            y += card_h + 10.0f;
+            off = next_off;
+            block_idx++;
+            continue;
+        }
+
+        /* 2. Empty line */
+        if (ll == 0) {
+            y += 7.0f;
+            off = (le < len) ? (le + 1) : len;
+            block_idx++;
+            continue;
+        }
+
+        /* 3. Markdown Table (header row + |---|---| separator + body rows) */
+        if (memchr(ls, '|', ll) != NULL && le + 1 < len) {
+            size_t nle = md_line_end(text, len, le + 1);
+            size_t nll = nle - (le + 1);
+            const char *nls = text + le + 1;
+            while (nll > 0 && nls[nll - 1] == '\r') nll--;
+            if (md_is_table_sep(nls, nll)) {
+                MdCell hdr_cells[8];
+                int ncols = md_split_table_row(ls, ll, hdr_cells);
+                if (ncols >= 2) {
+                    /* Collect body rows (up to 64) */
+                    typedef struct { MdCell c[8]; int nc; } MdTRow;
+                    MdTRow *trows = calloc(65, sizeof(MdTRow));
+                    int nrows = 0;
+                    if (trows) {
+                        for (int c = 0; c < ncols; c++) trows[0].c[c] = hdr_cells[c];
+                        trows[0].nc = ncols;
+                        nrows = 1;
+
+                        size_t cur = (nle < len) ? (nle + 1) : len;
+                        while (cur < len && nrows < 65) {
+                            size_t rle = md_line_end(text, len, cur);
+                            size_t rll = rle - cur;
+                            const char *rls = text + cur;
+                            while (rll > 0 && rls[rll - 1] == '\r') rll--;
+                            if (rll == 0 || memchr(rls, '|', rll) == NULL) break;
+                            trows[nrows].nc = md_split_table_row(rls, rll, trows[nrows].c);
+                            if (trows[nrows].nc > ncols && trows[nrows].nc <= 8) ncols = trows[nrows].nc;
+                            nrows++;
+                            cur = (rle < len) ? (rle + 1) : len;
+                        }
+
+                        /* Compute column widths proportionally */
+                        float col_w[8] = {0};
+                        float sum_w = 0.0f;
+                        for (int c = 0; c < ncols; c++) {
+                            float mw = 56.0f;
+                            int sample_n = nrows < 8 ? nrows : 8;
+                            for (int r = 0; r < sample_n; r++) {
+                                if (c < trows[r].nc && trows[r].c[c].len > 0) {
+                                    float cw = pr_plat_measure_text(ui->plat, PR_FONT_UI, 12.0f,
+                                                                    trows[r].c[c].ptr, trows[r].c[c].len) + 18.0f;
+                                    if (cw > 260.0f) cw = 260.0f;
+                                    if (cw > mw) mw = cw;
+                                }
+                            }
+                            col_w[c] = mw;
+                            sum_w += mw;
+                        }
+                        float scale = (sum_w > 0.0f) ? (max_w / sum_w) : 1.0f;
+                        for (int c = 0; c < ncols; c++) col_w[c] *= scale;
+
+                        float tbl_y0 = y + 3.0f;
+                        float ty = tbl_y0;
+                        for (int r = 0; r < nrows; r++) {
+                            /* Measure row height first */
+                            float rh = 22.0f;
+                            for (int c = 0; c < ncols; c++) {
+                                if (c < trows[r].nc && trows[r].c[c].len > 0) {
+                                    float cw = col_w[c] - 12.0f;
+                                    if (cw < 24.0f) cw = 24.0f;
+                                    float ch = pr_ui_measure_wrapped(ui, r == 0 ? PR_FONT_UI_BOLD : PR_FONT_UI,
+                                                                     12.0f, cw, trows[r].c[c].ptr, trows[r].c[c].len) + 10.0f;
+                                    if (ch > rh) rh = ch;
+                                }
+                            }
+                            PrRect rr = pr_rect(pos.x, ty, pos.x + max_w, ty + rh);
+                            if (rr.y1 >= clip.y0 && rr.y0 <= clip.y1) {
+                                if (r == 0) {
+                                    pr_plat_push_rect(ui->plat, rr, ui->theme.bg_header, clip, 3.0f, 0.0f, 0.5f);
+                                } else if (r % 2 == 0) {
+                                    pr_plat_push_rect(ui->plat, rr, pr_rgba(0xFFFFFF, 0.025f), clip, 0.0f, 0.0f, 0.5f);
+                                } else {
+                                    pr_plat_push_rect(ui->plat, rr, pr_rgb(0x13171F), clip, 0.0f, 0.0f, 0.5f);
+                                }
+                                if (r > 0) {
+                                    pr_plat_push_rect(ui->plat, pr_rect(rr.x0, rr.y0, rr.x1, rr.y0 + 1.0f),
+                                                      ui->theme.border, clip, 0.0f, 0.0f, 0.5f);
+                                }
+                            }
+                            float cx = pos.x;
+                            for (int c = 0; c < ncols; c++) {
+                                if (c > 0 && rr.y1 >= clip.y0 && rr.y0 <= clip.y1) {
+                                    pr_plat_push_rect(ui->plat, pr_rect(cx, rr.y0, cx + 1.0f, rr.y1),
+                                                      pr_rgba(0xFFFFFF, 0.05f), clip, 0.0f, 0.0f, 0.5f);
+                                }
+                                if (c < trows[r].nc && trows[r].c[c].len > 0) {
+                                    float cw = col_w[c] - 12.0f;
+                                    if (cw < 20.0f) cw = 20.0f;
+                                    uint64_t tk = key ^ ((uint64_t)(block_idx * 1009 + r * 17 + c) * 0x517CC1B727220A95ULL);
+                                    md_draw_rich_text(ui, tk, r == 0 ? PR_FONT_UI_BOLD : PR_FONT_UI, 12.0f,
+                                                      (PrVec2){cx + 6.0f, ty + 4.0f}, cw,
+                                                      r == 0 ? ui->theme.amber : ui->theme.text,
+                                                      pr_rect_intersect(pr_rect(cx, rr.y0, cx + col_w[c], rr.y1), clip),
+                                                      trows[r].c[c].ptr, trows[r].c[c].len);
+                                }
+                                cx += col_w[c];
+                            }
+                            ty += rh;
+                        }
+                        PrRect tbl_r = pr_rect(pos.x, tbl_y0, pos.x + max_w, ty);
+                        if (tbl_r.y1 >= clip.y0 && tbl_r.y0 <= clip.y1) {
+                            pr_plat_push_rect(ui->plat, tbl_r, ui->theme.border, clip, 4.0f, 1.0f, 0.5f);
+                        }
+                        free(trows);
+                        y = ty + 8.0f;
+                        off = cur;
+                        block_idx++;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        /* 4. Horizontal Rule */
+        if (md_is_hr(ls, ll)) {
+            if (y + 10.0f >= clip.y0 && y <= clip.y1) {
+                pr_plat_push_rect(ui->plat, pr_rect(pos.x, y + 5.0f, pos.x + max_w, y + 6.0f),
+                                  ui->theme.border, clip, 0.0f, 0.0f, 0.5f);
+            }
+            y += 13.0f;
+            off = (le < len) ? (le + 1) : len;
+            block_idx++;
+            continue;
+        }
+
+        /* 5. Heading (# .. ####) */
+        if (ls[0] == '#') {
+            int lvl = 0;
+            while ((size_t)lvl < ll && ls[lvl] == '#' && lvl < 4) lvl++;
+            if ((size_t)lvl < ll && ls[lvl] == ' ') {
+                const char *txt = ls + lvl + 1;
+                size_t tlen = ll - (size_t)lvl - 1;
+                float hpt = (lvl == 1) ? 18.5f : (lvl == 2 ? 15.5f : (lvl == 3 ? 13.5f : 13.0f));
+                PrColor hcol = (lvl == 1) ? ui->theme.text : (lvl == 2 ? ui->theme.blue : (lvl == 3 ? ui->theme.amber : ui->theme.text));
+                y += (lvl == 1) ? 6.0f : 4.0f;
+                uint64_t hk = key ^ ((uint64_t)block_idx * 0x517CC1B727220A95ULL);
+                float hh = md_draw_rich_text(ui, hk, PR_FONT_UI_BOLD, hpt, (PrVec2){pos.x, y}, max_w, hcol, clip, txt, tlen);
+                y += hh + 4.0f;
+                if (lvl == 1 && y >= clip.y0 && y <= clip.y1) {
+                    pr_plat_push_rect(ui->plat, pr_rect(pos.x, y, pos.x + max_w, y + 1.0f),
+                                      pr_rgba(0xE06C50, 0.45f), clip, 0.0f, 0.0f, 0.5f);
+                    y += 6.0f;
+                }
+                off = (le < len) ? (le + 1) : len;
+                block_idx++;
+                continue;
+            }
+        }
+
+        /* 6. Blockquote (> ...), grouping consecutive > lines into one callout card */
+        if (ls[lead] == '>') {
+            size_t qcap = 256, qlen = 0;
+            char *qbuf = malloc(qcap);
+            size_t cur = off;
+            while (cur < len) {
+                size_t qle = md_line_end(text, len, cur);
+                size_t qll = qle - cur;
+                const char *qls = text + cur;
+                while (qll > 0 && qls[qll - 1] == '\r') qll--;
+                size_t qld = 0;
+                while (qld < qll && qls[qld] == ' ') qld++;
+                if (qld >= qll || qls[qld] != '>') break;
+                const char *qt = qls + qld + 1;
+                size_t qtl = qll - qld - 1;
+                if (qtl > 0 && *qt == ' ') { qt++; qtl--; }
+                if (qbuf) {
+                    if (qlen + qtl + 2 > qcap) {
+                        qcap = (qlen + qtl + 64) * 2;
+                        char *nb = realloc(qbuf, qcap);
+                        if (nb) qbuf = nb;
+                    }
+                    if (qlen > 0) qbuf[qlen++] = '\n';
+                    memcpy(qbuf + qlen, qt, qtl);
+                    qlen += qtl;
+                    qbuf[qlen] = '\0';
+                }
+                cur = (qle < len) ? (qle + 1) : len;
+            }
+            if (qbuf && qlen > 0) {
+                uint64_t qk = key ^ ((uint64_t)block_idx * 0x517CC1B727220A95ULL);
+                float qw = max_w - 22.0f;
+                if (qw < 60.0f) qw = 60.0f;
+                /* Measure + draw in two clean passes using same rect */
+                char *qp = NULL; uint8_t *qs = NULL;
+                size_t qpl = md_parse_inline(qbuf, qlen, &qp, &qs);
+                PrEditRow *qrows = NULL;
+                int qnr = md_wrap_rich_rows(ui, qp ? qp : "", qs, qpl, PR_FONT_UI, 12.5f, qw, &qrows);
+                PrFontMetrics qfm = pr_plat_font_metrics(ui->plat, PR_FONT_UI, 12.5f);
+                float qh = (float)qnr * (qfm.line_height + 1.0f);
+                free(qrows); free(qp); free(qs);
+
+                PrRect qr = pr_rect(pos.x, y + 2.0f, pos.x + max_w, y + 2.0f + qh + 10.0f);
+                if ((qr.y1 >= clip.y0 && qr.y0 <= clip.y1) || ui->text_sel.owner_key == qk) {
+                    pr_plat_push_rect(ui->plat, qr, pr_rgba(0x58A6FF, 0.07f), clip, 3.0f, 0.0f, 0.5f);
+                    pr_plat_push_rect(ui->plat, pr_rect(qr.x0, qr.y0, qr.x0 + 3.0f, qr.y1), ui->theme.blue, clip, 0.0f, 0.0f, 0.5f);
+                    md_draw_rich_text(ui, qk, PR_FONT_UI, 12.5f, (PrVec2){qr.x0 + 12.0f, qr.y0 + 5.0f},
+                                      qw, ui->theme.text_muted, clip, qbuf, qlen);
+                }
+                y += pr_rect_h(qr) + 7.0f;
+            }
+            free(qbuf);
+            off = cur;
+            block_idx++;
+            continue;
+        }
+
+        /* 7. Task Checkbox (- [ ] / - [x]) */
+        if (ll - lead >= 6 && (ls[lead] == '-' || ls[lead] == '*' || ls[lead] == '+') &&
+            ls[lead + 1] == ' ' && ls[lead + 2] == '[' &&
+            (ls[lead + 3] == ' ' || ls[lead + 3] == 'x' || ls[lead + 3] == 'X') &&
+            ls[lead + 4] == ']' && ls[lead + 5] == ' ') {
+            int nest = (int)(lead / 2);
+            if (nest > 3) nest = 3;
+            float x0 = pos.x + (float)nest * 16.0f;
+            bool checked = (ls[lead + 3] == 'x' || ls[lead + 3] == 'X');
+            PrRect cb = pr_rect(x0 + 2.0f, y + 2.0f, x0 + 16.0f, y + 16.0f);
+            if (cb.y1 >= clip.y0 && cb.y0 <= clip.y1) {
+                if (allow_cb) {
+                    uint64_t ck = key ^ ((uint64_t)block_idx * 0x9E3779B97F4A7C15ULL);
+                    PrUiSignal csig = pr_ui_interact(ui, ck, cb, clip);
+                    if (csig.hovered) pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
+                    if (csig.clicked) {
+                        io_state->toggled_check_off = (int)(off + lead + 3);
+                        checked = !checked;
+                    }
+                }
+                pr_plat_push_rect(ui->plat, cb, checked ? pr_rgba(0x4EC9B0, 0.25f) : ui->theme.bg_input, clip, 3.0f, 0.0f, 0.5f);
+                pr_plat_push_rect(ui->plat, cb, checked ? ui->theme.green : ui->theme.border, clip, 3.0f, 1.0f, 0.5f);
+                if (checked) {
+                    pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 10.0f, (PrVec2){cb.x0 + 3.0f, cb.y0},
+                                      ui->theme.green, clip, "v", 1);
+                }
+            }
+            uint64_t pk = key ^ ((uint64_t)block_idx * 0x517CC1B727220A95ULL);
+            float th = md_draw_rich_text(ui, pk, PR_FONT_UI, 13.0f, (PrVec2){x0 + 24.0f, y},
+                                         max_w - (float)nest * 16.0f - 24.0f,
+                                         checked ? ui->theme.text_dim : ui->theme.text,
+                                         clip, ls + lead + 6, ll - lead - 6);
+            y += th + 5.0f;
+            off = (le < len) ? (le + 1) : len;
+            block_idx++;
+            continue;
+        }
+
+        /* 8. Bullet List (- / * / + with optional nested indentation) or Ordered List (1. ) */
+        float indent = 0.0f;
+        const char *txt = ls;
+        size_t tlen = ll;
+        size_t o_ind = 0, o_nlen = 0, o_toff = 0;
+
+        if (ll - lead >= 2 && (ls[lead] == '-' || ls[lead] == '*' || ls[lead] == '+') && ls[lead + 1] == ' ') {
+            int nest = (int)(lead / 2);
+            if (nest > 3) nest = 3;
+            float bx = pos.x + (float)nest * 16.0f;
+            if (y + 14.0f >= clip.y0 && y <= clip.y1) {
+                PrRect dot = pr_rect(bx + 5.0f, y + 6.5f, bx + 10.0f, y + 11.5f);
+                if (nest == 0) pr_plat_push_rect(ui->plat, dot, ui->theme.accent, clip, 2.5f, 0.0f, 0.5f);
+                else           pr_plat_push_rect(ui->plat, dot, ui->theme.text_muted, clip, 2.5f, 1.0f, 0.5f);
+            }
+            indent = (float)nest * 16.0f + 18.0f;
+            txt = ls + lead + 2;
+            tlen = ll - lead - 2;
+        } else if (md_parse_ordered_list(ls, ll, &o_ind, &o_nlen, &o_toff)) {
+            int nest = (int)(o_ind / 2);
+            if (nest > 3) nest = 3;
+            float bx = pos.x + (float)nest * 16.0f;
+            if (y + 16.0f >= clip.y0 && y <= clip.y1) {
+                pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 12.0f, (PrVec2){bx + 2.0f, y + 1.0f},
+                                  ui->theme.blue, clip, ls + o_ind, o_nlen);
+            }
+            float nw = pr_plat_measure_text(ui->plat, PR_FONT_MONO_BOLD, 12.0f, ls + o_ind, o_nlen) + 8.0f;
+            if (nw < 22.0f) nw = 22.0f;
+            indent = (float)nest * 16.0f + nw;
+            txt = ls + o_toff;
+            tlen = ll - o_toff;
+        }
+
+        uint64_t pk = key ^ ((uint64_t)block_idx * 0x517CC1B727220A95ULL);
+        float th = md_draw_rich_text(ui, pk, PR_FONT_UI, 13.0f, (PrVec2){pos.x + indent, y},
+                                     max_w - indent, ui->theme.text, clip, txt, tlen);
+        y += th + 4.0f;
+
+        /* Optional clickable [[Wiki Link]] pills (Editor Preview) */
+        if (allow_wl) {
+            const char *q = ls;
+            const char *lend = ls + ll;
+            float px = pos.x + indent;
+            bool any_wl = false;
+            while (q + 4 <= lend) {
+                if (q[0] == '[' && q[1] == '[') {
+                    const char *cl = q + 2;
+                    while (cl + 1 < lend && !(cl[0] == ']' && cl[1] == ']')) cl++;
+                    if (cl + 1 < lend && cl[0] == ']' && cl[1] == ']') {
+                        size_t wl_len = (size_t)(cl - (q + 2));
+                        if (wl_len > 0 && wl_len < 120) {
+                            char tgt[128], lbl[140];
+                            memcpy(tgt, q + 2, wl_len);
+                            tgt[wl_len] = '\0';
+                            snprintf(lbl, sizeof(lbl), "[[%s]]", tgt);
+                            float pw = pr_plat_measure_text(ui->plat, PR_FONT_UI_BOLD, 10.5f, lbl, strlen(lbl)) + 14.0f;
+                            if (px + pw > pos.x + max_w && any_wl) { px = pos.x + indent; y += 22.0f; }
+                            PrRect pr = pr_rect(px, y, px + pw, y + 19.0f);
+                            uint64_t wk = key ^ ((uint64_t)(block_idx * 31 + (int)(q - ls)) * 0x9E3779B97F4A7C15ULL);
+                            if (pr_ui_pill(ui, wk, pr, clip, lbl, pr_rgba(0xB388FF, 0.16f), ui->theme.purple)) {
+                                snprintf(io_state->clicked_wikilink, sizeof(io_state->clicked_wikilink), "%s", tgt);
+                            }
+                            px += pw + 6.0f;
+                            any_wl = true;
+                        }
+                        q = cl + 2;
+                        continue;
+                    }
+                }
+                q++;
+            }
+            if (any_wl) y += 24.0f;
+        }
+
+        off = (le < len) ? (le + 1) : len;
+        block_idx++;
+    }
+
+    return y - pos.y;
 }
