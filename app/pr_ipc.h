@@ -225,6 +225,7 @@ void pr_ipc_sleep_engine(PrIpc *ipc);
 void pr_ipc_set_active_note(PrIpc *ipc, const char *rel_path);
 void pr_ipc_set_effort(PrIpc *ipc, const char *effort);
 void pr_ipc_set_spawn_max_seq(PrIpc *ipc, uint32_t max_seq);
+bool pr_ipc_toggle_pin(PrIpc *ipc, const char *rel_path, char *err, size_t err_cap);
 void pr_ipc_resolve_approval(PrIpc *ipc, PrWebDecision decision);
 
 /* String helpers */

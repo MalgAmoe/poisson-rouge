@@ -3,6 +3,7 @@
 #include "pr_ipc.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -10,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -446,6 +448,275 @@ static bool rpc_kv_evict(PrIpc *ipc, uint32_t start, uint32_t end, uint32_t *out
     return ok;
 }
 
+static bool rpc_kv_save(PrIpc *ipc, uint32_t start, uint32_t end, const char *path) {
+    if (end <= start || !path || !path[0]) return false;
+    PrStr cmd = {0};
+    char hdr[96];
+    int hn = snprintf(hdr, sizeof(hdr), "{\"op\":\"kv_save\",\"start\":%u,\"end\":%u,\"path\":", start, end);
+    pr_str_append(&cmd, hdr, (size_t)hn);
+    json_append_escaped(&cmd, path, strlen(path));
+    pr_str_append(&cmd, "}\n", 2);
+    PrStr resp = {0};
+    bool ok = ipc_rpc_call(ipc, cmd.data, cmd.len, "ok", "kv_save", &resp);
+    pr_str_free(&cmd);
+    pr_str_free(&resp);
+    return ok;
+}
+
+static bool rpc_kv_mount(PrIpc *ipc, const char *path, uint32_t *out_mounted) {
+    if (!path || !path[0]) return false;
+    PrStr cmd = {0};
+    pr_str_append(&cmd, "{\"op\":\"kv_mount\",\"path\":", 24);
+    json_append_escaped(&cmd, path, strlen(path));
+    pr_str_append(&cmd, "}\n", 2);
+    PrStr resp = {0};
+    bool ok = ipc_rpc_call(ipc, cmd.data, cmd.len, "ok", "kv_mount", &resp);
+    if (ok && out_mounted && resp.data) {
+        uint32_t m = 0;
+        if (json_get_u32(resp.data, "mounted", &m)) *out_mounted = m;
+    }
+    pr_str_free(&cmd);
+    pr_str_free(&resp);
+    return ok;
+}
+
+static bool rpc_checkpoint(PrIpc *ipc, const char *path);
+static bool rpc_restore(PrIpc *ipc, const char *path);
+
+static void prune_old_pin_prkvs(const char *kv_dir, const char *prefix, const char *keep_path) {
+    DIR *d = opendir(kv_dir);
+    if (!d) return;
+    size_t plen = strlen(prefix);
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strncmp(de->d_name, prefix, plen) == 0) {
+            char full[768];
+            snprintf(full, sizeof(full), "%s/%s", kv_dir, de->d_name);
+            if (!keep_path || strcmp(full, keep_path) != 0) unlink(full);
+        }
+    }
+    closedir(d);
+}
+
+/* Build or reuse a bare-BOS .prkv cartridge for pinned reference file `idx`.
+ * Filename encodes (sha12(rel_path), mtime_sec, size) so edits auto-refresh cleanly. */
+static bool ensure_pin_prkv_encoded(PrIpc *ipc, int idx) {
+    char rel[512], abs_p[1024], kv_dir[512], scratch_dir[512];
+    pthread_mutex_lock(&ipc->mu);
+    if (idx < 0 || idx >= ipc->tools.n_pins) { pthread_mutex_unlock(&ipc->mu); return false; }
+    snprintf(rel, sizeof(rel), "%s", ipc->tools.pins[idx].rel_path);
+    snprintf(abs_p, sizeof(abs_p), "%s", ipc->tools.pins[idx].abs_path);
+    snprintf(kv_dir, sizeof(kv_dir), "%s", ipc->tools.kv_dir);
+    snprintf(scratch_dir, sizeof(scratch_dir), "%s", ipc->tools.scratch_dir);
+    pthread_mutex_unlock(&ipc->mu);
+
+    struct stat st;
+    if (stat(abs_p, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+
+    char hex[65];
+    pr_sha256_hex(rel, strlen(rel), hex);
+    char prefix[32], prkv_path[640];
+    snprintf(prefix, sizeof(prefix), "pin_%.12s_", hex);
+    snprintf(prkv_path, sizeof(prkv_path), "%s/%s%lld_%zu.prkv",
+             kv_dir, prefix, (long long)st.st_mtimespec.tv_sec, (size_t)st.st_size);
+
+    pthread_mutex_lock(&ipc->mu);
+    if (idx < ipc->tools.n_pins && strcmp(ipc->tools.pins[idx].rel_path, rel) == 0) {
+        snprintf(ipc->tools.pins[idx].prkv_path, sizeof(ipc->tools.pins[idx].prkv_path), "%s", prkv_path);
+        ipc->tools.pins[idx].mtime_sec  = (int64_t)st.st_mtimespec.tv_sec;
+        ipc->tools.pins[idx].mtime_nsec = (int64_t)st.st_mtimespec.tv_nsec;
+        ipc->tools.pins[idx].size       = (size_t)st.st_size;
+    }
+    pthread_mutex_unlock(&ipc->mu);
+
+    if (access(prkv_path, R_OK) == 0) return true;
+
+    size_t flen = 0;
+    char *txt = pr_tools_load_file_text(&ipc->tools, abs_p, PR_PIN_MAX_BYTES, &flen);
+    if (!txt || flen == 0) { free(txt); return false; }
+
+    PrBuf doc = {0};
+    pr_buf_printf(&doc, "[Reference file: %s]\n", rel);
+    pr_buf_append(&doc, txt, flen);
+    pr_buf_printf(&doc, "\n[End of %s]\n", rel);
+    free(txt);
+
+    TokVec ids = {0};
+    tokvec_push(&ids, TOK_BOS);
+    bool tok_ok = rpc_tokenize(ipc, doc.data, doc.len, &ids);
+    pr_buf_free(&doc);
+    if (!tok_ok || ids.len < 2) { tokvec_free(&ids); return false; }
+
+    pthread_mutex_lock(&ipc->mu);
+    uint32_t live_pos = ipc->pos;
+    uint32_t mseq = ipc->max_seq ? ipc->max_seq : 65536u;
+    snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Caching pinned ref %s (%zu tok)...", rel, ids.len - 1);
+    pthread_mutex_unlock(&ipc->mu);
+    pr_plat_wakeup(ipc->plat);
+
+    if (ids.len + 256u >= mseq) { tokvec_free(&ids); return false; }
+
+    /* Snapshot live KV if non-empty, bare-BOS encode into .prkv, then restore live KV cleanly */
+    char tmp_ckpt[640] = {0};
+    bool saved_live = false;
+    if (live_pos > 0 && scratch_dir[0]) {
+        snprintf(tmp_ckpt, sizeof(tmp_ckpt), "%s/pin_encode_tmp.prckpt", scratch_dir);
+        saved_live = rpc_checkpoint(ipc, tmp_ckpt);
+        if (!saved_live) { tokvec_free(&ids); return false; }
+    }
+
+    bool ok = rpc_append_ids(ipc, ids.data, ids.len, true);
+    tokvec_free(&ids);
+    if (ok) {
+        pthread_mutex_lock(&ipc->mu);
+        uint32_t end_pos = ipc->pos;
+        pthread_mutex_unlock(&ipc->mu);
+        if (end_pos > 1u) {
+            ok = rpc_kv_save(ipc, 1u, end_pos, prkv_path);
+            if (ok) prune_old_pin_prkvs(kv_dir, prefix, prkv_path);
+        } else {
+            ok = false;
+        }
+    }
+
+    if (saved_live) {
+        (void)rpc_restore(ipc, tmp_ckpt);
+        unlink(tmp_ckpt);
+    }
+    return ok;
+}
+
+static void shift_pin_slots_after_evict(PrIpc *ipc, uint32_t ev_start, uint32_t evicted) {
+    for (int i = 0; i < ipc->tools.n_pins; i++) {
+        PrPinnedFile *pf = &ipc->tools.pins[i];
+        if (pf->mounted && pf->kv_start >= ev_start) {
+            pf->kv_start = (pf->kv_start >= evicted) ? (pf->kv_start - evicted) : 0;
+            pf->kv_end   = (pf->kv_end >= evicted)   ? (pf->kv_end - evicted)   : 0;
+        }
+    }
+    for (int i = 0; i < ipc->tools.n_pending_unmounts; i++) {
+        if (ipc->tools.pending_unmount_start[i] >= ev_start) {
+            ipc->tools.pending_unmount_start[i] = (ipc->tools.pending_unmount_start[i] >= evicted)
+                ? (ipc->tools.pending_unmount_start[i] - evicted) : 0;
+            ipc->tools.pending_unmount_end[i] = (ipc->tools.pending_unmount_end[i] >= evicted)
+                ? (ipc->tools.pending_unmount_end[i] - evicted) : 0;
+        }
+    }
+}
+
+/* Sync all pinned reference files into live SparseMQA KV via ~15ms kv_mount / <1ms kv_evict. */
+static void sync_pinned_files_kv(PrIpc *ipc, bool update_sys_tokens) {
+    /* 1. Process deferred unmounts (user or tool called unpin_file) */
+    for (;;) {
+        uint32_t us = 0, ue = 0;
+        pthread_mutex_lock(&ipc->mu);
+        if (ipc->tools.n_pending_unmounts > 0) {
+            us = ipc->tools.pending_unmount_start[0];
+            ue = ipc->tools.pending_unmount_end[0];
+            for (int k = 0; k + 1 < ipc->tools.n_pending_unmounts; k++) {
+                ipc->tools.pending_unmount_start[k] = ipc->tools.pending_unmount_start[k + 1];
+                ipc->tools.pending_unmount_end[k]   = ipc->tools.pending_unmount_end[k + 1];
+            }
+            ipc->tools.n_pending_unmounts--;
+        }
+        uint32_t cur_pos = ipc->pos;
+        pthread_mutex_unlock(&ipc->mu);
+        if (ue <= us) break;
+        if (ue <= cur_pos) {
+            uint32_t ev = 0;
+            if (rpc_kv_evict(ipc, us, ue, &ev) && ev > 0) {
+                pthread_mutex_lock(&ipc->mu);
+                shift_pin_slots_after_evict(ipc, us, ev);
+                if (us < ipc->sys_tokens) {
+                    ipc->sys_tokens = (ipc->sys_tokens >= ev) ? (ipc->sys_tokens - ev) : 0;
+                }
+                pthread_mutex_unlock(&ipc->mu);
+            }
+        }
+    }
+
+    /* 2. Detect any mounted pin whose file changed on disk and evict stale version */
+    int n_pins = 0;
+    pthread_mutex_lock(&ipc->mu);
+    n_pins = ipc->tools.n_pins;
+    pthread_mutex_unlock(&ipc->mu);
+
+    for (int i = 0; i < n_pins; i++) {
+        bool stale = false;
+        uint32_t ms = 0, me = 0;
+        pthread_mutex_lock(&ipc->mu);
+        if (i < ipc->tools.n_pins && ipc->tools.pins[i].mounted) {
+            struct stat st;
+            if (stat(ipc->tools.pins[i].abs_path, &st) != 0 ||
+                (int64_t)st.st_mtimespec.tv_sec != ipc->tools.pins[i].mtime_sec ||
+                (size_t)st.st_size != ipc->tools.pins[i].size) {
+                stale = true;
+                ms = ipc->tools.pins[i].kv_start;
+                me = ipc->tools.pins[i].kv_end;
+                ipc->tools.pins[i].mounted = false;
+                ipc->tools.pins[i].kv_start = 0;
+                ipc->tools.pins[i].kv_end = 0;
+            }
+        }
+        uint32_t cur_pos = ipc->pos;
+        pthread_mutex_unlock(&ipc->mu);
+        if (stale && me > ms && me <= cur_pos) {
+            uint32_t ev = 0;
+            if (rpc_kv_evict(ipc, ms, me, &ev) && ev > 0) {
+                pthread_mutex_lock(&ipc->mu);
+                shift_pin_slots_after_evict(ipc, ms, ev);
+                if (ms < ipc->sys_tokens) {
+                    ipc->sys_tokens = (ipc->sys_tokens >= ev) ? (ipc->sys_tokens - ev) : 0;
+                }
+                pthread_mutex_unlock(&ipc->mu);
+            }
+        }
+    }
+
+    /* 3. Mount every unmounted pinned reference file via .prkv (<= 65% of max_seq headroom) */
+    for (int i = 0; i < n_pins; i++) {
+        bool need_mount = false;
+        uint32_t cur_pos = 0, mseq = 65536u;
+        pthread_mutex_lock(&ipc->mu);
+        if (i < ipc->tools.n_pins && !ipc->tools.pins[i].mounted) need_mount = true;
+        cur_pos = ipc->pos;
+        mseq = ipc->max_seq ? ipc->max_seq : 65536u;
+        pthread_mutex_unlock(&ipc->mu);
+        if (!need_mount) continue;
+        if (cur_pos >= (mseq * 65u / 100u)) break;
+
+        if (!ensure_pin_prkv_encoded(ipc, i)) continue;
+
+        char prkv_p[640], rel[512];
+        pthread_mutex_lock(&ipc->mu);
+        if (i >= ipc->tools.n_pins) { pthread_mutex_unlock(&ipc->mu); break; }
+        snprintf(prkv_p, sizeof(prkv_p), "%s", ipc->tools.pins[i].prkv_path);
+        snprintf(rel, sizeof(rel), "%s", ipc->tools.pins[i].rel_path);
+        uint32_t s_pos = ipc->pos;
+        pthread_mutex_unlock(&ipc->mu);
+
+        uint32_t mounted = 0;
+        if (rpc_kv_mount(ipc, prkv_p, &mounted) && mounted > 0) {
+            pthread_mutex_lock(&ipc->mu);
+            if (i < ipc->tools.n_pins && strcmp(ipc->tools.pins[i].rel_path, rel) == 0) {
+                ipc->tools.pins[i].kv_start = s_pos;
+                ipc->tools.pins[i].kv_end   = ipc->pos;
+                ipc->tools.pins[i].tokens   = mounted;
+                ipc->tools.pins[i].mounted  = true;
+            }
+            snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+                     "Mounted pinned %s (%u tok, .prkv)", rel, mounted);
+            pthread_mutex_unlock(&ipc->mu);
+            pr_plat_wakeup(ipc->plat);
+        }
+    }
+
+    pthread_mutex_lock(&ipc->mu);
+    if (update_sys_tokens) ipc->sys_tokens = ipc->pos;
+    ipc->tools.pins_dirty = false;
+    pthread_mutex_unlock(&ipc->mu);
+}
+
 static bool rpc_checkpoint(PrIpc *ipc, const char *path) {
     PrStr cmd = {0};
     pr_str_append(&cmd, "{\"op\":\"checkpoint\",\"path\":", 26);
@@ -506,10 +777,12 @@ static bool ensure_base_context(PrIpc *ipc, bool force_reset) {
             pthread_mutex_lock(&ipc->mu);
             ipc->base_initialized = true;
             ipc->sys_tokens = ipc->pos;
+            pr_tools_clear_pin_mounts(&ipc->tools);
             snprintf(ipc->base_ckpt_path, sizeof(ipc->base_ckpt_path), "%s", ckpt_path);
             snprintf(ipc->status_msg, sizeof(ipc->status_msg),
                      "Restored cached base state (%u tok, GDN+MQA)", ipc->pos);
             pthread_mutex_unlock(&ipc->mu);
+            sync_pinned_files_kv(ipc, true);
             pr_plat_wakeup(ipc->plat);
             pr_buf_free(&sys_p);
             pr_buf_free(&tools_j);
@@ -553,8 +826,10 @@ static bool ensure_base_context(PrIpc *ipc, bool force_reset) {
     pthread_mutex_lock(&ipc->mu);
     ipc->base_initialized = true;
     ipc->sys_tokens = ipc->pos;
+    pr_tools_clear_pin_mounts(&ipc->tools);
     snprintf(ipc->base_ckpt_path, sizeof(ipc->base_ckpt_path), "%s", ckpt_path);
     pthread_mutex_unlock(&ipc->mu);
+    sync_pinned_files_kv(ipc, true);
     return true;
 }
 
@@ -728,6 +1003,7 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
             ipc->pos = 0;
             ipc->sys_tokens = 0;
             ipc->base_initialized = false;
+            pr_tools_clear_pin_mounts(&ipc->tools);
             ipc->active_think_tokens = 0;
             ipc->total_think_gc = 0;
             ipc->total_tool_gc = 0;
@@ -1300,6 +1576,9 @@ static void *agent_worker_main(void *arg) {
         }
     }
 
+    /* Mount any newly pinned files (~15ms .prkv) or evict unpinned/modified ones (<1ms) */
+    sync_pinned_files_kv(ipc, false);
+
     /* Build user prompt (prepending active editor note hint + honest evicted-tool receipt) */
     PrBuf full_user = {0};
     pthread_mutex_lock(&ipc->mu);
@@ -1651,6 +1930,11 @@ static void *agent_worker_main(void *arg) {
             if (!app_ok) break;
         } else {
             tokvec_free(&res_ids);
+        }
+        /* If Nano called pin_file/unpin_file in this step, sync .prkv immediately and protect from tool_gc */
+        if (ipc->tools.pins_dirty) {
+            sync_pinned_files_kv(ipc, false);
+            tool_trace_start = ipc->pos;
         }
         last_step_end = ipc->pos;
     }
@@ -2203,9 +2487,33 @@ void pr_ipc_sleep_engine(PrIpc *ipc) {
         snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Nano asleep (0 MiB) — click Wake Nano when needed");
     }
     ipc->base_initialized = false;
+    pr_tools_clear_pin_mounts(&ipc->tools);
     if (ipc->n_turns > 0) ipc->kv_needs_sync = true;
     pthread_mutex_unlock(&ipc->mu);
     pr_ipc_disconnect(ipc, true);
+}
+
+bool pr_ipc_toggle_pin(PrIpc *ipc, const char *rel_path, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = '\0';
+    if (!ipc || !rel_path || !rel_path[0]) return false;
+    pthread_mutex_lock(&ipc->mu);
+    bool was_pinned = (pr_tools_find_pin(&ipc->tools, rel_path) >= 0);
+    bool ok = false;
+    if (was_pinned) {
+        ok = pr_tools_unpin_file(&ipc->tools, rel_path);
+        if (ok) snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Unpinned %s", rel_path);
+    } else {
+        ok = pr_tools_pin_file(&ipc->tools, rel_path, err, err_cap);
+        if (ok) {
+            snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Pinned %s (mounts via .prkv on next turn)", rel_path);
+        } else if (err && err[0]) {
+            snprintf(ipc->status_msg, sizeof(ipc->status_msg), "%s", err);
+        }
+    }
+    if (ok && ipc->pos <= ipc->sys_tokens) ipc->base_initialized = false;
+    pthread_mutex_unlock(&ipc->mu);
+    pr_plat_wakeup(ipc->plat);
+    return ok;
 }
 
 void pr_ipc_set_spawn_max_seq(PrIpc *ipc, uint32_t max_seq) {

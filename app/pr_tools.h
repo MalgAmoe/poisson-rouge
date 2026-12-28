@@ -13,6 +13,8 @@ extern "C" {
 #define PR_MAX_PARSED_CALLS  16
 #define PR_MAX_BG_JOBS       16
 #define PR_MAX_READ_STAMPS   16
+#define PR_MAX_PINNED_FILES  8
+#define PR_PIN_MAX_BYTES     (96 * 1024)
 #define PR_MAX_TOOL_CHARS    12000
 #define PR_MAX_BATCH_CHARS   24000
 
@@ -70,6 +72,20 @@ typedef struct {
     size_t  size;
 } PrReadStamp;
 
+/* Pinned reference file backed transparently by a bare-BOS .prkv cartridge */
+typedef struct {
+    char     rel_path[512];
+    char     abs_path[1024];
+    char     prkv_path[640];
+    int64_t  mtime_sec;
+    int64_t  mtime_nsec;
+    size_t   size;
+    uint32_t tokens;
+    uint32_t kv_start;
+    uint32_t kv_end;
+    bool     mounted;
+} PrPinnedFile;
+
 /* Execution result for one tool call */
 typedef struct {
     bool   ok;
@@ -93,14 +109,15 @@ typedef struct PrTools {
     char   workspace_root[1024];
     char   workspace_real[1024];
     char   folder_hash[16];     /* 12-hex SHA-256 prefix matching research.py */
-    char   research_dir[512];   /* /tmp/pr_research/<hash> */
-    char   notes_dir[512];      /* /tmp/pr_research/<hash>/notes */
-    char   kv_dir[512];         /* /tmp/pr_research/<hash>/kv */
-    char   scratch_dir[512];    /* /tmp/pr_research/<hash>/scratch */
+    char   research_dir[512];   /* durable <AppData>/workspaces/<hash> */
+    char   notes_dir[512];      /* durable <AppData>/workspaces/<hash>/notes */
+    char   kv_dir[512];         /* durable <AppData>/workspaces/<hash>/kv (.prckpt + .prkv) */
+    char   scratch_dir[512];    /* ephemeral /tmp/pr_research/<hash>/scratch (Seatbelt safe) */
 
     bool   read_only_mode;      /* when true: hides edit/write, sandboxes bash */
     bool   enable_web;          /* when true: exposes google_search / visit_page */
     bool   notes_dirty;         /* set when save_note modifies notes */
+    bool   pins_dirty;          /* set when pin_file/unpin_file modifies pins */
 
     /* `more()` read cursor state (ds4 byte-offset + mid-line pattern) */
     char        last_read_rel[512];
@@ -112,6 +129,14 @@ typedef struct PrTools {
     /* Recent read file stamps (blocks stale edit_file if user edited file in parallel) */
     PrReadStamp read_stamps[PR_MAX_READ_STAMPS];
     int         read_stamp_next;
+
+    /* Persistent pinned reference files (backed invisibly by .prkv cartridges in kv_dir) */
+    PrPinnedFile pins[PR_MAX_PINNED_FILES];
+    int          n_pins;
+    /* Deferred KV slot evictions when user/tool unpins a currently mounted file */
+    uint32_t     pending_unmount_start[PR_MAX_PINNED_FILES];
+    uint32_t     pending_unmount_end[PR_MAX_PINNED_FILES];
+    int          n_pending_unmounts;
 
     /* Background bash jobs & spilled tool output artifacts */
     PrBgJob jobs[PR_MAX_BG_JOBS];
@@ -148,6 +173,15 @@ void pr_tools_execute(PrTools *t, const PrToolCall *call, PrToolResult *out);
 /* Save arbitrary text (e.g. pre-compaction chat transcript) as a numbered spill artifact
  * retrievable via read_tool_output(id). Returns 1-based output_id or 0 on error. */
 int  pr_tools_save_spill(PrTools *t, const char *data, size_t len);
+
+/* Pinned reference files (persisted in <research_dir>/pins.json; mounted via .prkv) */
+int   pr_tools_find_pin(const PrTools *t, const char *rel_path);
+bool  pr_tools_pin_file(PrTools *t, const char *path_arg, char *err, size_t err_cap);
+bool  pr_tools_unpin_file(PrTools *t, const char *path_arg);
+void  pr_tools_load_pins(PrTools *t);
+void  pr_tools_save_pins(const PrTools *t);
+void  pr_tools_clear_pin_mounts(PrTools *t);
+char *pr_tools_load_file_text(PrTools *t, const char *abs_p, size_t max_bytes, size_t *out_len);
 
 /* Utility: cleanly trim text on a line boundary (with optional spill artifact id) */
 void pr_trim_line_boundary_id(PrBuf *b, size_t max_chars, int output_id, size_t orig_bytes);

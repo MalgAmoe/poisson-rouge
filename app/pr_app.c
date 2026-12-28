@@ -459,12 +459,20 @@ static void draw_view_files(PrApp *app, PrRect r, PrRect clip) {
             pr_plat_draw_text(ui->plat, PR_FONT_MONO, 11.5f, (PrVec2){rr.x0 + 6.0f, rr.y0 + 3.0f}, fc, sc.clip, disp, strlen(disp));
 
             if (!e->is_dir) {
+                char rel_check[512];
+                if (app->cur_rel_dir[0]) snprintf(rel_check, sizeof(rel_check), "%s/%s", app->cur_rel_dir, e->name);
+                else                     snprintf(rel_check, sizeof(rel_check), "%s", e->name);
+                bool is_pinned = (pr_tools_find_pin(&app->ipc.tools, rel_check) >= 0);
                 char sz[32];
                 if (e->size >= 1048576) snprintf(sz, sizeof(sz), "%.1fM", (double)e->size / 1048576.0);
                 else if (e->size >= 1024) snprintf(sz, sizeof(sz), "%.1fK", (double)e->size / 1024.0);
                 else snprintf(sz, sizeof(sz), "%zuB", e->size);
                 float sw = pr_plat_measure_text(ui->plat, PR_FONT_MONO, 10.0f, sz, strlen(sz));
                 pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.0f, (PrVec2){rr.x1 - sw - 6.0f, rr.y0 + 4.0f}, ui->theme.text_dim, sc.clip, sz, strlen(sz));
+                if (is_pinned) {
+                    PrRect pb = pr_rect(rr.x1 - sw - 38.0f, rr.y0 + 3.0f, rr.x1 - sw - 12.0f, rr.y1 - 3.0f);
+                    pr_ui_pill(ui, 0, pb, sc.clip, "PIN", pr_rgba(0xE5C07B, 0.20f), ui->theme.amber);
+                }
             }
         }
         y += row_h;
@@ -478,7 +486,7 @@ static void draw_view_notes(PrApp *app, PrRect r, PrRect clip) {
     PrUi *ui = &app->ui;
     float pad = 10.0f;
     pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 11.5f, (PrVec2){r.x0 + pad, r.y0 + 8.0f}, ui->theme.text_muted, clip,
-                      "Persistent Agent Notes (/tmp/pr_research)", 41);
+                      "Persistent Agent Notes", 22);
     PrRect list_r = pr_rect(r.x0, r.y0 + 30.0f, r.x1, r.y1);
     PrScrollCtx sc = pr_ui_scroll_begin(ui, pr_ui_hash("scroll_notes"), list_r, clip, false);
     float y = list_r.y0 + 4.0f - sc.scroll_y;
@@ -1198,6 +1206,14 @@ static void draw_view_file_viewer(PrApp *app, PrRect r, PrRect clip) {
         }
         rx -= 54.0f;
         if (app->viewer_mode == PR_VIEWER_TEXT) {
+            bool is_pin = (pr_tools_find_pin(&app->ipc.tools, app->viewer_title) >= 0);
+            float pin_w = is_pin ? 58.0f : 40.0f;
+            if (pr_ui_button(ui, pr_ui_hash("fv_pin"), pr_rect(rx - pin_w, hdr.y0 + 3.0f, rx, hdr.y1 - 4.0f), clip,
+                             is_pin ? "Pinned" : "Pin", is_pin)) {
+                char perr[256] = {0};
+                (void)pr_ipc_toggle_pin(&app->ipc, app->viewer_title, perr, sizeof(perr));
+            }
+            rx -= (pin_w + 6.0f);
             if (pr_ui_button(ui, pr_ui_hash("fv_save"), pr_rect(rx - 48.0f, hdr.y0 + 3.0f, rx, hdr.y1 - 4.0f), clip,
                              app->editor.dirty ? "Save*" : "Save", app->editor.dirty)) {
                 if (pr_editor_save(&app->editor)) app->vault_idx.dirty = true;
@@ -1580,6 +1596,11 @@ static void draw_view_kv_inspector(PrApp *app, PrRect r, PrRect clip) {
     uint32_t th_gc = app->ipc.total_think_gc;
     uint32_t tool_gc = app->ipc.total_tool_gc;
     bool gc_on = app->ipc.gc_think;
+    int n_pins = app->ipc.tools.n_pins;
+    uint32_t pin_toks = 0;
+    for (int i = 0; i < n_pins; i++) {
+        if (app->ipc.tools.pins[i].mounted) pin_toks += app->ipc.tools.pins[i].tokens;
+    }
     pthread_mutex_unlock(&app->ipc.mu);
 
     bool compact_kv = (w < 265.0f);
@@ -1603,9 +1624,14 @@ static void draw_view_kv_inspector(PrApp *app, PrRect r, PrRect clip) {
     pr_plat_push_rect(ui->plat, bar, ui->theme.border, clip, 3.0f, 1.0f, 0.5f);
     y += 22.0f;
 
-    char leg[160];
-    if (compact_kv) snprintf(leg, sizeof(leg), "S:%u T:%.0f GC:-%u/-%u", sys_t, conv_t, th_gc, tool_gc);
-    else            snprintf(leg, sizeof(leg), "SYS:%u  TURNS:%.0f  GC: th-%u tl-%u", sys_t, conv_t, th_gc, tool_gc);
+    char leg[192];
+    if (n_pins > 0) {
+        if (compact_kv) snprintf(leg, sizeof(leg), "S:%u T:%.0f P:%d(%ut)", sys_t, conv_t, n_pins, pin_toks);
+        else            snprintf(leg, sizeof(leg), "SYS:%u TURNS:%.0f PINS:%d(%ut) GC:-%u/-%u", sys_t, conv_t, n_pins, pin_toks, th_gc, tool_gc);
+    } else {
+        if (compact_kv) snprintf(leg, sizeof(leg), "S:%u T:%.0f GC:-%u/-%u", sys_t, conv_t, th_gc, tool_gc);
+        else            snprintf(leg, sizeof(leg), "SYS:%u  TURNS:%.0f  GC: th-%u tl-%u", sys_t, conv_t, th_gc, tool_gc);
+    }
     pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.5f, (PrVec2){r.x0 + pad, y}, ui->theme.text_muted, clip, leg, strlen(leg));
     y += 22.0f;
 

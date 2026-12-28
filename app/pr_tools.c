@@ -507,6 +507,17 @@ static char *read_entire_file(const char *path, size_t max_bytes, size_t *out_le
 
 /* ---------- Lifecycle ---------- */
 
+static void get_durable_app_data_dir(char *out, size_t cap) {
+    const char *env = getenv("PR_APP_DATA_DIR");
+    if (env && env[0]) {
+        snprintf(out, cap, "%s", env);
+    } else {
+        const char *home = getenv("HOME");
+        if (home && home[0]) snprintf(out, cap, "%s/Library/Application Support/poisson-rouge", home);
+        else                 snprintf(out, cap, "/tmp/poisson-rouge-data");
+    }
+}
+
 void pr_tools_set_workspace(PrTools *t, const char *workspace_root) {
     if (!t || !workspace_root || !workspace_root[0]) return;
     snprintf(t->workspace_root, sizeof(t->workspace_root), "%s", workspace_root);
@@ -522,10 +533,13 @@ void pr_tools_set_workspace(PrTools *t, const char *workspace_root) {
     memcpy(t->folder_hash, hex, 12);
     t->folder_hash[12] = '\0';
 
-    snprintf(t->research_dir, sizeof(t->research_dir), "/tmp/pr_research/%s", t->folder_hash);
+    char app_data[400];
+    get_durable_app_data_dir(app_data, sizeof(app_data));
+    snprintf(t->research_dir, sizeof(t->research_dir), "%s/workspaces/%s", app_data, t->folder_hash);
     snprintf(t->notes_dir, sizeof(t->notes_dir), "%s/notes", t->research_dir);
     snprintf(t->kv_dir, sizeof(t->kv_dir), "%s/kv", t->research_dir);
-    snprintf(t->scratch_dir, sizeof(t->scratch_dir), "%s/scratch", t->research_dir);
+    /* Keep ephemeral spills + Seatbelt run_python scratch in /tmp (never exposes $HOME to sandbox) */
+    snprintf(t->scratch_dir, sizeof(t->scratch_dir), "/tmp/pr_research/%s/scratch", t->folder_hash);
 
     mkdir_p(t->notes_dir);
     mkdir_p(t->kv_dir);
@@ -538,6 +552,10 @@ void pr_tools_set_workspace(PrTools *t, const char *workspace_root) {
     t->last_read_mid_line = false;
     memset(t->read_stamps, 0, sizeof(t->read_stamps));
     t->read_stamp_next = 0;
+    t->n_pins = 0;
+    t->n_pending_unmounts = 0;
+    t->pins_dirty = false;
+    pr_tools_load_pins(t);
 }
 
 void pr_tools_init(PrTools *t, const char *workspace_root, bool read_only_mode) {
@@ -689,6 +707,14 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
         "\"description\":\"Read a persistent note by name.\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Note slug name\"}},\"required\":[\"name\"]}}},"
 
+        "{\"type\":\"function\",\"function\":{\"name\":\"pin_file\","
+        "\"description\":\"Pin a workspace text/Markdown/PDF file (<=96 KB) as a persistent reference document kept available across turns and sessions. For files >96 KB, use file_map and grep instead.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative file path to pin\"}},\"required\":[\"path\"]}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"unpin_file\","
+        "\"description\":\"Unpin a previously pinned reference file to free context space.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative file path to unpin\"}},\"required\":[\"path\"]}}},"
+
         "{\"type\":\"function\",\"function\":{\"name\":\"read_tool_output\","
         "\"description\":\"Read lines from a saved full tool output artifact by its numeric id (used when an earlier tool output was truncated or evicted from KV).\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
@@ -756,6 +782,36 @@ static void read_git_head_short(const char *ws_real, char *out, size_t out_cap) 
     }
 }
 
+/* Walk workspace (depth <= 3) for compact Vault Markdown note list in [SYSTEM_PROMPT] */
+static void collect_vault_md(const char *abs_dir, const char *rel_prefix, int depth,
+                             char **out_list, int *io_count, int max_count) {
+    if (depth > 3 || *io_count >= max_count) return;
+    DIR *d = opendir(abs_dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && *io_count < max_count) {
+        if (de->d_name[0] == '.') continue;
+        if (strcmp(de->d_name, "build") == 0 || strcmp(de->d_name, "node_modules") == 0 ||
+            strcmp(de->d_name, "weights") == 0) continue;
+        char child_abs[1280], child_rel[512];
+        snprintf(child_abs, sizeof(child_abs), "%s/%s", abs_dir, de->d_name);
+        if (rel_prefix[0]) snprintf(child_rel, sizeof(child_rel), "%s/%s", rel_prefix, de->d_name);
+        else               snprintf(child_rel, sizeof(child_rel), "%s", de->d_name);
+        struct stat st;
+        if (lstat(child_abs, &st) != 0 || S_ISLNK(st.st_mode)) continue;
+        if (S_ISDIR(st.st_mode)) {
+            collect_vault_md(child_abs, child_rel, depth + 1, out_list, io_count, max_count);
+        } else if (S_ISREG(st.st_mode)) {
+            size_t l = strlen(de->d_name);
+            if ((l > 3 && strcasecmp(de->d_name + l - 3, ".md") == 0) ||
+                (l > 9 && strcasecmp(de->d_name + l - 9, ".markdown") == 0)) {
+                out_list[(*io_count)++] = strdup(child_rel);
+            }
+        }
+    }
+    closedir(d);
+}
+
 void pr_tools_build_system_prompt(const PrTools *t, PrBuf *out) {
     pr_buf_clear(out);
     const char *base = strrchr(t->workspace_real, '/');
@@ -782,10 +838,34 @@ void pr_tools_build_system_prompt(const PrTools *t, PrBuf *out) {
         );
     }
     pr_buf_puts(out,
-        "- You have persistent notes (save_note, list_notes, read_note) that carry over across runs. "
-        "Any notes loaded below are already in context — build on them instead of re-reading the same files unnecessarily.\n"
+        "- You have persistent notes (save_note, list_notes, read_note) and pin_file/unpin_file for keeping key reference docs loaded across turns and sessions.\n"
         "- When making parallel tool calls, prefer 2-4 focused calls per step so results stay untruncated.\n"
     );
+
+    /* Compact Vault Markdown map (up to 40 notes, sorted; cached inside base_state.prckpt!) */
+    char *md_list[40];
+    int n_md = 0;
+    collect_vault_md(t->workspace_real, "", 0, md_list, &n_md, 40);
+    if (n_md > 0) {
+        qsort(md_list, (size_t)n_md, sizeof(char *), cmp_str_ptr);
+        pr_buf_printf(out, "\nVault Markdown notes (%d%s): ", n_md, n_md == 40 ? "+" : "");
+        for (int i = 0; i < n_md; i++) {
+            if (i > 0) pr_buf_puts(out, ", ");
+            pr_buf_puts(out, md_list[i]);
+            free(md_list[i]);
+        }
+        pr_buf_puts(out, "\n");
+    }
+
+    /* Plain 1-line manifest of pinned reference files (no engine/cartridge jargon!) */
+    if (t->n_pins > 0) {
+        pr_buf_puts(out, "Pinned reference files loaded in memory: ");
+        for (int i = 0; i < t->n_pins; i++) {
+            if (i > 0) pr_buf_puts(out, ", ");
+            pr_buf_puts(out, t->pins[i].rel_path);
+        }
+        pr_buf_puts(out, " (you can answer questions about them directly without re-reading unless you need exact line numbers for edit_file).\n");
+    }
 
     /* Load saved notes from notes_dir (up to ~16KB total into base prompt, cached via .prckpt!) */
     DIR *d = opendir(t->notes_dir);
@@ -2680,6 +2760,196 @@ static void exec_read_tool_output(PrTools *t, const char *args_json, PrToolResul
     pr_trim_line_boundary_id(&res->output, PR_MAX_TOOL_CHARS, 0, res->output.len);
 }
 
+char *pr_tools_load_file_text(PrTools *t, const char *abs_p, size_t max_bytes, size_t *out_len) {
+    bool is_bin = false;
+    return load_text_or_pdf(t, abs_p, max_bytes, out_len, &is_bin);
+}
+
+int pr_tools_find_pin(const PrTools *t, const char *rel_path) {
+    if (!t || !rel_path || !rel_path[0]) return -1;
+    for (int i = 0; i < t->n_pins; i++) {
+        if (strcmp(t->pins[i].rel_path, rel_path) == 0) return i;
+    }
+    return -1;
+}
+
+void pr_tools_clear_pin_mounts(PrTools *t) {
+    if (!t) return;
+    for (int i = 0; i < t->n_pins; i++) {
+        t->pins[i].mounted = false;
+        t->pins[i].kv_start = 0;
+        t->pins[i].kv_end = 0;
+    }
+    t->n_pending_unmounts = 0;
+}
+
+void pr_tools_save_pins(const PrTools *t) {
+    if (!t || !t->research_dir[0]) return;
+    char ppath[640], tmp[660];
+    snprintf(ppath, sizeof(ppath), "%s/pins.json", t->research_dir);
+    snprintf(tmp,   sizeof(tmp),   "%s/pins.json.tmp", t->research_dir);
+    PrBuf sb = {0};
+    pr_buf_puts(&sb, "{\n  \"pins\": [\n");
+    for (int i = 0; i < t->n_pins; i++) {
+        pr_buf_puts(&sb, "    ");
+        pr_buf_json_str(&sb, t->pins[i].rel_path, strlen(t->pins[i].rel_path));
+        pr_buf_puts(&sb, (i + 1 < t->n_pins) ? ",\n" : "\n");
+    }
+    pr_buf_puts(&sb, "  ]\n}\n");
+    FILE *f = fopen(tmp, "wb");
+    if (f) {
+        bool ok = (fwrite(sb.data, 1, sb.len, f) == sb.len);
+        fclose(f);
+        if (ok) (void)rename(tmp, ppath);
+        else unlink(tmp);
+    }
+    pr_buf_free(&sb);
+}
+
+bool pr_tools_pin_file(PrTools *t, const char *path_arg, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = '\0';
+    if (!t || !path_arg || !path_arg[0]) {
+        if (err) snprintf(err, err_cap, "pin_file requires a non-empty path.");
+        return false;
+    }
+    char abs_p[1024], norm_rel[512];
+    if (!resolve_scoped_path(t, path_arg, false, abs_p, norm_rel)) {
+        if (err) snprintf(err, err_cap, "File '%s' not found inside workspace.", path_arg);
+        return false;
+    }
+    struct stat st;
+    if (stat(abs_p, &st) != 0 || !S_ISREG(st.st_mode)) {
+        if (err) snprintf(err, err_cap, "'%s' is not a regular file.", norm_rel);
+        return false;
+    }
+    bool is_pdf = (strlen(norm_rel) > 4 && strcasecmp(norm_rel + strlen(norm_rel) - 4, ".pdf") == 0);
+    if (!is_pdf && (size_t)st.st_size > PR_PIN_MAX_BYTES) {
+        if (err) snprintf(err, err_cap, "'%s' is %.1f KB (max %d KB to pin). Use file_map(\"%s\") and grep() instead.",
+                          norm_rel, (double)st.st_size / 1024.0, PR_PIN_MAX_BYTES / 1024, norm_rel);
+        return false;
+    }
+    int idx = pr_tools_find_pin(t, norm_rel);
+    if (idx >= 0) {
+        t->pins[idx].mtime_sec  = (int64_t)st.st_mtimespec.tv_sec;
+        t->pins[idx].mtime_nsec = (int64_t)st.st_mtimespec.tv_nsec;
+        t->pins[idx].size       = (size_t)st.st_size;
+        return true;
+    }
+    if (t->n_pins >= PR_MAX_PINNED_FILES) {
+        if (err) snprintf(err, err_cap, "Maximum %d pinned files reached; unpin one first.", PR_MAX_PINNED_FILES);
+        return false;
+    }
+    PrPinnedFile *pf = &t->pins[t->n_pins++];
+    memset(pf, 0, sizeof(*pf));
+    snprintf(pf->rel_path, sizeof(pf->rel_path), "%s", norm_rel);
+    snprintf(pf->abs_path, sizeof(pf->abs_path), "%s", abs_p);
+    pf->mtime_sec  = (int64_t)st.st_mtimespec.tv_sec;
+    pf->mtime_nsec = (int64_t)st.st_mtimespec.tv_nsec;
+    pf->size       = (size_t)st.st_size;
+    t->pins_dirty = true;
+    pr_tools_save_pins(t);
+    return true;
+}
+
+bool pr_tools_unpin_file(PrTools *t, const char *path_arg) {
+    if (!t || !path_arg || !path_arg[0]) return false;
+    char abs_p[1024], norm_rel[512];
+    const char *key = path_arg;
+    if (resolve_scoped_path(t, path_arg, false, abs_p, norm_rel)) key = norm_rel;
+    int idx = pr_tools_find_pin(t, key);
+    if (idx < 0) return false;
+    if (t->pins[idx].mounted && t->pins[idx].kv_end > t->pins[idx].kv_start &&
+        t->n_pending_unmounts < PR_MAX_PINNED_FILES) {
+        t->pending_unmount_start[t->n_pending_unmounts] = t->pins[idx].kv_start;
+        t->pending_unmount_end[t->n_pending_unmounts]   = t->pins[idx].kv_end;
+        t->n_pending_unmounts++;
+    }
+    for (int i = idx; i + 1 < t->n_pins; i++) t->pins[i] = t->pins[i + 1];
+    t->n_pins--;
+    t->pins_dirty = true;
+    pr_tools_save_pins(t);
+    return true;
+}
+
+void pr_tools_load_pins(PrTools *t) {
+    if (!t || !t->research_dir[0]) return;
+    t->n_pins = 0;
+    char ppath[640];
+    snprintf(ppath, sizeof(ppath), "%s/pins.json", t->research_dir);
+    size_t flen = 0;
+    char *buf = read_entire_file(ppath, 64 * 1024, &flen);
+    if (!buf) return;
+    const char *p = pr_json_find_key(buf, "pins");
+    if (p && *p == '[') {
+        p++;
+        while (*p && *p != ']' && t->n_pins < PR_MAX_PINNED_FILES) {
+            while (*p && *p != '"' && *p != ']') p++;
+            if (*p != '"') break;
+            p++;
+            PrBuf rel = {0};
+            while (*p && *p != '"') {
+                if (*p == '\\' && p[1]) p++;
+                pr_buf_append(&rel, p, 1);
+                p++;
+            }
+            if (*p == '"') p++;
+            if (rel.data && rel.data[0]) {
+                char abs_p[1024], norm_rel[512];
+                struct stat st;
+                if (resolve_scoped_path(t, rel.data, false, abs_p, norm_rel) &&
+                    stat(abs_p, &st) == 0 && S_ISREG(st.st_mode)) {
+                    PrPinnedFile *pf = &t->pins[t->n_pins++];
+                    memset(pf, 0, sizeof(*pf));
+                    snprintf(pf->rel_path, sizeof(pf->rel_path), "%s", norm_rel);
+                    snprintf(pf->abs_path, sizeof(pf->abs_path), "%s", abs_p);
+                    pf->mtime_sec  = (int64_t)st.st_mtimespec.tv_sec;
+                    pf->mtime_nsec = (int64_t)st.st_mtimespec.tv_nsec;
+                    pf->size       = (size_t)st.st_size;
+                }
+            }
+            pr_buf_free(&rel);
+        }
+    }
+    free(buf);
+}
+
+static void exec_pin_file(PrTools *t, const char *args_json, PrToolResult *res) {
+    PrBuf path_arg = {0};
+    pr_json_get_str(args_json, "path", &path_arg);
+    char err[256] = {0};
+    if (!pr_tools_pin_file(t, path_arg.data ? path_arg.data : "", err, sizeof(err))) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "pin_file -> failed");
+        pr_buf_printf(&res->output, "Error: %s", err[0] ? err : "could not pin file.");
+        pr_buf_free(&path_arg);
+        return;
+    }
+    char abs_p[1024], norm_rel[512];
+    const char *rel = resolve_scoped_path(t, path_arg.data, false, abs_p, norm_rel) ? norm_rel : path_arg.data;
+    res->ok = true;
+    snprintf(res->summary, sizeof(res->summary), "pinned %s", rel);
+    snprintf(res->jump_path, sizeof(res->jump_path), "%s", rel);
+    res->jump_line = 1;
+    pr_buf_printf(&res->output, "Pinned '%s' as a persistent reference document across turns and sessions.", rel);
+    pr_buf_free(&path_arg);
+}
+
+static void exec_unpin_file(PrTools *t, const char *args_json, PrToolResult *res) {
+    PrBuf path_arg = {0};
+    pr_json_get_str(args_json, "path", &path_arg);
+    if (!path_arg.data || !path_arg.data[0] || !pr_tools_unpin_file(t, path_arg.data)) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "unpin_file -> not pinned");
+        pr_buf_printf(&res->output, "Error: '%s' is not currently pinned.", path_arg.data ? path_arg.data : "");
+        pr_buf_free(&path_arg);
+        return;
+    }
+    res->ok = true;
+    snprintf(res->summary, sizeof(res->summary), "unpinned %s", path_arg.data);
+    pr_buf_printf(&res->output, "Unpinned '%s' and released its reference context.", path_arg.data);
+    pr_buf_free(&path_arg);
+}
+
 int pr_tools_save_spill(PrTools *t, const char *data, size_t len) {
     if (!t || !t->scratch_dir[0] || !data || len == 0) return 0;
     int oid = ++t->next_output_id;
@@ -2714,6 +2984,8 @@ void pr_tools_execute(PrTools *t, const PrToolCall *call, PrToolResult *out) {
     else if (strcmp(call->name, "save_note") == 0)          exec_save_note(t, args, out);
     else if (strcmp(call->name, "list_notes") == 0)         exec_list_notes(t, out);
     else if (strcmp(call->name, "read_note") == 0)          exec_read_note(t, args, out);
+    else if (strcmp(call->name, "pin_file") == 0)           exec_pin_file(t, args, out);
+    else if (strcmp(call->name, "unpin_file") == 0)         exec_unpin_file(t, args, out);
     else if (strcmp(call->name, "read_tool_output") == 0)   exec_read_tool_output(t, args, out);
     else if (strcmp(call->name, "google_search") == 0)      exec_google_search(t, args, out);
     else if (strcmp(call->name, "visit_page") == 0)         exec_visit_page(t, args, out);

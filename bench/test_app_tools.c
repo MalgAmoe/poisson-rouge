@@ -191,9 +191,12 @@ int main(void) {
     pr_tool_call_free(&calls[0]);
     printf("[OK] Mistral v15 [TOOL_CALLS] parser (parallel + streaming partial)\n");
 
-    /* 3. Create isolated temp workspace */
+    /* 3. Create isolated temp workspace + isolated PR_APP_DATA_DIR */
     char tmp_dir[] = "/tmp/pr_tools_test_XXXXXX";
     assert(mkdtemp(tmp_dir) != NULL);
+    char test_app_data[320];
+    snprintf(test_app_data, sizeof(test_app_data), "%s/pr_appdata", tmp_dir);
+    setenv("PR_APP_DATA_DIR", test_app_data, 1);
 
     PrTools tools;
     pr_tools_init(&tools, tmp_dir, false);
@@ -458,7 +461,7 @@ int main(void) {
         assert(pr_sessions_delete(&ss, fork_id) && ss.count == 1);
 
         pr_ipc_destroy(&mock_ipc);
-        unsetenv("PR_APP_DATA_DIR");
+        setenv("PR_APP_DATA_DIR", test_app_data, 1);
         printf("[OK] vault registry, [[wiki-link]] backlinks index, and persistent sessions (save/load/fork/delete)\n");
     }
 
@@ -654,13 +657,58 @@ int main(void) {
         printf("[OK] concurrent-edit mtime guard + pre-compaction transcript spill (read-only safe)\n");
     }
 
+    /* 18. Durable App Data notes/kv dirs, Vault Markdown map, and pin_file/unpin_file persistence */
+    {
+        /* Durable notes & kv live under PR_APP_DATA_DIR; ephemeral Seatbelt scratch stays in /tmp */
+        assert(strstr(tools.notes_dir, test_app_data) != NULL);
+        assert(strstr(tools.kv_dir, test_app_data) != NULL);
+        assert(strstr(tools.scratch_dir, "/tmp/pr_research/") != NULL);
+
+        /* Pin sub/demo.txt via tool -> persisted in pins.json & shown in system prompt manifest */
+        exec_helper(&tools, "pin_file", "{\"path\":\"sub/demo.txt\"}", &r);
+        assert(r.ok && tools.n_pins == 1 && pr_tools_find_pin(&tools, "sub/demo.txt") == 0);
+        pr_tool_result_free(&r);
+
+        /* Oversized file (>96 KB) rejected cleanly with file_map hint */
+        char huge_p[512];
+        snprintf(huge_p, sizeof(huge_p), "%s/huge_ref.md", tmp_dir);
+        FILE *hf = fopen(huge_p, "wb");
+        assert(hf != NULL);
+        for (int k = 0; k < 12000; k++) fprintf(hf, "0123456789\n");
+        fclose(hf);
+        exec_helper(&tools, "pin_file", "{\"path\":\"huge_ref.md\"}", &r);
+        assert(!r.ok && strstr(r.output.data, "file_map(") != NULL);
+        pr_tool_result_free(&r);
+
+        /* System prompt includes Vault Markdown map AND plain pinned manifest (zero cartridge jargon!) */
+        PrBuf sp = {0};
+        pr_tools_build_system_prompt(&tools, &sp);
+        assert(strstr(sp.data, "Vault Markdown notes") != NULL);
+        assert(strstr(sp.data, "chatgpt_long.md") != NULL);
+        assert(strstr(sp.data, "Pinned reference files loaded in memory: sub/demo.txt") != NULL);
+        assert(strstr(sp.data, "cartridge") == NULL);
+        pr_buf_free(&sp);
+
+        /* Fresh PrTools instance reloads pins.json durably */
+        PrTools tools2;
+        pr_tools_init(&tools2, tmp_dir, false);
+        assert(tools2.n_pins == 1 && strcmp(tools2.pins[0].rel_path, "sub/demo.txt") == 0);
+        pr_tools_destroy(&tools2);
+
+        exec_helper(&tools, "unpin_file", "{\"path\":\"sub/demo.txt\"}", &r);
+        assert(r.ok && tools.n_pins == 0);
+        pr_tool_result_free(&r);
+        printf("[OK] durable AppData notes/kv + Vault Markdown map + pin_file/unpin_file persistence\n");
+    }
+
     pr_tools_destroy(&tools);
     pr_web_destroy(web);
 
     /* Cleanup temp dirs */
-    char rm_cmd[600];
-    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s' '%s'", tmp_dir, tools.research_dir);
+    char rm_cmd[900];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s' '%s'", tmp_dir, tools.scratch_dir);
     (void)system(rm_cmd);
+    unsetenv("PR_APP_DATA_DIR");
 
     printf("[PASS] all app tool, parser, notes, bg-job, and browser-gate tests passed!\n");
     return 0;
