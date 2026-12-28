@@ -70,7 +70,6 @@ typedef struct {
     PrPanel    *root_panel;
     PrPanel    *left_panel;
     PrPanel    *center_panel;
-    PrPanel    *right_panel;
     bool        hide_left;
     bool        hide_right;
 

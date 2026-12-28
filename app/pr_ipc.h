@@ -57,7 +57,6 @@ typedef struct {
     int         step;        /* 1-based step index within the assistant turn */
     int         tool_idx;    /* index into PrTurn.tool_execs[] when kind == PR_TRACE_TOOL */
     uint32_t    tokens;      /* think tokens or encoded vision tokens */
-    double      elapsed_ms;  /* duration in ms */
     bool        expanded;    /* collapse/expand state inside Trace panel */
     char        label[160];  /* e.g. vision summary "welcome.png · 560x364 · 273t" */
     PrStr       text;        /* reasoning text when kind == PR_TRACE_THINK */
@@ -162,7 +161,6 @@ typedef struct {
     int             os_pressure;
     float           last_tok_s;
     float           last_hit_pct;
-    float           last_prefill_ms;
     float           last_prefill_tok_s;
     uint32_t        last_spec_acc;
     uint32_t        last_spec_prop;
@@ -175,7 +173,6 @@ typedef struct {
     /* Rolling telemetry sparklines */
     float           spark_tok_s[PR_SPARK_LEN];
     float           spark_hit[PR_SPARK_LEN];
-    float           spark_spec[PR_SPARK_LEN];
     int             spark_count;
 
     /* Real-time decode rate sampling window (for live sparklines during streaming) */

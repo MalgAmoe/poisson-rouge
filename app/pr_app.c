@@ -229,7 +229,6 @@ static void app_build_default_panels(PrApp *app) {
     app->root_panel   = pr_panel_split(pr_ui_hash("split_root"), PR_SPLIT_X, 0.21f, left_p, mid_r);
     app->left_panel   = left_p;
     app->center_panel = center_p;
-    app->right_panel  = right_p;
     app->hide_left    = false;
     app->hide_right   = false;
 }

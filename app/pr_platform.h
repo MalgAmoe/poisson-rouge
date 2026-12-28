@@ -38,7 +38,6 @@ PrVec2   pr_plat_viewport(const PrPlatform *plat);
 float    pr_plat_dpi_scale(const PrPlatform *plat);
 PrVec2   pr_plat_mouse_pos(const PrPlatform *plat);
 bool     pr_plat_mouse_down(const PrPlatform *plat, int button);
-uint32_t pr_plat_mods(const PrPlatform *plat);
 double   pr_plat_time_sec(void);
 void     pr_plat_set_cursor(PrPlatform *plat, PrCursorKind cursor);
 
@@ -54,17 +53,6 @@ void pr_plat_push_rect(
     float       radius,
     float       border_thickness,
     float       softness
-);
-
-void pr_plat_push_rect_grad(
-    PrPlatform *plat,
-    PrRect      rect,
-    PrColor     c_tl,
-    PrColor     c_tr,
-    PrColor     c_bl,
-    PrColor     c_br,
-    PrRect      clip,
-    float       radius
 );
 
 /* CoreText Retina font metrics, measurement & rendering */

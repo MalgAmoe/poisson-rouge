@@ -32,7 +32,6 @@ typedef struct {
     bool     pressing;   /* mouse held on a tab before drag threshold */
     PrPanel *src_panel;
     int      src_tab_idx;
-    int      view_id;
     char     label[64];
     PrVec2   press_pos;
 } PrTabDrag;
@@ -51,14 +50,12 @@ typedef struct {
 } PrUiObs;
 
 typedef struct {
-    PrColor bg_canvas;
     PrColor bg_panel;
     PrColor bg_header;
     PrColor bg_input;
     PrColor bg_hover;
     PrColor bg_active;
     PrColor border;
-    PrColor border_focus;
     PrColor accent;        /* Poisson Rouge coral */
     PrColor blue;
     PrColor amber;
@@ -117,7 +114,6 @@ typedef struct {
     PrRect   rect;
     PrRect   clip;
     float    scroll_y;
-    float    content_h;
 } PrScrollCtx;
 
 /* Dockable Binary-Split Panel Tree (RAD Debugger style) */

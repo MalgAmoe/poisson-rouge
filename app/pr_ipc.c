@@ -576,9 +576,6 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
                 push_spark(ipc->spark_tok_s, &c1, live_ts);
                 int c2 = ipc->spark_count;
                 push_spark(ipc->spark_hit, &c2, ipc->last_hit_pct);
-                int c3 = ipc->spark_count;
-                float sp = ipc->last_spec_prop ? (100.0f * (float)ipc->last_spec_acc / (float)ipc->last_spec_prop) : 0.0f;
-                push_spark(ipc->spark_spec, &c3, sp);
                 ipc->spark_count = c1;
                 snprintf(ipc->status_msg, sizeof(ipc->status_msg),
                          "Streaming | %.1f tok/s | pos %u/%u", live_ts, ipc->pos, ipc->max_seq);
@@ -634,7 +631,6 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
         if (json_get_double(line, "pressure", &press)) ipc->os_pressure = (int)press;
 
         float hit_pct = (hits + misses > 0) ? (100.0f * (float)hits / (float)(hits + misses)) : 0.0f;
-        float spec_pct = (sp_prop > 0) ? (100.0f * (float)sp_acc / (float)sp_prop) : 0.0f;
         ipc->last_tok_s = (float)tok_s;
         ipc->last_hit_pct = hit_pct;
         ipc->last_spec_acc = sp_acc;
@@ -644,8 +640,6 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
         push_spark(ipc->spark_tok_s, &cnt, (float)tok_s);
         int cnt2 = ipc->spark_count;
         push_spark(ipc->spark_hit, &cnt2, hit_pct);
-        int cnt3 = ipc->spark_count;
-        push_spark(ipc->spark_spec, &cnt3, spec_pct);
         ipc->spark_count = cnt;
 
         if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
@@ -702,7 +696,6 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
             uint32_t added = 0;
             json_get_u32(line, "added", &added);
             if (json_get_double(line, "ms", &ms) && ms > 0.1) {
-                ipc->last_prefill_ms = (float)ms;
                 ipc->last_prefill_tok_s = (float)((double)added / (ms * 0.001));
                 if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
                     ipc->turns[ipc->n_turns - 1].prefill_ms = (float)ms;
@@ -859,7 +852,6 @@ static bool rpc_append_image(PrIpc *ipc, const char *path, int page, uint32_t ma
             PrTraceItem *vi = turn_add_trace_item(t, PR_TRACE_VISION, t->cur_step > 0 ? t->cur_step : 1);
             if (vi) {
                 vi->tokens = added;
-                vi->elapsed_ms = ems;
                 snprintf(vi->label, sizeof(vi->label), "%s  %ux%u (%u toks, %.1fs)",
                          bn ? bn + 1 : path, iw, ih, added, ems * 0.001);
             }

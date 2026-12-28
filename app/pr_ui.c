@@ -7,14 +7,12 @@
 
 PrTheme pr_theme_rad_dark(void) {
     PrTheme t;
-    t.bg_canvas    = pr_rgb(0x101216);
     t.bg_panel     = pr_rgb(0x16191F);
     t.bg_header    = pr_rgb(0x1B1F27);
     t.bg_input     = pr_rgb(0x12151B);
     t.bg_hover     = pr_rgb(0x232934);
     t.bg_active    = pr_rgb(0x2D3545);
     t.border       = pr_rgb(0x29303D);
-    t.border_focus = pr_rgb(0xE06C50);
     t.accent       = pr_rgb(0xE06C50); /* Poisson Rouge coral */
     t.blue         = pr_rgb(0x58A6FF);
     t.amber        = pr_rgb(0xE5C07B);
@@ -270,7 +268,6 @@ int pr_ui_tab_bar(PrUi *ui, PrPanel *panel, PrRect r, PrRect clip, const char **
             ui->tab_drag.active = false;
             ui->tab_drag.src_panel = panel;
             ui->tab_drag.src_tab_idx = i;
-            ui->tab_drag.view_id = panel->tabs[i];
             snprintf(ui->tab_drag.label, sizeof(ui->tab_drag.label), "%s", lbl);
             ui->tab_drag.press_pos = ui->mouse;
         }
@@ -336,7 +333,6 @@ PrScrollCtx pr_ui_scroll_begin(PrUi *ui, uint64_t key, PrRect r, PrRect clip, bo
     sc.key = key;
     sc.rect = r;
     sc.clip = pr_rect_intersect(r, clip);
-    sc.content_h = 0.0f;
 
     PrWidgetSlot *sl = pr_ui_slot(ui, key);
     if (point_in_ui_rect(ui, sc.clip, ui->mouse) && fabsf(ui->scroll_delta.y) > 0.01f) {

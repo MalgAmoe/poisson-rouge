@@ -990,7 +990,6 @@ PrVec2   pr_plat_viewport(const PrPlatform *p) { return p ? p->viewport : (PrVec
 float    pr_plat_dpi_scale(const PrPlatform *p) { return p ? p->dpi_scale : 2.0f; }
 PrVec2   pr_plat_mouse_pos(const PrPlatform *p) { return p ? p->mouse_pos : (PrVec2){0, 0}; }
 bool     pr_plat_mouse_down(const PrPlatform *p, int btn) { return (p && btn >= 0 && btn < 3) ? p->mouse_down[btn] : false; }
-uint32_t pr_plat_mods(const PrPlatform *p) { return p ? p->mods : 0; }
 void     pr_plat_set_cursor(PrPlatform *p, PrCursorKind c) { if (p) p->cur_cursor = c; }
 
 size_t pr_plat_pop_events(PrPlatform *p, PrEvent *out, size_t max_events) {
@@ -1022,27 +1021,6 @@ void pr_plat_push_rect(
     r->corner_radii[0] = r->corner_radii[1] = r->corner_radii[2] = r->corner_radii[3] = radius;
     r->params[0] = border_thickness;
     r->params[1] = softness;
-    r->params[2] = 0.0f;
-    r->params[3] = 0.0f;
-}
-
-void pr_plat_push_rect_grad(
-    PrPlatform *p, PrRect rect, PrColor c_tl, PrColor c_tr, PrColor c_bl, PrColor c_br,
-    PrRect clip, float radius
-) {
-    if (!p || p->n_rects >= p->cap_rects) return;
-    if (rect.x1 <= rect.x0 || rect.y1 <= rect.y0) return;
-    PrRectInst *r = &p->rects[p->n_rects++];
-    r->rect[0] = rect.x0; r->rect[1] = rect.y0; r->rect[2] = rect.x1; r->rect[3] = rect.y1;
-    r->uv[0] = r->uv[1] = r->uv[2] = r->uv[3] = 0.0f;
-    set_c4(r->color_tl, c_tl);
-    set_c4(r->color_tr, c_tr);
-    set_c4(r->color_bl, c_bl);
-    set_c4(r->color_br, c_br);
-    r->clip_rect[0] = clip.x0; r->clip_rect[1] = clip.y0; r->clip_rect[2] = clip.x1; r->clip_rect[3] = clip.y1;
-    r->corner_radii[0] = r->corner_radii[1] = r->corner_radii[2] = r->corner_radii[3] = radius;
-    r->params[0] = 0.0f;
-    r->params[1] = 0.5f;
     r->params[2] = 0.0f;
     r->params[3] = 0.0f;
 }
