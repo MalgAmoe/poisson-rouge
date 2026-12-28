@@ -8,21 +8,24 @@
 
 PrTheme pr_theme_rad_dark(void) {
     PrTheme t;
-    t.bg_panel     = pr_rgb(0x16191F);
-    t.bg_header    = pr_rgb(0x1B1F27);
-    t.bg_input     = pr_rgb(0x12151B);
-    t.bg_hover     = pr_rgb(0x232934);
-    t.bg_active    = pr_rgb(0x2D3545);
-    t.border       = pr_rgb(0x29303D);
-    t.accent       = pr_rgb(0xE06C50); /* Poisson Rouge coral */
-    t.blue         = pr_rgb(0x58A6FF);
-    t.amber        = pr_rgb(0xE5C07B);
+    /* Warm-charcoal studio palette harmonized with Poisson Rouge coral (#E85D44) */
+    t.bg_sidebar   = pr_rgb(0x111317);
+    t.bg_panel     = pr_rgb(0x17191E);
+    t.bg_header    = pr_rgb(0x13151A);
+    t.bg_card      = pr_rgb(0x1D2027);
+    t.bg_input     = pr_rgb(0x101216);
+    t.bg_hover     = pr_rgba(0xFFFFFF, 0.055f);
+    t.bg_active    = pr_rgba(0xFFFFFF, 0.105f);
+    t.border       = pr_rgba(0xFFFFFF, 0.075f);
+    t.accent       = pr_rgb(0xE85D44); /* Poisson Rouge coral */
+    t.blue         = pr_rgb(0x6FA8F5);
+    t.amber        = pr_rgb(0xE2B96F);
     t.green        = pr_rgb(0x4EC9B0);
-    t.purple       = pr_rgb(0xB388FF);
-    t.red          = pr_rgb(0xF85149);
-    t.text         = pr_rgb(0xE6EDF3);
-    t.text_muted   = pr_rgb(0x9BA3B0);
-    t.text_dim     = pr_rgb(0x636C79);
+    t.purple       = pr_rgb(0xB595F5);
+    t.red          = pr_rgb(0xE56B6F);
+    t.text         = pr_rgb(0xECEAE4); /* warm stone off-white */
+    t.text_muted   = pr_rgb(0x94928C);
+    t.text_dim     = pr_rgb(0x5E5D59);
     return t;
 }
 
@@ -191,14 +194,24 @@ bool pr_ui_button(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char *lab
     animate_t(ui->plat, &sl->hot_t, sig.hovered, ui->dt);
     animate_t(ui->plat, &sl->active_t, sig.dragging || sig.pressed, ui->dt);
 
-    PrColor base = active_accent ? pr_rgba(0xE06C50, 0.22f) : ui->theme.bg_header;
-    PrColor bg = pr_color_lerp(base, active_accent ? pr_rgba(0xE06C50, 0.34f) : ui->theme.bg_hover, sl->hot_t);
-    bg = pr_color_lerp(bg, ui->theme.bg_active, sl->active_t);
-    PrColor bdr = active_accent ? ui->theme.accent : pr_color_lerp(ui->theme.border, ui->theme.text_dim, sl->hot_t);
-    PrColor fg  = active_accent ? ui->theme.accent : ui->theme.text;
+    if (active_accent) {
+        PrColor bg = pr_color_lerp(pr_rgba(0xE85D44, 0.17f), pr_rgba(0xE85D44, 0.27f), sl->hot_t);
+        bg = pr_color_lerp(bg, pr_rgba(0xE85D44, 0.34f), sl->active_t);
+        PrColor bdr = pr_rgba(0xE85D44, 0.38f + 0.20f * sl->hot_t);
+        pr_plat_push_rect(ui->plat, r, bg, clip, 5.0f, 0.0f, 0.5f);
+        pr_plat_push_rect(ui->plat, r, bdr, clip, 5.0f, 1.0f, 0.5f);
+    } else {
+        /* Calm ghost button: whisper-quiet at rest, soft surface fill on hover */
+        PrColor bg = pr_color_lerp(pr_rgba(0xFFFFFF, 0.00f), ui->theme.bg_hover, sl->hot_t);
+        bg = pr_color_lerp(bg, ui->theme.bg_active, sl->active_t);
+        if (bg.a > 0.002f) {
+            pr_plat_push_rect(ui->plat, r, bg, clip, 5.0f, 0.0f, 0.5f);
+        }
+    }
 
-    pr_plat_push_rect(ui->plat, r, bg, clip, 4.0f, 0.0f, 0.5f);
-    pr_plat_push_rect(ui->plat, r, bdr, clip, 4.0f, 1.0f, 0.5f);
+    PrColor fg = active_accent
+        ? pr_rgb(0xF37C67)
+        : pr_color_lerp(ui->theme.text_muted, ui->theme.text, sl->hot_t);
 
     if (label && label[0]) {
         float pt = 11.5f;
@@ -215,8 +228,9 @@ bool pr_ui_pill(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char *label
     pr_ui_obs_record(ui, "pill", label, r, clip, key != 0);
     PrUiSignal sig = pr_ui_interact(ui, key, r, clip);
     if (key && (sig.hovered || sig.dragging)) pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
-    pr_plat_push_rect(ui->plat, r, bg, clip, 9.0f, 0.0f, 0.5f);
-    pr_plat_push_rect(ui->plat, r, pr_color_lerp(bg, fg, sig.hovered ? 0.65f : 0.35f), clip, 9.0f, 1.0f, 0.5f);
+    PrColor fill = sig.hovered ? pr_color_lerp(bg, fg, 0.14f) : bg;
+    pr_plat_push_rect(ui->plat, r, fill, clip, 10.0f, 0.0f, 0.5f);
+    pr_plat_push_rect(ui->plat, r, pr_color_lerp(bg, fg, sig.hovered ? 0.45f : 0.22f), clip, 10.0f, 1.0f, 0.5f);
     if (label && label[0]) {
         float pt = 10.5f;
         PrFontMetrics fm = pr_plat_font_metrics(ui->plat, PR_FONT_UI_BOLD, pt);
@@ -228,8 +242,45 @@ bool pr_ui_pill(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char *label
     return sig.clicked;
 }
 
+int pr_ui_segmented(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char **labels, int count, int active_idx) {
+    if (count <= 0) return active_idx;
+    pr_plat_push_rect(ui->plat, r, ui->theme.bg_input, clip, 6.0f, 0.0f, 0.5f);
+    pr_plat_push_rect(ui->plat, r, ui->theme.border, clip, 6.0f, 1.0f, 0.5f);
+
+    int out_idx = active_idx;
+    float pad = 2.0f;
+    float seg_w = (pr_rect_w(r) - 2.0f * pad) / (float)count;
+    float pt = 11.0f;
+    PrFontMetrics fm = pr_plat_font_metrics(ui->plat, PR_FONT_UI_BOLD, pt);
+
+    for (int i = 0; i < count; i++) {
+        PrRect sr = pr_rect(r.x0 + pad + (float)i * seg_w, r.y0 + pad,
+                            r.x0 + pad + (float)(i + 1) * seg_w, r.y1 - pad);
+        uint64_t sk = key ^ ((uint64_t)(i + 1) * 0x9E3779B97F4A7C15ULL);
+        bool is_act = (i == active_idx);
+        pr_ui_obs_record(ui, "button", labels[i], sr, clip, is_act);
+        PrUiSignal sig = pr_ui_interact(ui, sk, sr, clip);
+        if (sig.hovered || sig.dragging) pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
+        if (sig.clicked) out_idx = i;
+
+        if (is_act) {
+            pr_plat_push_rect(ui->plat, sr, ui->theme.bg_card, clip, 4.5f, 0.0f, 0.5f);
+            pr_plat_push_rect(ui->plat, sr, pr_rgba(0xFFFFFF, 0.11f), clip, 4.5f, 1.0f, 0.5f);
+        } else if (sig.hovered) {
+            pr_plat_push_rect(ui->plat, sr, ui->theme.bg_hover, clip, 4.5f, 0.0f, 0.5f);
+        }
+        PrColor fg = is_act ? ui->theme.text : (sig.hovered ? ui->theme.text : ui->theme.text_muted);
+        float tw = pr_plat_measure_text(ui->plat, PR_FONT_UI_BOLD, pt, labels[i], strlen(labels[i]));
+        float tx = sr.x0 + 0.5f * (pr_rect_w(sr) - tw);
+        float ty = sr.y0 + 0.5f * (pr_rect_h(sr) - fm.line_height) + 1.0f;
+        pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, pt, (PrVec2){tx, ty}, fg, pr_rect_intersect(sr, clip), labels[i], strlen(labels[i]));
+    }
+    return out_idx;
+}
+
 int pr_ui_tab_bar(PrUi *ui, PrPanel *panel, PrRect r, PrRect clip, const char **labels, int n_tabs, int active_idx, bool focused) {
     uint64_t key = panel ? (panel->id ^ 0x11223344ULL) : 0x11223344ULL;
+    PrColor tab_bg = focused ? ui->theme.bg_panel : ui->theme.bg_sidebar;
     pr_plat_push_rect(ui->plat, r, ui->theme.bg_header, clip, 0.0f, 0.0f, 0.5f);
     pr_plat_push_rect(ui->plat, pr_rect(r.x0, r.y1 - 1.0f, r.x1, r.y1), ui->theme.border, clip, 0.0f, 0.0f, 0.5f);
 
@@ -242,7 +293,7 @@ int pr_ui_tab_bar(PrUi *ui, PrPanel *panel, PrRect r, PrRect clip, const char **
         PrUiSignal csig = pr_ui_interact(ui, ck, cr, clip);
         if (csig.hovered) {
             pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
-            pr_plat_push_rect(ui->plat, cr, ui->theme.bg_hover, clip, 3.0f, 0.0f, 0.5f);
+            pr_plat_push_rect(ui->plat, cr, ui->theme.bg_hover, clip, 4.0f, 0.0f, 0.5f);
         }
         if (csig.clicked) panel->collapsed = !panel->collapsed;
         const char *glyph = panel->collapsed ? "+" : "-";
@@ -251,7 +302,7 @@ int pr_ui_tab_bar(PrUi *ui, PrPanel *panel, PrRect r, PrRect clip, const char **
     }
 
     int out_idx = active_idx;
-    float x = r.x0 + 4.0f;
+    float x = r.x0 + 6.0f;
     float pt = 11.5f;
     PrFontMetrics fm = pr_plat_font_metrics(ui->plat, PR_FONT_UI_BOLD, pt);
     PrRect tabs_clip = pr_rect_intersect(pr_rect(r.x0, r.y0, right_lim, r.y1), clip);
@@ -260,7 +311,7 @@ int pr_ui_tab_bar(PrUi *ui, PrPanel *panel, PrRect r, PrRect clip, const char **
         const char *lbl = labels[i];
         float tw = pr_plat_measure_text(ui->plat, PR_FONT_UI_BOLD, pt, lbl, strlen(lbl));
         float tab_w = tw + 22.0f;
-        PrRect tr = pr_rect(x, r.y0 + 2.0f, x + tab_w, r.y1);
+        PrRect tr = pr_rect(x, r.y0 + 3.0f, x + tab_w, r.y1);
         uint64_t tkey = key ^ (uint64_t)(i + 1) * 0x9E3779B97F4A7C15ULL;
         bool is_act = (i == active_idx);
         pr_ui_obs_record(ui, "tab", lbl, tr, tabs_clip, is_act);
@@ -282,16 +333,16 @@ int pr_ui_tab_bar(PrUi *ui, PrPanel *panel, PrRect r, PrRect clip, const char **
         }
 
         if (is_act) {
-            pr_plat_push_rect(ui->plat, tr, ui->theme.bg_panel, tabs_clip, 3.0f, 0.0f, 0.5f);
-            PrColor bar_c = focused ? ui->theme.accent : ui->theme.blue;
-            pr_plat_push_rect(ui->plat, pr_rect(tr.x0 + 2.0f, tr.y0, tr.x1 - 2.0f, tr.y0 + 2.0f), bar_c, tabs_clip, 0.0f, 0.0f, 0.5f);
+            pr_plat_push_rect(ui->plat, tr, tab_bg, tabs_clip, 4.0f, 0.0f, 0.5f);
+            PrColor bar_c = focused ? ui->theme.accent : pr_rgba(0xFFFFFF, 0.22f);
+            pr_plat_push_rect(ui->plat, pr_rect(tr.x0 + 6.0f, tr.y1 - 2.0f, tr.x1 - 6.0f, tr.y1), bar_c, tabs_clip, 1.0f, 0.0f, 0.5f);
         } else if (sig.hovered) {
-            pr_plat_push_rect(ui->plat, tr, ui->theme.bg_hover, tabs_clip, 3.0f, 0.0f, 0.5f);
+            pr_plat_push_rect(ui->plat, tr, ui->theme.bg_hover, tabs_clip, 4.0f, 0.0f, 0.5f);
         }
-        PrColor fg = is_act ? ui->theme.text : ui->theme.text_muted;
+        PrColor fg = is_act ? ui->theme.text : (sig.hovered ? ui->theme.text : ui->theme.text_muted);
         float ty = tr.y0 + 0.5f * (pr_rect_h(tr) - fm.line_height) + 1.0f;
         pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, pt, (PrVec2){tr.x0 + 11.0f, ty}, fg, pr_rect_intersect(tr, tabs_clip), lbl, strlen(lbl));
-        x += tab_w + 3.0f;
+        x += tab_w + 2.0f;
     }
     return out_idx;
 }
@@ -1804,8 +1855,8 @@ static float md_draw_rich_text(
             float rw = pr_plat_measure_text(ui->plat, fk, fpt, plain + p, q - p);
             if (s == MD_STY_CODE) {
                 PrRect pill = pr_rect(rx, ry, rx + rw + 6.0f, ry + lh - 1.5f);
-                pr_plat_push_rect(ui->plat, pill, pr_rgba(0x58A6FF, 0.13f), clip, 3.0f, 0.0f, 0.5f);
-                pr_plat_push_rect(ui->plat, pill, pr_rgba(0x58A6FF, 0.22f), clip, 3.0f, 1.0f, 0.5f);
+                pr_plat_push_rect(ui->plat, pill, pr_rgba(0xFFFFFF, 0.065f), clip, 3.5f, 0.0f, 0.5f);
+                pr_plat_push_rect(ui->plat, pill, pr_rgba(0xFFFFFF, 0.10f), clip, 3.5f, 1.0f, 0.5f);
                 pr_plat_draw_text(ui->plat, fk, fpt, (PrVec2){rx + 3.0f, ry + 0.5f}, fc, clip, plain + p, q - p);
                 rx += rw + 6.0f;
             } else {
@@ -1967,16 +2018,16 @@ float pr_ui_draw_markdown(
             uint64_t ck = key ^ ((uint64_t)block_idx * 0x517CC1B727220A95ULL);
 
             if ((card.y1 >= clip.y0 && card.y0 <= clip.y1) || ui->text_sel.owner_key == ck) {
-                pr_plat_push_rect(ui->plat, card, pr_rgb(0x0E1117), clip, 5.0f, 0.0f, 0.5f);
+                pr_plat_push_rect(ui->plat, card, ui->theme.bg_input, clip, 6.0f, 0.0f, 0.5f);
                 pr_plat_push_rect(ui->plat, pr_rect(card.x0, card.y0, card.x1, card.y0 + hdr_h),
-                                  pr_rgb(0x161B23), clip, 4.0f, 0.0f, 0.5f);
-                pr_plat_push_rect(ui->plat, pr_rect(card.x0, card.y0, card.x0 + 2.5f, card.y1),
-                                  ui->theme.purple, clip, 1.0f, 0.0f, 0.5f);
-                pr_plat_push_rect(ui->plat, card, ui->theme.border, clip, 5.0f, 1.0f, 0.5f);
+                                  ui->theme.bg_card, clip, 5.0f, 0.0f, 0.5f);
+                pr_plat_push_rect(ui->plat, pr_rect(card.x0, card.y0 + hdr_h - 1.0f, card.x1, card.y0 + hdr_h),
+                                  ui->theme.border, clip, 0.0f, 0.0f, 0.5f);
+                pr_plat_push_rect(ui->plat, card, ui->theme.border, clip, 6.0f, 1.0f, 0.5f);
 
                 const char *lbl = lang[0] ? lang : "code";
                 pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 10.0f, (PrVec2){card.x0 + 10.0f, card.y0 + 5.0f},
-                                  ui->theme.purple, clip, lbl, strlen(lbl));
+                                  ui->theme.text_muted, clip, lbl, strlen(lbl));
 
                 if (allow_copy && code_len > 0) {
                     PrRect cp_r = pr_rect(card.x1 - 50.0f, card.y0 + 2.5f, card.x1 - 6.0f, card.y0 + hdr_h - 2.5f);
@@ -1996,9 +2047,13 @@ float pr_ui_draw_markdown(
             continue;
         }
 
-        /* 2. Empty line */
-        if (ll == 0) {
-            y += 7.0f;
+        /* 2. Empty line or simple HTML wrapper tag (<p ...>, </p>, <img ...>) */
+        if (ll == 0 ||
+            (ll - lead >= 3 && ls[lead] == '<' && ls[ll - 1] == '>' &&
+             (strncmp(ls + lead, "<p", 2) == 0 || strncmp(ls + lead, "</p>", 4) == 0 ||
+              strncmp(ls + lead, "<img", 4) == 0 || strncmp(ls + lead, "<br", 3) == 0 ||
+              strncmp(ls + lead, "<div", 4) == 0 || strncmp(ls + lead, "</div", 5) == 0))) {
+            if (ll == 0) y += 7.0f;
             off = (le < len) ? (le + 1) : len;
             block_idx++;
             continue;
@@ -2073,11 +2128,11 @@ float pr_ui_draw_markdown(
                             PrRect rr = pr_rect(pos.x, ty, pos.x + max_w, ty + rh);
                             if (rr.y1 >= clip.y0 && rr.y0 <= clip.y1) {
                                 if (r == 0) {
-                                    pr_plat_push_rect(ui->plat, rr, ui->theme.bg_header, clip, 3.0f, 0.0f, 0.5f);
+                                    pr_plat_push_rect(ui->plat, rr, ui->theme.bg_card, clip, 4.0f, 0.0f, 0.5f);
                                 } else if (r % 2 == 0) {
-                                    pr_plat_push_rect(ui->plat, rr, pr_rgba(0xFFFFFF, 0.025f), clip, 0.0f, 0.0f, 0.5f);
+                                    pr_plat_push_rect(ui->plat, rr, pr_rgba(0xFFFFFF, 0.02f), clip, 0.0f, 0.0f, 0.5f);
                                 } else {
-                                    pr_plat_push_rect(ui->plat, rr, pr_rgb(0x13171F), clip, 0.0f, 0.0f, 0.5f);
+                                    pr_plat_push_rect(ui->plat, rr, ui->theme.bg_panel, clip, 0.0f, 0.0f, 0.5f);
                                 }
                                 if (r > 0) {
                                     pr_plat_push_rect(ui->plat, pr_rect(rr.x0, rr.y0, rr.x1, rr.y0 + 1.0f),
@@ -2096,7 +2151,7 @@ float pr_ui_draw_markdown(
                                     uint64_t tk = key ^ ((uint64_t)(block_idx * 1009 + r * 17 + c) * 0x517CC1B727220A95ULL);
                                     md_draw_rich_text(ui, tk, r == 0 ? PR_FONT_UI_BOLD : PR_FONT_UI, 12.0f,
                                                       (PrVec2){cx + 6.0f, ty + 4.0f}, cw,
-                                                      r == 0 ? ui->theme.amber : ui->theme.text,
+                                                      ui->theme.text,
                                                       pr_rect_intersect(pr_rect(cx, rr.y0, cx + col_w[c], rr.y1), clip),
                                                       trows[r].c[c].ptr, trows[r].c[c].len);
                                 }
@@ -2137,16 +2192,16 @@ float pr_ui_draw_markdown(
             if ((size_t)lvl < ll && ls[lvl] == ' ') {
                 const char *txt = ls + lvl + 1;
                 size_t tlen = ll - (size_t)lvl - 1;
-                float hpt = (lvl == 1) ? 18.5f : (lvl == 2 ? 15.5f : (lvl == 3 ? 13.5f : 13.0f));
-                PrColor hcol = (lvl == 1) ? ui->theme.text : (lvl == 2 ? ui->theme.blue : (lvl == 3 ? ui->theme.amber : ui->theme.text));
-                y += (lvl == 1) ? 6.0f : 4.0f;
+                float hpt = (lvl == 1) ? 19.0f : (lvl == 2 ? 15.5f : (lvl == 3 ? 13.5f : 13.0f));
+                PrColor hcol = (lvl <= 2) ? ui->theme.text : ui->theme.text_muted;
+                y += (lvl == 1) ? 8.0f : 6.0f;
                 uint64_t hk = key ^ ((uint64_t)block_idx * 0x517CC1B727220A95ULL);
                 float hh = md_draw_rich_text(ui, hk, PR_FONT_UI_BOLD, hpt, (PrVec2){pos.x, y}, max_w, hcol, clip, txt, tlen);
                 y += hh + 4.0f;
                 if (lvl == 1 && y >= clip.y0 && y <= clip.y1) {
                     pr_plat_push_rect(ui->plat, pr_rect(pos.x, y, pos.x + max_w, y + 1.0f),
-                                      pr_rgba(0xE06C50, 0.45f), clip, 0.0f, 0.0f, 0.5f);
-                    y += 6.0f;
+                                      pr_rgba(0xE85D44, 0.35f), clip, 0.0f, 0.0f, 0.5f);
+                    y += 7.0f;
                 }
                 off = (le < len) ? (le + 1) : len;
                 block_idx++;
@@ -2198,9 +2253,9 @@ float pr_ui_draw_markdown(
 
                 PrRect qr = pr_rect(pos.x, y + 2.0f, pos.x + max_w, y + 2.0f + qh + 10.0f);
                 if ((qr.y1 >= clip.y0 && qr.y0 <= clip.y1) || ui->text_sel.owner_key == qk) {
-                    pr_plat_push_rect(ui->plat, qr, pr_rgba(0x58A6FF, 0.07f), clip, 3.0f, 0.0f, 0.5f);
-                    pr_plat_push_rect(ui->plat, pr_rect(qr.x0, qr.y0, qr.x0 + 3.0f, qr.y1), ui->theme.blue, clip, 0.0f, 0.0f, 0.5f);
-                    md_draw_rich_text(ui, qk, PR_FONT_UI, 12.5f, (PrVec2){qr.x0 + 12.0f, qr.y0 + 5.0f},
+                    pr_plat_push_rect(ui->plat, qr, ui->theme.bg_card, clip, 5.0f, 0.0f, 0.5f);
+                    pr_plat_push_rect(ui->plat, pr_rect(qr.x0, qr.y0 + 3.0f, qr.x0 + 2.5f, qr.y1 - 3.0f), pr_rgba(0xE85D44, 0.55f), clip, 1.0f, 0.0f, 0.5f);
+                    md_draw_rich_text(ui, qk, PR_FONT_UI, 12.5f, (PrVec2){qr.x0 + 13.0f, qr.y0 + 5.0f},
                                       qw, ui->theme.text_muted, clip, qbuf, qlen);
                 }
                 y += pr_rect_h(qr) + 7.0f;

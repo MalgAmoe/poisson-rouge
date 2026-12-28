@@ -903,7 +903,7 @@ PrPlatform *pr_plat_create(const PrWindowConfig *cfg) {
         p->window.titleVisibility = NSWindowTitleHidden;
         p->window.titlebarAppearsTransparent = YES;
         p->window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-        p->window.backgroundColor = [NSColor colorWithRed:0.063 green:0.071 blue:0.086 alpha:1.0];
+        p->window.backgroundColor = [NSColor colorWithRed:0.067 green:0.075 blue:0.090 alpha:1.0];
         p->window.acceptsMouseMovedEvents = YES;
         [p->window center];
 

@@ -50,12 +50,14 @@ typedef struct {
 } PrUiObs;
 
 typedef struct {
-    PrColor bg_panel;
-    PrColor bg_header;
-    PrColor bg_input;
+    PrColor bg_sidebar;    /* recessed sidebar & X-ray surface */
+    PrColor bg_panel;      /* elevated center canvas */
+    PrColor bg_header;     /* top bar & tab chrome */
+    PrColor bg_card;       /* subtle elevated card surface */
+    PrColor bg_input;      /* recessed inputs, code bodies, segmented tracks */
     PrColor bg_hover;
     PrColor bg_active;
-    PrColor border;
+    PrColor border;        /* subtle hairline border */
     PrColor accent;        /* Poisson Rouge coral */
     PrColor blue;
     PrColor amber;
@@ -163,6 +165,7 @@ void          pr_ui_set_blacklist(PrUi *ui, PrRect r);
 /* Widgets */
 bool pr_ui_button(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char *label, bool active_accent);
 bool pr_ui_pill(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char *label, PrColor bg, PrColor fg);
+int  pr_ui_segmented(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char **labels, int count, int active_idx);
 int  pr_ui_tab_bar(PrUi *ui, PrPanel *panel, PrRect r, PrRect clip, const char **labels, int n_tabs, int active_idx, bool focused);
 void pr_ui_splitter(PrUi *ui, uint64_t key, PrRect parent_rect, PrSplitAxis axis, float *io_pct, PrRect clip);
 

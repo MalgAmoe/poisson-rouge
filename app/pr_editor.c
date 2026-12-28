@@ -583,12 +583,14 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
 /* ---------- Native Markdown Preview Renderer (delegates to shared pr_ui_draw_markdown) ---------- */
 
 static void draw_preview_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrRect clip, PrEditorEvent *ev_out) {
-    pr_plat_push_rect(ui->plat, r, pr_rgb(0x14171D), clip, 0.0f, 0.0f, 0.5f);
+    pr_plat_push_rect(ui->plat, r, ui->theme.bg_panel, clip, 0.0f, 0.0f, 0.5f);
     PrScrollCtx sc = pr_ui_scroll_begin(ui, key ^ 0x98371EULL, r, clip, false);
 
-    float pad = 20.0f;
-    float max_w = pr_rect_w(r) - 2.0f * pad - 8.0f;
+    float pad = 24.0f;
+    float avail_w = pr_rect_w(r) - 2.0f * pad - 8.0f;
+    float max_w = (ed->mode == PR_EDIT_PREVIEW && avail_w > 740.0f) ? 740.0f : avail_w;
     if (max_w < 80.0f) max_w = 80.0f;
+    float x0 = r.x0 + floorf(0.5f * (pr_rect_w(r) - max_w));
 
     PrMdState mds = {
         .enable_checkboxes = true,
@@ -596,7 +598,7 @@ static void draw_preview_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, Pr
         .enable_code_copy  = true,
     };
     float content_h = pr_ui_draw_markdown(
-        ui, key ^ 0x4D445056ULL, (PrVec2){r.x0 + pad, r.y0 + 16.0f - sc.scroll_y},
+        ui, key ^ 0x4D445056ULL, (PrVec2){x0, r.y0 + 20.0f - sc.scroll_y},
         max_w, sc.clip, ed->buf, ed->len, &mds
     );
 

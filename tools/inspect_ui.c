@@ -59,7 +59,7 @@ static bool rects_overlap(PrRect a, PrRect b) {
     return (x1 - x0) > 1.0f && (y1 - y0) > 1.0f;
 }
 
-static bool check_invariants(const char *scenario, const PrUiObs *obs) {
+static bool check_invariants(const char *scenario, const PrApp *app, const PrUiObs *obs) {
     bool ok = true;
     int panels = 0;
     for (int i = 0; i < obs->count; i++) {
@@ -86,7 +86,7 @@ static bool check_invariants(const char *scenario, const PrUiObs *obs) {
             }
         }
     }
-    int min_panels = (strcmp(scenario, "focus-mode") == 0) ? 1 : 4;
+    int min_panels = (app->hide_left && app->hide_right) ? 1 : (app->hide_right ? 2 : 4);
     if (panels < min_panels) {
         fprintf(stderr, "[inspect_ui] FAIL %s: expected >=%d panels, got %d\n", scenario, min_panels, panels);
         ok = false;
@@ -225,6 +225,10 @@ static void focus_panel_view(PrApp *app, int view_id) {
     int ti = 0;
     PrPanel *p = pr_panel_find_view(app->root_panel, view_id, &ti);
     if (p) p->active_tab = ti;
+    if (view_id == VIEW_BACKLINKS || view_id == VIEW_TELEMETRY ||
+        view_id == VIEW_TRACE || view_id == VIEW_KV_INSPECTOR) {
+        app->hide_right = false;
+    }
 }
 
 static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name, float scale) {
@@ -373,6 +377,7 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
     } else if (strcmp(name, "tab-drag") == 0) {
         populate_telemetry(&app->ipc);
         populate_rich_conversation(&app->ipc);
+        app->hide_right = false;
         pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
         PrVec2 tel_pt = {0, 0}, conv_pt = {0, 0};
         if (find_widget_center(obs, "tab", "Telemetry", &tel_pt) &&
@@ -391,6 +396,7 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
     } else if (strcmp(name, "focus-mode") == 0) {
         populate_telemetry(&app->ipc);
         populate_rich_conversation(&app->ipc);
+        app->hide_right = false;
         pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
         PrEvent kb = { .kind = PR_EV_KEY_DOWN, .key = PR_KEY_B, .mods = PR_MOD_CMD };
         PrEvent ki = { .kind = PR_EV_KEY_DOWN, .key = PR_KEY_I, .mods = PR_MOD_CMD };
@@ -437,6 +443,7 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         populate_telemetry(&app->ipc);
         populate_rich_conversation(&app->ipc);
         focus_panel_view(app, VIEW_CONVERSATION);
+        app->hide_right = false;
         /* Also put text in composer with a selected word */
         const char *cp = "Copy selected substring from prompt composer";
         size_t cplen = strlen(cp);
@@ -495,9 +502,7 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         pr_str_append(&a->text, md_ans, strlen(md_ans));
     } else if (strcmp(name, "kv-inspector") == 0) {
         populate_telemetry(&app->ipc);
-        int kti = 0;
-        PrPanel *kp = pr_panel_find_view(app->root_panel, VIEW_KV_INSPECTOR, &kti);
-        if (kp) kp->active_tab = kti;
+        focus_panel_view(app, VIEW_KV_INSPECTOR);
         const char *dump =
             "[SYSTEM_PROMPT]You are Poisson Rouge, a concise, technically rigorous local coding & research companion...\n"
             "[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS]\n"
@@ -518,7 +523,7 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
     bool rendered = pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, png_path);
     write_snapshot_json(app, obs, name, png_name, w, h, scale, json_path);
 
-    bool ok = rendered && check_invariants(name, obs);
+    bool ok = rendered && check_invariants(name, app, obs);
     /* For tab-drag, also complete the drop and verify Telemetry moved cleanly into a new split */
     if (ok && strcmp(name, "tab-drag") == 0) {
         PrEvent mu = { .kind = PR_EV_MOUSE_UP, .pos = pr_plat_mouse_pos(plat), .button = 0 };
