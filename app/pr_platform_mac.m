@@ -110,6 +110,11 @@ struct PrPlatform {
     NSTimer        *anim_timer;
     PrFrameCallback on_frame;
     void           *userdata;
+
+    /* Async native folder picker state */
+    bool            picker_open;
+    bool            has_picked_folder;
+    char            picked_folder[1024];
 };
 
 /* ---------- High-Res Time ---------- */
@@ -1250,21 +1255,49 @@ void pr_plat_clipboard_set(const char *utf8, size_t len) {
     }
 }
 
-bool pr_plat_pick_folder(char *out_path, size_t out_cap) {
-    if (!out_path || out_cap == 0) return false;
-    @autoreleasepool {
+void pr_plat_pick_folder_async(PrPlatform *p, const char *start_dir) {
+    if (!p || p->headless || p->picker_open) return;
+    p->picker_open = true;
+    NSString *initDir = (start_dir && start_dir[0]) ? [NSString stringWithUTF8String:start_dir] : nil;
+    NSWindow *win = p->window;
+
+    /* Defer to next main-queue turn so NSOpenPanel never opens inside updateLayer / CATransaction */
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSApp activateIgnoringOtherApps:YES];
         NSOpenPanel *panel = [NSOpenPanel openPanel];
         panel.canChooseFiles = NO;
         panel.canChooseDirectories = YES;
         panel.allowsMultipleSelection = NO;
-        panel.message = @"Select a folder to attach to Poisson Rouge";
-        if ([panel runModal] == NSModalResponseOK && panel.URL) {
-            const char *p = panel.URL.path.UTF8String;
-            if (p && strlen(p) < out_cap) {
-                strcpy(out_path, p);
-                return true;
+        panel.canCreateDirectories = YES;
+        panel.message = @"Select a folder to open in Poisson Rouge";
+        if (initDir) panel.directoryURL = [NSURL fileURLWithPath:initDir];
+
+        void (^finish)(NSModalResponse) = ^(NSModalResponse resp) {
+            if (resp == NSModalResponseOK && panel.URL && panel.URL.path) {
+                const char *u = panel.URL.path.UTF8String;
+                if (u && u[0]) {
+                    strncpy(p->picked_folder, u, sizeof(p->picked_folder) - 1);
+                    p->picked_folder[sizeof(p->picked_folder) - 1] = '\0';
+                    p->has_picked_folder = true;
+                }
             }
+            p->picker_open = false;
+            pr_plat_wakeup(p);
+        };
+
+        if (win) {
+            [panel beginSheetModalForWindow:win completionHandler:finish];
+        } else {
+            finish([panel runModal]);
         }
-    }
-    return false;
+    });
+}
+
+bool pr_plat_take_picked_folder(PrPlatform *p, char *out_path, size_t out_cap) {
+    if (!p || !out_path || out_cap == 0 || !p->has_picked_folder) return false;
+    strncpy(out_path, p->picked_folder, out_cap - 1);
+    out_path[out_cap - 1] = '\0';
+    p->has_picked_folder = false;
+    p->picked_folder[0] = '\0';
+    return true;
 }

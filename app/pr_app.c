@@ -322,19 +322,25 @@ void pr_app_open_file(PrApp *app, const char *abs_path, const char *display_titl
 
 /* ---------- Panel Views ---------- */
 
+static void app_set_workspace(PrApp *app, const char *new_path) {
+    if (!app || !new_path || !new_path[0]) return;
+    strncpy(app->workspace_root, new_path, sizeof(app->workspace_root) - 1);
+    app->workspace_root[sizeof(app->workspace_root) - 1] = '\0';
+    app->cur_rel_dir[0] = '\0';
+    app->proj_index_dirty = true;
+    app->n_search_hits = 0;
+    app->search_ran = false;
+    pr_ipc_set_workspace(&app->ipc, app->workspace_root);
+    pr_app_refresh_dir(app);
+    pr_app_refresh_notes(app);
+}
+
 static void draw_view_files(PrApp *app, PrRect r, PrRect clip) {
     PrUi *ui = &app->ui;
     float pad = 8.0f;
     PrRect hdr = pr_rect(r.x0 + pad, r.y0 + 6.0f, r.x1 - pad, r.y0 + 30.0f);
     if (pr_ui_button(ui, pr_ui_hash("btn_open_folder"), pr_rect(hdr.x0, hdr.y0, hdr.x0 + 106.0f, hdr.y1), clip, "Open Folder...", false)) {
-        char picked[512];
-        if (pr_plat_pick_folder(picked, sizeof(picked))) {
-            strncpy(app->workspace_root, picked, sizeof(app->workspace_root) - 1);
-            app->cur_rel_dir[0] = '\0';
-            pr_ipc_set_workspace(&app->ipc, app->workspace_root);
-            pr_app_refresh_dir(app);
-            pr_app_refresh_notes(app);
-        }
+        pr_plat_pick_folder_async(app->plat, app->workspace_root);
     }
     if (pr_ui_button(ui, pr_ui_hash("btn_refresh_dir"), pr_rect(hdr.x0 + 112.0f, hdr.y0, hdr.x0 + 178.0f, hdr.y1), clip, "Refresh", false)) {
         pr_app_refresh_dir(app);
@@ -2038,17 +2044,7 @@ static void draw_command_palette(PrApp *app) {
         app->palette_open = false;
         ui->focus_key = pr_ui_hash("composer_edit");
         switch (exec_cmd) {
-            case 0: {
-                char picked[512];
-                if (pr_plat_pick_folder(picked, sizeof(picked))) {
-                    strncpy(app->workspace_root, picked, sizeof(app->workspace_root) - 1);
-                    app->cur_rel_dir[0] = '\0';
-                    pr_ipc_set_workspace(&app->ipc, app->workspace_root);
-                    pr_app_refresh_dir(app);
-                    pr_app_refresh_notes(app);
-                }
-                break;
-            }
+            case 0: pr_plat_pick_folder_async(app->plat, app->workspace_root); break;
             case 1: pr_ipc_spawn_and_connect(&app->ipc, app->engine_bin, app->model_dir, app->kernels_metallib, app->tekken_path, app->profile_path); break;
             case 2: pr_ipc_connect(&app->ipc); break;
             case 3: pr_ipc_compact(&app->ipc); break;
@@ -2143,6 +2139,12 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
 
     pr_ui_begin_frame(ui, dt);
 
+    /* Apply completed async native macOS folder picker selection */
+    char picked_dir[512];
+    if (pr_plat_take_picked_folder(plat, picked_dir, sizeof(picked_dir))) {
+        app_set_workspace(app, picked_dir);
+    }
+
     /* Global hotkeys (Cmd+K palette, Cmd+P quick open, Cmd+Shift+F project search, Cmd+F in-file find, Cmd+O folder, Cmd+B/I sidebars, Cmd+1..4 tabs, Cmd+L composer, Esc) */
     for (size_t i = 0; i < ui->n_events; i++) {
         PrEvent *e = &ui->events[i];
@@ -2173,15 +2175,7 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
                 app_focus_view(app, VIEW_FILE_VIEWER);
                 ui->focus_key = pr_ui_hash("fv_find_edit");
             } else if (e->key == PR_KEY_O && (e->mods & PR_MOD_CMD)) {
-                char picked[512];
-                if (pr_plat_pick_folder(picked, sizeof(picked))) {
-                    strncpy(app->workspace_root, picked, sizeof(app->workspace_root) - 1);
-                    app->cur_rel_dir[0] = '\0';
-                    app->proj_index_dirty = true;
-                    pr_ipc_set_workspace(&app->ipc, app->workspace_root);
-                    pr_app_refresh_dir(app);
-                    pr_app_refresh_notes(app);
-                }
+                pr_plat_pick_folder_async(app->plat, app->workspace_root);
             } else if (e->key == PR_KEY_B && (e->mods & PR_MOD_CMD)) {
                 app->hide_left = !app->hide_left;
             } else if (e->key == PR_KEY_I && (e->mods & PR_MOD_CMD)) {
