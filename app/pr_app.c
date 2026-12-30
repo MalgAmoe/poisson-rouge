@@ -1254,22 +1254,6 @@ static float measure_tool_preview_lines(PrUi *ui, float max_w, const char *text,
     return h;
 }
 
-/* Strip internal post-edit line-shift / context trailer appended for Nano so Chat diff cards stay clean */
-static size_t diff_display_len(const char *s, size_t len) {
-    if (!s || len == 0) return 0;
-    const char *cut1 = strstr(s, "\n[Line shift:");
-    const char *cut2 = strstr(s, "\n[Post-edit context ");
-    const char *cut = NULL;
-    if (cut1 && cut2) cut = (cut1 < cut2) ? cut1 : cut2;
-    else cut = cut1 ? cut1 : cut2;
-    if (cut && (size_t)(cut - s) < len) {
-        size_t n = (size_t)(cut - s);
-        while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r')) n--;
-        return n;
-    }
-    return len;
-}
-
 /* Extract up to 6 verified workspace-relative `path` or `path:line` citations (cached on PrTurn!) */
 static int extract_verified_citations(const char *ws_root, const char *text, size_t len,
                                       PrTurnCite out[6]) {
@@ -1578,68 +1562,7 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
                 y += 30.0f;
             }
 
-            /* 2. Actionable Inline Diff Cards (edit_file diffs stay directly reviewable in Conversation;
-             *    all non-diff read/grep/bash/python/vision traces live cleanly in the dockable Trace panel!) */
-            for (int ti = 0; ti < t->n_tool_execs; ti++) {
-                PrToolExec *te = &t->tool_execs[ti];
-                if (!te->is_diff) continue;
-                size_t dlen = diff_display_len(te->preview.data, te->preview.len);
-                float prev_h = (te->chat_expanded && dlen > 0)
-                                   ? (measure_tool_preview_lines(ui, max_w - 24.0f, te->preview.data, dlen) + 12.0f)
-                                   : 0.0f;
-                float card_h = 26.0f + prev_h;
-                PrRect tc = pr_rect(col_x0, y, col_x1, y + card_h);
-                if (tc.y1 >= sc.clip.y0 && tc.y0 <= sc.clip.y1) {
-                    PrColor stripe = (te->status == PR_TOOL_DONE) ? ui->theme.green : ui->theme.red;
-                    pr_plat_push_rect(ui->plat, tc, ui->theme.bg_card, sc.clip, 6.0f, 0.0f, 0.5f);
-                    pr_plat_push_rect(ui->plat, pr_rect(tc.x0, tc.y0 + 4.0f, tc.x0 + 2.5f, tc.y1 - 4.0f), stripe, sc.clip, 1.0f, 0.0f, 0.5f);
-                    pr_plat_push_rect(ui->plat, tc, ui->theme.border, sc.clip, 6.0f, 1.0f, 0.5f);
-
-                    PrRect hdr_hit = pr_rect(tc.x0, tc.y0, tc.x1 - (te->jump_path[0] ? 58.0f : 0.0f), tc.y0 + 26.0f);
-                    uint64_t hk = pr_ui_hash("tcard") ^ ((uint64_t)(i * 100 + ti + 1) * 0x9E3779B97F4A7C15ULL);
-                    PrUiSignal hsig = pr_ui_interact(ui, hk, hdr_hit, sc.clip);
-                    if (hsig.hovered) pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
-                    if (hsig.clicked) te->chat_expanded = !te->chat_expanded;
-
-                    char badge[80];
-                    snprintf(badge, sizeof(badge), "%s %s", te->chat_expanded ? "v" : ">", te->name);
-                    pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 11.0f, (PrVec2){tc.x0 + 9.0f, tc.y0 + 6.0f},
-                                      stripe, sc.clip, badge, strlen(badge));
-                    float bw = pr_plat_measure_text(ui->plat, PR_FONT_MONO_BOLD, 11.0f, badge, strlen(badge));
-
-                    char dur[32] = "";
-                    snprintf(dur, sizeof(dur), "%.0fms", te->elapsed_ms);
-                    float dw = pr_plat_measure_text(ui->plat, PR_FONT_MONO, 10.0f, dur, strlen(dur));
-                    float right_edge = tc.x1 - (te->jump_path[0] ? 60.0f : 10.0f);
-
-                    PrRect sclip = pr_rect_intersect(pr_rect(tc.x0 + 16.0f + bw, tc.y0, right_edge - dw - 8.0f, tc.y0 + 26.0f), sc.clip);
-                    pr_plat_draw_text(ui->plat, PR_FONT_MONO, 11.0f, (PrVec2){tc.x0 + 16.0f + bw, tc.y0 + 6.0f},
-                                      ui->theme.text, sclip, te->summary, strlen(te->summary));
-                    pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.0f, (PrVec2){right_edge - dw, tc.y0 + 7.0f},
-                                      ui->theme.text_dim, sc.clip, dur, strlen(dur));
-
-                    if (te->jump_path[0]) {
-                        PrRect jr = pr_rect(tc.x1 - 52.0f, tc.y0 + 3.0f, tc.x1 - 6.0f, tc.y0 + 22.0f);
-                        uint64_t jk = hk ^ 0x55AA55AAULL;
-                        if (pr_ui_button(ui, jk, jr, sc.clip, "Open", false)) {
-                            snprintf(jump_abs, sizeof(jump_abs), "%s/%s", app->workspace_root, te->jump_path);
-                            snprintf(jump_ttl, sizeof(jump_ttl), "%s", te->jump_path);
-                            jump_line = te->jump_line;
-                        }
-                    }
-
-                    if (te->chat_expanded && dlen > 0) {
-                        pr_plat_push_rect(ui->plat, pr_rect(tc.x0 + 4.0f, tc.y0 + 26.0f, tc.x1 - 4.0f, tc.y0 + 27.0f),
-                                          ui->theme.border, sc.clip, 0.0f, 0.0f, 0.5f);
-                        PrRect dclip = pr_rect_intersect(pr_rect(tc.x0 + 4.0f, tc.y0 + 27.0f, tc.x1 - 4.0f, tc.y1 - 2.0f), sc.clip);
-                        draw_tool_preview_lines(ui, (PrVec2){tc.x0 + 10.0f, tc.y0 + 31.0f},
-                                                max_w - 24.0f, dclip, te->preview.data, dlen, true);
-                    }
-                }
-                y += card_h + 6.0f;
-            }
-
-            /* 3. Assistant answer (shared native Markdown renderer with drag-select + Cmd+C + code Copy + clickable links & [[Wiki Links]]) */
+            /* 2. Assistant answer (all tool calls including edit_file diffs live cleanly inside Trace >) */
             if (t->text.len > 0) {
                 uint64_t ak = pr_ui_hash("sel_asst") ^ ((uint64_t)(i + 1) * 0x517CC1B727220A95ULL);
                 PrMdState mds = { .enable_code_copy = true, .enable_wikilinks = true };

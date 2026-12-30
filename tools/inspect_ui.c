@@ -170,7 +170,6 @@ static void populate_rich_conversation(PrIpc *ipc) {
     t1->status = PR_TOOL_DONE;
     t1->is_diff = true;
     t1->expanded = true;
-    t1->chat_expanded = true;
     t1->elapsed_ms = 4.1;
     pr_str_append(&t1->args_preview, "{\"path\":\"src/server.c\",\"old\":\"...\",\"new\":\"...\"}", 47);
 
@@ -458,13 +457,13 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         app->composer.cursor = 23; /* "selected substring" */
         pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
         /* Drag-select across the Assistant answer ("Fixed in src/server.c:722. write_all_fd()...") */
-        PrEvent md = { .kind = PR_EV_MOUSE_DOWN, .pos = { 410.0f, 360.0f }, .button = 0, .clicks = 1 };
+        PrEvent md = { .kind = PR_EV_MOUSE_DOWN, .pos = { 410.0f, 178.0f }, .button = 0, .clicks = 1 };
         pr_plat_inject_event(plat, md);
         pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
-        PrEvent mm = { .kind = PR_EV_MOUSE_MOVE, .pos = { 760.0f, 382.0f } };
+        PrEvent mm = { .kind = PR_EV_MOUSE_MOVE, .pos = { 760.0f, 200.0f } };
         pr_plat_inject_event(plat, mm);
         pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
-        PrEvent mu = { .kind = PR_EV_MOUSE_UP, .pos = { 760.0f, 382.0f }, .button = 0 };
+        PrEvent mu = { .kind = PR_EV_MOUSE_UP, .pos = { 760.0f, 200.0f }, .button = 0 };
         pr_plat_inject_event(plat, mu);
     } else if (strcmp(name, "markdown-chat") == 0) {
         populate_telemetry(&app->ipc);

@@ -335,11 +335,7 @@ bool pr_sessions_load(PrSessionStore *st, const char *id, PrIpc *ipc,
                     if (pr_json_get_int(eobj, "jump_line", &iv)) te->jump_line = iv;
                     if (pr_json_get_int(eobj, "status", &iv)) te->status = (PrToolStatus)iv;
                     bool bd = false;
-                    if (pr_json_get_bool(eobj, "is_diff", &bd)) {
-                        te->is_diff = bd;
-                        te->chat_expanded = bd;
-                        te->expanded = false;
-                    }
+                    if (pr_json_get_bool(eobj, "is_diff", &bd)) { te->is_diff = bd; te->expanded = bd; }
                     free(eobj);
                 }
             }

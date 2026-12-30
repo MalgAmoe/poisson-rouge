@@ -41,7 +41,6 @@ typedef struct {
     PrToolStatus status;
     bool         is_diff;
     bool         expanded;      /* expand/collapse state inside Trace panel */
-    bool         chat_expanded; /* independent expand/collapse state inside Conversation */
     double       elapsed_ms;
     PrStr        args_preview; /* compact single-line args summary for Trace panel */
     PrStr        preview;      /* bounded diff/output preview for inline/Trace card */
