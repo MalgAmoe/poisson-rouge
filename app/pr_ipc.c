@@ -1878,16 +1878,31 @@ static void *agent_worker_main(void *arg) {
     sync_pinned_files_kv(ipc, false);
     sync_mounted_memories_kv(ipc, false);
 
-    /* Build user prompt (prepending active editor note hint + honest evicted-tool receipt) */
+    /* Build user prompt (prepending active editor hint, live loaded-memories manifest, & evicted-tool receipt) */
     PrBuf full_user = {0};
     pthread_mutex_lock(&ipc->mu);
     if (ipc->active_note_rel[0]) {
         pr_buf_printf(&full_user, "[Currently open in editor: %s]\n", ipc->active_note_rel);
     }
+    if (ipc->tools.n_mounted_memories > 0) {
+        int shown = 0;
+        for (int i = 0; i < ipc->tools.n_mounted_memories; i++) {
+            if (!ipc->tools.mounted_memories[i].mounted) continue;
+            if (shown == 0) {
+                pr_buf_puts(&full_user,
+                            "[Active memories currently loaded in KV (directly readable; trust completed/verified items recorded here unless files changed): ");
+            } else {
+                pr_buf_puts(&full_user, ", ");
+            }
+            pr_buf_puts(&full_user, ipc->tools.mounted_memories[i].slug);
+            shown++;
+        }
+        if (shown > 0) pr_buf_puts(&full_user, "]\n");
+    }
     if (ipc->last_tool_receipt[0]) {
         pr_buf_printf(&full_user,
-                      "[Evicted earlier tool outputs from KV (NOT directly visible; do not cite stdout/lines from memory"
-                      "—call read_tool_output(id) or re-run to verify): %s]\n\n",
+                      "[Evicted earlier raw tool outputs from KV (NOT directly visible; do not cite unrecorded stdout/lines from evicted tool logs"
+                      "—anything saved in your active loaded memories remains visible; otherwise call read_tool_output(id) or re-run to verify): %s]\n\n",
                       ipc->last_tool_receipt);
         ipc->last_tool_receipt[0] = '\0';
     }

@@ -287,14 +287,14 @@ int main(void) {
 
     /* 9. Dynamic workspace memory: index-only prompt, append, load/unload, LRU, delete */
     exec_helper(&tools, "save_memory",
-                "{\"name\":\"overview\",\"title\":\"Test Overview\",\"content\":\"Key fact: BETA_DELTA\"}", &r);
+                "{\"name\":\"overview\",\"title\":\"Test Overview\",\"content\":\"Key fact: BETA_DELTA\",\"load\":false}", &r);
     assert(r.ok && tools.memories_dirty);
-    assert(tools.n_mounted_memories == 0); /* saved to disk by default, loaded on demand */
+    assert(tools.n_mounted_memories == 0); /* explicit load=false stays on disk */
     pr_tool_result_free(&r);
 
     exec_helper(&tools, "save_memory",
-                "{\"name\":\"overview\",\"content\":\"Second fact: GAMMA_OMEGA\",\"append\":true}", &r);
-    assert(r.ok);
+                "{\"name\":\"overview\",\"content\":\"Second fact: GAMMA_OMEGA\",\"append\":true,\"load\":false}", &r);
+    assert(r.ok && tools.n_mounted_memories == 0);
     pr_tool_result_free(&r);
 
     exec_helper(&tools, "list_memories", "{}", &r);
@@ -313,15 +313,15 @@ int main(void) {
     assert(strstr(sysp.data, "BETA_DELTA") == NULL);
     pr_buf_free(&sysp);
 
-    /* load_memory / unload_memory + save_memory(load=true) + LRU sequence + compaction vs reset clear */
+    /* load_memory / unload_memory + default save_memory (auto-loads!) + LRU sequence + compaction vs reset clear */
     exec_helper(&tools, "load_memory", "{\"name\":\"overview.md\"}", &r);
     assert(r.ok && tools.n_mounted_memories == 1 && tools.memory_mounts_dirty);
     uint64_t seq1 = tools.mounted_memories[0].last_used_seq;
     pr_tool_result_free(&r);
 
     exec_helper(&tools, "save_memory",
-                "{\"name\":\"scratch\",\"title\":\"Scratch\",\"content\":\"Temp map\",\"load\":true}", &r);
-    assert(r.ok && tools.n_mounted_memories == 2);
+                "{\"name\":\"scratch\",\"title\":\"Scratch\",\"content\":\"Temp map\"}", &r);
+    assert(r.ok && tools.n_mounted_memories == 2); /* load defaults to true */
     assert(tools.mounted_memories[1].last_used_seq > seq1);
     pr_tool_result_free(&r);
 

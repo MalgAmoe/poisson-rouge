@@ -695,13 +695,13 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
         "\"required\":[\"code\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"save_memory\","
-        "\"description\":\"Save, update, or append to a persistent memory entry for this workspace (stored in app data, separate from repo/vault files; persists across sessions; saved on disk by default, or set load=true to also mount into active memory).\","
+        "\"description\":\"Save, update, or append to a persistent memory entry for this workspace (stored in app data, separate from repo/vault files; persists across sessions; loaded into active memory by default, or set load=false to store on disk only).\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
         "\"name\":{\"type\":\"string\",\"description\":\"Short slug name (e.g. overview, architecture, findings)\"},"
         "\"title\":{\"type\":\"string\",\"description\":\"Human-readable title (optional when append=true)\"},"
         "\"content\":{\"type\":\"string\",\"description\":\"Concise markdown content with file paths/evidence\"},"
         "\"append\":{\"type\":\"boolean\",\"description\":\"Append content to an existing memory instead of replacing it (default false)\"},"
-        "\"load\":{\"type\":\"boolean\",\"description\":\"Also load this memory into active memory immediately (default false)\"}},"
+        "\"load\":{\"type\":\"boolean\",\"description\":\"Keep this memory loaded in active memory immediately (default true; set false to store on disk only)\"}},"
         "\"required\":[\"name\",\"content\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"load_memory\","
@@ -2614,7 +2614,7 @@ bool pr_tools_delete_memory(PrTools *t, const char *name_or_slug) {
 
 static void exec_save_memory(PrTools *t, const char *args_json, PrToolResult *res) {
     PrBuf name = {0}, title = {0}, content = {0};
-    bool append = false, load_now = false;
+    bool append = false, load_now = true;
     pr_json_get_str(args_json, "name", &name);
     pr_json_get_str(args_json, "title", &title);
     pr_json_get_str(args_json, "content", &content);
