@@ -735,7 +735,7 @@ static void drain_pending_unmounts_kv(PrIpc *ipc) {
 
 /* Sync all pinned reference files into live SparseMQA KV via ~15ms kv_mount / <1ms kv_evict. */
 static void sync_pinned_files_kv(PrIpc *ipc, bool update_sys_tokens) {
-    /* 1. Process deferred unmounts (user or tool called unpin_file / unload_note) */
+    /* 1. Process deferred unmounts (user or tool called unpin_file / unload_memory) */
     drain_pending_unmounts_kv(ipc);
 
     /* 2. Detect any mounted pin whose file changed on disk and evict stale version */
@@ -1999,7 +1999,7 @@ static void *agent_worker_main(void *arg) {
             }
         }
 
-        /* Reserve headroom so final answer / save_note never truncates at 32K */
+        /* Reserve headroom so final answer / save_memory never truncates at 32K */
         pthread_mutex_lock(&ipc->mu);
         uint32_t cur_pos = ipc->pos;
         uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
