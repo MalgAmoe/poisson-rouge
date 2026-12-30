@@ -671,6 +671,34 @@ static int split_target_line(const char *src, char *out_base, size_t base_cap, i
     return line;
 }
 
+static bool app_resolve_memory_wikilink(const PrApp *app, const char *target,
+                                        char *out_abs, size_t abs_cap,
+                                        char *out_fname, size_t fname_cap) {
+    if (!app || !app->memories_dir[0] || !target || !target[0]) return false;
+    const char *base = strrchr(target, '/');
+    base = base ? (base + 1) : target;
+    size_t blen = strlen(base);
+    if (blen > 3 && strcasecmp(base + blen - 3, ".md") == 0) blen -= 3;
+    char slug[96];
+    size_t w = 0;
+    for (size_t i = 0; i < blen && w < 90; i++) {
+        unsigned char c = (unsigned char)base[i];
+        if (isalnum(c) || c == '_' || c == '-') slug[w++] = (char)tolower(c);
+        else if (w > 0 && slug[w - 1] != '-') slug[w++] = '-';
+    }
+    while (w > 0 && slug[w - 1] == '-') w--;
+    if (w == 0) return false;
+    slug[w] = '\0';
+
+    char abs_p[1280];
+    snprintf(abs_p, sizeof(abs_p), "%s/%s.md", app->memories_dir, slug);
+    struct stat st;
+    if (stat(abs_p, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    if (out_abs && abs_cap > 0) snprintf(out_abs, abs_cap, "%s", abs_p);
+    if (out_fname && fname_cap > 0) snprintf(out_fname, fname_cap, "%s.md", slug);
+    return true;
+}
+
 static void app_report_hover_peek(PrApp *app, const char *target, int line, int end_line, bool is_wikilink, PrRect anchor) {
     if (!target || !target[0] || app->file_drag_active) return;
     char clean_tgt[512];
@@ -683,7 +711,11 @@ static void app_report_hover_peek(PrApp *app, const char *target, int line, int 
     if (end_line < line) end_line = line;
     char rel[512] = {0};
     if (is_wikilink) {
-        if (!pr_vault_resolve_wikilink(&app->vault_idx, clean_tgt, rel, sizeof(rel))) return;
+        if (!pr_vault_resolve_wikilink(&app->vault_idx, clean_tgt, rel, sizeof(rel))) {
+            char mfname[128];
+            if (!app_resolve_memory_wikilink(app, clean_tgt, NULL, 0, mfname, sizeof(mfname))) return;
+            snprintf(rel, sizeof(rel), "memory:%s", mfname);
+        }
     } else {
         snprintf(rel, sizeof(rel), "%s", clean_tgt);
     }
@@ -705,7 +737,11 @@ static bool app_load_peek_content(PrApp *app, const char *rel, int line, int end
     if (strcmp(app->peek_rel, rel) == 0 && app->peek_line == line &&
         app->peek_end_line == end_line && app->peek_text.len > 0) return true;
     char abs_p[1280];
-    snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, rel);
+    if (strncmp(rel, "memory:", 7) == 0 && rel[7]) {
+        snprintf(abs_p, sizeof(abs_p), "%s/%s", app->memories_dir, rel + 7);
+    } else {
+        snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, rel);
+    }
     FILE *f = fopen(abs_p, "rb");
     if (!f) return false;
     fseek(f, 0, SEEK_END);
@@ -787,6 +823,8 @@ static void app_handle_wikilink_click(PrApp *app, const char *target) {
     if (pr_vault_resolve_wikilink(&app->vault_idx, clean_tgt, rel, sizeof(rel))) {
         snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, rel);
         pr_app_open_file_range(app, abs_p, rel, line, end_line);
+    } else if (app_resolve_memory_wikilink(app, clean_tgt, abs_p, sizeof(abs_p), rel, sizeof(rel))) {
+        pr_app_open_file_range(app, abs_p, rel, line, end_line);
     } else if (pr_vault_create_note(app->workspace_root, rel, NULL, abs_p, sizeof(abs_p), rel, sizeof(rel))) {
         app->vault_idx.dirty = true;
         app->proj_index_dirty = true;
@@ -850,12 +888,14 @@ static void draw_hover_peek_card(PrApp *app) {
     pr_plat_push_rect(ui->plat, pr_rect(hdr.x0, hdr.y1 - 1.0f, hdr.x1, hdr.y1), ui->theme.border, card, 0.0f, 0.0f, 0.5f);
     PrRect tclip = pr_rect_intersect(pr_rect(hdr.x0 + 10.0f, hdr.y0, hdr.x1 - 62.0f, hdr.y1), card);
     char hdr_lbl[560];
+    const char *disp_rel = (strncmp(app->peek_rel, "memory:", 7) == 0) ? (app->peek_rel + 7) : app->peek_rel;
+    const char *disp_pfx = (strncmp(app->peek_rel, "memory:", 7) == 0) ? "Memory: " : "";
     if (app->peek_line > 0 && app->peek_end_line > app->peek_line) {
-        snprintf(hdr_lbl, sizeof(hdr_lbl), "%s:%d-%d", app->peek_rel, app->peek_line, app->peek_end_line);
+        snprintf(hdr_lbl, sizeof(hdr_lbl), "%s%s:%d-%d", disp_pfx, disp_rel, app->peek_line, app->peek_end_line);
     } else if (app->peek_line > 0) {
-        snprintf(hdr_lbl, sizeof(hdr_lbl), "%s:%d", app->peek_rel, app->peek_line);
+        snprintf(hdr_lbl, sizeof(hdr_lbl), "%s%s:%d", disp_pfx, disp_rel, app->peek_line);
     } else {
-        snprintf(hdr_lbl, sizeof(hdr_lbl), "%s", app->peek_rel);
+        snprintf(hdr_lbl, sizeof(hdr_lbl), "%s%s", disp_pfx, disp_rel);
     }
     pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 11.5f, (PrVec2){hdr.x0 + 12.0f, hdr.y0 + 7.0f},
                       ui->theme.text, tclip, hdr_lbl, strlen(hdr_lbl));
@@ -863,8 +903,13 @@ static void draw_hover_peek_card(PrApp *app) {
                      card, "Open", true)) {
         char abs_p[1280], rel_copy[512];
         int target_ln = app->peek_line, target_end = app->peek_end_line;
-        snprintf(rel_copy, sizeof(rel_copy), "%s", app->peek_rel);
-        snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, rel_copy);
+        if (strncmp(app->peek_rel, "memory:", 7) == 0 && app->peek_rel[7]) {
+            snprintf(rel_copy, sizeof(rel_copy), "%s", app->peek_rel + 7);
+            snprintf(abs_p, sizeof(abs_p), "%s/%s", app->memories_dir, rel_copy);
+        } else {
+            snprintf(rel_copy, sizeof(rel_copy), "%s", app->peek_rel);
+            snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, rel_copy);
+        }
         app->peek_open = false;
         pr_app_open_file_range(app, abs_p, rel_copy, target_ln, target_end);
         return;
