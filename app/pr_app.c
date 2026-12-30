@@ -600,13 +600,34 @@ static bool app_copy_external_file_into_vault(PrApp *app, const char *src_abs, c
     return true;
 }
 
+static int split_target_line(const char *src, char *out_base, size_t base_cap) {
+    if (out_base != src) snprintf(out_base, base_cap, "%s", src ? src : "");
+    int line = 0;
+    char *hash = strchr(out_base, '#');
+    if (hash) {
+        const char *lp = hash + 1;
+        if (*lp == 'L' || *lp == 'l') lp++;
+        if (isdigit((unsigned char)*lp)) line = atoi(lp);
+        *hash = '\0';
+    }
+    char *colon = strrchr(out_base, ':');
+    if (colon && isdigit((unsigned char)colon[1])) {
+        if (line == 0) line = atoi(colon + 1);
+        *colon = '\0';
+    }
+    return line;
+}
+
 static void app_report_hover_peek(PrApp *app, const char *target, int line, bool is_wikilink, PrRect anchor) {
     if (!target || !target[0] || app->file_drag_active) return;
+    char clean_tgt[512];
+    int parsed_line = split_target_line(target, clean_tgt, sizeof(clean_tgt));
+    if (line <= 0 && parsed_line > 0) line = parsed_line;
     char rel[512] = {0};
     if (is_wikilink) {
-        if (!pr_vault_resolve_wikilink(&app->vault_idx, target, rel, sizeof(rel))) return;
+        if (!pr_vault_resolve_wikilink(&app->vault_idx, clean_tgt, rel, sizeof(rel))) return;
     } else {
-        snprintf(rel, sizeof(rel), "%s", target);
+        snprintf(rel, sizeof(rel), "%s", clean_tgt);
     }
     app->peek_seen_this_frame = true;
     if (strcmp(app->peek_cand_rel, rel) != 0 || app->peek_cand_line != line) {
@@ -708,10 +729,12 @@ static bool resolve_local_md_link(const PrApp *app, const char *href,
 
 static void app_handle_wikilink_click(PrApp *app, const char *target) {
     if (!target || !target[0]) return;
+    char clean_tgt[512];
+    int line = split_target_line(target, clean_tgt, sizeof(clean_tgt));
     char rel[256], abs_p[1280];
-    if (pr_vault_resolve_wikilink(&app->vault_idx, target, rel, sizeof(rel))) {
+    if (pr_vault_resolve_wikilink(&app->vault_idx, clean_tgt, rel, sizeof(rel))) {
         snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, rel);
-        pr_app_open_file(app, abs_p, rel);
+        pr_app_open_file_at(app, abs_p, rel, line);
     } else if (pr_vault_create_note(app->workspace_root, rel, NULL, abs_p, sizeof(abs_p), rel, sizeof(rel))) {
         app->vault_idx.dirty = true;
         app->proj_index_dirty = true;
@@ -1222,18 +1245,25 @@ static int extract_verified_citations(const char *ws_root, const char *text, siz
         if (!strchr(cand, '/') && !strchr(cand, '.') && strcmp(cand, "Makefile") != 0) continue;
         if (strstr(cand, "://") != NULL) continue; /* skip URLs */
 
-        int line = 0;
-        char *hash = strchr(cand, '#');
-        if (hash) {
-            const char *lp = hash + 1;
-            if (*lp == 'L' || *lp == 'l') lp++;
-            if (isdigit((unsigned char)*lp)) line = atoi(lp);
-            *hash = '\0';
-        }
-        char *colon = strrchr(cand, ':');
-        if (colon && isdigit((unsigned char)colon[1])) {
-            if (line == 0) line = atoi(colon + 1);
-            *colon = '\0';
+        int line = split_target_line(cand, cand, sizeof(cand));
+        if (line == 0 && i < len) {
+            /* Also catch prose forms like "(wiring.md, lines 9764-9796)" or "wiring.md (line 42)" */
+            size_t p = i;
+            while (p < len && (text[p] == ' ' || text[p] == '\t' || text[p] == ',' ||
+                               text[p] == ':' || text[p] == '(' || text[p] == '`' || text[p] == ']')) p++;
+            if (p + 5 <= len && strncasecmp(text + p, "lines", 5) == 0 &&
+                (p + 5 == len || !isalpha((unsigned char)text[p + 5]))) {
+                p += 5;
+                while (p < len && (text[p] == ' ' || text[p] == '\t' || text[p] == ':' || text[p] == '#' || text[p] == 'L' || text[p] == 'l')) p++;
+                if (p < len && isdigit((unsigned char)text[p])) line = atoi(text + p);
+            } else if (p + 4 <= len && strncasecmp(text + p, "line", 4) == 0 &&
+                       (p + 4 == len || !isalpha((unsigned char)text[p + 4]))) {
+                p += 4;
+                while (p < len && (text[p] == ' ' || text[p] == '\t' || text[p] == ':' || text[p] == '#' || text[p] == 'L' || text[p] == 'l')) p++;
+                if (p < len && isdigit((unsigned char)text[p])) line = atoi(text + p);
+            } else if (p + 1 < len && (text[p] == 'L' || text[p] == 'l') && isdigit((unsigned char)text[p + 1])) {
+                line = atoi(text + p + 1);
+            }
         }
         if (cand[0] == '/' || strstr(cand, "..") != NULL) continue;
 

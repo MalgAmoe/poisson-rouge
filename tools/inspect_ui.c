@@ -678,7 +678,7 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         app->ipc.turns[0].role = PR_TURN_USER;
         pr_str_append(&app->ipc.turns[0].text, "Where is the Native macOS Workbench described in SPEC.md?", 55);
         app->ipc.turns[1].role = PR_TURN_ASSISTANT;
-        const char *ans = "See [SPEC.md section 5](SPEC.md#L95) — also check `SPEC.md:95` for the RAD-style workbench details.";
+        const char *ans = "See the RAD-style workbench details (SPEC.md, lines 95-102).";
         pr_str_append(&app->ipc.turns[1].text, ans, strlen(ans));
         app->ipc.turns[1].tok_s = 18.2f;
         app->ipc.turns[1].generated = 42;
