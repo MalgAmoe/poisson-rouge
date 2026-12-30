@@ -438,6 +438,7 @@ static void app_set_workspace(PrApp *app, const char *new_path) {
     pr_vault_index_rebuild(&app->vault_idx, app->workspace_root);
     pr_ipc_set_workspace(&app->ipc, app->workspace_root);
     pr_sessions_init(&app->sessions, app->ipc.tools.workspace_real[0] ? app->ipc.tools.workspace_real : app->workspace_root);
+    pr_plat_watch_dir(app->plat, app->ipc.tools.workspace_real[0] ? app->ipc.tools.workspace_real : app->workspace_root);
     pr_app_refresh_dir(app);
     pr_app_refresh_notes(app);
     app_open_starter_note(app);
@@ -3572,13 +3573,30 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
     }
 
     /* Auto-save active persistent thread (.json + .prckpt) right after Nano finishes a turn,
+     * live-refresh the vault tree on Nano file/folder mutations or macOS FSEvents,
      * and auto-restore any pending session checkpoint as soon as Nano wakes up! */
     bool just_finished = false;
+    bool workspace_dirty = pr_plat_take_fs_dirty(plat);
+    char reveal_rels[8][512];
+    int  n_reveal_rels = 0;
     char wake_ckpt[1024] = {0};
     pthread_mutex_lock(&app->ipc.mu);
     if (app->ipc.turn_finished_flag) {
         app->ipc.turn_finished_flag = false;
         just_finished = true;
+        workspace_dirty = true;
+    }
+    if (app->ipc.workspace_dirty_flag) {
+        app->ipc.workspace_dirty_flag = false;
+        workspace_dirty = true;
+    }
+    if (app->ipc.n_workspace_reveal_rels > 0) {
+        n_reveal_rels = app->ipc.n_workspace_reveal_rels;
+        if (n_reveal_rels > 8) n_reveal_rels = 8;
+        for (int ri = 0; ri < n_reveal_rels; ri++) {
+            snprintf(reveal_rels[ri], sizeof(reveal_rels[ri]), "%s", app->ipc.workspace_reveal_rels[ri]);
+        }
+        app->ipc.n_workspace_reveal_rels = 0;
     }
     if (app->ipc.state == PR_CONN_READY && !app->ipc.agent_busy &&
         app->ipc.kv_needs_sync && app->ipc.pending_restore_ckpt[0]) {
@@ -3588,6 +3606,15 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
     pthread_mutex_unlock(&app->ipc.mu);
     if (wake_ckpt[0]) {
         pr_ipc_restore(&app->ipc, wake_ckpt);
+    }
+    if (workspace_dirty) {
+        for (int ri = 0; ri < n_reveal_rels; ri++) {
+            app_expand_ancestors(app, reveal_rels[ri]);
+        }
+        app->proj_index_dirty = true;
+        app->vault_idx.dirty = true;
+        pr_app_refresh_dir(app);
+        pr_app_refresh_notes(app);
     }
     if (just_finished) {
         app->vault_idx.dirty = true;
@@ -4012,6 +4039,7 @@ void pr_app_init(PrApp *app, PrPlatform *plat, const PrAppConfig *cfg) {
 
     pr_vault_index_rebuild(&app->vault_idx, app->workspace_root);
     pr_sessions_init(&app->sessions, app->ipc.tools.workspace_real[0] ? app->ipc.tools.workspace_real : app->workspace_root);
+    pr_plat_watch_dir(app->plat, app->ipc.tools.workspace_real[0] ? app->ipc.tools.workspace_real : app->workspace_root);
     pr_app_refresh_dir(app);
     pr_app_refresh_notes(app);
     app_open_starter_note(app);

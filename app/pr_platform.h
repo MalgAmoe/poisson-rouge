@@ -84,4 +84,8 @@ void  pr_plat_reveal_in_finder(const char *abs_path);
 void  pr_plat_pick_folder_async(PrPlatform *plat, const char *start_dir);
 bool  pr_plat_take_picked_folder(PrPlatform *plat, char *out_path, size_t out_cap);
 
+/* Live macOS FSEvents + window-focus directory watcher (0% idle CPU) */
+void  pr_plat_watch_dir(PrPlatform *plat, const char *abs_dir);
+bool  pr_plat_take_fs_dirty(PrPlatform *plat);
+
 #endif /* PR_PLATFORM_H */

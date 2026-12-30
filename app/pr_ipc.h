@@ -149,6 +149,9 @@ typedef struct {
     char            pending_gc_receipt[768];
     char            active_note_rel[256]; /* currently open editor file (auto-hinted to Nano) */
     bool            turn_finished_flag;   /* set on turn completion for session auto-save */
+    bool            workspace_dirty_flag; /* set when Nano mutates workspace files/folders/notes */
+    char            workspace_reveal_rels[8][512]; /* newly written paths whose parent folders auto-expand */
+    int             n_workspace_reveal_rels;
     bool            compact_capturing;    /* true while capturing internal compaction summary */
     PrStr           compact_buf;          /* captured compaction summary (isolated from UI turns) */
     bool            kv_needs_sync;        /* true after loading a saved thread until KV is synced */
@@ -227,6 +230,7 @@ void pr_ipc_set_effort(PrIpc *ipc, const char *effort);
 void pr_ipc_set_spawn_max_seq(PrIpc *ipc, uint32_t max_seq);
 bool pr_ipc_toggle_pin(PrIpc *ipc, const char *rel_path, char *err, size_t err_cap);
 void pr_ipc_resolve_approval(PrIpc *ipc, PrWebDecision decision);
+void pr_ipc_note_tool_mutation(PrIpc *ipc, const char *tool_name, const PrToolResult *tres);
 
 /* String helpers */
 void pr_str_append(PrStr *s, const char *data, size_t len);

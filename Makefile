@@ -45,7 +45,7 @@ APP_OBJS   := $(patsubst %.c,$(BUILD)/%.o,$(APP_C_SRCS)) $(patsubst %.m,$(BUILD)
 APP_BIN    := $(BUILD)/poisson_rouge_app
 INSPECT_BIN := $(BUILD)/inspect_ui
 APP_SHADER := $(BUILD)/ui_rect.metallib
-APP_LDFLAGS := -framework Cocoa -framework Metal -framework QuartzCore -framework CoreText -framework ImageIO -framework Foundation -lm -lpthread
+APP_LDFLAGS := -framework Cocoa -framework CoreServices -framework Metal -framework QuartzCore -framework CoreText -framework ImageIO -framework Foundation -lm -lpthread
 
 HEADERS   := include/shared_types.h include/model_format.h include/metal_backend.h \
              include/metal_backend_internal.h include/metal_kernels.h include/vm_slab.h \

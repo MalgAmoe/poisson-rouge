@@ -2,6 +2,7 @@
 // Zero third-party dependencies: AppKit + QuartzCore (CAMetalLayer) + Metal + CoreText.
 
 #import <Cocoa/Cocoa.h>
+#import <CoreServices/CoreServices.h>
 #import <CoreText/CoreText.h>
 #import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
@@ -116,6 +117,10 @@ struct PrPlatform {
     bool            picker_open;
     bool            has_picked_folder;
     char            picked_folder[1024];
+
+    /* Live macOS FSEvents watcher (0% idle CPU) */
+    FSEventStreamRef fs_stream;
+    bool             fs_dirty;
 };
 
 /* ---------- High-Res Time ---------- */
@@ -792,6 +797,13 @@ static void render_frame(PrPlatform *p) {
     (void)notification;
     [self.plat->view setNeedsDisplay:YES];
 }
+- (void)windowDidBecomeKey:(NSNotification *)notification {
+    (void)notification;
+    if (self.plat) {
+        self.plat->fs_dirty = true;
+        pr_plat_wakeup(self.plat);
+    }
+}
 @end
 
 /* ---------- Public C API ---------- */
@@ -1038,8 +1050,68 @@ bool pr_plat_step_headless(PrPlatform *p, PrFrameCallback on_frame, void *userda
     }
 }
 
+static void stop_fs_watch(PrPlatform *p) {
+    if (!p || !p->fs_stream) return;
+    FSEventStreamStop(p->fs_stream);
+    FSEventStreamInvalidate(p->fs_stream);
+    FSEventStreamRelease(p->fs_stream);
+    p->fs_stream = NULL;
+}
+
+static void fs_events_cb(ConstFSEventStreamRef streamRef, void *info,
+                         size_t numEvents, void *eventPaths,
+                         const FSEventStreamEventFlags eventFlags[],
+                         const FSEventStreamEventId eventIds[]) {
+    (void)streamRef;
+    (void)eventFlags;
+    (void)eventIds;
+    PrPlatform *p = (PrPlatform *)info;
+    if (!p || numEvents == 0) return;
+    char **paths = (char **)eventPaths;
+    bool relevant = false;
+    for (size_t i = 0; i < numEvents; i++) {
+        const char *path = paths[i];
+        if (!path) continue;
+        size_t plen = strlen(path);
+        if (strstr(path, "/.git/") != NULL || (plen >= 5 && strcmp(path + plen - 5, "/.git") == 0)) continue;
+        if (strstr(path, "/.DS_Store") != NULL || strstr(path, ".prtmp.") != NULL) continue;
+        relevant = true;
+        break;
+    }
+    if (relevant) {
+        p->fs_dirty = true;
+        pr_plat_wakeup(p);
+    }
+}
+
+void pr_plat_watch_dir(PrPlatform *p, const char *abs_dir) {
+    if (!p || p->headless) return;
+    stop_fs_watch(p);
+    if (!abs_dir || !abs_dir[0]) return;
+    @autoreleasepool {
+        NSString *nsPath = [NSString stringWithUTF8String:abs_dir];
+        if (!nsPath) return;
+        CFArrayRef paths = (__bridge CFArrayRef)@[nsPath];
+        FSEventStreamContext ctx = {0, p, NULL, NULL, NULL};
+        FSEventStreamCreateFlags flags = kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer;
+        p->fs_stream = FSEventStreamCreate(NULL, fs_events_cb, &ctx, paths,
+                                           kFSEventStreamEventIdSinceNow, 0.20, flags);
+        if (p->fs_stream) {
+            FSEventStreamSetDispatchQueue(p->fs_stream, dispatch_get_main_queue());
+            FSEventStreamStart(p->fs_stream);
+        }
+    }
+}
+
+bool pr_plat_take_fs_dirty(PrPlatform *p) {
+    if (!p || !p->fs_dirty) return false;
+    p->fs_dirty = false;
+    return true;
+}
+
 void pr_plat_destroy(PrPlatform *p) {
     if (!p) return;
+    stop_fs_watch(p);
     if (p->anim_timer) {
         [p->anim_timer invalidate];
         p->anim_timer = nil;

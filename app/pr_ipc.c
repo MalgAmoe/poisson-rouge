@@ -1765,6 +1765,7 @@ static void *agent_worker_main(void *arg) {
 
             PrToolResult tres;
             pr_tools_execute(&ipc->tools, &calls[ci], &tres);
+            pr_ipc_note_tool_mutation(ipc, calls[ci].name, &tres);
 
             /* Line-boundary batch pacing so parallel tool bursts stay lean */
             if (batch_chars + tres.output.len > PR_MAX_BATCH_CHARS && tres.output.len > 600) {
@@ -2538,6 +2539,29 @@ void pr_ipc_set_effort(PrIpc *ipc, const char *effort) {
     pthread_mutex_lock(&ipc->mu);
     if (effort && (strcmp(effort, "low") == 0 || strcmp(effort, "high") == 0 || strcmp(effort, "max") == 0)) {
         strncpy(ipc->effort, effort, sizeof(ipc->effort) - 1);
+    }
+    pthread_mutex_unlock(&ipc->mu);
+}
+
+void pr_ipc_note_tool_mutation(PrIpc *ipc, const char *tool_name, const PrToolResult *tres) {
+    if (!ipc || !tool_name || !tool_name[0]) return;
+    bool may_mutate =
+        strcmp(tool_name, "write_file") == 0 ||
+        strcmp(tool_name, "edit_file") == 0 ||
+        strcmp(tool_name, "bash") == 0 ||
+        strcmp(tool_name, "bash_status") == 0 ||
+        strcmp(tool_name, "save_note") == 0 ||
+        strcmp(tool_name, "pin_file") == 0 ||
+        strcmp(tool_name, "unpin_file") == 0;
+    if (!may_mutate) return;
+
+    pthread_mutex_lock(&ipc->mu);
+    ipc->workspace_dirty_flag = true;
+    if ((strcmp(tool_name, "write_file") == 0 || strcmp(tool_name, "edit_file") == 0) &&
+        tres && tres->ok && tres->jump_path[0] && ipc->n_workspace_reveal_rels < 8) {
+        snprintf(ipc->workspace_reveal_rels[ipc->n_workspace_reveal_rels],
+                 sizeof(ipc->workspace_reveal_rels[0]), "%s", tres->jump_path);
+        ipc->n_workspace_reveal_rels++;
     }
     pthread_mutex_unlock(&ipc->mu);
 }

@@ -648,6 +648,29 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
             snprintf(tx.text, sizeof(tx.text), "alp");
             pr_plat_inject_event(plat, tx);
         }
+    } else if (strcmp(name, "nano-created-file") == 0) {
+        char vdir[256], rm_v[320];
+        snprintf(vdir, sizeof(vdir), "%s/nano_fs_vault", out_dir);
+        snprintf(rm_v, sizeof(rm_v), "rm -rf '%s'", vdir);
+        (void)system(rm_v);
+        pr_vault_create_new(&app->vault_cfg, vdir, true);
+        strncpy(app->workspace_root, vdir, sizeof(app->workspace_root) - 1);
+        pr_ipc_set_workspace(&app->ipc, vdir);
+        pr_vault_index_rebuild(&app->vault_idx, vdir);
+        app->proj_index_dirty = true;
+        pr_app_refresh_dir(app);
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+
+        /* Simulate Nano creating a new folder + file via write_file (mid-turn, without even
+         * waiting for turn end or user clicking around!) */
+        PrToolCall tc = {0};
+        snprintf(tc.name, sizeof(tc.name), "write_file");
+        pr_buf_puts(&tc.args_json, "{\"path\":\"ideas/plan.md\",\"content\":\"# Plan\\nCreated by Nano.\\n\"}");
+        PrToolResult tres;
+        pr_tools_execute(&app->ipc.tools, &tc, &tres);
+        pr_ipc_note_tool_mutation(&app->ipc, tc.name, &tres);
+        pr_tool_call_free(&tc);
+        pr_tool_result_free(&tres);
     }
 
     /* Warmup frame so layout/animations settle, then capture PNG + JSON */
@@ -766,6 +789,18 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
             }
         }
     }
+    if (ok && strcmp(name, "nano-created-file") == 0) {
+        bool saw_dir = false, saw_file = false;
+        for (int i = 0; i < app->n_entries; i++) {
+            if (app->entries[i].is_dir && strcmp(app->entries[i].rel, "ideas") == 0) saw_dir = true;
+            if (!app->entries[i].is_dir && strcmp(app->entries[i].rel, "ideas/plan.md") == 0) saw_file = true;
+        }
+        if (!saw_dir || !saw_file) {
+            fprintf(stderr, "[inspect_ui] FAIL nano-created-file: expected sidebar to show 'ideas' (saw=%d) and 'ideas/plan.md' (saw=%d) automatically without clicking (n_entries=%d)\n",
+                    (int)saw_dir, (int)saw_file, app->n_entries);
+            ok = false;
+        }
+    }
     if (ok) {
         printf("[inspect_ui] PASS %-24s (%dx%d @ %.0fx, %d widgets) -> %s\n",
                name, w, h, (double)scale, obs->count, png_path);
@@ -814,6 +849,7 @@ int main(int argc, char **argv) {
         "hover-quick-peek",
         "unified-drag-drop",
         "move-folder-picker",
+        "nano-created-file",
     };
     const int n_sc = (int)(sizeof(SCENARIOS) / sizeof(SCENARIOS[0]));
 
