@@ -113,6 +113,7 @@ bool pr_editor_load_file(PrEditor *ed, const char *abs_path, const char *rel_pat
     ed->sel_anchor = 0;
     ed->dirty = false;
     ed->highlight_line = jump_line;
+    ed->highlight_end_line = jump_line;
     ed->pending_scroll_line = jump_line;
     ed->pending_preview_scroll_line = (jump_line > 0) ? jump_line : (same_file ? 0 : -1);
 
@@ -522,12 +523,13 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
         bool has_caret = (ed->cursor >= off && ed->cursor <= le);
 
         if (y + lh >= sc.clip.y0 && y <= sc.clip.y1) {
-            if (has_caret && focused) {
-                pr_plat_push_rect(ui->plat, pr_rect(r.x0 + gutter_w + 1.0f, y - 1.0f, r.x1 - 4.0f, y + lh - 1.0f),
-                                  pr_rgba(0x7EB0F5, 0.06f), sc.clip, 0.0f, 0.0f, 0.5f);
-            } else if (lno == ed->highlight_line) {
+            int hl_end = (ed->highlight_end_line >= ed->highlight_line) ? ed->highlight_end_line : ed->highlight_line;
+            if (ed->highlight_line > 0 && lno >= ed->highlight_line && lno <= hl_end) {
                 pr_plat_push_rect(ui->plat, pr_rect(r.x0 + gutter_w + 1.0f, y - 1.0f, r.x1 - 4.0f, y + lh - 1.0f),
                                   pr_rgba(0xEB5E43, 0.16f), sc.clip, 0.0f, 0.0f, 0.5f);
+            } else if (has_caret && focused) {
+                pr_plat_push_rect(ui->plat, pr_rect(r.x0 + gutter_w + 1.0f, y - 1.0f, r.x1 - 4.0f, y + lh - 1.0f),
+                                  pr_rgba(0x7EB0F5, 0.06f), sc.clip, 0.0f, 0.0f, 0.5f);
             } else if (fq_len > 0 && ci_contains(ed->buf + off, ll, find_query, fq_len)) {
                 pr_plat_push_rect(ui->plat, pr_rect(r.x0 + gutter_w + 1.0f, y - 1.0f, r.x1 - 4.0f, y + lh - 1.0f),
                                   pr_rgba(0xECC276, 0.16f), sc.clip, 0.0f, 0.0f, 0.5f);
@@ -601,10 +603,11 @@ static void draw_preview_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, Pr
     float x0 = r.x0 + floorf(0.5f * (pr_rect_w(r) - max_w));
 
     PrMdState mds = {
-        .enable_checkboxes = true,
-        .enable_wikilinks  = true,
-        .enable_code_copy  = true,
-        .highlight_line    = ed->highlight_line,
+        .enable_checkboxes  = true,
+        .enable_wikilinks   = true,
+        .enable_code_copy   = true,
+        .highlight_line     = ed->highlight_line,
+        .highlight_end_line = ed->highlight_end_line,
     };
     float content_h = pr_ui_draw_markdown(
         ui, key ^ 0x4D445056ULL, (PrVec2){x0, r.y0 + 20.0f - sc.scroll_y},

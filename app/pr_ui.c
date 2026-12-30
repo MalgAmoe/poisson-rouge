@@ -2099,9 +2099,10 @@ static void md_record_block_highlight(
     float y0, float y1, int blk_line0, int blk_line1
 ) {
     if (!io_state || io_state->highlight_line <= 0) return;
-    int hl = io_state->highlight_line;
-    bool hit = (hl >= blk_line0 && hl <= blk_line1) ||
-               (io_state->highlight_y < 0.0f && blk_line0 >= hl);
+    int hl0 = io_state->highlight_line;
+    int hl1 = (io_state->highlight_end_line >= hl0) ? io_state->highlight_end_line : hl0;
+    bool hit = (blk_line1 >= hl0 && blk_line0 <= hl1) ||
+               (io_state->highlight_y < 0.0f && blk_line0 >= hl0);
     if (!hit) return;
     if (io_state->highlight_y < 0.0f) io_state->highlight_y = y0 - pos_y;
     if (y1 >= clip.y0 && y0 <= clip.y1) {
@@ -2303,10 +2304,12 @@ float pr_ui_draw_markdown(
                             }
                             PrRect rr = pr_rect(pos.x, ty, pos.x + max_w, ty + rh);
                             int row_line = (r == 0) ? blk_line0 : (blk_line0 + 1 + r);
-                            bool row_hl = (io_state && io_state->highlight_line > 0 &&
-                                           (io_state->highlight_line == row_line ||
-                                            (r == 0 && io_state->highlight_line == blk_line0 + 1) ||
-                                            (io_state->highlight_y < 0.0f && row_line >= io_state->highlight_line)));
+                            int hl0 = (io_state && io_state->highlight_line > 0) ? io_state->highlight_line : 0;
+                            int hl1 = (hl0 > 0 && io_state->highlight_end_line >= hl0) ? io_state->highlight_end_line : hl0;
+                            bool row_hl = (hl0 > 0 &&
+                                           ((row_line >= hl0 && row_line <= hl1) ||
+                                            (r == 0 && blk_line0 + 1 >= hl0 && blk_line0 + 1 <= hl1) ||
+                                            (io_state->highlight_y < 0.0f && row_line >= hl0)));
                             if (row_hl && io_state->highlight_y < 0.0f) io_state->highlight_y = ty - pos.y;
                             if (rr.y1 >= clip.y0 && rr.y0 <= clip.y1) {
                                 if (row_hl) {

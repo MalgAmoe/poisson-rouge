@@ -66,6 +66,7 @@ typedef struct {
 typedef struct {
     char rel[256];
     int  line;
+    int  end_line;
 } PrTurnCite;
 
 typedef struct {

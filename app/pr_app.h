@@ -139,11 +139,13 @@ typedef struct {
     /* Hover Quick-Peek overlay (RAD hover_eval pattern for [[Wiki Links]] & Chat citations) */
     char             peek_cand_rel[512];
     int              peek_cand_line;
+    int              peek_cand_end_line;
     PrRect           peek_cand_rect;
     float            peek_hover_sec;
     bool             peek_open;
     char             peek_rel[512];
     int              peek_line;
+    int              peek_end_line;
     int              peek_line_offset;
     bool             peek_needs_scroll;
     PrStr            peek_text;
