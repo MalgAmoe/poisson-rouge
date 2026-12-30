@@ -553,8 +553,11 @@ void pr_tools_set_workspace(PrTools *t, const char *workspace_root) {
     memset(t->read_stamps, 0, sizeof(t->read_stamps));
     t->read_stamp_next = 0;
     t->n_pins = 0;
+    t->n_mounted_notes = 0;
+    t->note_use_seq = 0;
     t->n_pending_unmounts = 0;
     t->pins_dirty = false;
+    t->note_mounts_dirty = false;
     pr_tools_load_pins(t);
 }
 
@@ -692,19 +695,29 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
         "\"required\":[\"code\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"save_note\","
-        "\"description\":\"Save or update a persistent markdown note for this workspace (carries over across sessions).\","
+        "\"description\":\"Save, update, or append to a persistent workspace markdown note (carries over across sessions; stored on disk by default, or set load=true to also mount into active KV memory).\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
         "\"name\":{\"type\":\"string\",\"description\":\"Short slug name (e.g. overview, architecture, findings)\"},"
-        "\"title\":{\"type\":\"string\",\"description\":\"Human-readable title\"},"
-        "\"content\":{\"type\":\"string\",\"description\":\"Concise markdown content with file paths/evidence\"}},"
-        "\"required\":[\"name\",\"title\",\"content\"]}}},"
+        "\"title\":{\"type\":\"string\",\"description\":\"Human-readable title (optional when append=true)\"},"
+        "\"content\":{\"type\":\"string\",\"description\":\"Concise markdown content with file paths/evidence\"},"
+        "\"append\":{\"type\":\"boolean\",\"description\":\"Append content to an existing note instead of replacing it (default false)\"},"
+        "\"load\":{\"type\":\"boolean\",\"description\":\"Also mount this note into active KV memory immediately (default false)\"}},"
+        "\"required\":[\"name\",\"content\"]}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"load_note\","
+        "\"description\":\"Mount a saved workspace note into active KV memory (~15ms cached) so you can reference it directly across turns and compaction. Call unload_note when done to free context space.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Note slug name\"}},\"required\":[\"name\"]}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"unload_note\","
+        "\"description\":\"Evict a loaded workspace note from active KV memory to free context space (the note stays saved on disk).\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Note slug name\"}},\"required\":[\"name\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"list_notes\","
-        "\"description\":\"List persistent notes saved for this workspace.\","
+        "\"description\":\"List persistent notes saved for this workspace with sizes and whether each is loaded in memory or on disk.\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{}}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"read_note\","
-        "\"description\":\"Read a persistent note by name.\","
+        "\"description\":\"Read a persistent note's text as a one-off tool output without keeping it mounted in KV memory.\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Note slug name\"}},\"required\":[\"name\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"pin_file\","
@@ -838,7 +851,7 @@ void pr_tools_build_system_prompt(const PrTools *t, PrBuf *out) {
         );
     }
     pr_buf_puts(out,
-        "- You have persistent notes (save_note, list_notes, read_note) and pin_file/unpin_file for keeping key reference docs loaded across turns and sessions.\n"
+        "- Workspace notes (save_note, load_note, unload_note, list_notes, read_note) are your persistent working memory across turns and sessions: jot concise findings/maps as you go (use append=true for running notes), call load_note(name) to mount relevant notes into active memory, and unload_note(name) when switching topics to preserve context headroom. Use pin_file/unpin_file to keep key workspace files loaded.\n"
         "- When making parallel tool calls, prefer 2-4 focused calls per step so results stay untruncated.\n"
     );
 
@@ -867,7 +880,7 @@ void pr_tools_build_system_prompt(const PrTools *t, PrBuf *out) {
         pr_buf_puts(out, " (you can answer questions about them directly without re-reading unless you need exact line numbers for edit_file).\n");
     }
 
-    /* Load saved notes from notes_dir (up to ~16KB total into base prompt, cached via .prckpt!) */
+    /* Compact 1-line-per-note index (notes are loaded on demand per session via load_note) */
     DIR *d = opendir(t->notes_dir);
     if (!d) return;
 
@@ -884,37 +897,42 @@ void pr_tools_build_system_prompt(const PrTools *t, PrBuf *out) {
 
     if (n_notes > 0) {
         qsort(names, (size_t)n_notes, sizeof(char *), cmp_str_ptr);
-        pr_buf_puts(out, "\nSaved notes for this workspace:\n");
-        size_t budget = 16000;
-        size_t used = 0;
-        bool loaded[64] = {0};
-
-        PrBuf body_buf = {0};
+        pr_buf_puts(out, "\nWorkspace notes index (on disk — call load_note(name) to mount into memory, unload_note(name) to free):\n");
         for (int i = 0; i < n_notes; i++) {
             char p[1024];
             snprintf(p, sizeof(p), "%s/%s", t->notes_dir, names[i]);
-            size_t flen = 0;
-            char *txt = read_entire_file(p, 12000, &flen);
             char slug[128];
             size_t sl = strlen(names[i]) - 3;
             if (sl >= sizeof(slug)) sl = sizeof(slug) - 1;
             memcpy(slug, names[i], sl);
             slug[sl] = '\0';
 
-            if (txt && used + flen <= budget) {
-                loaded[i] = true;
-                used += flen;
-                pr_buf_printf(&body_buf, "\n=== SAVED NOTE: %s ===\n%s\n=== END NOTE: %s ===\n",
-                              slug, txt, slug);
+            struct stat st;
+            size_t fsz = (stat(p, &st) == 0 && st.st_size > 0) ? (size_t)st.st_size : 0;
+            size_t est_tok = (fsz + 3u) / 4u;
+
+            char title_line[96] = {0};
+            FILE *nf = fopen(p, "rb");
+            if (nf) {
+                char line[160];
+                if (fgets(line, sizeof(line), nf)) {
+                    const char *s = line;
+                    while (*s == '#' || *s == ' ' || *s == '\t') s++;
+                    size_t tl = strlen(s);
+                    while (tl > 0 && (s[tl - 1] == '\n' || s[tl - 1] == '\r' || s[tl - 1] == ' ')) tl--;
+                    if (tl >= sizeof(title_line)) tl = sizeof(title_line) - 1;
+                    memcpy(title_line, s, tl);
+                    title_line[tl] = '\0';
+                }
+                fclose(nf);
             }
-            pr_buf_printf(out, "  - %s %s\n", slug, loaded[i] ? "[loaded below]" : "[use read_note]");
-            free(txt);
+
+            if (title_line[0] && strcasecmp(title_line, slug) != 0) {
+                pr_buf_printf(out, "  - %s: \"%s\" (~%zu tok)\n", slug, title_line, est_tok);
+            } else {
+                pr_buf_printf(out, "  - %s (~%zu tok)\n", slug, est_tok);
+            }
         }
-        if (body_buf.len > 0) {
-            pr_buf_puts(out, "\nLoaded saved notes:");
-            pr_buf_append(out, body_buf.data, body_buf.len);
-        }
-        pr_buf_free(&body_buf);
     }
     for (int i = 0; i < n_notes; i++) free(names[i]);
 }
@@ -2459,9 +2477,12 @@ static void exec_run_python(PrTools *t, const char *args_json, PrToolResult *res
 /* ---------- Persistent Notes Tools ---------- */
 
 static void sanitize_slug(const char *in, char out[96]) {
+    if (!in) { strcpy(out, "note"); return; }
+    size_t in_len = strlen(in);
+    if (in_len > 3 && strcasecmp(in + in_len - 3, ".md") == 0) in_len -= 3;
     size_t w = 0;
-    for (const char *p = in; p && *p && w < 90; p++) {
-        unsigned char c = (unsigned char)*p;
+    for (size_t i = 0; i < in_len && w < 90; i++) {
+        unsigned char c = (unsigned char)in[i];
         if (isalnum(c) || c == '_' || c == '-') out[w++] = (char)tolower(c);
         else if (w > 0 && out[w - 1] != '-') out[w++] = '-';
     }
@@ -2470,11 +2491,135 @@ static void sanitize_slug(const char *in, char out[96]) {
     out[w] = '\0';
 }
 
+int pr_tools_find_mounted_note(const PrTools *t, const char *name_or_slug) {
+    if (!t || !name_or_slug || !name_or_slug[0]) return -1;
+    char slug[96];
+    sanitize_slug(name_or_slug, slug);
+    for (int i = 0; i < t->n_mounted_notes; i++) {
+        if (strcmp(t->mounted_notes[i].slug, slug) == 0) return i;
+    }
+    return -1;
+}
+
+bool pr_tools_load_note(PrTools *t, const char *name_or_slug, char *err, size_t err_cap) {
+    if (err && err_cap > 0) err[0] = '\0';
+    if (!t || !name_or_slug || !name_or_slug[0]) {
+        if (err && err_cap > 0) snprintf(err, err_cap, "note name is required.");
+        return false;
+    }
+    char slug[96];
+    sanitize_slug(name_or_slug, slug);
+    char md_path[640];
+    snprintf(md_path, sizeof(md_path), "%s/%s.md", t->notes_dir, slug);
+    struct stat st;
+    if (stat(md_path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        if (err && err_cap > 0) snprintf(err, err_cap, "note '%s' not found.", slug);
+        return false;
+    }
+    if ((size_t)st.st_size == 0 || (size_t)st.st_size > PR_NOTE_MAX_BYTES) {
+        if (err && err_cap > 0) {
+            snprintf(err, err_cap, "note '%s' size must be between 1 B and %u KB.",
+                     slug, (unsigned)(PR_NOTE_MAX_BYTES / 1024));
+        }
+        return false;
+    }
+    int idx = pr_tools_find_mounted_note(t, slug);
+    if (idx >= 0) {
+        t->mounted_notes[idx].last_used_seq = ++t->note_use_seq;
+        t->note_mounts_dirty = true;
+        return true;
+    }
+    if (t->n_mounted_notes >= PR_MAX_MOUNTED_NOTES) {
+        if (err && err_cap > 0) {
+            snprintf(err, err_cap, "maximum of %d loaded notes reached (call unload_note first).",
+                     PR_MAX_MOUNTED_NOTES);
+        }
+        return false;
+    }
+    PrMountedNote *mn = &t->mounted_notes[t->n_mounted_notes++];
+    memset(mn, 0, sizeof(*mn));
+    snprintf(mn->slug, sizeof(mn->slug), "%s", slug);
+    snprintf(mn->abs_path, sizeof(mn->abs_path), "%s", md_path);
+    mn->mtime_sec  = (int64_t)st.st_mtimespec.tv_sec;
+    mn->mtime_nsec = (int64_t)st.st_mtimespec.tv_nsec;
+    mn->size       = (size_t)st.st_size;
+    mn->last_used_seq = ++t->note_use_seq;
+    t->note_mounts_dirty = true;
+    return true;
+}
+
+bool pr_tools_unload_note(PrTools *t, const char *name_or_slug) {
+    if (!t || !name_or_slug || !name_or_slug[0]) return false;
+    int idx = pr_tools_find_mounted_note(t, name_or_slug);
+    if (idx < 0) return false;
+    if (t->mounted_notes[idx].mounted &&
+        t->mounted_notes[idx].kv_end > t->mounted_notes[idx].kv_start &&
+        t->n_pending_unmounts < PR_MAX_PENDING_UNMOUNTS) {
+        t->pending_unmount_start[t->n_pending_unmounts] = t->mounted_notes[idx].kv_start;
+        t->pending_unmount_end[t->n_pending_unmounts]   = t->mounted_notes[idx].kv_end;
+        t->n_pending_unmounts++;
+    }
+    for (int i = idx; i + 1 < t->n_mounted_notes; i++) {
+        t->mounted_notes[i] = t->mounted_notes[i + 1];
+    }
+    t->n_mounted_notes--;
+    t->note_mounts_dirty = true;
+    return true;
+}
+
+void pr_tools_clear_note_mounts(PrTools *t, bool drop_list) {
+    if (!t) return;
+    if (drop_list) {
+        t->n_mounted_notes = 0;
+        t->note_mounts_dirty = false;
+    } else {
+        for (int i = 0; i < t->n_mounted_notes; i++) {
+            t->mounted_notes[i].mounted = false;
+            t->mounted_notes[i].kv_start = 0;
+            t->mounted_notes[i].kv_end = 0;
+        }
+        if (t->n_mounted_notes > 0) t->note_mounts_dirty = true;
+    }
+    t->n_pending_unmounts = 0;
+}
+
+bool pr_tools_delete_note(PrTools *t, const char *name_or_slug) {
+    if (!t || !name_or_slug || !name_or_slug[0]) return false;
+    char slug[96];
+    sanitize_slug(name_or_slug, slug);
+    (void)pr_tools_unload_note(t, slug);
+    char md_path[640];
+    snprintf(md_path, sizeof(md_path), "%s/%s.md", t->notes_dir, slug);
+    if (unlink(md_path) != 0) return false;
+    /* Clean up cached .prkv files for this note */
+    char hex[65], prefix[32];
+    pr_sha256_hex(slug, strlen(slug), hex);
+    snprintf(prefix, sizeof(prefix), "note_%.12s_", hex);
+    DIR *kd = opendir(t->kv_dir);
+    if (kd) {
+        struct dirent *de;
+        size_t plen = strlen(prefix);
+        while ((de = readdir(kd)) != NULL) {
+            if (strncmp(de->d_name, prefix, plen) == 0) {
+                char kp[768];
+                snprintf(kp, sizeof(kp), "%s/%s", t->kv_dir, de->d_name);
+                unlink(kp);
+            }
+        }
+        closedir(kd);
+    }
+    t->notes_dirty = true;
+    return true;
+}
+
 static void exec_save_note(PrTools *t, const char *args_json, PrToolResult *res) {
     PrBuf name = {0}, title = {0}, content = {0};
+    bool append = false, load_now = false;
     pr_json_get_str(args_json, "name", &name);
     pr_json_get_str(args_json, "title", &title);
     pr_json_get_str(args_json, "content", &content);
+    pr_json_get_bool(args_json, "append", &append);
+    pr_json_get_bool(args_json, "load", &load_now);
 
     if (!name.data || !name.data[0] || !content.data || !content.data[0]) {
         res->ok = false;
@@ -2489,9 +2634,36 @@ static void exec_save_note(PrTools *t, const char *args_json, PrToolResult *res)
     snprintf(md_path, sizeof(md_path), "%s/%s.md", t->notes_dir, slug);
 
     PrBuf md = {0};
-    pr_buf_printf(&md, "# %s\n\n%s\n",
-                  (title.data && title.data[0]) ? title.data : slug,
-                  content.data);
+    bool appended_existing = false;
+    if (append) {
+        size_t elen = 0;
+        char *existing = read_entire_file(md_path, PR_NOTE_MAX_BYTES, &elen);
+        if (existing && elen > 0) {
+            while (elen > 0 && (existing[elen - 1] == '\n' || existing[elen - 1] == '\r')) elen--;
+            pr_buf_append(&md, existing, elen);
+            pr_buf_puts(&md, "\n\n");
+            pr_buf_append(&md, content.data, content.len);
+            pr_buf_puts(&md, "\n");
+            appended_existing = true;
+        }
+        free(existing);
+    }
+    if (!appended_existing) {
+        pr_buf_printf(&md, "# %s\n\n%s\n",
+                      (title.data && title.data[0]) ? title.data : slug,
+                      content.data);
+    }
+
+    if (md.len > PR_NOTE_MAX_BYTES) {
+        pr_buf_free(&md);
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "save_note(%s) -> too large", slug);
+        pr_buf_printf(&res->output, "Error: note '%s' would exceed %u KB limit; split into separate notes or condense.",
+                      slug, (unsigned)(PR_NOTE_MAX_BYTES / 1024));
+        goto done;
+    }
+
+    size_t final_len = md.len;
     bool wrote = write_atomic_file(md_path, md.data, md.len);
     pr_buf_free(&md);
 
@@ -2503,14 +2675,84 @@ static void exec_save_note(PrTools *t, const char *args_json, PrToolResult *res)
     }
 
     t->notes_dirty = true;
+    int midx = pr_tools_find_mounted_note(t, slug);
+    bool will_mount = false;
+    if (midx >= 0) {
+        t->mounted_notes[midx].last_used_seq = ++t->note_use_seq;
+        t->note_mounts_dirty = true;
+        will_mount = true;
+    } else if (load_now) {
+        char lerr[160] = {0};
+        will_mount = pr_tools_load_note(t, slug, lerr, sizeof(lerr));
+    }
+
     res->ok = true;
-    snprintf(res->summary, sizeof(res->summary), "saved note '%s.md' (%zu B)", slug, content.len);
-    pr_buf_printf(&res->output, "Saved persistent note '%s' to %s (%zu chars).", slug, md_path, content.len);
+    snprintf(res->summary, sizeof(res->summary), "%s note '%s.md' (%zu B%s)",
+             appended_existing ? "appended" : "saved", slug, final_len,
+             will_mount ? ", KV sync" : "");
+    pr_buf_printf(&res->output, "%s workspace note '%s' (%zu B, ~%zu tok).%s",
+                  appended_existing ? "Appended to" : "Saved",
+                  slug, final_len, (final_len + 3u) / 4u,
+                  will_mount ? " Mounted/refreshed in active KV memory."
+                             : " Stored on disk (call load_note to mount into KV later).");
 
 done:
     pr_buf_free(&name);
     pr_buf_free(&title);
     pr_buf_free(&content);
+}
+
+static void exec_load_note(PrTools *t, const char *args_json, PrToolResult *res) {
+    PrBuf name = {0};
+    pr_json_get_str(args_json, "name", &name);
+    if (!name.data || !name.data[0]) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "load_note -> missing name");
+        pr_buf_puts(&res->output, "Error: load_note requires 'name'.");
+        pr_buf_free(&name);
+        return;
+    }
+    char slug[96], err[192] = {0};
+    sanitize_slug(name.data, slug);
+    if (!pr_tools_load_note(t, slug, err, sizeof(err))) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "load_note(%s) -> failed", slug);
+        pr_buf_printf(&res->output, "Error: %s Call list_notes() to see available notes.",
+                      err[0] ? err : "could not load note.");
+        pr_buf_free(&name);
+        return;
+    }
+    res->ok = true;
+    snprintf(res->summary, sizeof(res->summary), "loaded note '%s' into KV", slug);
+    pr_buf_printf(&res->output,
+                  "Loaded workspace note '%s' into active KV memory. You can reference it directly across turns and compaction; call unload_note('%s') when done to free context space.",
+                  slug, slug);
+    pr_buf_free(&name);
+}
+
+static void exec_unload_note(PrTools *t, const char *args_json, PrToolResult *res) {
+    PrBuf name = {0};
+    pr_json_get_str(args_json, "name", &name);
+    if (!name.data || !name.data[0]) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "unload_note -> missing name");
+        pr_buf_puts(&res->output, "Error: unload_note requires 'name'.");
+        pr_buf_free(&name);
+        return;
+    }
+    char slug[96];
+    sanitize_slug(name.data, slug);
+    if (!pr_tools_unload_note(t, slug)) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "unload_note(%s) -> not loaded", slug);
+        pr_buf_printf(&res->output, "Note '%s' is not currently loaded in active KV memory.", slug);
+        pr_buf_free(&name);
+        return;
+    }
+    res->ok = true;
+    snprintf(res->summary, sizeof(res->summary), "unloaded note '%s' from KV", slug);
+    pr_buf_printf(&res->output, "Unloaded note '%s' from active KV memory (kept on disk).", slug);
+    pr_buf_free(&name);
 }
 
 static void exec_list_notes(PrTools *t, PrToolResult *res) {
@@ -2522,7 +2764,7 @@ static void exec_list_notes(PrTools *t, PrToolResult *res) {
         return;
     }
     int n = 0;
-    pr_buf_printf(&res->output, "Saved notes in %s:\n", t->notes_dir);
+    pr_buf_printf(&res->output, "Workspace notes (%s):\n", t->notes_dir);
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         size_t l = strlen(de->d_name);
@@ -2531,13 +2773,24 @@ static void exec_list_notes(PrTools *t, PrToolResult *res) {
             snprintf(p, sizeof(p), "%s/%s", t->notes_dir, de->d_name);
             struct stat st;
             char sz[32] = "";
-            if (stat(p, &st) == 0) format_size(st.st_size, sz);
-            pr_buf_printf(&res->output, "  - %.*s (%s)\n", (int)(l - 3), de->d_name, sz);
+            size_t fsz = 0;
+            if (stat(p, &st) == 0) {
+                fsz = (size_t)st.st_size;
+                format_size(st.st_size, sz);
+            }
+            char slug[96];
+            sanitize_slug(de->d_name, slug);
+            int midx = pr_tools_find_mounted_note(t, slug);
+            const char *state = (midx >= 0)
+                ? (t->mounted_notes[midx].mounted ? "[in memory]" : "[loading]")
+                : "[on disk]";
+            pr_buf_printf(&res->output, "  - %s (%s, ~%zu tok) %s\n",
+                          slug, sz, (fsz + 3u) / 4u, state);
             n++;
         }
     }
     closedir(d);
-    if (n == 0) pr_buf_puts(&res->output, "  (none yet — use save_note to persist findings across runs)\n");
+    if (n == 0) pr_buf_puts(&res->output, "  (none yet — use save_note to persist working notes across turns/sessions)\n");
     res->ok = true;
     snprintf(res->summary, sizeof(res->summary), "list_notes (%d)", n);
 }
@@ -2874,7 +3127,7 @@ bool pr_tools_unpin_file(PrTools *t, const char *path_arg) {
     int idx = pr_tools_find_pin(t, key);
     if (idx < 0) return false;
     if (t->pins[idx].mounted && t->pins[idx].kv_end > t->pins[idx].kv_start &&
-        t->n_pending_unmounts < PR_MAX_PINNED_FILES) {
+        t->n_pending_unmounts < PR_MAX_PENDING_UNMOUNTS) {
         t->pending_unmount_start[t->n_pending_unmounts] = t->pins[idx].kv_start;
         t->pending_unmount_end[t->n_pending_unmounts]   = t->pins[idx].kv_end;
         t->n_pending_unmounts++;
@@ -2997,6 +3250,8 @@ void pr_tools_execute(PrTools *t, const PrToolCall *call, PrToolResult *out) {
     else if (strcmp(call->name, "bash_stop") == 0)          exec_bash_stop(t, args, out);
     else if (strcmp(call->name, "run_python") == 0)         exec_run_python(t, args, out);
     else if (strcmp(call->name, "save_note") == 0)          exec_save_note(t, args, out);
+    else if (strcmp(call->name, "load_note") == 0)          exec_load_note(t, args, out);
+    else if (strcmp(call->name, "unload_note") == 0)        exec_unload_note(t, args, out);
     else if (strcmp(call->name, "list_notes") == 0)         exec_list_notes(t, out);
     else if (strcmp(call->name, "read_note") == 0)          exec_read_note(t, args, out);
     else if (strcmp(call->name, "pin_file") == 0)           exec_pin_file(t, args, out);

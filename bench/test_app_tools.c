@@ -285,25 +285,69 @@ int main(void) {
     assert(pr_tools_active_jobs(&tools) == 0);
     printf("[OK] bash foreground + background job lifecycle\n");
 
-    /* 9. Persistent notes + system prompt inclusion */
+    /* 9. Dynamic workspace notes: index-only prompt, append, load/unload, LRU, delete */
     exec_helper(&tools, "save_note",
                 "{\"name\":\"overview\",\"title\":\"Test Overview\",\"content\":\"Key fact: BETA_DELTA\"}", &r);
     assert(r.ok && tools.notes_dirty);
+    assert(tools.n_mounted_notes == 0); /* saved to disk by default, loaded on demand */
+    pr_tool_result_free(&r);
+
+    exec_helper(&tools, "save_note",
+                "{\"name\":\"overview\",\"content\":\"Second fact: GAMMA_OMEGA\",\"append\":true}", &r);
+    assert(r.ok);
     pr_tool_result_free(&r);
 
     exec_helper(&tools, "list_notes", "{}", &r);
-    assert(r.ok && strstr(r.output.data, "overview") != NULL);
+    assert(r.ok && strstr(r.output.data, "overview") != NULL && strstr(r.output.data, "[on disk]") != NULL);
     pr_tool_result_free(&r);
 
-    exec_helper(&tools, "read_note", "{\"name\":\"overview\"}", &r);
-    assert(r.ok && strstr(r.output.data, "BETA_DELTA") != NULL);
+    exec_helper(&tools, "read_note", "{\"name\":\"overview.md\"}", &r);
+    assert(r.ok && strstr(r.output.data, "BETA_DELTA") != NULL && strstr(r.output.data, "GAMMA_OMEGA") != NULL);
     pr_tool_result_free(&r);
 
+    /* System prompt carries compact 1-line index only (no raw body dump!) */
     PrBuf sysp = {0};
     pr_tools_build_system_prompt(&tools, &sysp);
-    assert(sysp.data && strstr(sysp.data, "SAVED NOTE: overview") != NULL);
+    assert(sysp.data && strstr(sysp.data, "Workspace notes index") != NULL);
+    assert(strstr(sysp.data, "overview: \"Test Overview\"") != NULL);
+    assert(strstr(sysp.data, "BETA_DELTA") == NULL);
     pr_buf_free(&sysp);
-    printf("[OK] persistent notes + system prompt injection\n");
+
+    /* load_note / unload_note + save_note(load=true) + LRU sequence + compaction vs reset clear */
+    exec_helper(&tools, "load_note", "{\"name\":\"overview.md\"}", &r);
+    assert(r.ok && tools.n_mounted_notes == 1 && tools.note_mounts_dirty);
+    uint64_t seq1 = tools.mounted_notes[0].last_used_seq;
+    pr_tool_result_free(&r);
+
+    exec_helper(&tools, "save_note",
+                "{\"name\":\"scratch\",\"title\":\"Scratch\",\"content\":\"Temp map\",\"load\":true}", &r);
+    assert(r.ok && tools.n_mounted_notes == 2);
+    assert(tools.mounted_notes[1].last_used_seq > seq1);
+    pr_tool_result_free(&r);
+
+    /* Simulate KV mount ranges then unload_note queues KV eviction */
+    tools.mounted_notes[0].mounted = true;
+    tools.mounted_notes[0].kv_start = 100;
+    tools.mounted_notes[0].kv_end = 220;
+    tools.mounted_notes[0].tokens = 120;
+    exec_helper(&tools, "unload_note", "{\"name\":\"overview\"}", &r);
+    assert(r.ok && tools.n_mounted_notes == 1 && tools.n_pending_unmounts == 1);
+    assert(tools.pending_unmount_start[0] == 100 && tools.pending_unmount_end[0] == 220);
+    pr_tool_result_free(&r);
+
+    /* Compaction clear preserves desired mounted list; session reset drops it */
+    tools.mounted_notes[0].mounted = true;
+    pr_tools_clear_note_mounts(&tools, false);
+    assert(tools.n_mounted_notes == 1 && !tools.mounted_notes[0].mounted && tools.note_mounts_dirty);
+    pr_tools_clear_note_mounts(&tools, true);
+    assert(tools.n_mounted_notes == 0);
+
+    /* UI-side delete_note removes file cleanly */
+    assert(pr_tools_delete_note(&tools, "scratch"));
+    exec_helper(&tools, "read_note", "{\"name\":\"scratch\"}", &r);
+    assert(!r.ok);
+    pr_tool_result_free(&r);
+    printf("[OK] dynamic workspace notes (index-only prompt, append, load/unload, LRU, delete)\n");
 
     /* 10. Browser approval gate (deny blocks cleanly without launching Chrome) */
     exec_helper(&tools, "google_search", "{\"query\":\"poisson rouge\"}", &r);

@@ -375,6 +375,7 @@ bool pr_sessions_load(PrSessionStore *st, const char *id, PrIpc *ipc,
         }
     }
     st->last_saved_n_turns = ipc->n_turns;
+    pr_tools_clear_note_mounts(&ipc->tools, true);
     ipc->kv_needs_sync = true;
     ipc->base_initialized = false;
     ipc->pending_restore_ckpt[0] = '\0';

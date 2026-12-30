@@ -483,7 +483,7 @@ static bool rpc_kv_mount(PrIpc *ipc, const char *path, uint32_t *out_mounted) {
 static bool rpc_checkpoint(PrIpc *ipc, const char *path);
 static bool rpc_restore(PrIpc *ipc, const char *path);
 
-static void prune_old_pin_prkvs(const char *kv_dir, const char *prefix, const char *keep_path) {
+static void prune_old_prkvs(const char *kv_dir, const char *prefix, const char *keep_path) {
     DIR *d = opendir(kv_dir);
     if (!d) return;
     size_t plen = strlen(prefix);
@@ -573,7 +573,7 @@ static bool ensure_pin_prkv_encoded(PrIpc *ipc, int idx) {
         pthread_mutex_unlock(&ipc->mu);
         if (end_pos > 1u) {
             ok = rpc_kv_save(ipc, 1u, end_pos, prkv_path);
-            if (ok) prune_old_pin_prkvs(kv_dir, prefix, prkv_path);
+            if (ok) prune_old_prkvs(kv_dir, prefix, prkv_path);
         } else {
             ok = false;
         }
@@ -586,12 +586,107 @@ static bool ensure_pin_prkv_encoded(PrIpc *ipc, int idx) {
     return ok;
 }
 
-static void shift_pin_slots_after_evict(PrIpc *ipc, uint32_t ev_start, uint32_t evicted) {
+/* Build or reuse a bare-BOS .prkv cartridge for mounted workspace note `idx`.
+ * Filename encodes (sha12(slug), mtime_sec, size) so edits auto-refresh cleanly. */
+static bool ensure_note_prkv_encoded(PrIpc *ipc, int idx) {
+    char slug[96], abs_p[640], kv_dir[512], scratch_dir[512];
+    pthread_mutex_lock(&ipc->mu);
+    if (idx < 0 || idx >= ipc->tools.n_mounted_notes) { pthread_mutex_unlock(&ipc->mu); return false; }
+    snprintf(slug, sizeof(slug), "%s", ipc->tools.mounted_notes[idx].slug);
+    snprintf(abs_p, sizeof(abs_p), "%s", ipc->tools.mounted_notes[idx].abs_path);
+    snprintf(kv_dir, sizeof(kv_dir), "%s", ipc->tools.kv_dir);
+    snprintf(scratch_dir, sizeof(scratch_dir), "%s", ipc->tools.scratch_dir);
+    pthread_mutex_unlock(&ipc->mu);
+
+    struct stat st;
+    if (stat(abs_p, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+
+    char hex[65];
+    pr_sha256_hex(slug, strlen(slug), hex);
+    char prefix[32], prkv_path[640];
+    snprintf(prefix, sizeof(prefix), "note_%.12s_", hex);
+    snprintf(prkv_path, sizeof(prkv_path), "%s/%s%lld_%zu.prkv",
+             kv_dir, prefix, (long long)st.st_mtimespec.tv_sec, (size_t)st.st_size);
+
+    pthread_mutex_lock(&ipc->mu);
+    if (idx < ipc->tools.n_mounted_notes && strcmp(ipc->tools.mounted_notes[idx].slug, slug) == 0) {
+        snprintf(ipc->tools.mounted_notes[idx].prkv_path,
+                 sizeof(ipc->tools.mounted_notes[idx].prkv_path), "%s", prkv_path);
+        ipc->tools.mounted_notes[idx].mtime_sec  = (int64_t)st.st_mtimespec.tv_sec;
+        ipc->tools.mounted_notes[idx].mtime_nsec = (int64_t)st.st_mtimespec.tv_nsec;
+        ipc->tools.mounted_notes[idx].size       = (size_t)st.st_size;
+    }
+    pthread_mutex_unlock(&ipc->mu);
+
+    if (access(prkv_path, R_OK) == 0) return true;
+
+    size_t flen = 0;
+    char *txt = pr_tools_load_file_text(&ipc->tools, abs_p, PR_NOTE_MAX_BYTES, &flen);
+    if (!txt || flen == 0) { free(txt); return false; }
+
+    PrBuf doc = {0};
+    pr_buf_printf(&doc, "[Saved workspace note: %s]\n", slug);
+    pr_buf_append(&doc, txt, flen);
+    pr_buf_printf(&doc, "\n[End of saved note: %s]\n", slug);
+    free(txt);
+
+    TokVec ids = {0};
+    tokvec_push(&ids, TOK_BOS);
+    bool tok_ok = rpc_tokenize(ipc, doc.data, doc.len, &ids);
+    pr_buf_free(&doc);
+    if (!tok_ok || ids.len < 2) { tokvec_free(&ids); return false; }
+
+    pthread_mutex_lock(&ipc->mu);
+    uint32_t live_pos = ipc->pos;
+    uint32_t mseq = ipc->max_seq ? ipc->max_seq : 65536u;
+    snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Caching note '%s' (%zu tok)...", slug, ids.len - 1);
+    pthread_mutex_unlock(&ipc->mu);
+    pr_plat_wakeup(ipc->plat);
+
+    if (ids.len + 256u >= mseq) { tokvec_free(&ids); return false; }
+
+    char tmp_ckpt[640] = {0};
+    bool saved_live = false;
+    if (live_pos > 0 && scratch_dir[0]) {
+        snprintf(tmp_ckpt, sizeof(tmp_ckpt), "%s/note_encode_tmp.prckpt", scratch_dir);
+        saved_live = rpc_checkpoint(ipc, tmp_ckpt);
+        if (!saved_live) { tokvec_free(&ids); return false; }
+    }
+
+    bool ok = rpc_append_ids(ipc, ids.data, ids.len, true);
+    tokvec_free(&ids);
+    if (ok) {
+        pthread_mutex_lock(&ipc->mu);
+        uint32_t end_pos = ipc->pos;
+        pthread_mutex_unlock(&ipc->mu);
+        if (end_pos > 1u) {
+            ok = rpc_kv_save(ipc, 1u, end_pos, prkv_path);
+            if (ok) prune_old_prkvs(kv_dir, prefix, prkv_path);
+        } else {
+            ok = false;
+        }
+    }
+
+    if (saved_live) {
+        (void)rpc_restore(ipc, tmp_ckpt);
+        unlink(tmp_ckpt);
+    }
+    return ok;
+}
+
+static void shift_kv_slots_after_evict(PrIpc *ipc, uint32_t ev_start, uint32_t evicted) {
     for (int i = 0; i < ipc->tools.n_pins; i++) {
         PrPinnedFile *pf = &ipc->tools.pins[i];
         if (pf->mounted && pf->kv_start >= ev_start) {
             pf->kv_start = (pf->kv_start >= evicted) ? (pf->kv_start - evicted) : 0;
             pf->kv_end   = (pf->kv_end >= evicted)   ? (pf->kv_end - evicted)   : 0;
+        }
+    }
+    for (int i = 0; i < ipc->tools.n_mounted_notes; i++) {
+        PrMountedNote *mn = &ipc->tools.mounted_notes[i];
+        if (mn->mounted && mn->kv_start >= ev_start) {
+            mn->kv_start = (mn->kv_start >= evicted) ? (mn->kv_start - evicted) : 0;
+            mn->kv_end   = (mn->kv_end >= evicted)   ? (mn->kv_end - evicted)   : 0;
         }
     }
     for (int i = 0; i < ipc->tools.n_pending_unmounts; i++) {
@@ -602,11 +697,13 @@ static void shift_pin_slots_after_evict(PrIpc *ipc, uint32_t ev_start, uint32_t 
                 ? (ipc->tools.pending_unmount_end[i] - evicted) : 0;
         }
     }
+    if (ipc->has_pending_gc && ipc->pending_gc_start >= ev_start) {
+        ipc->pending_gc_start = (ipc->pending_gc_start >= evicted) ? (ipc->pending_gc_start - evicted) : 0;
+        ipc->pending_gc_end   = (ipc->pending_gc_end >= evicted)   ? (ipc->pending_gc_end - evicted)   : 0;
+    }
 }
 
-/* Sync all pinned reference files into live SparseMQA KV via ~15ms kv_mount / <1ms kv_evict. */
-static void sync_pinned_files_kv(PrIpc *ipc, bool update_sys_tokens) {
-    /* 1. Process deferred unmounts (user or tool called unpin_file) */
+static void drain_pending_unmounts_kv(PrIpc *ipc) {
     for (;;) {
         uint32_t us = 0, ue = 0;
         pthread_mutex_lock(&ipc->mu);
@@ -626,7 +723,7 @@ static void sync_pinned_files_kv(PrIpc *ipc, bool update_sys_tokens) {
             uint32_t ev = 0;
             if (rpc_kv_evict(ipc, us, ue, &ev) && ev > 0) {
                 pthread_mutex_lock(&ipc->mu);
-                shift_pin_slots_after_evict(ipc, us, ev);
+                shift_kv_slots_after_evict(ipc, us, ev);
                 if (us < ipc->sys_tokens) {
                     ipc->sys_tokens = (ipc->sys_tokens >= ev) ? (ipc->sys_tokens - ev) : 0;
                 }
@@ -634,6 +731,12 @@ static void sync_pinned_files_kv(PrIpc *ipc, bool update_sys_tokens) {
             }
         }
     }
+}
+
+/* Sync all pinned reference files into live SparseMQA KV via ~15ms kv_mount / <1ms kv_evict. */
+static void sync_pinned_files_kv(PrIpc *ipc, bool update_sys_tokens) {
+    /* 1. Process deferred unmounts (user or tool called unpin_file / unload_note) */
+    drain_pending_unmounts_kv(ipc);
 
     /* 2. Detect any mounted pin whose file changed on disk and evict stale version */
     int n_pins = 0;
@@ -664,7 +767,7 @@ static void sync_pinned_files_kv(PrIpc *ipc, bool update_sys_tokens) {
             uint32_t ev = 0;
             if (rpc_kv_evict(ipc, ms, me, &ev) && ev > 0) {
                 pthread_mutex_lock(&ipc->mu);
-                shift_pin_slots_after_evict(ipc, ms, ev);
+                shift_kv_slots_after_evict(ipc, ms, ev);
                 if (ms < ipc->sys_tokens) {
                     ipc->sys_tokens = (ipc->sys_tokens >= ev) ? (ipc->sys_tokens - ev) : 0;
                 }
@@ -715,6 +818,168 @@ static void sync_pinned_files_kv(PrIpc *ipc, bool update_sys_tokens) {
     if (update_sys_tokens) ipc->sys_tokens = ipc->pos;
     ipc->tools.pins_dirty = false;
     pthread_mutex_unlock(&ipc->mu);
+}
+
+/* Sync on-demand workspace notes into live SparseMQA KV via ~15ms kv_mount / <1ms kv_evict. */
+static void sync_mounted_notes_kv(PrIpc *ipc, bool update_sys_tokens) {
+    /* 1. Drain any pending unmounts (unload_note / unpin_file) */
+    drain_pending_unmounts_kv(ipc);
+
+    /* 2. Detect any mounted note whose .md file changed or was deleted on disk and evict stale KV */
+    int n_notes = 0;
+    pthread_mutex_lock(&ipc->mu);
+    n_notes = ipc->tools.n_mounted_notes;
+    pthread_mutex_unlock(&ipc->mu);
+
+    for (int i = 0; i < n_notes; i++) {
+        bool stale = false, deleted = false;
+        uint32_t ms = 0, me = 0;
+        pthread_mutex_lock(&ipc->mu);
+        if (i < ipc->tools.n_mounted_notes && ipc->tools.mounted_notes[i].mounted) {
+            struct stat st;
+            if (stat(ipc->tools.mounted_notes[i].abs_path, &st) != 0 || !S_ISREG(st.st_mode)) {
+                stale = true;
+                deleted = true;
+            } else if ((int64_t)st.st_mtimespec.tv_sec != ipc->tools.mounted_notes[i].mtime_sec ||
+                       (size_t)st.st_size != ipc->tools.mounted_notes[i].size) {
+                stale = true;
+            }
+            if (stale) {
+                ms = ipc->tools.mounted_notes[i].kv_start;
+                me = ipc->tools.mounted_notes[i].kv_end;
+                ipc->tools.mounted_notes[i].mounted = false;
+                ipc->tools.mounted_notes[i].kv_start = 0;
+                ipc->tools.mounted_notes[i].kv_end = 0;
+                if (deleted) {
+                    for (int k = i; k + 1 < ipc->tools.n_mounted_notes; k++) {
+                        ipc->tools.mounted_notes[k] = ipc->tools.mounted_notes[k + 1];
+                    }
+                    ipc->tools.n_mounted_notes--;
+                    n_notes--;
+                    i--;
+                }
+            }
+        }
+        uint32_t cur_pos = ipc->pos;
+        pthread_mutex_unlock(&ipc->mu);
+        if (stale && me > ms && me <= cur_pos) {
+            uint32_t ev = 0;
+            if (rpc_kv_evict(ipc, ms, me, &ev) && ev > 0) {
+                pthread_mutex_lock(&ipc->mu);
+                shift_kv_slots_after_evict(ipc, ms, ev);
+                if (ms < ipc->sys_tokens) {
+                    ipc->sys_tokens = (ipc->sys_tokens >= ev) ? (ipc->sys_tokens - ev) : 0;
+                }
+                pthread_mutex_unlock(&ipc->mu);
+            }
+        }
+    }
+
+    /* 3. Mount every unmounted active note via .prkv (<= 75% of max_seq headroom) */
+    pthread_mutex_lock(&ipc->mu);
+    n_notes = ipc->tools.n_mounted_notes;
+    pthread_mutex_unlock(&ipc->mu);
+
+    for (int i = 0; i < n_notes; i++) {
+        bool need_mount = false;
+        uint32_t cur_pos = 0, mseq = 65536u;
+        pthread_mutex_lock(&ipc->mu);
+        if (i < ipc->tools.n_mounted_notes && !ipc->tools.mounted_notes[i].mounted) need_mount = true;
+        cur_pos = ipc->pos;
+        mseq = ipc->max_seq ? ipc->max_seq : 65536u;
+        pthread_mutex_unlock(&ipc->mu);
+        if (!need_mount) continue;
+        if (cur_pos >= (mseq * 75u / 100u)) break;
+
+        if (!ensure_note_prkv_encoded(ipc, i)) continue;
+
+        char prkv_p[640], slug[96];
+        pthread_mutex_lock(&ipc->mu);
+        if (i >= ipc->tools.n_mounted_notes) { pthread_mutex_unlock(&ipc->mu); break; }
+        snprintf(prkv_p, sizeof(prkv_p), "%s", ipc->tools.mounted_notes[i].prkv_path);
+        snprintf(slug, sizeof(slug), "%s", ipc->tools.mounted_notes[i].slug);
+        uint32_t s_pos = ipc->pos;
+        pthread_mutex_unlock(&ipc->mu);
+
+        uint32_t mounted = 0;
+        if (rpc_kv_mount(ipc, prkv_p, &mounted) && mounted > 0) {
+            pthread_mutex_lock(&ipc->mu);
+            if (i < ipc->tools.n_mounted_notes && strcmp(ipc->tools.mounted_notes[i].slug, slug) == 0) {
+                ipc->tools.mounted_notes[i].kv_start = s_pos;
+                ipc->tools.mounted_notes[i].kv_end   = ipc->pos;
+                ipc->tools.mounted_notes[i].tokens   = mounted;
+                ipc->tools.mounted_notes[i].mounted  = true;
+            }
+            snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+                     "Loaded note '%s' (%u tok, .prkv)", slug, mounted);
+            pthread_mutex_unlock(&ipc->mu);
+            pr_plat_wakeup(ipc->plat);
+        }
+    }
+
+    pthread_mutex_lock(&ipc->mu);
+    if (update_sys_tokens) ipc->sys_tokens = ipc->pos;
+    ipc->tools.note_mounts_dirty = false;
+    pthread_mutex_unlock(&ipc->mu);
+}
+
+/* Evict least-recently-used mounted notes (<1ms each) to reclaim KV before triggering compaction. */
+static uint32_t evict_lru_mounted_notes(PrIpc *ipc, uint32_t target_pos,
+                                        uint32_t *io_trace_start, uint32_t *io_step_end) {
+    uint32_t total_ev = 0;
+    for (;;) {
+        int victim = -1;
+        uint64_t best_seq = UINT64_MAX;
+        uint32_t ks = 0, ke = 0;
+        char slug[96] = {0};
+
+        pthread_mutex_lock(&ipc->mu);
+        uint32_t cur_pos = ipc->pos;
+        if (cur_pos < target_pos) {
+            pthread_mutex_unlock(&ipc->mu);
+            break;
+        }
+        for (int i = 0; i < ipc->tools.n_mounted_notes; i++) {
+            const PrMountedNote *mn = &ipc->tools.mounted_notes[i];
+            if (mn->mounted && mn->kv_end > mn->kv_start && mn->kv_end <= cur_pos) {
+                if (mn->last_used_seq < best_seq) {
+                    best_seq = mn->last_used_seq;
+                    victim = i;
+                }
+            }
+        }
+        if (victim < 0) {
+            pthread_mutex_unlock(&ipc->mu);
+            break;
+        }
+        ks = ipc->tools.mounted_notes[victim].kv_start;
+        ke = ipc->tools.mounted_notes[victim].kv_end;
+        snprintf(slug, sizeof(slug), "%s", ipc->tools.mounted_notes[victim].slug);
+        for (int k = victim; k + 1 < ipc->tools.n_mounted_notes; k++) {
+            ipc->tools.mounted_notes[k] = ipc->tools.mounted_notes[k + 1];
+        }
+        ipc->tools.n_mounted_notes--;
+        pthread_mutex_unlock(&ipc->mu);
+
+        uint32_t ev = 0;
+        if (rpc_kv_evict(ipc, ks, ke, &ev) && ev > 0) {
+            total_ev += ev;
+            if (io_trace_start && *io_trace_start >= ke) *io_trace_start -= ev;
+            if (io_step_end && *io_step_end >= ke)       *io_step_end -= ev;
+            pthread_mutex_lock(&ipc->mu);
+            shift_kv_slots_after_evict(ipc, ks, ev);
+            if (ks < ipc->sys_tokens) {
+                ipc->sys_tokens = (ipc->sys_tokens >= ev) ? (ipc->sys_tokens - ev) : 0;
+            }
+            snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+                     "Evicted LRU note '%s' (-%u tok) to free KV", slug, ev);
+            pthread_mutex_unlock(&ipc->mu);
+            pr_plat_wakeup(ipc->plat);
+        } else {
+            break;
+        }
+    }
+    return total_ev;
 }
 
 static bool rpc_checkpoint(PrIpc *ipc, const char *path) {
@@ -778,11 +1043,13 @@ static bool ensure_base_context(PrIpc *ipc, bool force_reset) {
             ipc->base_initialized = true;
             ipc->sys_tokens = ipc->pos;
             pr_tools_clear_pin_mounts(&ipc->tools);
+            pr_tools_clear_note_mounts(&ipc->tools, false);
             snprintf(ipc->base_ckpt_path, sizeof(ipc->base_ckpt_path), "%s", ckpt_path);
             snprintf(ipc->status_msg, sizeof(ipc->status_msg),
                      "Restored cached base state (%u tok, GDN+MQA)", ipc->pos);
             pthread_mutex_unlock(&ipc->mu);
             sync_pinned_files_kv(ipc, true);
+            sync_mounted_notes_kv(ipc, true);
             pr_plat_wakeup(ipc->plat);
             pr_buf_free(&sys_p);
             pr_buf_free(&tools_j);
@@ -827,9 +1094,11 @@ static bool ensure_base_context(PrIpc *ipc, bool force_reset) {
     ipc->base_initialized = true;
     ipc->sys_tokens = ipc->pos;
     pr_tools_clear_pin_mounts(&ipc->tools);
+    pr_tools_clear_note_mounts(&ipc->tools, false);
     snprintf(ipc->base_ckpt_path, sizeof(ipc->base_ckpt_path), "%s", ckpt_path);
     pthread_mutex_unlock(&ipc->mu);
     sync_pinned_files_kv(ipc, true);
+    sync_mounted_notes_kv(ipc, true);
     return true;
 }
 
@@ -1011,6 +1280,7 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
             ipc->sys_tokens = 0;
             ipc->base_initialized = false;
             pr_tools_clear_pin_mounts(&ipc->tools);
+            pr_tools_clear_note_mounts(&ipc->tools, false);
             ipc->active_think_tokens = 0;
             ipc->total_think_gc = 0;
             ipc->total_tool_gc = 0;
@@ -1457,6 +1727,19 @@ static bool perform_compaction(PrIpc *ipc, const char *reason, bool is_manual, i
             pr_buf_printf(&handoff, "(%d background bash job%s still running — use bash_status/bash_stop if needed.)\n",
                           active_bg, active_bg == 1 ? "" : "s");
         }
+        pthread_mutex_lock(&ipc->mu);
+        if (ipc->tools.n_mounted_notes > 0) {
+            int shown = 0;
+            for (int i = 0; i < ipc->tools.n_mounted_notes; i++) {
+                if (!ipc->tools.mounted_notes[i].mounted) continue;
+                if (shown == 0) pr_buf_puts(&handoff, "(Active workspace notes kept mounted in KV: ");
+                else            pr_buf_puts(&handoff, ", ");
+                pr_buf_puts(&handoff, ipc->tools.mounted_notes[i].slug);
+                shown++;
+            }
+            if (shown > 0) pr_buf_puts(&handoff, ".)\n");
+        }
+        pthread_mutex_unlock(&ipc->mu);
         pr_buf_puts(&handoff, n_tail > 0
             ? "[End summary. Most recent conversation continues verbatim below.]"
             : "[End summary. Continue from here.]");
@@ -1571,20 +1854,29 @@ static void *agent_worker_main(void *arg) {
         return NULL;
     }
 
-    /* Automatic compaction before appending new user turn when KV >= 80% */
+    /* Automatic LRU note eviction + compaction before appending new user turn when KV >= 80% */
     {
         pthread_mutex_lock(&ipc->mu);
         uint32_t cpos = ipc->pos;
         uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
         uint32_t st = ipc->sys_tokens;
         pthread_mutex_unlock(&ipc->mu);
-        if (cpos >= (mseq * PR_COMPACT_SOFT_PCT / 100u) && cpos > st + 2048u) {
+        uint32_t soft_lim = (mseq * PR_COMPACT_SOFT_PCT / 100u);
+        if (cpos >= soft_lim) {
+            (void)evict_lru_mounted_notes(ipc, soft_lim, NULL, NULL);
+            pthread_mutex_lock(&ipc->mu);
+            cpos = ipc->pos;
+            st = ipc->sys_tokens;
+            pthread_mutex_unlock(&ipc->mu);
+        }
+        if (cpos >= soft_lim && cpos > st + 2048u) {
             (void)perform_compaction(ipc, "soft limit before user turn", false, 2);
         }
     }
 
-    /* Mount any newly pinned files (~15ms .prkv) or evict unpinned/modified ones (<1ms) */
+    /* Mount any newly pinned files or loaded notes (~15ms .prkv) or evict unpinned/unloaded/modified ones (<1ms) */
     sync_pinned_files_kv(ipc, false);
+    sync_mounted_notes_kv(ipc, false);
 
     /* Build user prompt (prepending active editor note hint + honest evicted-tool receipt) */
     PrBuf full_user = {0};
@@ -1682,14 +1974,22 @@ static void *agent_worker_main(void *arg) {
     for (int step = 0; step < PR_MAX_AGENT_STEPS; step++) {
         if (ipc_is_cancelled_cb(ipc)) break;
 
-        /* Auto-compact mid-loop before next step if KV >= 84% */
+        /* Auto-evict LRU notes, then auto-compact mid-loop before next step if KV >= 84% */
         if (step > 0) {
             pthread_mutex_lock(&ipc->mu);
             uint32_t cpos = ipc->pos;
             uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
             uint32_t st = ipc->sys_tokens;
             pthread_mutex_unlock(&ipc->mu);
-            if (cpos >= (mseq * 84u / 100u) && cpos > st + 2048u) {
+            uint32_t loop_lim = (mseq * 84u / 100u);
+            if (cpos >= loop_lim) {
+                (void)evict_lru_mounted_notes(ipc, loop_lim, &tool_trace_start, &last_step_end);
+                pthread_mutex_lock(&ipc->mu);
+                cpos = ipc->pos;
+                st = ipc->sys_tokens;
+                pthread_mutex_unlock(&ipc->mu);
+            }
+            if (cpos >= loop_lim && cpos > st + 2048u) {
                 if (perform_compaction(ipc, "soft limit during tool loop", false, 1)) {
                     tool_trace_start = ipc->pos;
                     last_step_end = ipc->pos;
@@ -1886,6 +2186,7 @@ static void *agent_worker_main(void *arg) {
                 uint32_t evicted = 0;
                 if (rpc_kv_evict(ipc, tool_trace_start, last_step_end, &evicted) && evicted > 0) {
                     pthread_mutex_lock(&ipc->mu);
+                    shift_kv_slots_after_evict(ipc, tool_trace_start, evicted);
                     ipc->total_tool_gc += evicted;
                     cur_pos = ipc->pos;
                     if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
@@ -1895,6 +2196,15 @@ static void *agent_worker_main(void *arg) {
                     pthread_mutex_unlock(&ipc->mu);
                     last_step_end = tool_trace_start;
                 }
+            }
+
+            /* Try evicting LRU mounted notes (<1ms) before falling back to full compaction */
+            if (cur_pos + res_ids.len > safe_prefill) {
+                uint32_t want = (safe_prefill > res_ids.len) ? (uint32_t)(safe_prefill - res_ids.len) : 0u;
+                (void)evict_lru_mounted_notes(ipc, want, &tool_trace_start, &last_step_end);
+                pthread_mutex_lock(&ipc->mu);
+                cur_pos = ipc->pos;
+                pthread_mutex_unlock(&ipc->mu);
             }
 
             /* If still tight after mid-turn tool_gc, auto-compact and continue from fresh KV
@@ -1940,9 +2250,11 @@ static void *agent_worker_main(void *arg) {
         } else {
             tokvec_free(&res_ids);
         }
-        /* If Nano called pin_file/unpin_file in this step, sync .prkv immediately and protect from tool_gc */
-        if (ipc->tools.pins_dirty) {
-            sync_pinned_files_kv(ipc, false);
+        /* If Nano called pin_file/unpin_file or load_note/unload_note/save_note in this step,
+         * sync .prkv immediately and protect mounted slices from tool_gc */
+        if (ipc->tools.pins_dirty || ipc->tools.note_mounts_dirty) {
+            if (ipc->tools.pins_dirty)        sync_pinned_files_kv(ipc, false);
+            if (ipc->tools.note_mounts_dirty) sync_mounted_notes_kv(ipc, false);
             tool_trace_start = ipc->pos;
         }
         last_step_end = ipc->pos;
@@ -1977,6 +2289,7 @@ static void *agent_worker_main(void *arg) {
                 if (tool_trace_start >= pg_end) tool_trace_start -= evicted;
                 if (last_step_end >= pg_end)    last_step_end -= evicted;
                 pthread_mutex_lock(&ipc->mu);
+                shift_kv_slots_after_evict(ipc, pg_start, evicted);
                 ipc->total_tool_gc += evicted;
                 if (pg_turn >= 0 && pg_turn < ipc->n_turns && ipc->turns[pg_turn].role == PR_TURN_ASSISTANT) {
                     ipc->turns[pg_turn].tool_gc_evicted += evicted;
@@ -1999,6 +2312,7 @@ static void *agent_worker_main(void *arg) {
                 uint32_t evicted = 0;
                 if (rpc_kv_evict(ipc, tool_trace_start, last_step_end, &evicted) && evicted > 0) {
                     pthread_mutex_lock(&ipc->mu);
+                    shift_kv_slots_after_evict(ipc, tool_trace_start, evicted);
                     ipc->total_tool_gc += evicted;
                     if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
                         ipc->turns[ipc->n_turns - 1].tool_gc_evicted += evicted;
@@ -2558,6 +2872,7 @@ void pr_ipc_reset(PrIpc *ipc) {
     ipc->pos = 0;
     ipc->sys_tokens = 0;
     ipc->base_initialized = false;
+    pr_tools_clear_note_mounts(&ipc->tools, true);
     ipc->kv_needs_sync = false;
     ipc->pending_restore_ckpt[0] = '\0';
     ipc->active_think_tokens = 0;
@@ -2627,6 +2942,7 @@ void pr_ipc_sleep_engine(PrIpc *ipc) {
     }
     ipc->base_initialized = false;
     pr_tools_clear_pin_mounts(&ipc->tools);
+    pr_tools_clear_note_mounts(&ipc->tools, false);
     if (ipc->n_turns > 0) ipc->kv_needs_sync = true;
     pthread_mutex_unlock(&ipc->mu);
     pr_ipc_disconnect(ipc, true);

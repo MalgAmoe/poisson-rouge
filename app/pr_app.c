@@ -1127,36 +1127,130 @@ static void draw_view_files(PrApp *app, PrRect r, PrRect clip) {
 static void draw_view_notes(PrApp *app, PrRect r, PrRect clip) {
     PrUi *ui = &app->ui;
     float pad = 10.0f;
+
+    /* Snapshot mounted-note state under IPC mutex */
+    int n_in_kv = 0, n_queued = 0;
+    pthread_mutex_lock(&app->ipc.mu);
+    for (int i = 0; i < app->ipc.tools.n_mounted_notes; i++) {
+        if (app->ipc.tools.mounted_notes[i].mounted) n_in_kv++;
+        else n_queued++;
+    }
+    pthread_mutex_unlock(&app->ipc.mu);
+
     pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 11.5f, (PrVec2){r.x0 + pad, r.y0 + 8.0f}, ui->theme.text_muted, clip,
-                      "Persistent Agent Notes", 22);
+                      "Workspace Notes", 15);
+    char badge[48];
+    if (n_in_kv > 0)       snprintf(badge, sizeof(badge), "%d IN KV", n_in_kv);
+    else if (n_queued > 0) snprintf(badge, sizeof(badge), "%d QUEUED", n_queued);
+    else                   snprintf(badge, sizeof(badge), "on demand");
+    float bw = pr_plat_measure_text(ui->plat, PR_FONT_MONO, 10.0f, badge, strlen(badge));
+    pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.0f, (PrVec2){r.x1 - pad - bw, r.y0 + 9.0f},
+                      n_in_kv > 0 ? ui->theme.green : (n_queued > 0 ? ui->theme.blue : ui->theme.text_dim),
+                      clip, badge, strlen(badge));
+
     PrRect list_r = pr_rect(r.x0, r.y0 + 30.0f, r.x1, r.y1);
     PrScrollCtx sc = pr_ui_scroll_begin(ui, pr_ui_hash("scroll_notes"), list_r, clip, false);
     float y = list_r.y0 + 4.0f - sc.scroll_y;
+    char del_note[128] = {0};
+
     if (app->n_notes == 0) {
         pr_ui_draw_wrapped(ui, PR_FONT_UI, 12.0f, (PrVec2){r.x0 + pad, y}, pr_rect_w(r) - 2.0f * pad,
                            ui->theme.text_dim, sc.clip,
-                           "No saved notes yet. Notes saved by research/agent runs appear here for instant inspection.", 90);
-        y += 44.0f;
+                           "No workspace notes yet. Notes Nano saves appear here and load into KV on demand per session.", 92);
+        y += 48.0f;
     } else {
         for (int i = 0; i < app->n_notes; i++) {
             PrDirEntry *e = &app->notes[i];
-            PrRect rr = pr_rect(list_r.x0 + 6.0f, y, list_r.x1 - 8.0f, y + 26.0f);
-            uint64_t k = pr_ui_hash("note_row") ^ ((uint64_t)(i + 1) * 0x517CC1B727220A95ULL);
-            PrUiSignal sig = pr_ui_interact(ui, k, rr, sc.clip);
-            if (sig.hovered) {
-                pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
-                pr_plat_push_rect(ui->plat, rr, ui->theme.bg_hover, sc.clip, 4.0f, 0.0f, 0.5f);
+            PrRect rr = pr_rect(list_r.x0 + 6.0f, y, list_r.x1 - 8.0f, y + 28.0f);
+            if (rr.y1 >= sc.clip.y0 && rr.y0 <= sc.clip.y1) {
+                uint64_t k = pr_ui_hash("note_row") ^ ((uint64_t)(i + 1) * 0x517CC1B727220A95ULL);
+
+                bool is_loaded = false, is_mounted = false;
+                uint32_t mtoks = 0;
+                pthread_mutex_lock(&app->ipc.mu);
+                int midx = pr_tools_find_mounted_note(&app->ipc.tools, e->name);
+                if (midx >= 0) {
+                    is_loaded = true;
+                    is_mounted = app->ipc.tools.mounted_notes[midx].mounted;
+                    mtoks = app->ipc.tools.mounted_notes[midx].tokens;
+                }
+                pthread_mutex_unlock(&app->ipc.mu);
+
+                PrRect del_r  = pr_rect(rr.x1 - 20.0f, rr.y0 + 4.0f, rr.x1 - 2.0f, rr.y1 - 4.0f);
+                PrRect pill_r = pr_rect(del_r.x0 - 60.0f, rr.y0 + 4.0f, del_r.x0 - 4.0f, rr.y1 - 4.0f);
+                PrRect hit_r  = pr_rect(rr.x0, rr.y0, pill_r.x0 - 4.0f, rr.y1);
+
+                PrUiSignal sig = pr_ui_interact(ui, k, hit_r, sc.clip);
+                if (sig.hovered) {
+                    pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
+                    pr_plat_push_rect(ui->plat, rr, ui->theme.bg_hover, sc.clip, 4.0f, 0.0f, 0.5f);
+                } else if (is_mounted) {
+                    pr_plat_push_rect(ui->plat, rr, pr_rgba(0x3FB950, 0.08f), sc.clip, 4.0f, 0.0f, 0.5f);
+                }
+                if (sig.clicked) {
+                    char fp[800];
+                    snprintf(fp, sizeof(fp), "%s/%s", app->notes_dir, e->name);
+                    pr_app_open_file(app, fp, e->name);
+                }
+
+                /* Display slug without .md extension for cleaner scan */
+                size_t nlen = strlen(e->name);
+                if (nlen > 3 && strcasecmp(e->name + nlen - 3, ".md") == 0) nlen -= 3;
+                PrRect tclip = pr_rect_intersect(pr_rect(rr.x0 + 6.0f, rr.y0, pill_r.x0 - 6.0f, rr.y1), sc.clip);
+                pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 11.5f, (PrVec2){rr.x0 + 8.0f, rr.y0 + 6.0f},
+                                  is_mounted ? ui->theme.green : ui->theme.text, tclip, e->name, nlen);
+
+                /* Interactive IN KV / QUEUED / DISK pill */
+                PrUiSignal psig = pr_ui_interact(ui, k ^ 0xA11CEULL, pill_r, sc.clip);
+                if (psig.hovered) pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
+                if (psig.clicked) {
+                    pthread_mutex_lock(&app->ipc.mu);
+                    if (is_loaded) {
+                        pr_tools_unload_note(&app->ipc.tools, e->name);
+                    } else {
+                        char err[128] = {0};
+                        pr_tools_load_note(&app->ipc.tools, e->name, err, sizeof(err));
+                    }
+                    pthread_mutex_unlock(&app->ipc.mu);
+                }
+                char plbl[24];
+                if (is_mounted) {
+                    if (mtoks > 0) snprintf(plbl, sizeof(plbl), "KV %ut", mtoks);
+                    else           snprintf(plbl, sizeof(plbl), "IN KV");
+                } else if (is_loaded) {
+                    snprintf(plbl, sizeof(plbl), "QUEUED");
+                } else {
+                    snprintf(plbl, sizeof(plbl), "DISK");
+                }
+                PrColor pbg = is_mounted ? pr_rgba(0x3FB950, psig.hovered ? 0.28f : 0.16f)
+                            : is_loaded  ? pr_rgba(0x58A6FF, psig.hovered ? 0.26f : 0.16f)
+                                         : (psig.hovered ? ui->theme.bg_hover : ui->theme.bg_card);
+                PrColor pbd = is_mounted ? pr_rgba(0x3FB950, 0.55f)
+                            : is_loaded  ? pr_rgba(0x58A6FF, 0.55f) : ui->theme.border;
+                PrColor pfg = is_mounted ? ui->theme.green
+                            : is_loaded  ? ui->theme.blue : ui->theme.text_dim;
+                pr_plat_push_rect(ui->plat, pill_r, pbg, sc.clip, 4.0f, 0.0f, 0.5f);
+                pr_plat_push_rect(ui->plat, pill_r, pbd, sc.clip, 4.0f, 1.0f, 0.5f);
+                float pw = pr_plat_measure_text(ui->plat, PR_FONT_MONO, 9.5f, plbl, strlen(plbl));
+                pr_plat_draw_text(ui->plat, PR_FONT_MONO, 9.5f,
+                                  (PrVec2){pill_r.x0 + (pr_rect_w(pill_r) - pw) * 0.5f, pill_r.y0 + 4.5f},
+                                  pfg, sc.clip, plbl, strlen(plbl));
+
+                if (pr_ui_button(ui, k ^ 0xDE1EULL, del_r, sc.clip, "x", false)) {
+                    snprintf(del_note, sizeof(del_note), "%s", e->name);
+                }
             }
-            if (sig.clicked) {
-                char fp[800];
-                snprintf(fp, sizeof(fp), "%s/%s", app->notes_dir, e->name);
-                pr_app_open_file(app, fp, e->name);
-            }
-            pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 12.0f, (PrVec2){rr.x0 + 8.0f, rr.y0 + 5.0f}, ui->theme.green, sc.clip, e->name, strlen(e->name));
-            y += 28.0f;
+            y += 30.0f;
         }
     }
     pr_ui_scroll_end(ui, &sc, (y + sc.scroll_y) - list_r.y0 + 12.0f);
+
+    if (del_note[0]) {
+        pthread_mutex_lock(&app->ipc.mu);
+        bool ok = pr_tools_delete_note(&app->ipc.tools, del_note);
+        pthread_mutex_unlock(&app->ipc.mu);
+        if (ok) pr_app_refresh_notes(app);
+    }
 }
 
 static void draw_view_search(PrApp *app, PrRect r, PrRect clip) {
@@ -2320,6 +2414,14 @@ static void draw_view_kv_inspector(PrApp *app, PrRect r, PrRect clip) {
     for (int i = 0; i < n_pins; i++) {
         if (app->ipc.tools.pins[i].mounted) pin_toks += app->ipc.tools.pins[i].tokens;
     }
+    int n_mnotes = 0;
+    uint32_t mnote_toks = 0;
+    for (int i = 0; i < app->ipc.tools.n_mounted_notes; i++) {
+        if (app->ipc.tools.mounted_notes[i].mounted) {
+            n_mnotes++;
+            mnote_toks += app->ipc.tools.mounted_notes[i].tokens;
+        }
+    }
     pthread_mutex_unlock(&app->ipc.mu);
 
     bool compact_kv = (w < 265.0f);
@@ -2343,10 +2445,15 @@ static void draw_view_kv_inspector(PrApp *app, PrRect r, PrRect clip) {
     pr_plat_push_rect(ui->plat, bar, ui->theme.border, clip, 3.0f, 1.0f, 0.5f);
     y += 22.0f;
 
-    char leg[192];
-    if (n_pins > 0) {
-        if (compact_kv) snprintf(leg, sizeof(leg), "S:%u T:%.0f P:%d(%ut)", sys_t, conv_t, n_pins, pin_toks);
-        else            snprintf(leg, sizeof(leg), "SYS:%u TURNS:%.0f PINS:%d(%ut) GC:-%u/-%u", sys_t, conv_t, n_pins, pin_toks, th_gc, tool_gc);
+    char leg[224];
+    if (n_pins > 0 || n_mnotes > 0) {
+        if (compact_kv) {
+            snprintf(leg, sizeof(leg), "S:%u T:%.0f P:%d N:%d(%ut)",
+                     sys_t, conv_t, n_pins, n_mnotes, pin_toks + mnote_toks);
+        } else {
+            snprintf(leg, sizeof(leg), "SYS:%u TURNS:%.0f P:%d(%ut) N:%d(%ut) GC:-%u/-%u",
+                     sys_t, conv_t, n_pins, pin_toks, n_mnotes, mnote_toks, th_gc, tool_gc);
+        }
     } else {
         if (compact_kv) snprintf(leg, sizeof(leg), "S:%u T:%.0f GC:-%u/-%u", sys_t, conv_t, th_gc, tool_gc);
         else            snprintf(leg, sizeof(leg), "SYS:%u  TURNS:%.0f  GC: th-%u tl-%u", sys_t, conv_t, th_gc, tool_gc);

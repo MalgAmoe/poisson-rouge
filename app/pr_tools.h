@@ -13,8 +13,11 @@ extern "C" {
 #define PR_MAX_PARSED_CALLS  16
 #define PR_MAX_BG_JOBS       16
 #define PR_MAX_READ_STAMPS   16
-#define PR_MAX_PINNED_FILES  8
-#define PR_PIN_MAX_BYTES     (96 * 1024)
+#define PR_MAX_PINNED_FILES    8
+#define PR_MAX_MOUNTED_NOTES   16
+#define PR_MAX_PENDING_UNMOUNTS (PR_MAX_PINNED_FILES + PR_MAX_MOUNTED_NOTES)
+#define PR_PIN_MAX_BYTES       (96 * 1024)
+#define PR_NOTE_MAX_BYTES      (64 * 1024)
 #define PR_MAX_TOOL_CHARS    12000
 #define PR_MAX_BATCH_CHARS   24000
 
@@ -86,6 +89,21 @@ typedef struct {
     bool     mounted;
 } PrPinnedFile;
 
+/* On-demand mounted workspace note backed by a bare-BOS .prkv cartridge (per session) */
+typedef struct {
+    char     slug[96];
+    char     abs_path[640];
+    char     prkv_path[640];
+    int64_t  mtime_sec;
+    int64_t  mtime_nsec;
+    size_t   size;
+    uint32_t tokens;
+    uint32_t kv_start;
+    uint32_t kv_end;
+    uint64_t last_used_seq;
+    bool     mounted;
+} PrMountedNote;
+
 /* Execution result for one tool call */
 typedef struct {
     bool   ok;
@@ -116,8 +134,9 @@ typedef struct PrTools {
 
     bool   read_only_mode;      /* when true: hides edit/write, sandboxes bash */
     bool   enable_web;          /* when true: exposes google_search / visit_page */
-    bool   notes_dirty;         /* set when save_note modifies notes */
+    bool   notes_dirty;         /* set when save_note/delete_note modifies notes on disk */
     bool   pins_dirty;          /* set when pin_file/unpin_file modifies pins */
+    bool   note_mounts_dirty;   /* set when load_note/unload_note/save_note updates mounted notes */
 
     /* `more()` read cursor state (ds4 byte-offset + mid-line pattern) */
     char        last_read_rel[512];
@@ -133,9 +152,15 @@ typedef struct PrTools {
     /* Persistent pinned reference files (backed invisibly by .prkv cartridges in kv_dir) */
     PrPinnedFile pins[PR_MAX_PINNED_FILES];
     int          n_pins;
-    /* Deferred KV slot evictions when user/tool unpins a currently mounted file */
-    uint32_t     pending_unmount_start[PR_MAX_PINNED_FILES];
-    uint32_t     pending_unmount_end[PR_MAX_PINNED_FILES];
+
+    /* On-demand session-mounted workspace notes (backed by .prkv cartridges in kv_dir) */
+    PrMountedNote mounted_notes[PR_MAX_MOUNTED_NOTES];
+    int           n_mounted_notes;
+    uint64_t      note_use_seq;
+
+    /* Deferred KV slot evictions when user/tool unpins a file or unloads a note */
+    uint32_t     pending_unmount_start[PR_MAX_PENDING_UNMOUNTS];
+    uint32_t     pending_unmount_end[PR_MAX_PENDING_UNMOUNTS];
     int          n_pending_unmounts;
 
     /* Background bash jobs & spilled tool output artifacts */
@@ -181,6 +206,14 @@ bool  pr_tools_unpin_file(PrTools *t, const char *path_arg);
 void  pr_tools_load_pins(PrTools *t);
 void  pr_tools_save_pins(const PrTools *t);
 void  pr_tools_clear_pin_mounts(PrTools *t);
+
+/* Dynamic workspace notes (persisted as .md in notes_dir; mounted on demand per session via .prkv) */
+int   pr_tools_find_mounted_note(const PrTools *t, const char *name_or_slug);
+bool  pr_tools_load_note(PrTools *t, const char *name_or_slug, char *err, size_t err_cap);
+bool  pr_tools_unload_note(PrTools *t, const char *name_or_slug);
+void  pr_tools_clear_note_mounts(PrTools *t, bool drop_list);
+bool  pr_tools_delete_note(PrTools *t, const char *name_or_slug);
+
 char *pr_tools_load_file_text(PrTools *t, const char *abs_p, size_t max_bytes, size_t *out_len);
 
 /* Utility: cleanly trim text on a line boundary (with optional spill artifact id) */
