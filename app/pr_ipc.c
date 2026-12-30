@@ -204,6 +204,20 @@ static bool json_get_str(const char *json, const char *key, PrStr *out) {
                 char hex[5] = {v[0], v[1], v[2], v[3], 0};
                 unsigned code = (unsigned)strtoul(hex, NULL, 16);
                 v += 4;
+                /* Combine UTF-16 surrogate pairs (\uD800-\uDBFF + \uDC00-\uDFFF) into valid 4-byte UTF-8 */
+                if (code >= 0xD800u && code <= 0xDBFFu &&
+                    v[0] == '\\' && v[1] == 'u' && v[2] && v[3] && v[4] && v[5]) {
+                    char hex2[5] = {v[2], v[3], v[4], v[5], 0};
+                    unsigned low = (unsigned)strtoul(hex2, NULL, 16);
+                    if (low >= 0xDC00u && low <= 0xDFFFu) {
+                        code = 0x10000u + (((code - 0xD800u) << 10) | (low - 0xDC00u));
+                        v += 6;
+                    } else {
+                        code = 0xFFFDu;
+                    }
+                } else if (code >= 0xD800u && code <= 0xDFFFu) {
+                    code = 0xFFFDu;
+                }
                 char u8[4];
                 if (code < 0x80u) {
                     u8[0] = (char)code;
@@ -212,11 +226,17 @@ static bool json_get_str(const char *json, const char *key, PrStr *out) {
                     u8[0] = (char)(0xC0u | (code >> 6));
                     u8[1] = (char)(0x80u | (code & 0x3Fu));
                     pr_str_append(out, u8, 2);
-                } else {
+                } else if (code < 0x10000u) {
                     u8[0] = (char)(0xE0u | (code >> 12));
                     u8[1] = (char)(0x80u | ((code >> 6) & 0x3Fu));
                     u8[2] = (char)(0x80u | (code & 0x3Fu));
                     pr_str_append(out, u8, 3);
+                } else {
+                    u8[0] = (char)(0xF0u | (code >> 18));
+                    u8[1] = (char)(0x80u | ((code >> 12) & 0x3Fu));
+                    u8[2] = (char)(0x80u | ((code >> 6) & 0x3Fu));
+                    u8[3] = (char)(0x80u | (code & 0x3Fu));
+                    pr_str_append(out, u8, 4);
                 }
             } else {
                 pr_str_append(out, &ch, 1);
@@ -2735,26 +2755,52 @@ void pr_ipc_disconnect(PrIpc *ipc, bool kill_spawned) {
     }
 }
 
-void pr_ipc_send_user_message_ex(PrIpc *ipc, const char *text, const char *image_path, int image_page) {
-    if (!text || !text[0]) return;
+bool pr_ipc_send_user_message_ex(PrIpc *ipc, const char *text, const char *image_path, int image_page) {
+    if (!text || !text[0]) return false;
     /* Handle `/compact` slash command natively */
     if (strcmp(text, "/compact") == 0) {
+        pthread_mutex_lock(&ipc->mu);
+        bool can = (ipc->sock_fd >= 0 && !ipc->agent_busy && ipc->pos > 0);
+        if (!can) {
+            snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+                     ipc->sock_fd < 0 ? "Nano is asleep — click Wake Nano first"
+                                      : (ipc->agent_busy ? "Nano is busy — wait or click Stop"
+                                                         : "Nothing in KV context to compact"));
+        }
+        pthread_mutex_unlock(&ipc->mu);
+        if (!can) { pr_plat_wakeup(ipc->plat); return false; }
         pr_ipc_compact(ipc);
-        return;
+        return true;
     }
     if (strcmp(text, "/reset") == 0) {
+        pthread_mutex_lock(&ipc->mu);
+        bool busy = ipc->agent_busy;
+        if (busy) snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Stop Nano before resetting");
+        pthread_mutex_unlock(&ipc->mu);
+        if (busy) { pr_plat_wakeup(ipc->plat); return false; }
         pr_ipc_reset(ipc);
-        return;
+        return true;
     }
 
     pthread_mutex_lock(&ipc->mu);
-    if (ipc->sock_fd < 0 || ipc->agent_busy) {
+    if (ipc->sock_fd < 0) {
+        snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Nano is asleep — click Wake Nano first");
         pthread_mutex_unlock(&ipc->mu);
-        return;
+        pr_plat_wakeup(ipc->plat);
+        return false;
+    }
+    if (ipc->agent_busy) {
+        snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Nano is busy — wait or click Stop");
+        pthread_mutex_unlock(&ipc->mu);
+        pr_plat_wakeup(ipc->plat);
+        return false;
     }
     if (ipc->n_turns + 2 >= PR_MAX_TURNS) {
+        snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+                 "Thread reached %d-turn limit — click + Thread or Fork to continue", PR_MAX_TURNS);
         pthread_mutex_unlock(&ipc->mu);
-        return;
+        pr_plat_wakeup(ipc->plat);
+        return false;
     }
     PrTurn *ut = &ipc->turns[ipc->n_turns++];
     memset(ut, 0, sizeof(*ut));
@@ -2788,7 +2834,7 @@ void pr_ipc_send_user_message_ex(PrIpc *ipc, const char *text, const char *image
         pthread_mutex_lock(&ipc->mu);
         ipc->agent_busy = false;
         pthread_mutex_unlock(&ipc->mu);
-        return;
+        return false;
     }
     job->ipc = ipc;
     job->user_msg = strdup(text);
@@ -2809,9 +2855,11 @@ void pr_ipc_send_user_message_ex(PrIpc *ipc, const char *text, const char *image
         pthread_join(old_agent, NULL);
     }
 
+    bool started = false;
     pthread_mutex_lock(&ipc->mu);
     if (pthread_create(&ipc->agent_th, NULL, agent_worker_main, job) == 0) {
         ipc->agent_joinable = true;
+        started = true;
     } else {
         ipc->agent_busy = false;
         free(job->user_msg);
@@ -2819,10 +2867,11 @@ void pr_ipc_send_user_message_ex(PrIpc *ipc, const char *text, const char *image
         free(job);
     }
     pthread_mutex_unlock(&ipc->mu);
+    return started;
 }
 
-void pr_ipc_send_user_message(PrIpc *ipc, const char *text) {
-    pr_ipc_send_user_message_ex(ipc, text, NULL, 0);
+bool pr_ipc_send_user_message(PrIpc *ipc, const char *text) {
+    return pr_ipc_send_user_message_ex(ipc, text, NULL, 0);
 }
 
 void pr_ipc_compact(PrIpc *ipc) {

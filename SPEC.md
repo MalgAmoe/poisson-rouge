@@ -92,8 +92,8 @@ Zero-dependency **C11 + ARC Objective-C + Metal + CoreText** desktop application
   - **Wake / Sleep Nano**: Launch and unload the 95.2B daemon on demand (`0 MiB` when writing offline) with a persistent `32K / 64K / 128K` context selector (default `64K`) and transparent `.prkv` pinned reference files.
   - **Quick Ask** (ephemeral) & **Persistent Project Threads** (JSON history + per-thread `.prckpt` snapshots, fork/delete, auto KV sync on load/wake).
   - Dedicated dockable **Trace** (per-step thinking, tool calls, vision tokens), **Telemetry** (decode `tok/s`, Tier-2 cache `hit%`, MTP spec, OS pressure), and **KV & Context** (live token window bar, `Dump`, `Compact`, `Reset`, `GC: ON/OFF`) panels, tucked into an on-demand **X-Ray** drawer by default.
-- **Companion Tools & Context Hygiene (`pr_tools.c`, `pr_web.c`, `pr_ipc.c`)**:
-  - Workspace-scoped core: `list_dir`, universal `file_map` (code symbols, CSV headers/samples, JSON/YAML/TOML keys, Markdown headings + evenly sampled landmarks), single-file POSIX `<regex.h>` `grep` (context, line ranges, match-centered snippets, Match Density Map), leaner `read_file` + byte-offset mid-line `more()`, `[upto]` `edit_file` (with sub-second `mtime` concurrent-edit guard + post-edit line-shift context), `write_file`, foreground/background `bash`, macOS Seatbelt-sandboxed `run_python`, native `view_image`, `pin_file`/`unpin_file`, `read_tool_output(id)` spill reader, and approval-gated isolated Chromium browser (`google_search`, `visit_page`).
+- **Companion Tools & Context Hygiene (`pr_tools.c`, `pr_ipc.c`)**:
+  - Workspace-scoped core: `list_dir`, universal `file_map` (code symbols, CSV headers/samples, JSON/YAML/TOML keys, Markdown headings + evenly sampled landmarks), bounded `grep` (single-file POSIX `<regex.h>` Match Density Map + directory line-trimmed per-file/global caps + `glob` filter), leaner `read_file` + byte-offset mid-line `more()`, `[upto]` `edit_file` (with sub-second `mtime` concurrent-edit guard + post-edit line-shift context), `write_file`, foreground/background `bash`, macOS Seatbelt-sandboxed `run_python`, native `view_image`, dynamic workspace memory (`save_memory`, `load_memory`, `unload_memory`, `list_memories`), `pin_file`/`unpin_file`, and `read_tool_output(id)` spill reader.
   - Automatic & manual `/compact` (`80%` / `84%` / overflow trigger) with `.prckpt` rollback safety, `[TOOL_CALLS]` stop guard, verbatim recent tail, visible inline `COMPACTED HANDOFF` card (never wipes chat UI), and pre-compaction transcript spill retrievable via `read_tool_output(id)`.
 - **Headless 6-Gate Verification (`verify_app.sh`, `tools/inspect_ui.c`)**: Builds with 0 warnings, runs 19 C11 unit tests (`bench/test_app_tools.c`), NDJSON server suite, live Metal AF_UNIX E2E (`bench/test_app_e2e.c`), 25 headless offscreen Metal Retina UI scenarios with geometry assertions, and Pixtral vision parity (`tools/test_vision_parity.py`).
 
@@ -124,7 +124,7 @@ poisson-rouge/
 │   ├── pr_ui.c / pr_platform_mac.m # Immediate-mode widgets, dock tree, Metal/CoreText/AppKit
 │   ├── pr_editor.c / pr_vault.c    # Markdown Edit/Split/Preview, multi-vault & [[backlinks]]
 │   ├── pr_sessions.c / pr_ipc.c    # Persistent threads, Quick Ask, NDJSON IPC, auto-compaction
-│   └── pr_tools.c / pr_web.c       # Workspace tools, Seatbelt sandbox, approval-gated Chromium CDP
+│   └── pr_tools.c                  # Workspace tools, Seatbelt sandbox, dynamic KV memory
 ├── include/ & src/         # 95.2B Metal 4 engine (vm_slab, cache, tokenizer, model, vision, server)
 ├── shaders/                # nemochonk_kernels.metal, vision_kernels.metal, ui_rect.metal, bench_kernels.metal
 ├── bench/                  # Engine kernel/IO/tokenizer/vision tests + test_app_tools.c + test_app_e2e.c

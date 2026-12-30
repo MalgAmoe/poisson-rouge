@@ -260,6 +260,20 @@ bool pr_json_get_str(const char *json, const char *key, PrBuf *out) {
                 char hex[5] = {v[0], v[1], v[2], v[3], 0};
                 unsigned code = (unsigned)strtoul(hex, NULL, 16);
                 v += 4;
+                /* Combine UTF-16 surrogate pairs (\uD800-\uDBFF + \uDC00-\uDFFF) into valid 4-byte UTF-8 */
+                if (code >= 0xD800u && code <= 0xDBFFu &&
+                    v[0] == '\\' && v[1] == 'u' && v[2] && v[3] && v[4] && v[5]) {
+                    char hex2[5] = {v[2], v[3], v[4], v[5], 0};
+                    unsigned low = (unsigned)strtoul(hex2, NULL, 16);
+                    if (low >= 0xDC00u && low <= 0xDFFFu) {
+                        code = 0x10000u + (((code - 0xD800u) << 10) | (low - 0xDC00u));
+                        v += 6;
+                    } else {
+                        code = 0xFFFDu;
+                    }
+                } else if (code >= 0xD800u && code <= 0xDFFFu) {
+                    code = 0xFFFDu;
+                }
                 char u8[4];
                 if (code < 0x80u) {
                     u8[0] = (char)code;
@@ -268,11 +282,17 @@ bool pr_json_get_str(const char *json, const char *key, PrBuf *out) {
                     u8[0] = (char)(0xC0u | (code >> 6));
                     u8[1] = (char)(0x80u | (code & 0x3Fu));
                     pr_buf_append(out, u8, 2);
-                } else {
+                } else if (code < 0x10000u) {
                     u8[0] = (char)(0xE0u | (code >> 12));
                     u8[1] = (char)(0x80u | ((code >> 6) & 0x3Fu));
                     u8[2] = (char)(0x80u | (code & 0x3Fu));
                     pr_buf_append(out, u8, 3);
+                } else {
+                    u8[0] = (char)(0xF0u | (code >> 18));
+                    u8[1] = (char)(0x80u | ((code >> 12) & 0x3Fu));
+                    u8[2] = (char)(0x80u | ((code >> 6) & 0x3Fu));
+                    u8[3] = (char)(0x80u | (code & 0x3Fu));
+                    pr_buf_append(out, u8, 4);
                 }
             } else {
                 pr_buf_append(out, &ch, 1);
@@ -467,8 +487,39 @@ static bool resolve_scoped_path(const PrTools *t, const char *rel, bool allow_mi
         if (!sl) break;
         p = sl + 1;
     }
-    snprintf(out_abs, 1024, "%s/%s", t->workspace_real, rel);
-    if (out_rel) snprintf(out_rel, 512, "%s", rel);
+
+    /* Walk up to the longest existing ancestor and verify realpath() stays strictly inside workspace_real
+     * so symlinked subdirectories can NEVER escape the workspace on file creation. */
+    char probe[1024];
+    snprintf(probe, sizeof(probe), "%s", joined);
+    char anc_real[PATH_MAX];
+    const char *tail = "";
+    size_t rlen = strlen(t->workspace_real);
+    for (;;) {
+        char *sl = strrchr(probe, '/');
+        if (!sl || sl <= probe) return false;
+        *sl = '\0';
+        size_t plen = (size_t)(sl - probe);
+        if (plen < rlen) return false;
+        if (realpath(probe, anc_real) != NULL) {
+            if (strncmp(anc_real, t->workspace_real, rlen) != 0 ||
+                (anc_real[rlen] != '\0' && anc_real[rlen] != '/')) {
+                return false; /* Ancestor symlink escapes workspace */
+            }
+            tail = joined + plen + 1;
+            break;
+        }
+    }
+    if (tail[0]) {
+        snprintf(out_abs, 1024, "%s/%s", anc_real, tail);
+    } else {
+        snprintf(out_abs, 1024, "%s", anc_real);
+    }
+    if (out_rel) {
+        const char *sub = out_abs + rlen;
+        if (*sub == '/') sub++;
+        snprintf(out_rel, 512, "%s", sub);
+    }
     return true;
 }
 
@@ -543,6 +594,25 @@ void pr_tools_set_workspace(PrTools *t, const char *workspace_root) {
     mkdir_p(t->memories_dir);
     mkdir_p(t->kv_dir);
     mkdir_p(t->scratch_dir);
+    /* Resolve /tmp -> /private/tmp so macOS Seatbelt subpath rules match canonical paths */
+    char scratch_real[PATH_MAX];
+    if (realpath(t->scratch_dir, scratch_real) != NULL) {
+        snprintf(t->scratch_dir, sizeof(t->scratch_dir), "%s", scratch_real);
+    }
+    /* Resume spill output IDs past any existing tool_NNNN.txt so relaunches never collide */
+    int max_oid = 0;
+    DIR *sd = opendir(t->scratch_dir);
+    if (sd) {
+        struct dirent *sde;
+        while ((sde = readdir(sd)) != NULL) {
+            int oid = 0;
+            if (sscanf(sde->d_name, "tool_%d.txt", &oid) == 1 && oid > max_oid) {
+                max_oid = oid;
+            }
+        }
+        closedir(sd);
+    }
+    t->next_output_id = max_oid;
 
     t->last_read_rel[0] = '\0';
     t->last_read_next_line = 1;
@@ -1075,6 +1145,7 @@ static bool run_capture_argv_ex(const char *const *argv, const char *cwd, int ti
     bool timed_out = false;
     bool cancelled = false;
     bool exited = false;
+    bool pipe_eof = false;
     int status = 0;
     char tmp[4096];
     const size_t cap_bytes = (max_line_bytes > 0) ? 262144u : 131072u;
@@ -1082,52 +1153,56 @@ static bool run_capture_argv_ex(const char *const *argv, const char *cwd, int ti
     bool line_clipped = false;
 
     for (;;) {
-        ssize_t n = read(pfd[0], tmp, sizeof(tmp));
-        if (n > 0) {
-            if (max_line_bytes == 0) {
-                if (out->len < cap_bytes) pr_buf_append(out, tmp, (size_t)n);
-            } else if (out->len < cap_bytes) {
-                const char *p = tmp;
-                const char *end = tmp + n;
-                while (p < end && out->len < cap_bytes) {
-                    const char *nl = memchr(p, '\n', (size_t)(end - p));
-                    const char *seg_end = nl ? nl : end;
-                    size_t seg_len = (size_t)(seg_end - p);
-                    if (!line_clipped) {
-                        if (cur_line_len + seg_len <= max_line_bytes) {
-                            pr_buf_append(out, p, seg_len);
-                            cur_line_len += seg_len;
+        if (!pipe_eof) {
+            ssize_t n = read(pfd[0], tmp, sizeof(tmp));
+            if (n > 0) {
+                if (max_line_bytes == 0) {
+                    if (out->len < cap_bytes) pr_buf_append(out, tmp, (size_t)n);
+                } else if (out->len < cap_bytes) {
+                    const char *p = tmp;
+                    const char *end = tmp + n;
+                    while (p < end && out->len < cap_bytes) {
+                        const char *nl = memchr(p, '\n', (size_t)(end - p));
+                        const char *seg_end = nl ? nl : end;
+                        size_t seg_len = (size_t)(seg_end - p);
+                        if (!line_clipped) {
+                            if (cur_line_len + seg_len <= max_line_bytes) {
+                                pr_buf_append(out, p, seg_len);
+                                cur_line_len += seg_len;
+                            } else {
+                                size_t take = (max_line_bytes > cur_line_len) ? (max_line_bytes - cur_line_len) : 0;
+                                while (take > 0 && ((unsigned char)p[take] & 0xC0u) == 0x80u) take--;
+                                if (take > 0) pr_buf_append(out, p, take);
+                                pr_buf_puts(out, "...");
+                                cur_line_len = max_line_bytes;
+                                line_clipped = true;
+                            }
+                        }
+                        if (nl) {
+                            pr_buf_append(out, "\n", 1);
+                            cur_line_len = 0;
+                            line_clipped = false;
+                            p = nl + 1;
                         } else {
-                            size_t take = (max_line_bytes > cur_line_len) ? (max_line_bytes - cur_line_len) : 0;
-                            while (take > 0 && ((unsigned char)p[take] & 0xC0u) == 0x80u) take--;
-                            if (take > 0) pr_buf_append(out, p, take);
-                            pr_buf_puts(out, "...");
-                            cur_line_len = max_line_bytes;
-                            line_clipped = true;
+                            break;
                         }
                     }
-                    if (nl) {
-                        pr_buf_append(out, "\n", 1);
-                        cur_line_len = 0;
-                        line_clipped = false;
-                        p = nl + 1;
-                    } else {
-                        break;
-                    }
                 }
+                continue;
             }
-            continue;
+            if (n == 0) {
+                pipe_eof = true;
+            } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                pipe_eof = true;
+            }
         }
-        if (n == 0) {
-            if (waitpid(pid, &status, 0) == pid) exited = true;
-            break;
-        }
-        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) break;
 
         if (!exited) {
             pid_t w = waitpid(pid, &status, WNOHANG);
             if (w == pid) exited = true;
         }
+        if (exited && pipe_eof) break;
+
         if (is_cancelled && is_cancelled(cancel_ud)) {
             cancelled = true;
             kill(-pid, SIGKILL);
@@ -2242,6 +2317,9 @@ static bool write_atomic_file(const char *abs_path, const char *data, size_t len
         mkdir_p(parent);
     }
 
+    struct stat orig_st;
+    bool has_orig = (stat(abs_path, &orig_st) == 0 && S_ISREG(orig_st.st_mode));
+
     char tmp[1100];
     snprintf(tmp, sizeof(tmp), "%s.prtmp.%d", abs_path, (int)getpid());
     FILE *fp = fopen(tmp, "wb");
@@ -2249,6 +2327,7 @@ static bool write_atomic_file(const char *abs_path, const char *data, size_t len
     bool ok = (len == 0) || (fwrite(data, 1, len, fp) == len);
     if (fclose(fp) != 0) ok = false;
     if (!ok) { unlink(tmp); return false; }
+    if (has_orig) (void)chmod(tmp, orig_st.st_mode & 0777);
     if (rename(tmp, abs_path) != 0) { unlink(tmp); return false; }
     return true;
 }
@@ -2315,6 +2394,24 @@ static void exec_edit_file(PrTools *t, const char *args_json, PrToolResult *res)
                       "Error: '%s' was modified on disk since you last read it. "
                       "Call read_file(\"%s\") to inspect the latest contents before editing.",
                       norm_rel, norm_rel);
+        goto done;
+    }
+
+    /* Refuse to edit files > 8 MiB so read_entire_file never truncates and overwrites them */
+    struct stat est;
+    if (stat(abs_p, &est) != 0 || !S_ISREG(est.st_mode)) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "edit(%s) -> not found", norm_rel);
+        pr_buf_printf(&res->output, "Error: could not stat '%s'.", norm_rel);
+        goto done;
+    }
+    if (est.st_size > 8 * 1024 * 1024) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "edit(%s) -> too large", norm_rel);
+        pr_buf_printf(&res->output,
+                      "Error: '%s' is %.1f MiB (max 8.0 MiB for edit_file to prevent truncation). "
+                      "Use bash/python for large files.",
+                      norm_rel, (double)est.st_size / (1024.0 * 1024.0));
         goto done;
     }
 
@@ -2504,6 +2601,18 @@ static void exec_write_file(PrTools *t, const char *args_json, PrToolResult *res
         goto done;
     }
 
+    /* Optimistic concurrent-edit guard on existing files: refuse to clobber edits made since last read */
+    struct stat ex_st;
+    if (stat(abs_p, &ex_st) == 0 && S_ISREG(ex_st.st_mode) && !check_read_stamp_fresh(t, abs_p)) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "write(%s) -> changed on disk", norm_rel);
+        pr_buf_printf(&res->output,
+                      "Error: '%s' was modified on disk since you last read it. "
+                      "Call read_file(\"%s\") to inspect the latest contents before overwriting.",
+                      norm_rel, norm_rel);
+        goto done;
+    }
+
     if (!write_atomic_file(abs_p, content_arg.data ? content_arg.data : "", content_arg.len)) {
         res->ok = false;
         snprintf(res->summary, sizeof(res->summary), "write(%s) -> failed", norm_rel);
@@ -2681,13 +2790,22 @@ static void exec_bash_status(PrTools *t, const char *args_json, PrToolResult *re
         if (j->exited) pr_buf_printf(&res->output, " code=%d", j->exit_code);
         pr_buf_printf(&res->output, "] pid=%d cmd=%s\n", (int)j->pid, j->cmd);
 
-        size_t llen = 0;
-        char *log = read_entire_file(j->log_path, 65536, &llen);
-        if (log && llen > 0) {
-            const char *tail = (llen > 2000) ? (log + llen - 2000) : log;
-            pr_buf_printf(&res->output, "--- output ---\n%s\n", tail);
+        FILE *lf = fopen(j->log_path, "rb");
+        if (lf) {
+            if (fseek(lf, 0, SEEK_END) == 0) {
+                long fsz = ftell(lf);
+                if (fsz > 0) {
+                    long want = (fsz > 2000) ? 2000 : fsz;
+                    if (fseek(lf, fsz - want, SEEK_SET) == 0) {
+                        char tail_buf[2001];
+                        size_t got = fread(tail_buf, 1, (size_t)want, lf);
+                        tail_buf[got] = '\0';
+                        pr_buf_printf(&res->output, "--- output ---\n%s\n", tail_buf);
+                    }
+                }
+            }
+            fclose(lf);
         }
-        free(log);
     }
     if (shown == 0) pr_buf_puts(&res->output, "No matching background jobs.");
     snprintf(res->summary, sizeof(res->summary), "bash_status (%d jobs)", shown);
@@ -3583,6 +3701,17 @@ int pr_tools_save_spill(PrTools *t, const char *data, size_t len) {
 void pr_tools_execute(PrTools *t, const PrToolCall *call, PrToolResult *out) {
     memset(out, 0, sizeof(*out));
     double t0 = tools_now_ms();
+    if (!call || !call->complete) {
+        out->ok = false;
+        const char *cname = (call && call->name[0]) ? call->name : "tool";
+        snprintf(out->summary, sizeof(out->summary), "%s -> truncated call", cname);
+        pr_buf_printf(&out->output,
+                      "Error: tool call '%s' was cut off before its arguments finished (likely hit max_tokens). "
+                      "Nothing was executed. Retry with smaller content or use edit_file.",
+                      cname);
+        out->elapsed_ms = tools_now_ms() - t0;
+        return;
+    }
     const char *args = (call->args_json.data && call->args_json.data[0]) ? call->args_json.data : "{}";
 
     if (strcmp(call->name, "list_dir") == 0)                exec_list_dir(t, args, out);

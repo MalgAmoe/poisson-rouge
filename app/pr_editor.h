@@ -51,8 +51,13 @@ typedef struct {
     size_t     sel_anchor; /* == cursor when no selection */
 
     bool       dirty;
+    bool       read_only;          /* true for oversized files (>2 MiB) so auto-save never truncates */
+    bool       truncated_on_load;  /* true when file exceeded 2 MiB preview limit */
+    bool       conflict_on_disk;   /* true when file changed on disk while dirty */
     double     last_edit_t;
     time_t     disk_mtime;
+    int64_t    disk_mtime_nsec;
+    size_t     disk_size;
     double     last_stat_t;
 
     PrUndoSnap undo[PR_EDITOR_UNDO_MAX];
@@ -80,6 +85,7 @@ void pr_editor_free(PrEditor *ed);
 
 bool pr_editor_load_file(PrEditor *ed, const char *abs_path, const char *rel_path, int jump_line);
 bool pr_editor_save(PrEditor *ed);
+bool pr_editor_save_force(PrEditor *ed);
 void pr_editor_insert_text(PrEditor *ed, const char *utf8, size_t len);
 
 /* Poll disk mtime (~1 Hz) and auto-save dirty buffers after idle; returns true if disk changed */

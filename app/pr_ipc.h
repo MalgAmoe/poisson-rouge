@@ -11,7 +11,7 @@
 #include "pr_tools.h"
 
 #define PR_SPARK_LEN      48
-#define PR_MAX_TURNS      128
+#define PR_MAX_TURNS      512
 #define PR_MAX_TURN_TOOLS 48
 
 typedef struct {
@@ -215,8 +215,8 @@ bool pr_ipc_spawn_and_connect(PrIpc *ipc, const char *binary, const char *model_
 void pr_ipc_disconnect(PrIpc *ipc, bool kill_spawned);
 
 /* High-level async operations (thread-safe; UI wakes on incoming events) */
-void pr_ipc_send_user_message(PrIpc *ipc, const char *text);
-void pr_ipc_send_user_message_ex(PrIpc *ipc, const char *text, const char *image_path, int image_page);
+bool pr_ipc_send_user_message(PrIpc *ipc, const char *text);
+bool pr_ipc_send_user_message_ex(PrIpc *ipc, const char *text, const char *image_path, int image_page);
 void pr_ipc_compact(PrIpc *ipc);
 void pr_ipc_cancel(PrIpc *ipc);
 void pr_ipc_reset(PrIpc *ipc);

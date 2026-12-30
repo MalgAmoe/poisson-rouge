@@ -58,6 +58,18 @@ static char *read_small_file(const char *path, size_t max_bytes, size_t *out_len
     return buf;
 }
 
+static char *read_file_head(const char *path, size_t max_bytes) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    char *buf = malloc(max_bytes + 1);
+    if (!buf) { fclose(f); return NULL; }
+    size_t nr = fread(buf, 1, max_bytes, f);
+    buf[nr] = '\0';
+    fclose(f);
+    if (nr == 0) { free(buf); return NULL; }
+    return buf;
+}
+
 void pr_sessions_init(PrSessionStore *st, const char *workspace_real) {
     memset(st, 0, sizeof(*st));
     pr_vault_workspace_dirs(workspace_real, NULL, 0,
@@ -72,16 +84,27 @@ void pr_sessions_refresh(PrSessionStore *st) {
     st->count = 0;
     DIR *d = opendir(st->sessions_dir);
     if (!d) return;
+
+    PrSessionMeta *all = NULL;
+    int n_all = 0, cap_all = 0;
     struct dirent *de;
-    while ((de = readdir(d)) != NULL && st->count < PR_MAX_SESSIONS) {
+    while ((de = readdir(d)) != NULL) {
         size_t l = strlen(de->d_name);
         if (l <= 5 || strcmp(de->d_name + l - 5, ".json") != 0) continue;
         char path[1024];
         snprintf(path, sizeof(path), "%s/%s", st->sessions_dir, de->d_name);
-        char *buf = read_small_file(path, 4 * 1024 * 1024, NULL);
+        /* Read only the leading metadata header (always in first ~256 bytes) so multi-MB threads list instantly */
+        char *buf = read_file_head(path, 2048);
         if (!buf) continue;
 
-        PrSessionMeta *m = &st->list[st->count++];
+        if (n_all >= cap_all) {
+            int ncap = cap_all ? cap_all * 2 : 64;
+            PrSessionMeta *na = realloc(all, (size_t)ncap * sizeof(PrSessionMeta));
+            if (!na) { free(buf); break; }
+            all = na;
+            cap_all = ncap;
+        }
+        PrSessionMeta *m = &all[n_all++];
         memset(m, 0, sizeof(*m));
         size_t idl = l - 5;
         if (idl >= sizeof(m->id)) idl = sizeof(m->id) - 1;
@@ -109,9 +132,16 @@ void pr_sessions_refresh(PrSessionStore *st) {
         free(buf);
     }
     closedir(d);
-    if (st->count > 1) {
-        qsort(st->list, (size_t)st->count, sizeof(PrSessionMeta), cmp_session_meta);
+
+    /* Sort ALL discovered threads by updated_at descending BEFORE capping to PR_MAX_SESSIONS */
+    if (n_all > 1) {
+        qsort(all, (size_t)n_all, sizeof(PrSessionMeta), cmp_session_meta);
     }
+    st->count = (n_all < PR_MAX_SESSIONS) ? n_all : PR_MAX_SESSIONS;
+    if (st->count > 0) {
+        memcpy(st->list, all, (size_t)st->count * sizeof(PrSessionMeta));
+    }
+    free(all);
 }
 
 void pr_sessions_new_thread(PrSessionStore *st, const char *title) {
@@ -284,7 +314,7 @@ bool pr_sessions_load(PrSessionStore *st, const char *id, PrIpc *ipc,
 
     char jpath[1024];
     sess_json_path(st, id, jpath, sizeof(jpath));
-    char *buf = read_small_file(jpath, 8 * 1024 * 1024, NULL);
+    char *buf = read_small_file(jpath, 32 * 1024 * 1024, NULL);
     if (!buf) return false;
 
     PrBuf ttl = {0};

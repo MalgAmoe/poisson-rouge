@@ -291,6 +291,7 @@ int main(void) {
         PrToolCall vc = {0};
         strncpy(vc.name, "view_image", sizeof(vc.name) - 1);
         pr_buf_puts(&vc.args_json, "{\"path\":\"chart.png\"}");
+        vc.complete = true;
         pr_tools_execute(&tools, &vc, &r);
         assert(r.ok && r.attach_image_path[0] != '\0' && r.attach_image_page == 0);
         assert(strcmp(r.jump_path, "chart.png") == 0);
@@ -301,6 +302,7 @@ int main(void) {
         PrToolCall vb = {0};
         strncpy(vb.name, "view_image", sizeof(vb.name) - 1);
         pr_buf_puts(&vb.args_json, "{\"path\":\"../outside.png\"}");
+        vb.complete = true;
         pr_tools_execute(&tools, &vb, &r);
         assert(!r.ok && r.attach_image_path[0] == '\0');
         pr_tool_result_free(&r);
@@ -315,6 +317,7 @@ int main(void) {
         strncpy(bc.name, "bash", sizeof(bc.name) - 1);
         pr_buf_puts(&bc.args_json,
             "{\"command\":\"python3 -c 'for i in range(1, 401): print(f\\\"LINE_{i:04d} some_payload_value_for_spill_test\\\")' && echo FINAL_MARKER_OK\"}");
+        bc.complete = true;
         pr_tools_execute(&tools, &bc, &r);
         assert(r.ok && r.truncated && r.output_id > 0 && r.raw_bytes > PR_MAX_TOOL_CHARS);
         assert(strstr(r.summary, "...") != NULL && strstr(r.summary, "(exit 0)") != NULL);
@@ -329,6 +332,7 @@ int main(void) {
         PrToolCall rc = {0};
         strncpy(rc.name, "read_tool_output", sizeof(rc.name) - 1);
         pr_buf_printf(&rc.args_json, "{\"id\":%d,\"start_line\":395,\"end_line\":410}", saved_id);
+        rc.complete = true;
         pr_tools_execute(&tools, &rc, &r);
         assert(r.ok && strstr(r.output.data, "LINE_0400") != NULL);
         assert(strstr(r.output.data, "FINAL_MARKER_OK") != NULL);
@@ -809,6 +813,139 @@ int main(void) {
         pr_tool_result_free(&r);
 
         printf("[OK] directory grep (line-trim pipe, per-file/global caps, glob filter, (?i) parity)\n");
+    }
+
+    /* 22. Data-loss, security & functional regression suite (#1, #3, #4, #7, #9, #10, #11, #12) */
+    {
+        /* #1 Cut-off tool call (complete == false) MUST NOT execute */
+        PrToolCall cut_tc;
+        memset(&cut_tc, 0, sizeof(cut_tc));
+        snprintf(cut_tc.name, sizeof(cut_tc.name), "write_file");
+        pr_buf_puts(&cut_tc.args_json, "{\"path\":\"should_not_exist.txt\",\"content\":\"half");
+        cut_tc.complete = false;
+        pr_tools_execute(&tools, &cut_tc, &r);
+        assert(!r.ok && strstr(r.output.data, "cut off") != NULL);
+        pr_tool_result_free(&r);
+        pr_tool_call_free(&cut_tc);
+        char cut_p[512];
+        snprintf(cut_p, sizeof(cut_p), "%s/should_not_exist.txt", tmp_dir);
+        assert(access(cut_p, F_OK) != 0);
+
+        /* #3 edit_file rejects files > 8 MiB without truncating them */
+        char big_p[512];
+        snprintf(big_p, sizeof(big_p), "%s/big_9m.txt", tmp_dir);
+        FILE *bf = fopen(big_p, "wb");
+        assert(bf != NULL);
+        fprintf(bf, "START_MARKER\n");
+        char blk[4096];
+        memset(blk, 'A', sizeof(blk));
+        blk[sizeof(blk) - 1] = '\n';
+        for (int k = 0; k < 2304; k++) fwrite(blk, 1, sizeof(blk), bf); /* ~9 MiB */
+        fclose(bf);
+        struct stat st_before, st_after;
+        assert(stat(big_p, &st_before) == 0 && st_before.st_size > 8 * 1024 * 1024);
+        exec_helper(&tools, "edit_file", "{\"path\":\"big_9m.txt\",\"old\":\"START_MARKER\",\"new\":\"CHANGED\"}", &r);
+        assert(!r.ok && strstr(r.output.data, "8.0 MiB") != NULL);
+        pr_tool_result_free(&r);
+        assert(stat(big_p, &st_after) == 0 && st_after.st_size == st_before.st_size);
+        unlink(big_p);
+
+        /* #4 write_file refuses to clobber a file modified on disk since last read */
+        exec_helper(&tools, "write_file", "{\"path\":\"race.txt\",\"content\":\"v1\\n\"}", &r);
+        assert(r.ok);
+        pr_tool_result_free(&r);
+        char race_p[512];
+        snprintf(race_p, sizeof(race_p), "%s/race.txt", tmp_dir);
+        FILE *rf = fopen(race_p, "ab");
+        assert(rf != NULL);
+        fprintf(rf, "external_user_edit\n");
+        fclose(rf);
+        exec_helper(&tools, "write_file", "{\"path\":\"race.txt\",\"content\":\"clobber\\n\"}", &r);
+        assert(!r.ok && strstr(r.output.data, "modified on disk") != NULL);
+        pr_tool_result_free(&r);
+
+        /* #7 write_file through symlinked folder escaping workspace MUST be blocked */
+        char outside_dir[512], link_dir[512], escaped_f[512];
+        snprintf(outside_dir, sizeof(outside_dir), "/tmp/pr_outside_%d", (int)getpid());
+        mkdir(outside_dir, 0755);
+        snprintf(link_dir, sizeof(link_dir), "%s/escape_link", tmp_dir);
+        assert(symlink(outside_dir, link_dir) == 0);
+        exec_helper(&tools, "write_file", "{\"path\":\"escape_link/sub/pwn.txt\",\"content\":\"nope\"}", &r);
+        assert(!r.ok && strstr(r.output.data, "outside the workspace") != NULL);
+        pr_tool_result_free(&r);
+        snprintf(escaped_f, sizeof(escaped_f), "%s/sub/pwn.txt", outside_dir);
+        assert(access(escaped_f, F_OK) != 0);
+        unlink(link_dir);
+        rmdir(outside_dir);
+
+        /* #9 run_python SCRATCH_DIR is actually writable under macOS Seatbelt (/private/tmp) */
+        exec_helper(&tools, "run_python",
+                    "{\"code\":\"import os; p=os.path.join(os.environ['SCRATCH_DIR'],'ok.txt'); "
+                    "open(p,'w').write('SCRATCH_OK'); print(open(p).read())\"}", &r);
+        assert(r.ok && strstr(r.output.data, "SCRATCH_OK") != NULL);
+        pr_tool_result_free(&r);
+
+        /* #10 pr_ipc_send_user_message returns false with clear message when offline or full */
+        PrIpc *ipc2 = calloc(1, sizeof(PrIpc));
+        assert(ipc2 != NULL);
+        pr_ipc_init(ipc2, NULL, "/tmp/pr_test_unused2.sock", tmp_dir);
+        assert(!pr_ipc_send_user_message(ipc2, "hello while asleep"));
+        assert(strstr(ipc2->status_msg, "asleep") != NULL);
+        pr_ipc_destroy(ipc2);
+        free(ipc2);
+
+        /* #11 pr_sessions_refresh lists >4 MiB session JSON files */
+        PrSessionStore st2;
+        pr_sessions_init(&st2, tools.workspace_real);
+        char huge_sess[1024];
+        snprintf(huge_sess, sizeof(huge_sess), "%s/t_huge_5m.json", st2.sessions_dir);
+        FILE *hsf = fopen(huge_sess, "wb");
+        assert(hsf != NULL);
+        fprintf(hsf, "{\n  \"id\": \"t_huge_5m\",\n  \"title\": \"Huge 5MB Thread\",\n  \"created_at\": 2000000000,\n  \"updated_at\": 2000000000,\n  \"pos\": 1234,\n  \"n_turns\": 10,\n  \"turns\": [\n");
+        for (int k = 0; k < 1200; k++) fwrite(blk, 1, sizeof(blk), hsf); /* ~4.9 MiB */
+        fprintf(hsf, "  ]\n}\n");
+        fclose(hsf);
+        pr_sessions_refresh(&st2);
+        assert(st2.count >= 1 && strcmp(st2.list[0].id, "t_huge_5m") == 0);
+        assert(strcmp(st2.list[0].title, "Huge 5MB Thread") == 0);
+        unlink(huge_sess);
+
+        /* #12a Preserve executable mode bit (0755) on edit_file */
+        char sh_p[512];
+        snprintf(sh_p, sizeof(sh_p), "%s/run.sh", tmp_dir);
+        FILE *sf = fopen(sh_p, "wb");
+        assert(sf != NULL);
+        fprintf(sf, "#!/bin/sh\necho OLD\n");
+        fclose(sf);
+        assert(chmod(sh_p, 0755) == 0);
+        exec_helper(&tools, "edit_file", "{\"path\":\"run.sh\",\"old\":\"OLD\",\"new\":\"NEW\"}", &r);
+        assert(r.ok);
+        pr_tool_result_free(&r);
+        struct stat sh_st;
+        assert(stat(sh_p, &sh_st) == 0 && (sh_st.st_mode & 0777) == 0755);
+
+        /* #12b Surrogate pair \uD83D\uDE00 decodes to valid 4-byte UTF-8 */
+        PrBuf u8out = {0};
+        assert(pr_json_get_str("{\"s\":\"hi \\ud83d\\ude00!\"}", "s", &u8out));
+        assert(u8out.len == 8 && memcmp(u8out.data, "hi \xF0\x9F\x98\x80!", 8) == 0);
+        pr_buf_free(&u8out);
+
+        /* #12c Timeout still fires when child closes stdout/stderr early */
+        exec_helper(&tools, "bash", "{\"command\":\"exec >/dev/null 2>&1; sleep 6\",\"timeout_s\":2}", &r);
+        assert(!r.ok && strstr(r.output.data, "timeout after 2s") != NULL);
+        pr_tool_result_free(&r);
+
+        /* #12d Spill next_output_id resumes past existing tool_NNNN.txt on fresh PrTools */
+        int prev_id = pr_tools_save_spill(&tools, "first\n", 6);
+        assert(prev_id > 0);
+        PrTools tools_reinit;
+        pr_tools_init(&tools_reinit, tmp_dir, false);
+        assert(tools_reinit.next_output_id >= prev_id);
+        int next_id = pr_tools_save_spill(&tools_reinit, "second\n", 7);
+        assert(next_id > prev_id);
+        pr_tools_destroy(&tools_reinit);
+
+        printf("[OK] data-loss, security & functional regression suite (#1,#3,#4,#7,#9,#10,#11,#12)\n");
     }
 
     pr_tools_destroy(&tools);

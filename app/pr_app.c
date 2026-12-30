@@ -4,11 +4,14 @@
 
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static const char *VIEW_LABELS[VIEW_COUNT] = {
@@ -271,17 +274,39 @@ static void app_load_viewer_pdf_page(PrApp *app, int page) {
 
 static void app_load_git_diff(PrApp *app) {
     pr_str_clear(&app->viewer_diff_text);
-    if (!app->viewer_title[0]) return;
-    char cmd[1200];
-    snprintf(cmd, sizeof(cmd), "cd '%s' && git diff HEAD -- '%s' 2>&1", app->workspace_root, app->viewer_title);
-    FILE *pp = popen(cmd, "r");
-    if (!pp) return;
-    char tmp[4096];
-    size_t n;
-    while ((n = fread(tmp, 1, sizeof(tmp), pp)) > 0 && app->viewer_diff_text.len < 131072) {
-        pr_str_append(&app->viewer_diff_text, tmp, n);
+    if (!app->viewer_title[0] || !app->workspace_root[0]) return;
+    int pfd[2];
+    if (pipe(pfd) != 0) return;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return;
     }
-    pclose(pp);
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) { dup2(devnull, STDIN_FILENO); close(devnull); }
+        dup2(pfd[1], STDOUT_FILENO);
+        dup2(pfd[1], STDERR_FILENO);
+        close(pfd[0]);
+        close(pfd[1]);
+        const char *argv[] = { "git", "-C", app->workspace_root, "diff", "HEAD", "--", app->viewer_title, NULL };
+        execvp("git", (char *const *)argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+    char tmp[4096];
+    ssize_t n;
+    while ((n = read(pfd[0], tmp, sizeof(tmp))) > 0) {
+        if (app->viewer_diff_text.len < 131072) {
+            size_t take = (size_t)n;
+            if (app->viewer_diff_text.len + take > 131072) take = 131072 - app->viewer_diff_text.len;
+            pr_str_append(&app->viewer_diff_text, tmp, take);
+        }
+    }
+    close(pfd[0]);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     if (app->viewer_diff_text.len == 0) {
         pr_str_append(&app->viewer_diff_text, "(No unstaged/staged changes vs HEAD for this file.)", 50);
     }
@@ -442,6 +467,16 @@ void pr_app_open_file(PrApp *app, const char *abs_path, const char *display_titl
 
 /* ---------- Panel Views ---------- */
 
+static bool app_block_if_busy(PrApp *app, const char *action) {
+    pthread_mutex_lock(&app->ipc.mu);
+    bool busy = app->ipc.agent_busy;
+    if (busy && action) {
+        snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg), "Stop Nano before %s", action);
+    }
+    pthread_mutex_unlock(&app->ipc.mu);
+    return busy;
+}
+
 static void app_sync_session_ckpt(PrApp *app, bool ensure_id) {
     char ckpt[1024] = {0};
     if (!app->sessions.is_quick_ask) {
@@ -457,6 +492,7 @@ static void app_sync_session_ckpt(PrApp *app, bool ensure_id) {
 
 static void app_set_workspace(PrApp *app, const char *new_path) {
     if (!app || !new_path || !new_path[0]) return;
+    if (app_block_if_busy(app, "switching workspace")) return;
     if (app->editor.dirty && !pr_editor_save(&app->editor)) return;
     strncpy(app->workspace_root, new_path, sizeof(app->workspace_root) - 1);
     app->workspace_root[sizeof(app->workspace_root) - 1] = '\0';
@@ -1912,12 +1948,13 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
         if (strcmp(app->composer.buf, "/reset") != 0) {
             app_sync_session_ckpt(app, true);
         }
-        pr_ipc_send_user_message_ex(&app->ipc, app->composer.buf,
-                                     app->attached_image_path, app->attached_image_page);
-        app->chat_scroll_to_bottom = true;
-        pr_text_edit_clear(&app->composer);
-        app->attached_image_path[0] = '\0';
-        app->attached_image_page = 0;
+        if (pr_ipc_send_user_message_ex(&app->ipc, app->composer.buf,
+                                        app->attached_image_path, app->attached_image_page)) {
+            app->chat_scroll_to_bottom = true;
+            pr_text_edit_clear(&app->composer);
+            app->attached_image_path[0] = '\0';
+            app->attached_image_page = 0;
+        }
     }
 }
 
@@ -1974,11 +2011,15 @@ static void vrule_text_toolbar(PrApp *app, PrRect hdr, PrRect clip, float *io_rx
         (void)pr_ipc_toggle_pin(&app->ipc, app->viewer_title, perr, sizeof(perr));
     }
     rx -= (pin_w + 6.0f);
-    if (pr_ui_button(ui, pr_ui_hash("fv_save"), pr_rect(rx - 48.0f, by0, rx, by1), clip,
-                     app->editor.dirty ? "Save*" : "Save", app->editor.dirty)) {
-        if (pr_editor_save(&app->editor)) app->vault_idx.dirty = true;
+    const char *save_lbl = app->editor.read_only ? "RO >2M"
+                         : (app->editor.conflict_on_disk ? "Force*"
+                         : (app->editor.dirty ? "Save*" : "Save"));
+    float save_w = (app->editor.read_only || app->editor.conflict_on_disk) ? 58.0f : 48.0f;
+    if (pr_ui_button(ui, pr_ui_hash("fv_save"), pr_rect(rx - save_w, by0, rx, by1), clip,
+                     save_lbl, app->editor.dirty || app->editor.conflict_on_disk)) {
+        if (!app->editor.read_only && pr_editor_save_force(&app->editor)) app->vault_idx.dirty = true;
     }
-    rx -= 56.0f;
+    rx -= (save_w + 8.0f);
     if (app->editor.is_markdown) {
         static const char *MODE_LBLS[3] = { "Edit", "Split", "Preview" };
         static const PrEditMode MODE_VALS[3] = { PR_EDIT_SOURCE, PR_EDIT_SPLIT, PR_EDIT_PREVIEW };
@@ -1992,7 +2033,12 @@ static void vrule_text_toolbar(PrApp *app, PrRect hdr, PrRect clip, float *io_rx
     *io_rx = rx;
 }
 static void vrule_text_title(const PrApp *app, char *out, size_t cap) {
-    if (app->viewer_title[0]) snprintf(out, cap, "%s%s", app->viewer_title, app->editor.dirty ? " *" : "");
+    if (app->viewer_title[0]) {
+        const char *tag = app->editor.truncated_on_load ? " [read-only >2 MiB]"
+                        : (app->editor.conflict_on_disk ? " [disk changed!]"
+                        : (app->editor.dirty ? " *" : ""));
+        snprintf(out, cap, "%s%s", app->viewer_title, tag);
+    }
     else snprintf(out, cap, "Editor — Cmd+N new note, Cmd+P quick open, or pick a file");
 }
 static void vrule_text_body(PrApp *app, PrRect body, PrRect clip) {
@@ -2852,25 +2898,31 @@ static void draw_view_sessions(PrApp *app, PrRect r, PrRect clip) {
     float b2 = compact ? fmaxf(58.0f, hw - b1 - b3 - 2.0f * gap) : 76.0f;
 
     if (pr_ui_button(ui, pr_ui_hash("sess_new"), pr_rect(hdr.x0, hdr.y0, hdr.x0 + b1, hdr.y1), clip, "+ Thread", true)) {
-        pr_ipc_reset(&app->ipc);
-        pr_sessions_new_thread(&app->sessions, NULL);
-        app_sync_session_ckpt(app, false);
-        app_focus_view(app, VIEW_CONVERSATION);
+        if (!app_block_if_busy(app, "starting a new thread")) {
+            pr_ipc_reset(&app->ipc);
+            pr_sessions_new_thread(&app->sessions, NULL);
+            app_sync_session_ckpt(app, false);
+            app_focus_view(app, VIEW_CONVERSATION);
+        }
     }
     if (pr_ui_button(ui, pr_ui_hash("sess_quick"), pr_rect(hdr.x0 + b1 + gap, hdr.y0, hdr.x0 + b1 + gap + b2, hdr.y1), clip,
                      compact ? "Quick" : "Quick Ask", app->sessions.is_quick_ask)) {
-        pr_ipc_reset(&app->ipc);
-        pr_sessions_enter_quick_ask(&app->sessions);
-        app_sync_session_ckpt(app, false);
-        app_focus_view(app, VIEW_CONVERSATION);
+        if (!app_block_if_busy(app, "switching to Quick Ask")) {
+            pr_ipc_reset(&app->ipc);
+            pr_sessions_enter_quick_ask(&app->sessions);
+            app_sync_session_ckpt(app, false);
+            app_focus_view(app, VIEW_CONVERSATION);
+        }
     }
     if (pr_ui_button(ui, pr_ui_hash("sess_fork"), pr_rect(hdr.x0 + b1 + gap + b2 + gap, hdr.y0, hdr.x0 + b1 + gap + b2 + gap + b3, hdr.y1), clip, "Fork", false)) {
-        char nid[48] = {0};
-        if (pr_sessions_fork_active(&app->sessions, &app->ipc, nid, sizeof(nid))) {
-            char ckpt[1024];
-            pr_sessions_ckpt_path(&app->sessions, nid, ckpt, sizeof(ckpt));
-            app_sync_session_ckpt(app, false);
-            pr_ipc_checkpoint(&app->ipc, ckpt);
+        if (!app_block_if_busy(app, "forking thread")) {
+            char nid[48] = {0};
+            if (pr_sessions_fork_active(&app->sessions, &app->ipc, nid, sizeof(nid))) {
+                char ckpt[1024];
+                pr_sessions_ckpt_path(&app->sessions, nid, ckpt, sizeof(ckpt));
+                app_sync_session_ckpt(app, false);
+                pr_ipc_checkpoint(&app->ipc, ckpt);
+            }
         }
     }
 
@@ -2940,15 +2992,19 @@ static void draw_view_sessions(PrApp *app, PrRect r, PrRect clip) {
     pr_ui_scroll_end(ui, &sc, (y + sc.scroll_y) - list_r.y0 + 12.0f);
 
     if (del_id[0]) {
-        pr_sessions_delete(&app->sessions, del_id);
-        app_sync_session_ckpt(app, false);
-    } else if (load_id[0]) {
-        char ckpt[1024] = {0};
-        if (pr_sessions_load(&app->sessions, load_id, &app->ipc, ckpt, sizeof(ckpt))) {
+        if (strcmp(del_id, app->sessions.active_id) != 0 || !app_block_if_busy(app, "deleting active thread")) {
+            pr_sessions_delete(&app->sessions, del_id);
             app_sync_session_ckpt(app, false);
-            if (ckpt[0]) pr_ipc_restore(&app->ipc, ckpt);
-            app->chat_scroll_to_bottom = true;
-            app_focus_view(app, VIEW_CONVERSATION);
+        }
+    } else if (load_id[0]) {
+        if (!app_block_if_busy(app, "switching threads")) {
+            char ckpt[1024] = {0};
+            if (pr_sessions_load(&app->sessions, load_id, &app->ipc, ckpt, sizeof(ckpt))) {
+                app_sync_session_ckpt(app, false);
+                if (ckpt[0]) pr_ipc_restore(&app->ipc, ckpt);
+                app->chat_scroll_to_bottom = true;
+                app_focus_view(app, VIEW_CONVERSATION);
+            }
         }
     }
 }
@@ -3340,16 +3396,20 @@ static void draw_command_palette(PrApp *app) {
                 break;
             case 5: pr_ipc_sleep_engine(&app->ipc); break;
             case 6:
-                pr_ipc_reset(&app->ipc);
-                pr_sessions_enter_quick_ask(&app->sessions);
-                app_sync_session_ckpt(app, false);
-                app_focus_view(app, VIEW_CONVERSATION);
+                if (!app_block_if_busy(app, "switching to Quick Ask")) {
+                    pr_ipc_reset(&app->ipc);
+                    pr_sessions_enter_quick_ask(&app->sessions);
+                    app_sync_session_ckpt(app, false);
+                    app_focus_view(app, VIEW_CONVERSATION);
+                }
                 break;
             case 7:
-                pr_ipc_reset(&app->ipc);
-                pr_sessions_new_thread(&app->sessions, NULL);
-                app_sync_session_ckpt(app, false);
-                app_focus_view(app, VIEW_CONVERSATION);
+                if (!app_block_if_busy(app, "starting a new thread")) {
+                    pr_ipc_reset(&app->ipc);
+                    pr_sessions_new_thread(&app->sessions, NULL);
+                    app_sync_session_ckpt(app, false);
+                    app_focus_view(app, VIEW_CONVERSATION);
+                }
                 break;
             case 8:
                 app_sync_session_ckpt(app, true);

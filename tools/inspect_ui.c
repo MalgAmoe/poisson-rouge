@@ -650,6 +650,7 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         PrToolCall tc = {0};
         snprintf(tc.name, sizeof(tc.name), "write_file");
         pr_buf_puts(&tc.args_json, "{\"path\":\"ideas/plan.md\",\"content\":\"# Plan\\nCreated by Nano.\\n\"}");
+        tc.complete = true;
         PrToolResult tres;
         pr_tools_execute(&app->ipc.tools, &tc, &tres);
         pr_ipc_note_tool_mutation(&app->ipc, tc.name, &tres);

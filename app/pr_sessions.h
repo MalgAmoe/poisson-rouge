@@ -19,7 +19,7 @@
 extern "C" {
 #endif
 
-#define PR_MAX_SESSIONS 64
+#define PR_MAX_SESSIONS 128
 
 typedef struct {
     char    id[48];
