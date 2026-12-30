@@ -618,15 +618,16 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
         "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative path to the file\"}},\"required\":[\"path\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"grep\","
-        "\"description\":\"Search text files across the workspace (or a single file/line range) using literal text or POSIX extended regex (e.g. a|b). Returns bounded matches plus a match-density map across the rest of the file.\","
+        "\"description\":\"Search text files across the workspace (or a single file/line range) using literal text or POSIX extended regex (e.g. a|b). Directory searches cap matches per file and globally, trimming long lines and listing remaining matched files; use glob (e.g. '*.md', '!*.html') to narrow.\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
         "\"pattern\":{\"type\":\"string\",\"description\":\"Text or POSIX extended regex pattern\"},"
         "\"path\":{\"type\":\"string\",\"description\":\"Optional relative subdirectory or file\"},"
+        "\"glob\":{\"type\":\"string\",\"description\":\"Optional filename glob filter for directory searches (e.g. '*.md', '!*.html')\"},"
         "\"ignore_case\":{\"type\":\"boolean\",\"description\":\"Case-insensitive match (default true)\"},"
         "\"context\":{\"type\":\"integer\",\"description\":\"Context lines before/after each match (0-5, default 0)\"},"
         "\"start_line\":{\"type\":\"integer\",\"description\":\"Optional 1-indexed start line when searching a file\"},"
         "\"end_line\":{\"type\":\"integer\",\"description\":\"Optional 1-indexed inclusive end line when searching a file\"},"
-        "\"max_results\":{\"type\":\"integer\",\"description\":\"Max matches to show (default 35, max 150)\"}},"
+        "\"max_results\":{\"type\":\"integer\",\"description\":\"Max total matches to show (default 35, max 150)\"}},"
         "\"required\":[\"pattern\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"read_file\","
@@ -1042,9 +1043,9 @@ static void exec_list_dir(PrTools *t, const char *args_json, PrToolResult *res) 
 }
 
 /* Native recursive grep fallback + subprocess helper */
-static bool run_capture_argv(const char *const *argv, const char *cwd, int timeout_s,
-                             bool (*is_cancelled)(void *), void *cancel_ud,
-                             PrBuf *out, int *out_exit) {
+static bool run_capture_argv_ex(const char *const *argv, const char *cwd, int timeout_s,
+                                bool (*is_cancelled)(void *), void *cancel_ud,
+                                PrBuf *out, int *out_exit, size_t max_line_bytes) {
     int pfd[2];
     if (pipe(pfd) != 0) return false;
 
@@ -1076,11 +1077,45 @@ static bool run_capture_argv(const char *const *argv, const char *cwd, int timeo
     bool exited = false;
     int status = 0;
     char tmp[4096];
+    const size_t cap_bytes = (max_line_bytes > 0) ? 262144u : 131072u;
+    size_t cur_line_len = 0;
+    bool line_clipped = false;
 
     for (;;) {
         ssize_t n = read(pfd[0], tmp, sizeof(tmp));
         if (n > 0) {
-            if (out->len < 131072) pr_buf_append(out, tmp, (size_t)n);
+            if (max_line_bytes == 0) {
+                if (out->len < cap_bytes) pr_buf_append(out, tmp, (size_t)n);
+            } else if (out->len < cap_bytes) {
+                const char *p = tmp;
+                const char *end = tmp + n;
+                while (p < end && out->len < cap_bytes) {
+                    const char *nl = memchr(p, '\n', (size_t)(end - p));
+                    const char *seg_end = nl ? nl : end;
+                    size_t seg_len = (size_t)(seg_end - p);
+                    if (!line_clipped) {
+                        if (cur_line_len + seg_len <= max_line_bytes) {
+                            pr_buf_append(out, p, seg_len);
+                            cur_line_len += seg_len;
+                        } else {
+                            size_t take = (max_line_bytes > cur_line_len) ? (max_line_bytes - cur_line_len) : 0;
+                            while (take > 0 && ((unsigned char)p[take] & 0xC0u) == 0x80u) take--;
+                            if (take > 0) pr_buf_append(out, p, take);
+                            pr_buf_puts(out, "...");
+                            cur_line_len = max_line_bytes;
+                            line_clipped = true;
+                        }
+                    }
+                    if (nl) {
+                        pr_buf_append(out, "\n", 1);
+                        cur_line_len = 0;
+                        line_clipped = false;
+                        p = nl + 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
             continue;
         }
         if (n == 0) {
@@ -1127,6 +1162,12 @@ static bool run_capture_argv(const char *const *argv, const char *cwd, int timeo
         else *out_exit = 0;
     }
     return true;
+}
+
+static bool run_capture_argv(const char *const *argv, const char *cwd, int timeout_s,
+                             bool (*is_cancelled)(void *), void *cancel_ud,
+                             PrBuf *out, int *out_exit) {
+    return run_capture_argv_ex(argv, cwd, timeout_s, is_cancelled, cancel_ud, out, out_exit, 0);
 }
 
 static bool str_contains_ci(const char *hay, const char *ned) {
@@ -1491,6 +1532,33 @@ static void exec_file_map(PrTools *t, const char *args_json, PrToolResult *res) 
     pr_buf_free(&path_arg);
 }
 
+/* Strip leading PCRE inline flags like (?i) or (?im) so POSIX ERE regcomp/BSD grep behave consistently */
+static const char *strip_pcre_inline_flags(const char *pat, bool *io_ignore_case) {
+    if (!pat) return "";
+    while (pat[0] == '(' && pat[1] == '?') {
+        const char *q = pat + 2;
+        bool valid = false;
+        bool neg = false;
+        bool saw_i = false, i_val = true;
+        while (*q && *q != ')') {
+            if (*q == '-') {
+                neg = true;
+            } else if (*q == 'i' || *q == 'm' || *q == 's' || *q == 'x') {
+                valid = true;
+                if (*q == 'i') { saw_i = true; i_val = !neg; }
+            } else {
+                valid = false;
+                break;
+            }
+            q++;
+        }
+        if (!valid || *q != ')') break;
+        if (saw_i && io_ignore_case) *io_ignore_case = i_val;
+        pat = q + 1;
+    }
+    return pat;
+}
+
 /* Single-file fast pure-C regex/literal grep with context, line range, and full-file Match Density Map */
 static void grep_single_file_smart(PrTools *t, const char *abs_p, const char *norm_rel,
                                    const char *pat, bool ignore_case, int context,
@@ -1504,10 +1572,11 @@ static void grep_single_file_smart(PrTools *t, const char *abs_p, const char *no
         return;
     }
 
+    pat = strip_pcre_inline_flags(pat, &ignore_case);
     regex_t rx;
     bool use_rx = false;
     int rflags = REG_EXTENDED | (ignore_case ? REG_ICASE : 0);
-    if (regcomp(&rx, pat, rflags) == 0) use_rx = true;
+    if (pat[0] && regcomp(&rx, pat, rflags) == 0) use_rx = true;
 
     /* Index lines once */
     int cap_l = 256, n_lines = 0;
@@ -1589,7 +1658,8 @@ static void grep_single_file_smart(PrTools *t, const char *abs_p, const char *no
         total_matches++;
         if (first_hit_line == 0) first_hit_line = i + 1;
 
-        if (shown_matches < max_results) {
+        const size_t grep_budget = PR_MAX_TOOL_CHARS - 900u;
+        if (shown_matches < max_results && res->output.len < grep_budget) {
             int c0 = (i - context > lo) ? (i - context) : lo;
             int c1 = (i + context < hi - 1) ? (i + context) : (hi - 1);
             if (last_emitted >= 0 && c0 > last_emitted + 1 && context > 0) {
@@ -1611,8 +1681,9 @@ static void grep_single_file_smart(PrTools *t, const char *abs_p, const char *no
             }
             shown_matches++;
             last_shown_line = i + 1;
-            if (shown_matches == max_results) rem_start = i + 1;
+            if (shown_matches == max_results || res->output.len >= grep_budget) rem_start = i + 1;
         } else {
+            if (rem_start == 0) rem_start = i + 1;
             int span = hi - rem_start;
             int bi = (span > 0) ? (int)(((int64_t)(i - rem_start) * 4) / span) : 0;
             if (bi < 0) bi = 0;
@@ -1654,12 +1725,171 @@ static void grep_single_file_smart(PrTools *t, const char *abs_p, const char *no
     free(content);
 }
 
+typedef struct {
+    char path[256];
+    int  total;
+    int  shown;
+} DirGrepFile;
+
+static int cmp_dir_grep_file_desc(const void *a, const void *b) {
+    const DirGrepFile *fa = (const DirGrepFile *)a;
+    const DirGrepFile *fb = (const DirGrepFile *)b;
+    if (fb->total != fa->total) return fb->total - fa->total;
+    return strcmp(fa->path, fb->path);
+}
+
+/* Parse `path:lineno:content` match lines from rg / BSD grep output. */
+static bool parse_grep_match_line(const char *line, size_t len,
+                                  const char **out_path, size_t *out_plen, int *out_lineno) {
+    const char *end = line + len;
+    const char *c1 = memchr(line, ':', len);
+    if (!c1 || c1 == line) return false;
+    const char *d = c1 + 1;
+    if (d >= end || !isdigit((unsigned char)*d)) return false;
+    int ln = 0;
+    while (d < end && isdigit((unsigned char)*d)) {
+        if (ln < 10000000) ln = ln * 10 + (*d - '0');
+        d++;
+    }
+    if (d >= end || *d != ':') return false;
+    const char *p = line;
+    size_t plen = (size_t)(c1 - line);
+    if (plen >= 2 && p[0] == '.' && p[1] == '/') { p += 2; plen -= 2; }
+    *out_path = p;
+    *out_plen = plen;
+    *out_lineno = ln;
+    return true;
+}
+
+static void format_dir_grep_output(const PrBuf *raw, const char *pat, int max_results, int per_file,
+                                   PrBuf *out, char *jump_path, size_t jump_cap, int *jump_line) {
+    if (!raw->data || raw->len == 0) {
+        pr_buf_printf(out, "No matches for '%s'.", pat);
+        return;
+    }
+
+    DirGrepFile files[256];
+    int n_files = 0;
+    int extra_files = 0;
+    int total_matches = 0;
+    int shown_matches = 0;
+    bool emitting = true;
+    const size_t grep_budget = PR_MAX_TOOL_CHARS - 900u;
+
+    const char *p = raw->data;
+    const char *end = raw->data + raw->len;
+    while (p < end) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t llen = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        while (llen > 0 && p[llen - 1] == '\r') llen--;
+
+        const char *fpath = NULL;
+        size_t fplen = 0;
+        int lineno = 0;
+        if (parse_grep_match_line(p, llen, &fpath, &fplen, &lineno)) {
+            total_matches++;
+            if (total_matches == 1 && jump_path && jump_cap > 0 && fplen < jump_cap) {
+                memcpy(jump_path, fpath, fplen);
+                jump_path[fplen] = '\0';
+                if (jump_line) *jump_line = lineno;
+            }
+            int fidx = -1;
+            for (int i = 0; i < n_files; i++) {
+                if (strlen(files[i].path) == fplen && memcmp(files[i].path, fpath, fplen) == 0) {
+                    fidx = i;
+                    break;
+                }
+            }
+            if (fidx < 0) {
+                if (n_files < 256) {
+                    fidx = n_files++;
+                    size_t cp = (fplen < sizeof(files[fidx].path) - 1) ? fplen : (sizeof(files[fidx].path) - 1);
+                    memcpy(files[fidx].path, fpath, cp);
+                    files[fidx].path[cp] = '\0';
+                    files[fidx].total = 0;
+                    files[fidx].shown = 0;
+                } else {
+                    extra_files++;
+                }
+            }
+            if (fidx >= 0) files[fidx].total++;
+
+            if (shown_matches < max_results && out->len < grep_budget) {
+                const char *emit = p;
+                size_t elen = llen;
+                if (elen >= 2 && emit[0] == '.' && emit[1] == '/') { emit += 2; elen -= 2; }
+                pr_buf_append(out, emit, elen);
+                pr_buf_append(out, "\n", 1);
+                shown_matches++;
+                if (fidx >= 0) files[fidx].shown++;
+                emitting = true;
+            } else {
+                emitting = false;
+            }
+        } else if (llen > 0 && emitting && shown_matches < max_results && out->len < grep_budget) {
+            /* Context line (`path-lineno-text`) or hunk separator `--` */
+            const char *emit = p;
+            size_t elen = llen;
+            if (elen >= 2 && emit[0] == '.' && emit[1] == '/') { emit += 2; elen -= 2; }
+            pr_buf_append(out, emit, elen);
+            pr_buf_append(out, "\n", 1);
+        }
+
+        if (!nl) break;
+        p = nl + 1;
+    }
+
+    if (total_matches == 0) {
+        /* Pass through stderr / regex errors if any, otherwise report clean zero-match */
+        size_t cp = (raw->len < 1500) ? raw->len : 1500;
+        pr_buf_append(out, raw->data, cp);
+        return;
+    }
+
+    bool any_per_file_cap = false;
+    DirGrepFile more_list[256];
+    int n_more = 0;
+    for (int i = 0; i < n_files; i++) {
+        if (files[i].total >= per_file) any_per_file_cap = true;
+        if (files[i].total > files[i].shown || files[i].total >= per_file) {
+            more_list[n_more++] = files[i];
+        }
+    }
+
+    if (total_matches > shown_matches || any_per_file_cap || extra_files > 0) {
+        if (n_more > 1) qsort(more_list, (size_t)n_more, sizeof(DirGrepFile), cmp_dir_grep_file_desc);
+        pr_buf_printf(out, "[Showing %d of %d%s matches across %d%s file%s (max %d/file).",
+                      shown_matches, total_matches, any_per_file_cap ? "+" : "",
+                      n_files + extra_files, extra_files > 0 ? "+" : "",
+                      (n_files + extra_files == 1) ? "" : "s", per_file);
+        if (n_more > 0) {
+            pr_buf_puts(out, " More in: ");
+            int lim = (n_more < 10) ? n_more : 10;
+            for (int i = 0; i < lim; i++) {
+                if (i > 0) pr_buf_puts(out, ", ");
+                pr_buf_printf(out, "%s (%d%s)", more_list[i].path, more_list[i].total,
+                              more_list[i].total >= per_file ? "+" : "");
+            }
+            if (n_more > lim || extra_files > 0) {
+                pr_buf_printf(out, ", +%d more", (n_more - lim) + extra_files);
+            }
+            pr_buf_puts(out, ".");
+        }
+        pr_buf_puts(out, " Narrow with path= or glob= (e.g. glob=\"*.md\").]");
+    } else {
+        pr_buf_printf(out, "[%d match%s across %d file%s]",
+                      total_matches, total_matches == 1 ? "" : "es",
+                      n_files, n_files == 1 ? "" : "s");
+    }
+}
+
 static void exec_grep(PrTools *t, const char *args_json, PrToolResult *res) {
-    PrBuf pat = {0}, path_arg = {0};
+    PrBuf pat = {0}, path_arg = {0}, glob_arg = {0};
     bool ignore_case = true;
     int context = 0, start_line = 0, end_line = 0, max_results = 35;
     pr_json_get_str(args_json, "pattern", &pat);
     pr_json_get_str(args_json, "path", &path_arg);
+    pr_json_get_str(args_json, "glob", &glob_arg);
     pr_json_get_bool(args_json, "ignore_case", &ignore_case);
     pr_json_get_int(args_json, "context", &context);
     pr_json_get_int(args_json, "start_line", &start_line);
@@ -1703,24 +1933,35 @@ static void exec_grep(PrTools *t, const char *args_json, PrToolResult *res) {
         goto done;
     }
 
-    /* Directory search: ripgrep first, else macOS /usr/bin/grep -rnEI, else native walker */
+    /* Directory search: ripgrep first, else macOS /usr/bin/grep -rnEI, else native walker.
+     * Cap per-file matches (<=10) and trim long lines on the pipe so 1 noisy HTML/JSON file
+     * never starves the rest of the workspace. */
     const char *rg_bin = NULL;
     if (access("/opt/homebrew/bin/rg", X_OK) == 0) rg_bin = "/opt/homebrew/bin/rg";
     else if (access("/usr/local/bin/rg", X_OK) == 0) rg_bin = "/usr/local/bin/rg";
 
-    char max_arg[32], ctx_arg[16];
-    snprintf(max_arg, sizeof(max_arg), "%d", max_results);
+    int per_file = (max_results < 10) ? max_results : 10;
+    char per_file_arg[32], ctx_arg[16];
+    snprintf(per_file_arg, sizeof(per_file_arg), "%d", per_file);
     snprintf(ctx_arg, sizeof(ctx_arg), "%d", context);
 
+    PrBuf raw_out = {0};
     if (rg_bin) {
-        const char *argv[16];
+        const char *argv[24];
         int ac = 0;
         argv[ac++] = rg_bin;
         argv[ac++] = "--no-heading";
         argv[ac++] = "--line-number";
         argv[ac++] = "--color=never";
+        argv[ac++] = "--max-columns";
+        argv[ac++] = "220";
+        argv[ac++] = "--max-columns-preview";
         argv[ac++] = "--max-count";
-        argv[ac++] = max_arg;
+        argv[ac++] = per_file_arg;
+        if (glob_arg.data && glob_arg.data[0]) {
+            argv[ac++] = "-g";
+            argv[ac++] = glob_arg.data;
+        }
         if (context > 0) { argv[ac++] = "-C"; argv[ac++] = ctx_arg; }
         if (ignore_case) argv[ac++] = "-i";
         argv[ac++] = "--";
@@ -1729,54 +1970,58 @@ static void exec_grep(PrTools *t, const char *args_json, PrToolResult *res) {
         argv[ac] = NULL;
 
         int ec = 0;
-        run_capture_argv(argv, t->workspace_real, 12, t->is_cancelled, t->cancel_ud, &res->output, &ec);
+        run_capture_argv_ex(argv, t->workspace_real, 12, t->is_cancelled, t->cancel_ud, &raw_out, &ec, 240u);
         res->ok = true;
-        if (res->output.len == 0) pr_buf_printf(&res->output, "No matches for '%s'.", pat.data);
     } else if (access("/usr/bin/grep", X_OK) == 0) {
-        const char *argv[18];
+        bool eff_icase = ignore_case;
+        const char *eff_pat = strip_pcre_inline_flags(pat.data, &eff_icase);
+        char glob_flag[280] = {0};
+        const char *argv[22];
         int ac = 0;
         argv[ac++] = "/usr/bin/grep";
         argv[ac++] = "-rnEI";
         argv[ac++] = "-m";
-        argv[ac++] = max_arg;
+        argv[ac++] = per_file_arg;
         if (context > 0) { argv[ac++] = "-C"; argv[ac++] = ctx_arg; }
         argv[ac++] = "--exclude-dir=.git";
         argv[ac++] = "--exclude-dir=build";
         argv[ac++] = "--exclude-dir=weights";
-        if (ignore_case) argv[ac++] = "-i";
+        if (glob_arg.data && glob_arg.data[0]) {
+            if (glob_arg.data[0] == '!' && glob_arg.data[1]) {
+                snprintf(glob_flag, sizeof(glob_flag), "--exclude=%s", glob_arg.data + 1);
+            } else {
+                snprintf(glob_flag, sizeof(glob_flag), "--include=%s", glob_arg.data);
+            }
+            argv[ac++] = glob_flag;
+        }
+        if (eff_icase) argv[ac++] = "-i";
         argv[ac++] = "--";
-        argv[ac++] = pat.data;
+        argv[ac++] = eff_pat[0] ? eff_pat : pat.data;
         argv[ac++] = norm_rel[0] ? norm_rel : ".";
         argv[ac] = NULL;
 
         int ec = 0;
-        run_capture_argv(argv, t->workspace_real, 12, t->is_cancelled, t->cancel_ud, &res->output, &ec);
+        run_capture_argv_ex(argv, t->workspace_real, 12, t->is_cancelled, t->cancel_ud, &raw_out, &ec, 240u);
         res->ok = true;
-        if (res->output.len == 0) pr_buf_printf(&res->output, "No matches for '%s'.", pat.data);
     } else {
         int matches = 0;
-        grep_walk(t->workspace_real, abs_p, pat.data, ignore_case, &res->output, &matches, max_results);
+        bool eff_icase = ignore_case;
+        const char *eff_pat = strip_pcre_inline_flags(pat.data, &eff_icase);
+        grep_walk(t->workspace_real, abs_p, eff_pat[0] ? eff_pat : pat.data, eff_icase, &raw_out, &matches, max_results);
         res->ok = true;
-        if (matches == 0) pr_buf_printf(&res->output, "No matches for '%s'.", pat.data);
     }
+
+    format_dir_grep_output(&raw_out, pat.data, max_results, per_file,
+                           &res->output, res->jump_path, sizeof(res->jump_path), &res->jump_line);
+    pr_buf_free(&raw_out);
 
     snprintf(res->summary, sizeof(res->summary), "grep \"%s\"%s%s",
              pat.data, norm_rel[0] ? " in " : "", norm_rel);
-    if (res->output.data) {
-        const char *c1 = strchr(res->output.data, ':');
-        if (c1 && (size_t)(c1 - res->output.data) < sizeof(res->jump_path)) {
-            int ln = atoi(c1 + 1);
-            if (ln > 0) {
-                memcpy(res->jump_path, res->output.data, (size_t)(c1 - res->output.data));
-                res->jump_path[c1 - res->output.data] = '\0';
-                res->jump_line = ln;
-            }
-        }
-    }
 
 done:
     pr_buf_free(&pat);
     pr_buf_free(&path_arg);
+    pr_buf_free(&glob_arg);
 }
 
 static void record_read_stamp(PrTools *t, const char *abs_p) {

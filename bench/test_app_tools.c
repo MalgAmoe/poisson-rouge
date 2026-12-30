@@ -748,6 +748,69 @@ int main(void) {
         printf("[OK] session .prckpt header validation (stale/corrupt rejected, matching accepted)\n");
     }
 
+    /* 21. Directory grep fairness (minified HTML line trim, per-file cap, global cap, glob filter) + (?i) parity */
+    {
+        char gdir[512];
+        snprintf(gdir, sizeof(gdir), "%s/grep_box", tmp_dir);
+        mkdir(gdir, 0755);
+
+        /* Giant minified HTML line (~200 KB on line 1) that would otherwise starve pipe + truncate output */
+        char hpath[600];
+        snprintf(hpath, sizeof(hpath), "%s/a_minified.html", gdir);
+        FILE *hf = fopen(hpath, "wb");
+        assert(hf != NULL);
+        fprintf(hf, "<div>NEEDLE_TOKEN ");
+        for (int k = 0; k < 20000; k++) fprintf(hf, "0123456789");
+        fprintf(hf, "</div>\n");
+        for (int k = 0; k < 25; k++) fprintf(hf, "<p>NEEDLE_TOKEN row %d</p>\n", k);
+        fclose(hf);
+
+        /* Multiple clean markdown files */
+        for (int fi = 0; fi < 4; fi++) {
+            char mpath[600];
+            snprintf(mpath, sizeof(mpath), "%s/note_%d.md", gdir, fi);
+            FILE *mf = fopen(mpath, "wb");
+            assert(mf != NULL);
+            for (int k = 0; k < 15; k++) fprintf(mf, "Line %d mentions NEEDLE_TOKEN in note %d\n", k + 1, fi);
+            fclose(mf);
+        }
+
+        /* Directory grep with max_results=12: must NOT get truncated by 200KB HTML line, must stay inside budget,
+         * and must include per-file summary footer */
+        exec_helper(&tools, "grep", "{\"pattern\":\"NEEDLE_TOKEN\",\"path\":\"grep_box\",\"max_results\":12}", &r);
+        assert(r.ok && !r.truncated);
+        assert(strstr(r.output.data, "Showing 12 of") != NULL);
+        assert(strstr(r.output.data, "More in:") != NULL);
+        assert(strstr(r.output.data, "note_") != NULL);
+        pr_tool_result_free(&r);
+
+        /* glob="*.md" excludes the noisy HTML file completely */
+        exec_helper(&tools, "grep", "{\"pattern\":\"NEEDLE_TOKEN\",\"path\":\"grep_box\",\"glob\":\"*.md\",\"max_results\":15}", &r);
+        assert(r.ok && !r.truncated);
+        assert(strstr(r.output.data, "a_minified.html") == NULL);
+        assert(strstr(r.output.data, "note_") != NULL);
+        pr_tool_result_free(&r);
+
+        /* glob="!*.html" also excludes HTML */
+        exec_helper(&tools, "grep", "{\"pattern\":\"NEEDLE_TOKEN\",\"path\":\"grep_box\",\"glob\":\"!*.html\",\"max_results\":15}", &r);
+        assert(r.ok && !r.truncated);
+        assert(strstr(r.output.data, "a_minified.html") == NULL);
+        assert(strstr(r.output.data, "note_") != NULL);
+        pr_tool_result_free(&r);
+
+        /* (?i) PCRE inline flag works identically on single-file and directory grep */
+        exec_helper(&tools, "grep", "{\"pattern\":\"(?i)(needle_token|other)\",\"path\":\"grep_box/note_0.md\",\"ignore_case\":false}", &r);
+        assert(r.ok && strstr(r.output.data, "NEEDLE_TOKEN") != NULL);
+        assert(strstr(r.output.data, "No matches") == NULL);
+        pr_tool_result_free(&r);
+
+        exec_helper(&tools, "grep", "{\"pattern\":\"(?i)(needle_token|other)\",\"path\":\"grep_box\",\"glob\":\"*.md\",\"ignore_case\":false,\"max_results\":5}", &r);
+        assert(r.ok && strstr(r.output.data, "NEEDLE_TOKEN") != NULL);
+        pr_tool_result_free(&r);
+
+        printf("[OK] directory grep (line-trim pipe, per-file/global caps, glob filter, (?i) parity)\n");
+    }
+
     pr_tools_destroy(&tools);
 
     /* Cleanup temp dirs */
