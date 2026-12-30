@@ -21,6 +21,20 @@ static void sess_json_path(const PrSessionStore *st, const char *id, char *out, 
     snprintf(out, cap, "%s/%s.json", st->sessions_dir, id);
 }
 
+/* Read the 12-byte prefix of a .prckpt header: magic ("CKPT"), version (1), n_tokens. */
+static bool prckpt_read_n_tokens(const char *path, uint32_t *out_n_tokens) {
+    if (out_n_tokens) *out_n_tokens = 0;
+    if (!path || !path[0]) return false;
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    uint32_t hdr[3] = {0, 0, 0};
+    size_t nr = fread(hdr, sizeof(uint32_t), 3, f);
+    fclose(f);
+    if (nr != 3 || hdr[0] != 0x54504B43U || hdr[1] != 1u) return false;
+    if (out_n_tokens) *out_n_tokens = hdr[2];
+    return true;
+}
+
 static int cmp_session_meta(const void *a, const void *b) {
     const PrSessionMeta *sa = (const PrSessionMeta *)a;
     const PrSessionMeta *sb = (const PrSessionMeta *)b;
@@ -90,7 +104,8 @@ void pr_sessions_refresh(PrSessionStore *st) {
 
         char ckpt[1024];
         pr_sessions_ckpt_path(st, m->id, ckpt, sizeof(ckpt));
-        m->has_ckpt = (access(ckpt, R_OK) == 0);
+        uint32_t ckpt_toks = 0;
+        m->has_ckpt = (m->pos > 0 && prckpt_read_n_tokens(ckpt, &ckpt_toks) && ckpt_toks == m->pos);
         free(buf);
     }
     closedir(d);
@@ -386,13 +401,15 @@ bool pr_sessions_load(PrSessionStore *st, const char *id, PrIpc *ipc,
     st->last_saved_n_turns = ipc->n_turns;
     pr_tools_clear_memory_mounts(&ipc->tools, true);
     ipc->kv_needs_sync = true;
+    ipc->restore_in_flight = false;
     ipc->base_initialized = false;
     ipc->pending_restore_ckpt[0] = '\0';
     bool has_ckpt = false;
     {
         char ckpt[1024];
         pr_sessions_ckpt_path(st, id, ckpt, sizeof(ckpt));
-        if (access(ckpt, R_OK) == 0) {
+        uint32_t ckpt_toks = 0;
+        if (ipc->pos > 0 && prckpt_read_n_tokens(ckpt, &ckpt_toks) && ckpt_toks == ipc->pos) {
             has_ckpt = true;
             snprintf(ipc->pending_restore_ckpt, sizeof(ipc->pending_restore_ckpt), "%s", ckpt);
             if (out_ckpt_path && ckpt_cap > 0) snprintf(out_ckpt_path, ckpt_cap, "%s", ckpt);

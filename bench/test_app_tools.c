@@ -664,6 +664,90 @@ int main(void) {
         printf("[OK] vault folder creation, rename, move-into-dir, and safety guards\n");
     }
 
+    /* 20. Session .prckpt header validation (accept matching n_tokens, reject stale/corrupt .prckpt) */
+    {
+        PrIpc *ipc = calloc(1, sizeof(PrIpc));
+        assert(ipc != NULL);
+        pr_ipc_init(ipc, NULL, "/tmp/pr_test_unused.sock", tmp_dir);
+
+        /* Create a memory file so mounted_memories round-trip can be verified */
+        exec_helper(&ipc->tools, "save_memory",
+                    "{\"name\":\"ckpt-test\",\"content\":\"Summary: test\\n- fact 1\",\"load\":true}", &r);
+        assert(r.ok);
+        pr_tool_result_free(&r);
+        assert(ipc->tools.n_mounted_memories == 1);
+        ipc->tools.mounted_memories[0].mounted  = true;
+        ipc->tools.mounted_memories[0].kv_start = 2900;
+        ipc->tools.mounted_memories[0].kv_end   = 3100;
+        ipc->tools.mounted_memories[0].tokens   = 200;
+
+        ipc->pos = 3632;
+        ipc->n_turns = 2;
+        ipc->turns[0].role = PR_TURN_USER;
+        pr_str_append(&ipc->turns[0].text, "hello", 5);
+        ipc->turns[1].role = PR_TURN_SYSTEM_NOTE;
+        pr_str_append(&ipc->turns[1].text, "Compacted KV 39628 -> 3632 tok", 30);
+
+        PrSessionStore st;
+        pr_sessions_init(&st, ipc->tools.workspace_real);
+        pr_sessions_new_thread(&st, "Checkpoint Guard Test");
+        char ckpt_path[1024] = {0};
+        assert(pr_sessions_save_active(&st, ipc, ckpt_path, sizeof(ckpt_path)));
+        assert(ckpt_path[0] != '\0');
+        char saved_id[48];
+        snprintf(saved_id, sizeof(saved_id), "%s", st.active_id);
+
+        /* Case A: Stale pre-compaction .prckpt (n_tokens=39628 != json pos=3632) MUST be rejected */
+        FILE *cf = fopen(ckpt_path, "wb");
+        assert(cf != NULL);
+        uint32_t stale_hdr[3] = { 0x54504B43U, 1u, 39628u };
+        assert(fwrite(stale_hdr, sizeof(uint32_t), 3, cf) == 3);
+        fclose(cf);
+
+        pr_sessions_refresh(&st);
+        assert(st.count >= 1 && !st.list[0].has_ckpt);
+
+        char loaded_ckpt[1024] = {0};
+        assert(pr_sessions_load(&st, saved_id, ipc, loaded_ckpt, sizeof(loaded_ckpt)));
+        assert(loaded_ckpt[0] == '\0');
+        assert(ipc->pending_restore_ckpt[0] == '\0');
+        assert(ipc->kv_needs_sync);
+        /* Memory remains queued for clean .prkv remount, NOT keeping stale KV offsets */
+        assert(ipc->tools.n_mounted_memories == 1);
+        assert(!ipc->tools.mounted_memories[0].mounted);
+
+        /* Case B: Corrupt magic header MUST be rejected */
+        cf = fopen(ckpt_path, "wb");
+        assert(cf != NULL);
+        uint32_t bad_hdr[3] = { 0xDEADBEEFU, 1u, 3632u };
+        assert(fwrite(bad_hdr, sizeof(uint32_t), 3, cf) == 3);
+        fclose(cf);
+        assert(pr_sessions_load(&st, saved_id, ipc, loaded_ckpt, sizeof(loaded_ckpt)));
+        assert(loaded_ckpt[0] == '\0');
+
+        /* Case C: Valid matching .prckpt (n_tokens=3632 == json pos=3632) is accepted + mounts preserved */
+        cf = fopen(ckpt_path, "wb");
+        assert(cf != NULL);
+        uint32_t ok_hdr[3] = { 0x54504B43U, 1u, 3632u };
+        assert(fwrite(ok_hdr, sizeof(uint32_t), 3, cf) == 3);
+        fclose(cf);
+
+        pr_sessions_refresh(&st);
+        assert(st.count >= 1 && st.list[0].has_ckpt);
+
+        assert(pr_sessions_load(&st, saved_id, ipc, loaded_ckpt, sizeof(loaded_ckpt)));
+        assert(strcmp(loaded_ckpt, ckpt_path) == 0);
+        assert(strcmp(ipc->pending_restore_ckpt, ckpt_path) == 0);
+        assert(ipc->tools.n_mounted_memories == 1);
+        assert(ipc->tools.mounted_memories[0].mounted);
+        assert(ipc->tools.mounted_memories[0].kv_start == 2900);
+        assert(ipc->tools.mounted_memories[0].kv_end == 3100);
+
+        pr_ipc_destroy(ipc);
+        free(ipc);
+        printf("[OK] session .prckpt header validation (stale/corrupt rejected, matching accepted)\n");
+    }
+
     pr_tools_destroy(&tools);
 
     /* Cleanup temp dirs */

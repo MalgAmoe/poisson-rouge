@@ -442,6 +442,19 @@ void pr_app_open_file(PrApp *app, const char *abs_path, const char *display_titl
 
 /* ---------- Panel Views ---------- */
 
+static void app_sync_session_ckpt(PrApp *app, bool ensure_id) {
+    char ckpt[1024] = {0};
+    if (!app->sessions.is_quick_ask) {
+        if (ensure_id && !app->sessions.active_id[0]) {
+            pr_sessions_new_thread(&app->sessions, NULL);
+        }
+        if (app->sessions.active_id[0]) {
+            pr_sessions_ckpt_path(&app->sessions, app->sessions.active_id, ckpt, sizeof(ckpt));
+        }
+    }
+    pr_ipc_set_session_ckpt(&app->ipc, ckpt);
+}
+
 static void app_set_workspace(PrApp *app, const char *new_path) {
     if (!app || !new_path || !new_path[0]) return;
     if (app->editor.dirty && !pr_editor_save(&app->editor)) return;
@@ -459,6 +472,7 @@ static void app_set_workspace(PrApp *app, const char *new_path) {
     pr_vault_index_rebuild(&app->vault_idx, app->workspace_root);
     pr_ipc_set_workspace(&app->ipc, app->workspace_root);
     pr_sessions_init(&app->sessions, app->ipc.tools.workspace_real[0] ? app->ipc.tools.workspace_real : app->workspace_root);
+    app_sync_session_ckpt(app, false);
     pr_plat_watch_dir(app->plat, app->ipc.tools.workspace_real[0] ? app->ipc.tools.workspace_real : app->workspace_root);
     pr_app_refresh_dir(app);
     pr_app_refresh_memories(app);
@@ -1846,6 +1860,7 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
         if (!is_busy) {
             if (pr_ui_button(ui, pr_ui_hash("chat_compact_now"), pr_rect(warn_r.x1 - 170.0f, warn_r.y0 + 4.0f, warn_r.x1 - 74.0f, warn_r.y1 - 4.0f),
                              clip, "Compact Now", true)) {
+                app_sync_session_ckpt(app, true);
                 pr_ipc_compact(&app->ipc);
             }
             if (pr_ui_button(ui, pr_ui_hash("chat_reset_kv"), pr_rect(warn_r.x1 - 68.0f, warn_r.y0 + 4.0f, warn_r.x1 - 10.0f, warn_r.y1 - 4.0f),
@@ -1893,6 +1908,9 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
         /* Flush unsaved Editor edits immediately so Nano always reads the latest file on disk */
         if (app->editor.dirty && pr_editor_save(&app->editor)) {
             app->vault_idx.dirty = true;
+        }
+        if (strcmp(app->composer.buf, "/reset") != 0) {
+            app_sync_session_ckpt(app, true);
         }
         pr_ipc_send_user_message_ex(&app->ipc, app->composer.buf,
                                      app->attached_image_path, app->attached_image_page);
@@ -2503,6 +2521,7 @@ static void draw_view_kv_inspector(PrApp *app, PrRect r, PrRect clip) {
         pr_ipc_request_history(&app->ipc);
     }
     if (pr_ui_button(ui, pr_ui_hash("kv_compact"), pr_rect(r.x0 + pad + (bw + 6.0f), y, r.x0 + pad + 2.0f * bw + 6.0f, y + 24.0f), clip, "Compact", false)) {
+        app_sync_session_ckpt(app, true);
         pr_ipc_compact(&app->ipc);
     }
     if (pr_ui_button(ui, pr_ui_hash("kv_reset"), pr_rect(r.x0 + pad + 2.0f * (bw + 6.0f), y, r.x0 + pad + 3.0f * bw + 12.0f, y + 24.0f), clip, "Reset", false)) {
@@ -2835,12 +2854,14 @@ static void draw_view_sessions(PrApp *app, PrRect r, PrRect clip) {
     if (pr_ui_button(ui, pr_ui_hash("sess_new"), pr_rect(hdr.x0, hdr.y0, hdr.x0 + b1, hdr.y1), clip, "+ Thread", true)) {
         pr_ipc_reset(&app->ipc);
         pr_sessions_new_thread(&app->sessions, NULL);
+        app_sync_session_ckpt(app, false);
         app_focus_view(app, VIEW_CONVERSATION);
     }
     if (pr_ui_button(ui, pr_ui_hash("sess_quick"), pr_rect(hdr.x0 + b1 + gap, hdr.y0, hdr.x0 + b1 + gap + b2, hdr.y1), clip,
                      compact ? "Quick" : "Quick Ask", app->sessions.is_quick_ask)) {
         pr_ipc_reset(&app->ipc);
         pr_sessions_enter_quick_ask(&app->sessions);
+        app_sync_session_ckpt(app, false);
         app_focus_view(app, VIEW_CONVERSATION);
     }
     if (pr_ui_button(ui, pr_ui_hash("sess_fork"), pr_rect(hdr.x0 + b1 + gap + b2 + gap, hdr.y0, hdr.x0 + b1 + gap + b2 + gap + b3, hdr.y1), clip, "Fork", false)) {
@@ -2848,6 +2869,7 @@ static void draw_view_sessions(PrApp *app, PrRect r, PrRect clip) {
         if (pr_sessions_fork_active(&app->sessions, &app->ipc, nid, sizeof(nid))) {
             char ckpt[1024];
             pr_sessions_ckpt_path(&app->sessions, nid, ckpt, sizeof(ckpt));
+            app_sync_session_ckpt(app, false);
             pr_ipc_checkpoint(&app->ipc, ckpt);
         }
     }
@@ -2919,9 +2941,11 @@ static void draw_view_sessions(PrApp *app, PrRect r, PrRect clip) {
 
     if (del_id[0]) {
         pr_sessions_delete(&app->sessions, del_id);
+        app_sync_session_ckpt(app, false);
     } else if (load_id[0]) {
         char ckpt[1024] = {0};
         if (pr_sessions_load(&app->sessions, load_id, &app->ipc, ckpt, sizeof(ckpt))) {
+            app_sync_session_ckpt(app, false);
             if (ckpt[0]) pr_ipc_restore(&app->ipc, ckpt);
             app->chat_scroll_to_bottom = true;
             app_focus_view(app, VIEW_CONVERSATION);
@@ -3318,14 +3342,19 @@ static void draw_command_palette(PrApp *app) {
             case 6:
                 pr_ipc_reset(&app->ipc);
                 pr_sessions_enter_quick_ask(&app->sessions);
+                app_sync_session_ckpt(app, false);
                 app_focus_view(app, VIEW_CONVERSATION);
                 break;
             case 7:
                 pr_ipc_reset(&app->ipc);
                 pr_sessions_new_thread(&app->sessions, NULL);
+                app_sync_session_ckpt(app, false);
                 app_focus_view(app, VIEW_CONVERSATION);
                 break;
-            case 8: pr_ipc_compact(&app->ipc); break;
+            case 8:
+                app_sync_session_ckpt(app, true);
+                pr_ipc_compact(&app->ipc);
+                break;
             case 9: pr_ipc_set_read_only(&app->ipc, !app->ipc.tools.read_only_mode); break;
             case 10: pr_ipc_set_tools_enabled(&app->ipc, !app->ipc.tools_enabled); break;
             case 11: app->hide_left = !app->hide_left; break;
@@ -3776,7 +3805,7 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
         }
         app->ipc.n_workspace_reveal_rels = 0;
     }
-    if (app->ipc.state == PR_CONN_READY && !app->ipc.agent_busy &&
+    if (app->ipc.state == PR_CONN_READY && !app->ipc.agent_busy && !app->ipc.restore_in_flight &&
         app->ipc.kv_needs_sync && app->ipc.pending_restore_ckpt[0]) {
         snprintf(wake_ckpt, sizeof(wake_ckpt), "%s", app->ipc.pending_restore_ckpt);
         app->ipc.pending_restore_ckpt[0] = '\0';
@@ -3798,7 +3827,13 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
         app->vault_idx.dirty = true;
         if (!app->sessions.is_quick_ask) {
             char ckpt[1024] = {0};
-            if (pr_sessions_save_active(&app->sessions, &app->ipc, ckpt, sizeof(ckpt)) && ckpt[0]) {
+            bool need_fallback_ckpt = false;
+            pthread_mutex_lock(&app->ipc.mu);
+            need_fallback_ckpt = !app->ipc.last_ckpt_ok;
+            app->ipc.last_ckpt_ok = false;
+            pthread_mutex_unlock(&app->ipc.mu);
+            if (pr_sessions_save_active(&app->sessions, &app->ipc, ckpt, sizeof(ckpt)) &&
+                ckpt[0] && need_fallback_ckpt) {
                 pr_ipc_checkpoint(&app->ipc, ckpt);
             }
         }
@@ -4120,6 +4155,7 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
         pthread_mutex_unlock(&app->ipc.mu);
         if (st == PR_CONN_READY) {
             app->auto_prompt_sent = true;
+            app_sync_session_ckpt(app, true);
             pr_ipc_send_user_message(&app->ipc, app->auto_prompt);
         }
         pr_plat_request_anim(plat);
@@ -4221,6 +4257,7 @@ void pr_app_init(PrApp *app, PrPlatform *plat, const PrAppConfig *cfg) {
 
     pr_vault_index_rebuild(&app->vault_idx, app->workspace_root);
     pr_sessions_init(&app->sessions, app->ipc.tools.workspace_real[0] ? app->ipc.tools.workspace_real : app->workspace_root);
+    app_sync_session_ckpt(app, false);
     pr_plat_watch_dir(app->plat, app->ipc.tools.workspace_real[0] ? app->ipc.tools.workspace_real : app->workspace_root);
     pr_app_refresh_dir(app);
     pr_app_refresh_memories(app);
@@ -4229,6 +4266,13 @@ void pr_app_init(PrApp *app, PrPlatform *plat, const PrAppConfig *cfg) {
 
 void pr_app_destroy(PrApp *app) {
     if (!app) return;
+    pthread_mutex_lock(&app->ipc.mu);
+    bool flush_sess = (!app->ipc.agent_busy && app->ipc.turn_finished_flag);
+    if (flush_sess) app->ipc.turn_finished_flag = false;
+    pthread_mutex_unlock(&app->ipc.mu);
+    if (flush_sess && !app->sessions.is_quick_ask) {
+        (void)pr_sessions_save_active(&app->sessions, &app->ipc, NULL, 0);
+    }
     if (app->editor.dirty) (void)pr_editor_save(&app->editor);
     pr_editor_free(&app->editor);
     pr_vault_index_free(&app->vault_idx);

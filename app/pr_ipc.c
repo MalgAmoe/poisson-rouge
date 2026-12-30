@@ -1123,7 +1123,8 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
         push_spark(ipc->spark_hit, &cnt2, hit_pct);
         ipc->spark_count = cnt;
 
-        if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
+        if (!ipc->compact_capturing &&
+            ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
             PrTurn *t = &ipc->turns[ipc->n_turns - 1];
             t->kv_end = ipc->pos;
             t->tok_s = (float)tok_s;
@@ -1198,6 +1199,13 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
         } else if (op.data && strcmp(op.data, "checkpoint") == 0) {
             snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Saved checkpoint at pos=%u", ipc->pos);
         } else if (op.data && strcmp(op.data, "restore") == 0) {
+            if (ipc->restore_in_flight) {
+                ipc->restore_in_flight = false;
+                ipc->base_initialized = true;
+                ipc->kv_needs_sync = false;
+                ipc->pending_restore_ckpt[0] = '\0';
+                pthread_cond_broadcast(&ipc->rpc_cv);
+            }
             snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Restored checkpoint at pos=%u", ipc->pos);
         }
 
@@ -1224,6 +1232,14 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
             pr_str_append(&ipc->rpc_last_line, line, strlen(line));
             ipc->rpc_done = true;
             ipc->rpc_ok = false;
+            pthread_cond_broadcast(&ipc->rpc_cv);
+        } else if (ipc->restore_in_flight) {
+            /* Async restore failed (corrupt/mismatched checkpoint) — fall back to clean KV replay */
+            ipc->restore_in_flight = false;
+            ipc->base_initialized = false;
+            ipc->kv_needs_sync = true;
+            ipc->pending_restore_ckpt[0] = '\0';
+            pr_tools_clear_memory_mounts(&ipc->tools, false);
             pthread_cond_broadcast(&ipc->rpc_cv);
         }
     }
@@ -1280,6 +1296,7 @@ static void *ipc_reader_main(void *arg) {
         ipc->sock_fd = -1;
     }
     ipc->reader_running = false;
+    ipc->restore_in_flight = false;
     ipc->state = PR_CONN_OFFLINE;
     ipc->rpc_done = true;
     ipc->rpc_ok = false;
@@ -1329,7 +1346,8 @@ static bool rpc_append_image(PrIpc *ipc, const char *path, int page, uint32_t ma
         pthread_mutex_lock(&ipc->mu);
         snprintf(ipc->status_msg, sizeof(ipc->status_msg),
                  "Vision %ux%u (%u toks, %.1fs)", iw, ih, added, ems * 0.001);
-        if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
+        if (!ipc->compact_capturing &&
+            ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
             PrTurn *t = &ipc->turns[ipc->n_turns - 1];
             PrTraceItem *vi = turn_add_trace_item(t, PR_TRACE_VISION, t->cur_step > 0 ? t->cur_step : 1);
             if (vi) {
@@ -1367,6 +1385,9 @@ static bool str_has_nonspace(const char *s, size_t len) {
 /* Sync loaded saved-session turns into live KV (either ~25ms .prckpt restore OR JSON transcript replay) */
 static bool sync_session_kv(PrIpc *ipc, int replay_limit) {
     pthread_mutex_lock(&ipc->mu);
+    while (ipc->restore_in_flight && ipc->sock_fd >= 0) {
+        pthread_cond_wait(&ipc->rpc_cv, &ipc->mu);
+    }
     bool needs = ipc->kv_needs_sync;
     char ckpt[1024] = {0};
     if (ipc->pending_restore_ckpt[0]) {
@@ -1452,6 +1473,8 @@ static bool sync_session_kv(PrIpc *ipc, int replay_limit) {
 
     pthread_mutex_lock(&ipc->mu);
     ipc->kv_needs_sync = false;
+    ipc->restore_in_flight = false;
+    ipc->last_ckpt_ok = false;
     ipc->pending_restore_ckpt[0] = '\0';
     pthread_mutex_unlock(&ipc->mu);
     return true;
@@ -1762,7 +1785,6 @@ static bool perform_compaction(PrIpc *ipc, const char *reason, bool is_manual, i
             pr_str_append(&nt->text, mnote, strlen(mnote));
         }
     }
-    if (is_manual) ipc->turn_finished_flag = true;
     ipc->last_tool_receipt[0] = '\0';
     ipc->has_pending_gc = false;
     ipc->pending_gc_heavy = false;
@@ -1777,6 +1799,20 @@ static bool perform_compaction(PrIpc *ipc, const char *reason, bool is_manual, i
     return true;
 }
 
+static bool commit_session_ckpt_sync(PrIpc *ipc) {
+    char ckpt[1024] = {0};
+    pthread_mutex_lock(&ipc->mu);
+    if (!ipc->ephemeral_session && ipc->active_ckpt_path[0] && ipc->pos > 0 && ipc->sock_fd >= 0) {
+        snprintf(ckpt, sizeof(ckpt), "%s", ipc->active_ckpt_path);
+    }
+    pthread_mutex_unlock(&ipc->mu);
+    bool ok = (ckpt[0] != '\0') ? rpc_checkpoint(ipc, ckpt) : false;
+    pthread_mutex_lock(&ipc->mu);
+    ipc->last_ckpt_ok = ok;
+    pthread_mutex_unlock(&ipc->mu);
+    return ok;
+}
+
 static void *agent_worker_main(void *arg) {
     AgentJob *job = (AgentJob *)arg;
     PrIpc *ipc = job->ipc;
@@ -1788,8 +1824,12 @@ static void *agent_worker_main(void *arg) {
 
     if (is_compact) {
         (void)sync_session_kv(ipc, -1);
-        (void)perform_compaction(ipc, "manual /compact", true, 0);
+        bool compacted = perform_compaction(ipc, "manual /compact", true, 0);
+        if (compacted) {
+            (void)commit_session_ckpt_sync(ipc);
+        }
         pthread_mutex_lock(&ipc->mu);
+        if (compacted) ipc->turn_finished_flag = true;
         ipc->agent_busy = false;
         ipc->cancel_requested = false;
         if (ipc->sock_fd >= 0) ipc->state = PR_CONN_READY;
@@ -2342,6 +2382,9 @@ static void *agent_worker_main(void *arg) {
     pr_buf_free(&receipt);
 
 finish:
+    /* Commit session .prckpt synchronously BEFORE signaling UI to write session .json */
+    (void)commit_session_ckpt_sync(ipc);
+
     pthread_mutex_lock(&ipc->mu);
     if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
         PrTurn *at = &ipc->turns[ipc->n_turns - 1];
@@ -2491,6 +2534,7 @@ bool pr_ipc_connect(PrIpc *ipc) {
     ipc->sock_fd = fd;
     ipc->state = PR_CONN_READY;
     ipc->reader_running = true;
+    ipc->restore_in_flight = false;
     snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Connected to %s", ipc->sock_path);
     if (pthread_create(&ipc->reader_th, NULL, ipc_reader_main, ipc) == 0) {
         ipc->reader_joinable = true;
@@ -2855,6 +2899,8 @@ void pr_ipc_reset(PrIpc *ipc) {
     ipc->base_initialized = false;
     pr_tools_clear_memory_mounts(&ipc->tools, true);
     ipc->kv_needs_sync = false;
+    ipc->restore_in_flight = false;
+    ipc->last_ckpt_ok = false;
     ipc->pending_restore_ckpt[0] = '\0';
     ipc->active_think_tokens = 0;
     ipc->total_think_gc = 0;
@@ -2905,11 +2951,25 @@ void pr_ipc_restore(PrIpc *ipc, const char *path) {
         pr_str_append(&cmd, "{\"op\":\"restore\",\"path\":", 23);
         json_append_escaped(&cmd, path, strlen(path));
         pr_str_append(&cmd, "}\n", 2);
-        send_raw_line(ipc, cmd.data, cmd.len);
+        bool sent = send_raw_line(ipc, cmd.data, cmd.len);
         pr_str_free(&cmd);
-        ipc->base_initialized = true;
-        ipc->kv_needs_sync = false;
-        ipc->pending_restore_ckpt[0] = '\0';
+        if (sent) {
+            /* Do NOT clear kv_needs_sync optimistically — wait for engine ok/err */
+            ipc->restore_in_flight = true;
+            ipc->pending_restore_ckpt[0] = '\0';
+            snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Restoring session KV...");
+        }
+    }
+    pthread_mutex_unlock(&ipc->mu);
+}
+
+void pr_ipc_set_session_ckpt(PrIpc *ipc, const char *path) {
+    if (!ipc) return;
+    pthread_mutex_lock(&ipc->mu);
+    if (path && path[0]) {
+        snprintf(ipc->active_ckpt_path, sizeof(ipc->active_ckpt_path), "%s", path);
+    } else {
+        ipc->active_ckpt_path[0] = '\0';
     }
     pthread_mutex_unlock(&ipc->mu);
 }
