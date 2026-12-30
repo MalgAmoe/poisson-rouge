@@ -1055,7 +1055,9 @@ static bool ensure_base_context(PrIpc *ipc, bool force_reset) {
     tokvec_free(&ids);
     if (!ok) return false;
 
-    (void)rpc_checkpoint(ipc, ckpt_path);
+    if (rpc_checkpoint(ipc, ckpt_path)) {
+        prune_old_prkvs(ipc->tools.kv_dir, "base_state.", ckpt_path);
+    }
 
     pthread_mutex_lock(&ipc->mu);
     ipc->base_initialized = true;
@@ -1520,14 +1522,31 @@ static bool sync_session_kv(PrIpc *ipc, int replay_limit) {
  *   3. Stops summary generation on [TOOL_CALLS] and filters [THINK] tokens
  *   4. Rebuilds KV = base_state + 3-line-first summary + verbatim recent tail */
 static bool perform_compaction(PrIpc *ipc, const char *reason, bool is_manual, int skip_tail_turns) {
-    const char *compact_prompt =
-        "Internal context compaction request (NOT a user request).\n"
-        "Write a concise handoff for continuing this session. Start with 3 short lines in this order:\n"
-        "1. Objective & binding user constraints\n"
-        "2. Latest verified evidence, file paths, or changes (and anything still unverified)\n"
-        "3. Exact next step or blocker\n\n"
-        "Then keep only earlier durable facts/decisions needed to continue without re-reading everything.\n"
-        "Do NOT call tools, do NOT solve unfinished tasks, and stop right after the summary.";
+    pthread_mutex_lock(&ipc->mu);
+    bool allow_mem_capture = (!ipc->ephemeral_session && ipc->tools_enabled);
+    pthread_mutex_unlock(&ipc->mu);
+
+    const char *compact_prompt = allow_mem_capture
+        ? "Internal context compaction request (NOT a user request).\n"
+          "Write a concise handoff for continuing this session. Start with 3 short lines in this order:\n"
+          "1. Objective & binding user constraints\n"
+          "2. Latest verified evidence, file paths, or changes (and anything still unverified)\n"
+          "3. Exact next step or blocker\n\n"
+          "Then keep only earlier durable facts/decisions needed to continue without re-reading everything.\n"
+          "If you discovered durable, reusable facts about this workspace (structure, sorting/naming rules, architecture, or persistent decisions — NOT transient step state), optionally append ONE concise block at the very end:\n"
+          "[MEMORY: short-slug | Human Title]\n"
+          "Summary: <one short line of scope/keywords>\n"
+          "- <durable bullet facts>\n"
+          "[/MEMORY]\n"
+          "Omit the [MEMORY] block completely if nothing new is worth keeping across sessions.\n"
+          "Do NOT call tools, do NOT solve unfinished tasks, and stop right after the summary."
+        : "Internal context compaction request (NOT a user request).\n"
+          "Write a concise handoff for continuing this session. Start with 3 short lines in this order:\n"
+          "1. Objective & binding user constraints\n"
+          "2. Latest verified evidence, file paths, or changes (and anything still unverified)\n"
+          "3. Exact next step or blocker\n\n"
+          "Then keep only earlier durable facts/decisions needed to continue without re-reading everything.\n"
+          "Do NOT call tools, do NOT solve unfinished tasks, and stop right after the summary.";
 
     /* 1. Snapshot live KV for safe rollback if compaction is cancelled or fails */
     char rollback_ckpt[640] = {0};
@@ -1608,7 +1627,8 @@ static bool perform_compaction(PrIpc *ipc, const char *reason, bool is_manual, i
         ipc->compact_capturing = true;
         pthread_mutex_unlock(&ipc->mu);
 
-        uint32_t sum_cap = (ipc->max_tokens >= 16u && ipc->max_tokens < 896u) ? ipc->max_tokens : 896u;
+        uint32_t max_sum = allow_mem_capture ? 1024u : 896u;
+        uint32_t sum_cap = (ipc->max_tokens >= 16u && ipc->max_tokens < max_sum) ? ipc->max_tokens : max_sum;
         uint32_t th_cap  = (ipc->think_budget < 128u) ? ipc->think_budget : 128u;
         ok = rpc_generate_ex(ipc, sum_cap, th_cap, 0.15f, true, TOK_TOOL_CALLS);
 
@@ -1639,6 +1659,15 @@ static bool perform_compaction(PrIpc *ipc, const char *reason, bool is_manual, i
         pthread_mutex_unlock(&ipc->mu);
         pr_plat_wakeup(ipc->plat);
         return false;
+    }
+
+    /* 4b. Optionally extract complete [MEMORY: slug | Title] ... [/MEMORY] block BEFORE rebuilding base_state */
+    char saved_mem_slug[96] = {0};
+    if (allow_mem_capture && summary.data && summary.len > 0) {
+        pthread_mutex_lock(&ipc->mu);
+        (void)pr_tools_extract_compaction_memory(&ipc->tools, summary.data, &summary.len,
+                                                 saved_mem_slug, sizeof(saved_mem_slug));
+        pthread_mutex_unlock(&ipc->mu);
     }
 
     /* 5. Save searchable plain-text pre-compaction transcript as spill artifact (0 extra tools!)
@@ -1692,6 +1721,10 @@ static bool perform_compaction(PrIpc *ipc, const char *reason, bool is_manual, i
         if (active_bg > 0) {
             pr_buf_printf(&handoff, "(%d background bash job%s still running — use bash_status/bash_stop if needed.)\n",
                           active_bg, active_bg == 1 ? "" : "s");
+        }
+        if (saved_mem_slug[0]) {
+            pr_buf_printf(&handoff, "(Saved durable workspace memory '%s' — call load_memory('%s') whenever needed.)\n",
+                          saved_mem_slug, saved_mem_slug);
         }
         pthread_mutex_lock(&ipc->mu);
         if (ipc->tools.n_mounted_memories > 0) {
@@ -1767,10 +1800,16 @@ static bool perform_compaction(PrIpc *ipc, const char *reason, bool is_manual, i
         }
         pr_str_append(&nt->text, hdr, strlen(hdr));
         pr_str_append(&nt->text, summary.data, summary.len);
+        if (saved_mem_slug[0]) {
+            char mnote[160];
+            snprintf(mnote, sizeof(mnote), "\n\n[Saved durable memory: '%s']", saved_mem_slug);
+            pr_str_append(&nt->text, mnote, strlen(mnote));
+        }
     }
     if (is_manual) ipc->turn_finished_flag = true;
     ipc->last_tool_receipt[0] = '\0';
     ipc->has_pending_gc = false;
+    ipc->pending_gc_heavy = false;
     ipc->pending_gc_receipt[0] = '\0';
     snprintf(ipc->status_msg, sizeof(ipc->status_msg),
              "%s! KV %u -> %u / %u tok", is_manual ? "Compacted" : "Auto-compacted", old_pos, ipc->pos, mseq);
@@ -1951,6 +1990,7 @@ static void *agent_worker_main(void *arg) {
     uint32_t last_step_end = ipc->pos;
     int tool_steps = 0;
     bool kv_warn_sent = false;
+    bool saved_mem_this_turn = false;
     PrBuf receipt = {0};
 
     for (int step = 0; step < PR_MAX_AGENT_STEPS; step++) {
@@ -2056,6 +2096,7 @@ static void *agent_worker_main(void *arg) {
 
             PrToolResult tres;
             pr_tools_execute(&ipc->tools, &calls[ci], &tres);
+            if (strcmp(calls[ci].name, "save_memory") == 0 && tres.ok) saved_mem_this_turn = true;
             pr_ipc_note_tool_mutation(ipc, calls[ci].name, &tres);
 
             /* Line-boundary batch pacing so parallel tool bursts stay lean */
@@ -2268,6 +2309,7 @@ static void *agent_worker_main(void *arg) {
      *   2. Keep the CURRENT turn's tool trace hot for the next turn unless KV >= 14K tokens. */
     if (gc_tools && !ipc_is_cancelled_cb(ipc)) {
         bool do_prev_gc = false;
+        bool pg_heavy = false;
         uint32_t pg_start = 0, pg_end = 0;
         int pg_turn = -1;
         char pg_receipt[768] = {0};
@@ -2276,11 +2318,13 @@ static void *agent_worker_main(void *arg) {
         if (ipc->has_pending_gc && ipc->pending_gc_end > ipc->pending_gc_start &&
             ipc->pending_gc_end <= ipc->pos) {
             do_prev_gc = true;
+            pg_heavy = ipc->pending_gc_heavy;
             pg_start = ipc->pending_gc_start;
             pg_end = ipc->pending_gc_end;
             pg_turn = ipc->pending_gc_turn_idx;
             strncpy(pg_receipt, ipc->pending_gc_receipt, sizeof(pg_receipt) - 1);
             ipc->has_pending_gc = false;
+            ipc->pending_gc_heavy = false;
             ipc->pending_gc_receipt[0] = '\0';
         }
         pthread_mutex_unlock(&ipc->mu);
@@ -2302,13 +2346,20 @@ static void *agent_worker_main(void *arg) {
                     ct->kv_end = ipc->pos;
                 }
                 if (pg_receipt[0]) {
-                    snprintf(ipc->last_tool_receipt, sizeof(ipc->last_tool_receipt), "%s", pg_receipt);
+                    if (pg_heavy && evicted >= 6000u && !saved_mem_this_turn) {
+                        snprintf(ipc->last_tool_receipt, sizeof(ipc->last_tool_receipt),
+                                 "%.580s (Heavy exploration outputs evicted — if you discovered a reusable workspace map or rules, call save_memory.)",
+                                 pg_receipt);
+                    } else {
+                        snprintf(ipc->last_tool_receipt, sizeof(ipc->last_tool_receipt), "%s", pg_receipt);
+                    }
                 }
                 pthread_mutex_unlock(&ipc->mu);
             }
         }
 
         if (tool_steps > 0 && last_step_end > tool_trace_start) {
+            bool heavy_unrecorded = (tool_steps >= 4 && !saved_mem_this_turn && !kv_warn_sent);
             if (ipc->pos >= 14000u) {
                 /* High KV pressure: evict current turn immediately to preserve headroom */
                 uint32_t evicted = 0;
@@ -2321,7 +2372,13 @@ static void *agent_worker_main(void *arg) {
                         ipc->turns[ipc->n_turns - 1].kv_end = ipc->pos;
                     }
                     if (receipt.data && receipt.len > 0) {
-                        snprintf(ipc->last_tool_receipt, sizeof(ipc->last_tool_receipt), "%s", receipt.data);
+                        if (heavy_unrecorded && evicted >= 6000u) {
+                            snprintf(ipc->last_tool_receipt, sizeof(ipc->last_tool_receipt),
+                                     "%.580s (Heavy exploration outputs evicted — if you discovered a reusable workspace map or rules, call save_memory.)",
+                                     receipt.data);
+                        } else {
+                            snprintf(ipc->last_tool_receipt, sizeof(ipc->last_tool_receipt), "%s", receipt.data);
+                        }
                     }
                     pthread_mutex_unlock(&ipc->mu);
                 }
@@ -2329,6 +2386,7 @@ static void *agent_worker_main(void *arg) {
                 /* Keep current turn's verbatim tool outputs live in KV for the next follow-up turn */
                 pthread_mutex_lock(&ipc->mu);
                 ipc->has_pending_gc = true;
+                ipc->pending_gc_heavy = heavy_unrecorded;
                 ipc->pending_gc_start = tool_trace_start;
                 ipc->pending_gc_end = last_step_end;
                 ipc->pending_gc_turn_idx = ipc->n_turns - 1;
@@ -2448,6 +2506,7 @@ void pr_ipc_set_tools_enabled(PrIpc *ipc, bool enabled) {
     pthread_mutex_lock(&ipc->mu);
     if (ipc->tools_enabled != enabled) {
         ipc->tools_enabled = enabled;
+        ipc->tools.tools_enabled = enabled;
         ipc->base_initialized = false;
     }
     pthread_mutex_unlock(&ipc->mu);

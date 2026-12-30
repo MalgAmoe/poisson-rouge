@@ -3694,6 +3694,7 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
     int  n_reveal_rels = 0;
     char wake_ckpt[1024] = {0};
     pthread_mutex_lock(&app->ipc.mu);
+    app->ipc.ephemeral_session = app->sessions.is_quick_ask;
     if (app->ipc.turn_finished_flag) {
         app->ipc.turn_finished_flag = false;
         just_finished = true;

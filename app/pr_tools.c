@@ -563,6 +563,7 @@ void pr_tools_set_workspace(PrTools *t, const char *workspace_root) {
 void pr_tools_init(PrTools *t, const char *workspace_root, bool read_only_mode) {
     memset(t, 0, sizeof(*t));
     t->read_only_mode = read_only_mode;
+    t->tools_enabled = true;
     t->next_job_id = 1;
     pr_tools_set_workspace(t, workspace_root ? workspace_root : ".");
 }
@@ -831,15 +832,17 @@ void pr_tools_build_system_prompt(const PrTools *t, PrBuf *out) {
         git_info[0] ? git_info : "",
         t->read_only_mode ? "READ-ONLY SANDBOX" : "READ-WRITE"
     );
-    if (!t->read_only_mode) {
+    if (t->tools_enabled) {
+        if (!t->read_only_mode) {
+            pr_buf_puts(out,
+                "- For code edits, prefer edit_file with exact unique old->new (or [upto] between unique start/end lines for larger spans), and verify builds/tests with bash.\n"
+            );
+        }
         pr_buf_puts(out,
-            "- For code edits, prefer edit_file with exact unique old->new (or [upto] between unique start/end lines for larger spans), and verify builds/tests with bash.\n"
+            "- Memory (save_memory, load_memory, unload_memory, list_memories, read_memory) is your own persistent working memory stored in app data (separate from workspace/git files and always available, even in read-only mode): before re-exploring this workspace, check Saved memories below and call load_memory(name) if any entry covers the current topic; jot concise maps or rules as you go (append=true for running entries), use read_memory(name) for a one-off peek, and unload_memory(name) when switching topics. Use pin_file/unpin_file to keep key workspace files loaded.\n"
+            "- When making parallel tool calls, prefer 2-4 focused calls per step so results stay untruncated.\n"
         );
     }
-    pr_buf_puts(out,
-        "- Memory (save_memory, load_memory, unload_memory, list_memories, read_memory) is your own persistent working memory stored in app data (separate from workspace/git files and always available, even in read-only mode): jot concise findings or maps as you go (append=true for running entries), use load_memory(name) for memories you want kept active across turns and compaction, read_memory(name) for a quick one-off peek, and unload_memory(name) when switching topics to preserve headroom. Use pin_file/unpin_file to keep key workspace files loaded.\n"
-        "- When making parallel tool calls, prefer 2-4 focused calls per step so results stay untruncated.\n"
-    );
 
     /* Compact Vault Markdown map (up to 40 notes, sorted; cached inside base_state.prckpt!) */
     char *md_list[40];
@@ -867,6 +870,7 @@ void pr_tools_build_system_prompt(const PrTools *t, PrBuf *out) {
     }
 
     /* Compact 1-line-per-memory index (memories are loaded on demand per session via load_memory) */
+    if (!t->tools_enabled) return;
     DIR *d = opendir(t->memories_dir);
     if (!d) return;
 
@@ -898,23 +902,61 @@ void pr_tools_build_system_prompt(const PrTools *t, PrBuf *out) {
             size_t est_tok = (fsz + 3u) / 4u;
 
             char title_line[96] = {0};
+            char preview_line[84] = {0};
             FILE *nf = fopen(p, "rb");
             if (nf) {
-                char line[160];
-                if (fgets(line, sizeof(line), nf)) {
+                char line[256];
+                int lno = 0;
+                while (fgets(line, sizeof(line), nf) && lno < 12) {
+                    lno++;
                     const char *s = line;
-                    while (*s == '#' || *s == ' ' || *s == '\t') s++;
-                    size_t tl = strlen(s);
-                    while (tl > 0 && (s[tl - 1] == '\n' || s[tl - 1] == '\r' || s[tl - 1] == ' ')) tl--;
-                    if (tl >= sizeof(title_line)) tl = sizeof(title_line) - 1;
-                    memcpy(title_line, s, tl);
-                    title_line[tl] = '\0';
+                    while (*s == ' ' || *s == '\t') s++;
+                    size_t raw_l = strlen(s);
+                    while (raw_l > 0 && (s[raw_l - 1] == '\n' || s[raw_l - 1] == '\r' || s[raw_l - 1] == ' ')) raw_l--;
+                    if (raw_l == 0) continue;
+
+                    if (!title_line[0] && s[0] == '#') {
+                        const char *ts = s;
+                        while (*ts == '#' || *ts == ' ' || *ts == '\t') ts++;
+                        size_t tl = (size_t)((s + raw_l) - ts);
+                        if (tl >= sizeof(title_line)) tl = sizeof(title_line) - 1;
+                        memcpy(title_line, ts, tl);
+                        title_line[tl] = '\0';
+                        continue;
+                    }
+                    if (!preview_line[0]) {
+                        const char *ps = s;
+                        if (strncasecmp(ps, "summary:", 8) == 0) ps += 8;
+                        while (*ps == '#' || *ps == '-' || *ps == '*' || *ps == '>' || *ps == ' ' || *ps == '\t') ps++;
+                        size_t pl = (size_t)((s + raw_l) - ps);
+                        if (pl == 0) continue;
+                        bool trunc = false;
+                        if (pl > 76) { pl = 76; trunc = true; }
+                        size_t w = 0;
+                        for (size_t k = 0; k < pl && w + 1 < sizeof(preview_line); k++) {
+                            char c = ps[k];
+                            preview_line[w++] = (c == '\t' || c == '\r' || c == '\n') ? ' ' : c;
+                        }
+                        if (trunc && w + 3 < sizeof(preview_line)) {
+                            preview_line[w++] = '.';
+                            preview_line[w++] = '.';
+                            preview_line[w++] = '.';
+                        }
+                        preview_line[w] = '\0';
+                        break;
+                    }
                 }
                 fclose(nf);
             }
 
             if (title_line[0] && strcasecmp(title_line, slug) != 0) {
-                pr_buf_printf(out, "  - %s: \"%s\" (~%zu tok)\n", slug, title_line, est_tok);
+                if (preview_line[0]) {
+                    pr_buf_printf(out, "  - %s: \"%s\" — %s (~%zu tok)\n", slug, title_line, preview_line, est_tok);
+                } else {
+                    pr_buf_printf(out, "  - %s: \"%s\" (~%zu tok)\n", slug, title_line, est_tok);
+                }
+            } else if (preview_line[0]) {
+                pr_buf_printf(out, "  - %s — %s (~%zu tok)\n", slug, preview_line, est_tok);
             } else {
                 pr_buf_printf(out, "  - %s (~%zu tok)\n", slug, est_tok);
             }
@@ -2596,6 +2638,130 @@ bool pr_tools_delete_memory(PrTools *t, const char *name_or_slug) {
     }
     t->memories_dirty = true;
     return true;
+}
+
+bool pr_tools_save_memory_direct(PrTools *t, const char *name, const char *title,
+                                 const char *content, bool append, bool load_now,
+                                 char *out_slug, size_t slug_cap) {
+    if (out_slug && slug_cap > 0) out_slug[0] = '\0';
+    if (!t || !name || !name[0] || !content || !content[0]) return false;
+
+    char slug[96];
+    sanitize_slug(name, slug);
+    char md_path[640];
+    snprintf(md_path, sizeof(md_path), "%s/%s.md", t->memories_dir, slug);
+
+    PrBuf md = {0};
+    bool appended_existing = false;
+    if (append) {
+        size_t elen = 0;
+        char *existing = read_entire_file(md_path, PR_MEMORY_MAX_BYTES, &elen);
+        if (existing && elen > 0) {
+            while (elen > 0 && (existing[elen - 1] == '\n' || existing[elen - 1] == '\r')) elen--;
+            pr_buf_append(&md, existing, elen);
+            pr_buf_puts(&md, "\n\n");
+            pr_buf_puts(&md, content);
+            pr_buf_puts(&md, "\n");
+            appended_existing = true;
+        }
+        free(existing);
+    }
+    if (!appended_existing) {
+        pr_buf_printf(&md, "# %s\n\n%s\n", (title && title[0]) ? title : slug, content);
+    }
+    if (md.len > PR_MEMORY_MAX_BYTES) {
+        pr_buf_free(&md);
+        return false;
+    }
+
+    bool wrote = write_atomic_file(md_path, md.data, md.len);
+    pr_buf_free(&md);
+    if (!wrote) return false;
+
+    t->memories_dirty = true;
+    int midx = pr_tools_find_mounted_memory(t, slug);
+    if (midx >= 0) {
+        t->mounted_memories[midx].last_used_seq = ++t->memory_use_seq;
+        t->memory_mounts_dirty = true;
+    } else if (load_now) {
+        char lerr[128] = {0};
+        (void)pr_tools_load_memory(t, slug, lerr, sizeof(lerr));
+    }
+    if (out_slug && slug_cap > 0) snprintf(out_slug, slug_cap, "%s", slug);
+    return true;
+}
+
+bool pr_tools_extract_compaction_memory(PrTools *t, char *summary_in_out, size_t *io_len,
+                                        char *out_saved_slug, size_t slug_cap) {
+    if (out_saved_slug && slug_cap > 0) out_saved_slug[0] = '\0';
+    if (!t || !summary_in_out || !io_len || *io_len == 0) return false;
+
+    char *open_tag = strstr(summary_in_out, "[MEMORY:");
+    if (!open_tag) return false;
+    char *hdr_end = strchr(open_tag, ']');
+    if (!hdr_end) return false;
+    char *close_tag = strstr(hdr_end + 1, "[/MEMORY]");
+    if (!close_tag) return false; /* require complete block — never persist truncated tag */
+
+    /* Parse "slug | Title" (or just "slug") inside [MEMORY: ...] */
+    const char *hs = open_tag + 8;
+    while (hs < hdr_end && (*hs == ' ' || *hs == '\t')) hs++;
+    const char *pipe = memchr(hs, '|', (size_t)(hdr_end - hs));
+    char raw_slug[96] = {0}, raw_title[128] = {0};
+    if (pipe) {
+        size_t sl = (size_t)(pipe - hs);
+        while (sl > 0 && (hs[sl - 1] == ' ' || hs[sl - 1] == '\t')) sl--;
+        if (sl >= sizeof(raw_slug)) sl = sizeof(raw_slug) - 1;
+        memcpy(raw_slug, hs, sl);
+        raw_slug[sl] = '\0';
+
+        const char *ts = pipe + 1;
+        while (ts < hdr_end && (*ts == ' ' || *ts == '\t')) ts++;
+        size_t tl = (size_t)(hdr_end - ts);
+        while (tl > 0 && (ts[tl - 1] == ' ' || ts[tl - 1] == '\t')) tl--;
+        if (tl >= sizeof(raw_title)) tl = sizeof(raw_title) - 1;
+        memcpy(raw_title, ts, tl);
+        raw_title[tl] = '\0';
+    } else {
+        size_t sl = (size_t)(hdr_end - hs);
+        while (sl > 0 && (hs[sl - 1] == ' ' || hs[sl - 1] == '\t')) sl--;
+        if (sl >= sizeof(raw_slug)) sl = sizeof(raw_slug) - 1;
+        memcpy(raw_slug, hs, sl);
+        raw_slug[sl] = '\0';
+    }
+
+    const char *bs = hdr_end + 1;
+    while (bs < close_tag && (*bs == '\r' || *bs == '\n' || *bs == ' ' || *bs == '\t')) bs++;
+    const char *be = close_tag;
+    while (be > bs && (be[-1] == '\r' || be[-1] == '\n' || be[-1] == ' ' || be[-1] == '\t')) be--;
+    size_t blen = (size_t)(be - bs);
+
+    bool saved = false;
+    if (raw_slug[0] && blen >= 8) {
+        char *body = malloc(blen + 1);
+        if (body) {
+            memcpy(body, bs, blen);
+            body[blen] = '\0';
+            /* Save to disk (or refresh if already mounted — compaction handoff already carries current context) */
+            saved = pr_tools_save_memory_direct(t, raw_slug, raw_title[0] ? raw_title : raw_slug,
+                                                body, false, false, out_saved_slug, slug_cap);
+            free(body);
+        }
+    }
+
+    /* Strip the [MEMORY:...]...[/MEMORY] block cleanly from the visible compaction summary */
+    char *after = close_tag + 9;
+    while (*after == '\r' || *after == '\n' || *after == ' ' || *after == '\t') after++;
+    char *cut = open_tag;
+    while (cut > summary_in_out && (cut[-1] == '\r' || cut[-1] == '\n' || cut[-1] == ' ' || cut[-1] == '\t')) cut--;
+    size_t tail_len = strlen(after);
+    if (tail_len > 0 && cut > summary_in_out) {
+        *cut++ = '\n';
+        *cut++ = '\n';
+    }
+    memmove(cut, after, tail_len + 1);
+    *io_len = (size_t)(cut - summary_in_out) + tail_len;
+    return saved;
 }
 
 static void exec_save_memory(PrTools *t, const char *args_json, PrToolResult *res) {

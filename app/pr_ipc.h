@@ -139,10 +139,12 @@ typedef struct {
     char            base_ckpt_path[640];
     char            last_tool_receipt[768];
     bool            has_pending_gc;
+    bool            pending_gc_heavy;
     uint32_t        pending_gc_start;
     uint32_t        pending_gc_end;
     int             pending_gc_turn_idx;
     char            pending_gc_receipt[768];
+    bool            ephemeral_session;    /* true in Quick Ask (disables auto memory capture on compact) */
     char            active_note_rel[256]; /* currently open editor file (auto-hinted to Nano) */
     bool            turn_finished_flag;   /* set on turn completion for session auto-save */
     bool            workspace_dirty_flag; /* set when Nano mutates workspace files/folders/notes */

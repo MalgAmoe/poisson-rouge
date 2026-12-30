@@ -131,6 +131,7 @@ typedef struct PrTools {
     char   scratch_dir[512];    /* ephemeral /tmp/pr_research/<hash>/scratch (Seatbelt safe) */
 
     bool   read_only_mode;      /* when true: hides edit/write, sandboxes bash */
+    bool   tools_enabled;       /* when true: tool instructions & memory index shown in system prompt */
     bool   memories_dirty;      /* set when save_memory/delete_memory modifies memories on disk */
     bool   pins_dirty;          /* set when pin_file/unpin_file modifies pins */
     bool   memory_mounts_dirty; /* set when load_memory/unload_memory/save_memory updates mounted memories */
@@ -207,6 +208,11 @@ bool  pr_tools_load_memory(PrTools *t, const char *name_or_slug, char *err, size
 bool  pr_tools_unload_memory(PrTools *t, const char *name_or_slug);
 void  pr_tools_clear_memory_mounts(PrTools *t, bool drop_list);
 bool  pr_tools_delete_memory(PrTools *t, const char *name_or_slug);
+bool  pr_tools_save_memory_direct(PrTools *t, const char *name, const char *title,
+                                  const char *content, bool append, bool load_now,
+                                  char *out_slug, size_t slug_cap);
+bool  pr_tools_extract_compaction_memory(PrTools *t, char *summary_in_out, size_t *io_len,
+                                         char *out_saved_slug, size_t slug_cap);
 
 char *pr_tools_load_file_text(PrTools *t, const char *abs_p, size_t max_bytes, size_t *out_len);
 

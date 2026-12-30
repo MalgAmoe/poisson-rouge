@@ -159,13 +159,52 @@ int main(void) {
     assert(r.ok && strstr(r.output.data, "BETA_DELTA") != NULL && strstr(r.output.data, "GAMMA_OMEGA") != NULL);
     pr_tool_result_free(&r);
 
-    /* System prompt carries compact 1-line index only (no raw body dump!) */
+    /* System prompt carries compact 1-line index with title + 1-line preview (no full body dump!) */
     PrBuf sysp = {0};
     pr_tools_build_system_prompt(&tools, &sysp);
     assert(sysp.data && strstr(sysp.data, "Saved memories for this workspace") != NULL);
-    assert(strstr(sysp.data, "overview: \"Test Overview\"") != NULL);
-    assert(strstr(sysp.data, "BETA_DELTA") == NULL);
+    assert(strstr(sysp.data, "overview: \"Test Overview\" — Key fact: BETA_DELTA") != NULL);
+    assert(strstr(sysp.data, "GAMMA_OMEGA") == NULL);
     pr_buf_free(&sysp);
+
+    /* When tools are disabled, hide memory-tool instructions and index cleanly */
+    tools.tools_enabled = false;
+    pr_tools_build_system_prompt(&tools, &sysp);
+    assert(sysp.data && strstr(sysp.data, "Saved memories for this workspace") == NULL);
+    assert(strstr(sysp.data, "save_memory") == NULL);
+    pr_buf_free(&sysp);
+    tools.tools_enabled = true;
+
+    /* Compaction [MEMORY: slug | Title] ... [/MEMORY] extraction (complete succeeds, truncated ignored) */
+    {
+        char trunc_sum[256] = "1. Goal\n2. Evidence\n3. Next\n\n[MEMORY: bad-trunc | Truncated]\n- incomplete";
+        size_t tlen = strlen(trunc_sum);
+        char slug_out[96] = {0};
+        assert(!pr_tools_extract_compaction_memory(&tools, trunc_sum, &tlen, slug_out, sizeof(slug_out)));
+        assert(slug_out[0] == '\0');
+
+        char ok_sum[512] =
+            "1. Goal: organize folder\n2. Verified 4 categories\n3. Move archives\n\n"
+            "[MEMORY: folder-rules | Folder Cleanup Rules]\n"
+            "Summary: target dirs, duplicate policy, archive naming\n"
+            "- Keep originals in Archive/\n"
+            "[/MEMORY]\n";
+        size_t olen = strlen(ok_sum);
+        assert(pr_tools_extract_compaction_memory(&tools, ok_sum, &olen, slug_out, sizeof(slug_out)));
+        assert(strcmp(slug_out, "folder-rules") == 0);
+        assert(strstr(ok_sum, "[MEMORY:") == NULL && strstr(ok_sum, "Goal: organize folder") != NULL);
+
+        exec_helper(&tools, "read_memory", "{\"name\":\"folder-rules\"}", &r);
+        assert(r.ok && strstr(r.output.data, "Folder Cleanup Rules") != NULL &&
+               strstr(r.output.data, "Keep originals in Archive/") != NULL);
+        pr_tool_result_free(&r);
+
+        /* Verify Summary: prefix is stripped cleanly in the 1-line index preview */
+        pr_tools_build_system_prompt(&tools, &sysp);
+        assert(sysp.data && strstr(sysp.data, "folder-rules: \"Folder Cleanup Rules\" — target dirs, duplicate policy, archive naming") != NULL);
+        pr_buf_free(&sysp);
+        assert(pr_tools_delete_memory(&tools, "folder-rules"));
+    }
 
     /* load_memory / unload_memory + default save_memory (auto-loads!) + LRU sequence + compaction vs reset clear */
     exec_helper(&tools, "load_memory", "{\"name\":\"overview.md\"}", &r);
