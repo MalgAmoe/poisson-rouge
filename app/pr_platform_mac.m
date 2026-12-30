@@ -102,11 +102,12 @@ struct PrPlatform {
     uint32_t mods;
     PrCursorKind cur_cursor;
 
-    /* Viewport & timing */
+    /* Viewport & timing (RAD-style num_frames_requested settle counter -> instant UI, 0% CPU idle) */
     PrVec2          viewport;
     float           dpi_scale;
     double          last_frame_t;
     bool            anim_requested;
+    int             frames_requested;
     NSTimer        *anim_timer;
     PrFrameCallback on_frame;
     void           *userdata;
@@ -519,6 +520,18 @@ static void render_frame(PrPlatform *p) {
         if (dt > 0.1f)   dt = 0.1f;
         p->last_frame_t = now;
 
+        /* RAD Debugger pattern (raddbg_core.c rd_request_frame): any discrete input event
+         * requests 3 settle frames so immediate-mode state mutations (folder toggle, drag-drop,
+         * modals, menus, scrollbar clamps) paint instantaneously, then drop back to 0% CPU idle. */
+        for (size_t i = 0; i < p->n_events; i++) {
+            PrEventKind k = p->events[i].kind;
+            if (k == PR_EV_MOUSE_DOWN || k == PR_EV_MOUSE_UP ||
+                k == PR_EV_KEY_DOWN || k == PR_EV_TEXT || k == PR_EV_SCROLL) {
+                if (p->frames_requested < 3) p->frames_requested = 3;
+                break;
+            }
+        }
+
         p->n_rects = 0;
         p->anim_requested = false;
         p->cur_cursor = PR_CURSOR_ARROW;
@@ -542,7 +555,10 @@ static void render_frame(PrPlatform *p) {
 
         (void)encode_rects_pass(p, drawable.texture, drawable);
 
-        /* Event-driven animation timer: runs at 60Hz ONLY while anim_requested is true; 0% CPU idle! */
+        /* Event-driven animation timer + RAD frames_requested settle counter (0% CPU when idle!) */
+        if (p->frames_requested > 0) {
+            p->frames_requested--;
+        }
         if (p->anim_requested && !p->anim_timer) {
             PrMetalView *v = p->view;
             p->anim_timer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 60.0)
@@ -558,6 +574,9 @@ static void render_frame(PrPlatform *p) {
         } else if (!p->anim_requested && p->anim_timer) {
             [p->anim_timer invalidate];
             p->anim_timer = nil;
+        }
+        if (p->frames_requested > 0 && !p->anim_requested && p->view) {
+            pr_plat_wakeup(p);
         }
     }
 }
