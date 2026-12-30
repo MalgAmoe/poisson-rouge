@@ -1566,305 +1566,258 @@ static bool line_contains_ci(const char *s, size_t slen, const char *ned, size_t
     return false;
 }
 
-static void draw_view_file_viewer(PrApp *app, PrRect r, PrRect clip) {
-    PrUi *ui = &app->ui;
-    app->editor_drop_rect = r;
-    if (app->file_drag_active && !app->file_drag_is_dir &&
-        pr_rect_contains(r, ui->mouse) && pr_rect_contains(clip, ui->mouse)) {
-        app->file_drag_target = PR_FDROP_EDITOR;
-        pr_plat_push_rect(ui->plat, r, pr_rgba(0xE85D44, 0.05f), clip, 0.0f, 0.0f, 0.5f);
-        pr_plat_push_rect(ui->plat, pr_rect(r.x0 + 2.0f, r.y0 + 2.0f, r.x1 - 2.0f, r.y1 - 2.0f),
-                          pr_rgba(0xE85D44, 0.55f), clip, 6.0f, 1.5f, 0.5f);
-    }
-    PrRect hdr = pr_rect(r.x0, r.y0, r.x1, r.y0 + 32.0f);
-    pr_plat_push_rect(ui->plat, hdr, ui->theme.bg_panel, clip, 0.0f, 0.0f, 0.5f);
-    pr_plat_push_rect(ui->plat, pr_rect(hdr.x0, hdr.y1 - 1.0f, hdr.x1, hdr.y1), ui->theme.border, clip, 0.0f, 0.0f, 0.5f);
+/* ---------- Lightweight RAD-Style View Rules (extensible seam for future Graph/3D/Lua views) ---------- */
 
-    /* Right-side mode toolbar inside File Viewer header */
-    float rx = hdr.x1 - 10.0f;
+typedef struct {
+    PrViewerMode mode;
+    const char  *name;
+    bool (*matches)(const PrApp *app);
+    void (*on_activate)(PrApp *app);
+    void (*draw_toolbar)(PrApp *app, PrRect hdr, PrRect clip, float *io_rx);
+    void (*format_title)(const PrApp *app, char *out, size_t cap);
+    void (*draw_body)(PrApp *app, PrRect body, PrRect clip);
+} PrViewRule;
+
+static bool vrule_is_text_like(const PrApp *app) {
+    return app->viewer_title[0] != '\0' &&
+           app->viewer_mode != PR_VIEWER_IMAGE && app->viewer_mode != PR_VIEWER_HEX;
+}
+
+/* Rule 1: Native Editable Markdown / Code Editor */
+static bool vrule_text_matches(const PrApp *app) { return vrule_is_text_like(app); }
+static void vrule_text_activate(PrApp *app) {
+    if (app->viewer_abs_path[0] && strcmp(app->editor.abs_path, app->viewer_abs_path) != 0) {
+        (void)pr_editor_load_file(&app->editor, app->viewer_abs_path, app->viewer_title, 0);
+        pr_ipc_set_active_note(&app->ipc, app->viewer_title);
+    }
+}
+static void vrule_text_toolbar(PrApp *app, PrRect hdr, PrRect clip, float *io_rx) {
+    PrUi *ui = &app->ui;
     float by0 = hdr.y0 + 4.0f, by1 = hdr.y1 - 5.0f;
-    if (app->viewer_mode == PR_VIEWER_IMAGE && app->viewer_img) {
-        if (pr_ui_button(ui, pr_ui_hash("fv_attach"), pr_rect(rx - 104.0f, by0, rx, by1), clip, "Attach to Chat", true)) {
-            strncpy(app->attached_image_path, app->viewer_abs_path, sizeof(app->attached_image_path) - 1);
-            app->attached_image_page = (app->viewer_pdf_total > 1) ? app->viewer_pdf_page : 0;
-            app_focus_view(app, VIEW_CONVERSATION);
-            ui->focus_key = pr_ui_hash("composer_edit");
+    float rx = *io_rx;
+    if (!app->viewer_title[0]) return;
+    if (pr_ui_button(ui, pr_ui_hash("fv_find"), pr_rect(rx - 44.0f, by0, rx, by1), clip, "Find", app->viewer_find_open)) {
+        app->viewer_find_open = !app->viewer_find_open;
+        if (app->viewer_find_open) ui->focus_key = pr_ui_hash("fv_find_edit");
+    }
+    rx -= 48.0f;
+    bool is_pin = (pr_tools_find_pin(&app->ipc.tools, app->viewer_title) >= 0);
+    float pin_w = is_pin ? 58.0f : 38.0f;
+    if (pr_ui_button(ui, pr_ui_hash("fv_pin"), pr_rect(rx - pin_w, by0, rx, by1), clip,
+                     is_pin ? "Pinned" : "Pin", is_pin)) {
+        char perr[256] = {0};
+        (void)pr_ipc_toggle_pin(&app->ipc, app->viewer_title, perr, sizeof(perr));
+    }
+    rx -= (pin_w + 6.0f);
+    if (pr_ui_button(ui, pr_ui_hash("fv_save"), pr_rect(rx - 48.0f, by0, rx, by1), clip,
+                     app->editor.dirty ? "Save*" : "Save", app->editor.dirty)) {
+        if (pr_editor_save(&app->editor)) app->vault_idx.dirty = true;
+    }
+    rx -= 56.0f;
+    if (app->editor.is_markdown) {
+        static const char *MODE_LBLS[3] = { "Edit", "Split", "Preview" };
+        static const PrEditMode MODE_VALS[3] = { PR_EDIT_SOURCE, PR_EDIT_SPLIT, PR_EDIT_PREVIEW };
+        int act_m = (app->editor.mode == PR_EDIT_SOURCE) ? 0 : (app->editor.mode == PR_EDIT_SPLIT ? 1 : 2);
+        float seg_w = 156.0f;
+        int picked = pr_ui_segmented(ui, pr_ui_hash("fv_md_seg"), pr_rect(rx - seg_w, by0, rx, by1),
+                                     clip, MODE_LBLS, 3, act_m);
+        if (picked >= 0) app->editor.mode = MODE_VALS[picked];
+        rx -= (seg_w + 10.0f);
+    }
+    *io_rx = rx;
+}
+static void vrule_text_title(const PrApp *app, char *out, size_t cap) {
+    if (app->viewer_title[0]) snprintf(out, cap, "%s%s", app->viewer_title, app->editor.dirty ? " *" : "");
+    else snprintf(out, cap, "Editor — Cmd+N new note, Cmd+P quick open, or pick a file");
+}
+static void vrule_text_body(PrApp *app, PrRect body, PrRect clip) {
+    PrUi *ui = &app->ui;
+    if (!app->viewer_title[0]) {
+        const char *empty = "No note open.\n\nPress Cmd+N (or click + in Files) to create a Markdown note,\nCmd+P to quick-open any file, or Wake Nano for local 95B AI help.";
+        pr_ui_draw_wrapped(ui, PR_FONT_UI, 13.0f, (PrVec2){body.x0 + 24.0f, body.y0 + 24.0f},
+                           pr_rect_w(body) - 48.0f, ui->theme.text_muted, clip, empty, strlen(empty));
+        return;
+    }
+    const char *fq = (app->viewer_find_open && app->viewer_find_input.len > 0) ? app->viewer_find_input.buf : NULL;
+    PrEditorEvent eev = pr_editor_draw(&app->editor, ui, pr_ui_hash("md_editor"), body, clip, fq);
+    if (eev.saved) app->vault_idx.dirty = true;
+    if (eev.hovered_wikilink[0]) {
+        app_report_hover_peek(app, eev.hovered_wikilink, true, eev.hovered_wikilink_rect);
+    }
+    if (eev.clicked_wikilink[0]) {
+        char rel[256], abs_p[1280];
+        if (pr_vault_resolve_wikilink(&app->vault_idx, eev.clicked_wikilink, rel, sizeof(rel))) {
+            snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, rel);
+            pr_app_open_file(app, abs_p, rel);
+        } else if (pr_vault_create_note(app->workspace_root, rel, NULL, abs_p, sizeof(abs_p), rel, sizeof(rel))) {
+            app->vault_idx.dirty = true;
+            app->proj_index_dirty = true;
+            pr_app_refresh_dir(app);
+            pr_app_open_file(app, abs_p, rel);
         }
-        rx -= 110.0f;
-        if (pr_ui_button(ui, pr_ui_hash("fv_zplus"), pr_rect(rx - 24.0f, by0, rx, by1), clip, "+", false)) {
-            app->viewer_zoom = fminf(app->viewer_zoom * 1.25f, 4.0f);
+    }
+}
+
+/* Rule 2: Full-Color Retina Image & PDF Page Viewer */
+static bool vrule_image_matches(const PrApp *app) { return app->viewer_mode == PR_VIEWER_IMAGE && app->viewer_img != NULL; }
+static void vrule_image_toolbar(PrApp *app, PrRect hdr, PrRect clip, float *io_rx) {
+    PrUi *ui = &app->ui;
+    float by0 = hdr.y0 + 4.0f, by1 = hdr.y1 - 5.0f;
+    float rx = *io_rx;
+    if (!app->viewer_img) return;
+    if (pr_ui_button(ui, pr_ui_hash("fv_attach"), pr_rect(rx - 104.0f, by0, rx, by1), clip, "Attach to Chat", true)) {
+        strncpy(app->attached_image_path, app->viewer_abs_path, sizeof(app->attached_image_path) - 1);
+        app->attached_image_page = (app->viewer_pdf_total > 1) ? app->viewer_pdf_page : 0;
+        app_focus_view(app, VIEW_CONVERSATION);
+        ui->focus_key = pr_ui_hash("composer_edit");
+    }
+    rx -= 110.0f;
+    if (pr_ui_button(ui, pr_ui_hash("fv_zplus"), pr_rect(rx - 24.0f, by0, rx, by1), clip, "+", false)) {
+        app->viewer_zoom = fminf(app->viewer_zoom * 1.25f, 4.0f);
+    }
+    rx -= 28.0f;
+    if (pr_ui_button(ui, pr_ui_hash("fv_zfit"), pr_rect(rx - 32.0f, by0, rx, by1), clip, "Fit", false)) {
+        app->viewer_zoom = 1.0f;
+    }
+    rx -= 36.0f;
+    if (pr_ui_button(ui, pr_ui_hash("fv_zminus"), pr_rect(rx - 24.0f, by0, rx, by1), clip, "-", false)) {
+        app->viewer_zoom = fmaxf(app->viewer_zoom * 0.8f, 0.25f);
+    }
+    rx -= 32.0f;
+    if (app->viewer_pdf_total > 1) {
+        if (pr_ui_button(ui, pr_ui_hash("fv_pnext"), pr_rect(rx - 24.0f, by0, rx, by1), clip, ">", false)) {
+            app_load_viewer_pdf_page(app, app->viewer_pdf_page + 1);
         }
         rx -= 28.0f;
-        if (pr_ui_button(ui, pr_ui_hash("fv_zfit"), pr_rect(rx - 32.0f, by0, rx, by1), clip, "Fit", false)) {
-            app->viewer_zoom = 1.0f;
+        if (pr_ui_button(ui, pr_ui_hash("fv_pprev"), pr_rect(rx - 24.0f, by0, rx, by1), clip, "<", false)) {
+            app_load_viewer_pdf_page(app, app->viewer_pdf_page - 1);
         }
-        rx -= 36.0f;
-        if (pr_ui_button(ui, pr_ui_hash("fv_zminus"), pr_rect(rx - 24.0f, by0, rx, by1), clip, "-", false)) {
-            app->viewer_zoom = fmaxf(app->viewer_zoom * 0.8f, 0.25f);
-        }
-        rx -= 32.0f;
-        if (app->viewer_pdf_total > 1) {
-            if (pr_ui_button(ui, pr_ui_hash("fv_pnext"), pr_rect(rx - 24.0f, by0, rx, by1), clip, ">", false)) {
-                app_load_viewer_pdf_page(app, app->viewer_pdf_page + 1);
-            }
-            rx -= 28.0f;
-            if (pr_ui_button(ui, pr_ui_hash("fv_pprev"), pr_rect(rx - 24.0f, by0, rx, by1), clip, "<", false)) {
-                app_load_viewer_pdf_page(app, app->viewer_pdf_page - 1);
-            }
-            rx -= 30.0f;
-        }
-    } else if (app->viewer_title[0] && (app->viewer_mode == PR_VIEWER_TEXT || app->viewer_mode == PR_VIEWER_DIFF || app->viewer_mode == PR_VIEWER_TABLE)) {
-        if (pr_ui_button(ui, pr_ui_hash("fv_diff"), pr_rect(rx - 58.0f, by0, rx, by1), clip,
-                         app->viewer_mode == PR_VIEWER_DIFF ? "Source" : "Diff", app->viewer_mode == PR_VIEWER_DIFF)) {
-            if (app->viewer_mode == PR_VIEWER_DIFF) {
-                app->viewer_mode = PR_VIEWER_TEXT;
-            } else {
-                app_load_git_diff(app);
-                app->viewer_mode = PR_VIEWER_DIFF;
-            }
-        }
-        rx -= 62.0f;
-        if (has_ext_ci(app->viewer_title, ".csv") || has_ext_ci(app->viewer_title, ".tsv")) {
-            if (pr_ui_button(ui, pr_ui_hash("fv_tbl"), pr_rect(rx - 50.0f, by0, rx, by1), clip,
-                             app->viewer_mode == PR_VIEWER_TABLE ? "Raw" : "Table", app->viewer_mode == PR_VIEWER_TABLE)) {
-                if (app->viewer_mode == PR_VIEWER_TABLE) {
-                    app->viewer_mode = PR_VIEWER_TEXT;
-                    if (strcmp(app->editor.abs_path, app->viewer_abs_path) != 0) {
-                        (void)pr_editor_load_file(&app->editor, app->viewer_abs_path, app->viewer_title, 0);
-                        pr_ipc_set_active_note(&app->ipc, app->viewer_title);
-                    }
-                } else {
-                    app->viewer_mode = PR_VIEWER_TABLE;
-                }
-            }
-            rx -= 54.0f;
-        }
-        if (pr_ui_button(ui, pr_ui_hash("fv_find"), pr_rect(rx - 44.0f, by0, rx, by1), clip, "Find", app->viewer_find_open)) {
-            app->viewer_find_open = !app->viewer_find_open;
-            if (app->viewer_find_open) ui->focus_key = pr_ui_hash("fv_find_edit");
-        }
-        rx -= 48.0f;
-        if (app->viewer_mode == PR_VIEWER_TEXT) {
-            bool is_pin = (pr_tools_find_pin(&app->ipc.tools, app->viewer_title) >= 0);
-            float pin_w = is_pin ? 58.0f : 38.0f;
-            if (pr_ui_button(ui, pr_ui_hash("fv_pin"), pr_rect(rx - pin_w, by0, rx, by1), clip,
-                             is_pin ? "Pinned" : "Pin", is_pin)) {
-                char perr[256] = {0};
-                (void)pr_ipc_toggle_pin(&app->ipc, app->viewer_title, perr, sizeof(perr));
-            }
-            rx -= (pin_w + 6.0f);
-            if (pr_ui_button(ui, pr_ui_hash("fv_save"), pr_rect(rx - 48.0f, by0, rx, by1), clip,
-                             app->editor.dirty ? "Save*" : "Save", app->editor.dirty)) {
-                if (pr_editor_save(&app->editor)) app->vault_idx.dirty = true;
-            }
-            rx -= 56.0f;
-            if (app->editor.is_markdown) {
-                static const char *MODE_LBLS[3] = { "Edit", "Split", "Preview" };
-                static const PrEditMode MODE_VALS[3] = { PR_EDIT_SOURCE, PR_EDIT_SPLIT, PR_EDIT_PREVIEW };
-                int act_m = (app->editor.mode == PR_EDIT_SOURCE) ? 0 : (app->editor.mode == PR_EDIT_SPLIT ? 1 : 2);
-                float seg_w = 156.0f;
-                int picked = pr_ui_segmented(ui, pr_ui_hash("fv_md_seg"), pr_rect(rx - seg_w, by0, rx, by1),
-                                             clip, MODE_LBLS, 3, act_m);
-                if (picked >= 0) app->editor.mode = MODE_VALS[picked];
-                rx -= (seg_w + 10.0f);
-            }
-        }
+        rx -= 30.0f;
     }
-
-    char ttl_buf[360];
-    if (app->viewer_mode == PR_VIEWER_IMAGE && app->viewer_img) {
-        if (app->viewer_pdf_total > 1) {
-            snprintf(ttl_buf, sizeof(ttl_buf), "%s  [Page %d/%d | %dx%d | %.0f%%]",
-                     app->viewer_title, app->viewer_pdf_page, app->viewer_pdf_total,
-                     app->viewer_img_w, app->viewer_img_h, (double)(app->viewer_zoom * 100.0f));
-        } else {
-            snprintf(ttl_buf, sizeof(ttl_buf), "%s  [%dx%d | %.0f%%]",
-                     app->viewer_title, app->viewer_img_w, app->viewer_img_h, (double)(app->viewer_zoom * 100.0f));
-        }
-    } else if (app->viewer_mode == PR_VIEWER_HEX) {
-        snprintf(ttl_buf, sizeof(ttl_buf), "%s  [HEX %zu bytes]", app->viewer_title, app->viewer_bin_len);
-    } else if (app->viewer_title[0] && app->viewer_mode == PR_VIEWER_TEXT) {
-        snprintf(ttl_buf, sizeof(ttl_buf), "%s%s", app->viewer_title, app->editor.dirty ? " *" : "");
-    } else if (app->viewer_title[0]) {
-        snprintf(ttl_buf, sizeof(ttl_buf), "%s", app->viewer_title);
+    *io_rx = rx;
+}
+static void vrule_image_title(const PrApp *app, char *out, size_t cap) {
+    if (app->viewer_pdf_total > 1) {
+        snprintf(out, cap, "%s  [Page %d/%d | %dx%d | %.0f%%]",
+                 app->viewer_title, app->viewer_pdf_page, app->viewer_pdf_total,
+                 app->viewer_img_w, app->viewer_img_h, (double)(app->viewer_zoom * 100.0f));
     } else {
-        snprintf(ttl_buf, sizeof(ttl_buf), "Editor — Cmd+N new note, Cmd+P quick open, or pick a file");
+        snprintf(out, cap, "%s  [%dx%d | %.0f%%]",
+                 app->viewer_title, app->viewer_img_w, app->viewer_img_h, (double)(app->viewer_zoom * 100.0f));
     }
-    PrRect tclip = pr_rect_intersect(pr_rect(hdr.x0, hdr.y0, rx - 4.0f, hdr.y1), clip);
-    pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 12.0f, (PrVec2){hdr.x0 + 14.0f, hdr.y0 + 8.0f}, ui->theme.text, tclip, ttl_buf, strlen(ttl_buf));
+}
+static void vrule_image_body(PrApp *app, PrRect body, PrRect clip) {
+    PrUi *ui = &app->ui;
+    if (!app->viewer_img) return;
+    pr_plat_push_rect(ui->plat, body, pr_rgb(0x0D0F13), clip, 0.0f, 0.0f, 0.5f);
+    float bw = pr_rect_w(body) - 32.0f;
+    float bh = pr_rect_h(body) - 32.0f;
+    if (bw > 20.0f && bh > 20.0f && app->viewer_img_w > 0 && app->viewer_img_h > 0) {
+        float sx = bw / (float)app->viewer_img_w;
+        float sy = bh / (float)app->viewer_img_h;
+        float fit = (sx < sy ? sx : sy) * app->viewer_zoom;
+        float dw = (float)app->viewer_img_w * fit;
+        float dh = (float)app->viewer_img_h * fit;
+        float ix = body.x0 + 0.5f * (pr_rect_w(body) - dw);
+        float iy = body.y0 + 0.5f * (pr_rect_h(body) - dh);
+        PrRect dst = pr_rect(ix, iy, ix + dw, iy + dh);
+        pr_plat_push_image(ui->plat, app->viewer_img, dst, pr_rect_intersect(body, clip), 4.0f);
+        pr_plat_push_rect(ui->plat, dst, ui->theme.border, pr_rect_intersect(body, clip), 4.0f, 1.0f, 0.5f);
+    }
+}
 
-    float top_y = hdr.y1;
-    /* Optional Cmd+F in-file search strip */
-    if (app->viewer_find_open && app->viewer_mode == PR_VIEWER_TEXT) {
-        PrRect fr = pr_rect(r.x0, top_y, r.x1, top_y + 30.0f);
-        pr_plat_push_rect(ui->plat, fr, ui->theme.bg_header, clip, 0.0f, 0.0f, 0.5f);
-        pr_plat_push_rect(ui->plat, pr_rect(fr.x0, fr.y1 - 1.0f, fr.x1, fr.y1), ui->theme.border, clip, 0.0f, 0.0f, 0.5f);
-        PrRect fe = pr_rect(fr.x0 + 8.0f, fr.y0 + 3.0f, fr.x0 + 260.0f, fr.y1 - 4.0f);
-        bool fenter = pr_ui_text_edit(ui, pr_ui_hash("fv_find_edit"), fe, clip, &app->viewer_find_input, "Find in file...", false);
-        /* Count matches against live editor buffer & jump on Next/Enter */
-        int n_matches = 0;
-        int jump_to = 0;
-        if (app->viewer_find_input.len > 0 && app->editor.buf && app->editor.len > 0) {
-            const char *p = app->editor.buf, *end = p + app->editor.len;
-            int ln = 1;
-            while (p < end) {
-                const char *nl = memchr(p, '\n', (size_t)(end - p));
-                size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
-                if (line_contains_ci(p, ll, app->viewer_find_input.buf, app->viewer_find_input.len)) {
-                    if (n_matches == app->viewer_find_idx) jump_to = ln;
-                    n_matches++;
-                }
-                if (!nl) break;
-                p = nl + 1;
-                ln++;
+/* Rule 3: CSV / TSV Column Table Inspector */
+static bool vrule_table_matches(const PrApp *app) {
+    return vrule_is_text_like(app) &&
+           (has_ext_ci(app->viewer_title, ".csv") || has_ext_ci(app->viewer_title, ".tsv"));
+}
+static void vrule_table_body(PrApp *app, PrRect body, PrRect clip) {
+    PrUi *ui = &app->ui;
+    if (app->viewer_text.len == 0) return;
+    char sep = has_ext_ci(app->viewer_title, ".tsv") ? '\t' : ',';
+    PrScrollCtx sc = pr_ui_scroll_begin(ui, pr_ui_hash("scroll_viewer"), body, clip, false);
+    float y = body.y0 + 6.0f - sc.scroll_y;
+    float row_h = 22.0f;
+    const char *p = app->viewer_text.data, *end = p + app->viewer_text.len;
+    int ridx = 0;
+    while (p < end && ridx < 500) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        if (ll > 0 && p[ll - 1] == '\r') ll--;
+        if (y + row_h >= sc.clip.y0 && y <= sc.clip.y1) {
+            PrRect rr = pr_rect(body.x0 + 6.0f, y, body.x1 - 12.0f, y + row_h);
+            if (ridx == 0) pr_plat_push_rect(ui->plat, rr, ui->theme.bg_card, sc.clip, 2.0f, 0.0f, 0.5f);
+            else if (ridx % 2 == 0) pr_plat_push_rect(ui->plat, rr, pr_rgba(0xFFFFFF, 0.025f), sc.clip, 0.0f, 0.0f, 0.5f);
+            const char *cp = p, *cend = p + ll;
+            int col = 0;
+            float col_w = fmaxf(90.0f, (pr_rect_w(rr) - 12.0f) / 6.0f);
+            while (cp <= cend && col < 8) {
+                const char *next = memchr(cp, sep, (size_t)(cend - cp));
+                size_t cl = next ? (size_t)(next - cp) : (size_t)(cend - cp);
+                PrRect cc = pr_rect_intersect(pr_rect(rr.x0 + 6.0f + col * col_w, y, rr.x0 + (col + 1) * col_w - 4.0f, y + row_h), sc.clip);
+                pr_plat_draw_text(ui->plat, ridx == 0 ? PR_FONT_MONO_BOLD : PR_FONT_MONO, 11.0f,
+                                  (PrVec2){rr.x0 + 6.0f + col * col_w, y + 4.0f},
+                                  ridx == 0 ? ui->theme.text : ui->theme.text_muted, cc, cp, cl);
+                col++;
+                if (!next) break;
+                cp = next + 1;
             }
-            if (n_matches > 0 && app->viewer_find_idx >= n_matches) app->viewer_find_idx = 0;
         }
-        bool next_c = pr_ui_button(ui, pr_ui_hash("fv_fnext"), pr_rect(fe.x1 + 6.0f, fr.y0 + 3.0f, fe.x1 + 52.0f, fr.y1 - 4.0f), clip, "Next", false);
-        if ((fenter || next_c) && n_matches > 0) {
-            app->viewer_find_idx = (app->viewer_find_idx + 1) % n_matches;
-            if (jump_to > 0) {
-                app->editor.highlight_line = jump_to;
-                app->editor.pending_scroll_line = jump_to;
-            }
-        }
-        char mb[48];
-        snprintf(mb, sizeof(mb), "%d matches", n_matches);
-        pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.5f, (PrVec2){fe.x1 + 60.0f, fr.y0 + 7.0f}, ui->theme.amber, clip, mb, strlen(mb));
-        top_y = fr.y1;
+        y += row_h;
+        ridx++;
+        if (!nl) break;
+        p = nl + 1;
     }
+    pr_ui_scroll_end(ui, &sc, (float)ridx * row_h + 24.0f);
+}
 
-    PrRect body = pr_rect(r.x0, top_y, r.x1, r.y1);
-
-    /* Mode A: Full-Color Retina Image / PDF Page Viewer */
-    if (app->viewer_mode == PR_VIEWER_IMAGE && app->viewer_img) {
-        pr_plat_push_rect(ui->plat, body, pr_rgb(0x0D0F13), clip, 0.0f, 0.0f, 0.5f);
-        float bw = pr_rect_w(body) - 32.0f;
-        float bh = pr_rect_h(body) - 32.0f;
-        if (bw > 20.0f && bh > 20.0f && app->viewer_img_w > 0 && app->viewer_img_h > 0) {
-            float sx = bw / (float)app->viewer_img_w;
-            float sy = bh / (float)app->viewer_img_h;
-            float fit = (sx < sy ? sx : sy) * app->viewer_zoom;
-            float dw = (float)app->viewer_img_w * fit;
-            float dh = (float)app->viewer_img_h * fit;
-            float ix = body.x0 + 0.5f * (pr_rect_w(body) - dw);
-            float iy = body.y0 + 0.5f * (pr_rect_h(body) - dh);
-            PrRect dst = pr_rect(ix, iy, ix + dw, iy + dh);
-            pr_plat_push_image(ui->plat, app->viewer_img, dst, pr_rect_intersect(body, clip), 4.0f);
-            pr_plat_push_rect(ui->plat, dst, ui->theme.border, pr_rect_intersect(body, clip), 4.0f, 1.0f, 0.5f);
-        }
-        return;
-    }
-
-    /* Mode B: RAD Binary Hex + ASCII Inspector */
-    if (app->viewer_mode == PR_VIEWER_HEX) {
-        PrScrollCtx sc = pr_ui_scroll_begin(ui, pr_ui_hash("scroll_viewer"), body, clip, false);
-        PrFontMetrics fm = pr_plat_font_metrics(ui->plat, PR_FONT_MONO, 11.5f);
-        float row_h = fm.line_height;
-        size_t n_rows = (app->viewer_bin_len + 15u) / 16u;
-        float y = body.y0 + 8.0f - sc.scroll_y;
-        for (size_t row = 0; row < n_rows; row++) {
-            if (y + row_h >= sc.clip.y0 && y <= sc.clip.y1) {
-                size_t off = row * 16u;
-                char obuf[16];
-                snprintf(obuf, sizeof(obuf), "%08zx:", off);
-                pr_plat_draw_text(ui->plat, PR_FONT_MONO, 11.5f, (PrVec2){body.x0 + 10.0f, y}, ui->theme.blue, sc.clip, obuf, 9);
-                char hbuf[64], abuf[20];
-                int hp = 0;
-                for (size_t b = 0; b < 16u; b++) {
-                    if (b == 8u) hbuf[hp++] = ' ';
-                    if (off + b < app->viewer_bin_len) {
-                        uint8_t v = app->viewer_bin[off + b];
-                        hp += snprintf(hbuf + hp, sizeof(hbuf) - (size_t)hp, "%02x ", (unsigned)v);
-                        abuf[b] = (v >= 0x20u && v < 0x7Fu) ? (char)v : '.';
-                    } else {
-                        hp += snprintf(hbuf + hp, sizeof(hbuf) - (size_t)hp, "   ");
-                        abuf[b] = ' ';
-                    }
-                }
-                abuf[16] = '\0';
-                pr_plat_draw_text(ui->plat, PR_FONT_MONO, 11.5f, (PrVec2){body.x0 + 86.0f, y}, ui->theme.text, sc.clip, hbuf, (size_t)hp);
-                pr_plat_draw_text(ui->plat, PR_FONT_MONO, 11.5f, (PrVec2){body.x0 + 448.0f, y}, ui->theme.green, sc.clip, abuf, 16);
-            }
-            y += row_h;
-        }
-        pr_ui_scroll_end(ui, &sc, (float)n_rows * row_h + 24.0f);
-        return;
-    }
-
-    /* Mode C: CSV / TSV Column Table Viewer */
-    if (app->viewer_mode == PR_VIEWER_TABLE && app->viewer_text.len > 0) {
-        char sep = has_ext_ci(app->viewer_title, ".tsv") ? '\t' : ',';
-        PrScrollCtx sc = pr_ui_scroll_begin(ui, pr_ui_hash("scroll_viewer"), body, clip, false);
-        float y = body.y0 + 6.0f - sc.scroll_y;
-        float row_h = 22.0f;
-        const char *p = app->viewer_text.data, *end = p + app->viewer_text.len;
-        int ridx = 0;
-        while (p < end && ridx < 500) {
-            const char *nl = memchr(p, '\n', (size_t)(end - p));
-            size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
-            if (ll > 0 && p[ll - 1] == '\r') ll--;
-            if (y + row_h >= sc.clip.y0 && y <= sc.clip.y1) {
-                PrRect rr = pr_rect(body.x0 + 6.0f, y, body.x1 - 12.0f, y + row_h);
-                if (ridx == 0) pr_plat_push_rect(ui->plat, rr, ui->theme.bg_header, sc.clip, 2.0f, 0.0f, 0.5f);
-                else if (ridx % 2 == 0) pr_plat_push_rect(ui->plat, rr, pr_rgba(0xFFFFFF, 0.025f), sc.clip, 0.0f, 0.0f, 0.5f);
-                /* Split up to 8 columns cleanly */
-                const char *cp = p, *cend = p + ll;
-                int col = 0;
-                float col_w = fmaxf(90.0f, (pr_rect_w(rr) - 12.0f) / 6.0f);
-                while (cp <= cend && col < 8) {
-                    const char *next = memchr(cp, sep, (size_t)(cend - cp));
-                    size_t cl = next ? (size_t)(next - cp) : (size_t)(cend - cp);
-                    PrRect cc = pr_rect_intersect(pr_rect(rr.x0 + 6.0f + col * col_w, y, rr.x0 + (col + 1) * col_w - 4.0f, y + row_h), sc.clip);
-                    pr_plat_draw_text(ui->plat, ridx == 0 ? PR_FONT_MONO_BOLD : PR_FONT_MONO, 11.0f,
-                                      (PrVec2){rr.x0 + 6.0f + col * col_w, y + 4.0f},
-                                      ridx == 0 ? ui->theme.amber : ui->theme.text, cc, cp, cl);
-                    col++;
-                    if (!next) break;
-                    cp = next + 1;
+/* Rule 4: RAD Binary Hex + ASCII Inspector */
+static bool vrule_hex_matches(const PrApp *app) { return app->viewer_mode == PR_VIEWER_HEX; }
+static void vrule_hex_title(const PrApp *app, char *out, size_t cap) {
+    snprintf(out, cap, "%s  [HEX %zu bytes]", app->viewer_title, app->viewer_bin_len);
+}
+static void vrule_hex_body(PrApp *app, PrRect body, PrRect clip) {
+    PrUi *ui = &app->ui;
+    PrScrollCtx sc = pr_ui_scroll_begin(ui, pr_ui_hash("scroll_viewer"), body, clip, false);
+    PrFontMetrics fm = pr_plat_font_metrics(ui->plat, PR_FONT_MONO, 11.5f);
+    float row_h = fm.line_height;
+    size_t n_rows = (app->viewer_bin_len + 15u) / 16u;
+    float y = body.y0 + 8.0f - sc.scroll_y;
+    for (size_t row = 0; row < n_rows; row++) {
+        if (y + row_h >= sc.clip.y0 && y <= sc.clip.y1) {
+            size_t off = row * 16u;
+            char obuf[16];
+            snprintf(obuf, sizeof(obuf), "%08zx:", off);
+            pr_plat_draw_text(ui->plat, PR_FONT_MONO, 11.5f, (PrVec2){body.x0 + 10.0f, y}, ui->theme.blue, sc.clip, obuf, 9);
+            char hbuf[64], abuf[20];
+            int hp = 0;
+            for (size_t b = 0; b < 16u; b++) {
+                if (b == 8u) hbuf[hp++] = ' ';
+                if (off + b < app->viewer_bin_len) {
+                    uint8_t v = app->viewer_bin[off + b];
+                    hp += snprintf(hbuf + hp, sizeof(hbuf) - (size_t)hp, "%02x ", (unsigned)v);
+                    abuf[b] = (v >= 0x20u && v < 0x7Fu) ? (char)v : '.';
+                } else {
+                    hp += snprintf(hbuf + hp, sizeof(hbuf) - (size_t)hp, "   ");
+                    abuf[b] = ' ';
                 }
             }
-            y += row_h;
-            ridx++;
-            if (!nl) break;
-            p = nl + 1;
+            abuf[16] = '\0';
+            pr_plat_draw_text(ui->plat, PR_FONT_MONO, 11.5f, (PrVec2){body.x0 + 86.0f, y}, ui->theme.text, sc.clip, hbuf, (size_t)hp);
+            pr_plat_draw_text(ui->plat, PR_FONT_MONO, 11.5f, (PrVec2){body.x0 + 448.0f, y}, ui->theme.green, sc.clip, abuf, 16);
         }
-        pr_ui_scroll_end(ui, &sc, (float)ridx * row_h + 24.0f);
-        return;
+        y += row_h;
     }
+    pr_ui_scroll_end(ui, &sc, (float)n_rows * row_h + 24.0f);
+}
 
-    /* Mode D: Native Editable Markdown / Code Editor */
-    if (app->viewer_mode == PR_VIEWER_TEXT) {
-        if (!app->viewer_title[0]) {
-            const char *empty = "No note open.\n\nPress Cmd+N (or click + Note) to create a Markdown note,\nCmd+P to quick-open any file, or Wake Nano for local 95B AI help.";
-            pr_ui_draw_wrapped(ui, PR_FONT_UI, 13.0f, (PrVec2){body.x0 + 24.0f, body.y0 + 24.0f},
-                               pr_rect_w(body) - 48.0f, ui->theme.text_muted, clip, empty, strlen(empty));
-            return;
-        }
-        const char *fq = (app->viewer_find_open && app->viewer_find_input.len > 0) ? app->viewer_find_input.buf : NULL;
-        PrEditorEvent eev = pr_editor_draw(&app->editor, ui, pr_ui_hash("md_editor"), body, clip, fq);
-        if (eev.saved) app->vault_idx.dirty = true;
-        if (eev.hovered_wikilink[0]) {
-            app_report_hover_peek(app, eev.hovered_wikilink, true, eev.hovered_wikilink_rect);
-        }
-        if (eev.clicked_wikilink[0]) {
-            char rel[256], abs_p[1280];
-            if (pr_vault_resolve_wikilink(&app->vault_idx, eev.clicked_wikilink, rel, sizeof(rel))) {
-                snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, rel);
-                pr_app_open_file(app, abs_p, rel);
-            } else if (pr_vault_create_note(app->workspace_root, rel, NULL, abs_p, sizeof(abs_p), rel, sizeof(rel))) {
-                app->vault_idx.dirty = true;
-                app->proj_index_dirty = true;
-                pr_app_refresh_dir(app);
-                pr_app_open_file(app, abs_p, rel);
-            }
-        }
-        return;
-    }
-
-    /* Mode E: Git Diff Viewer */
+/* Rule 5: Git Diff Inspector */
+static bool vrule_diff_matches(const PrApp *app) { return vrule_is_text_like(app); }
+static void vrule_diff_activate(PrApp *app) { app_load_git_diff(app); }
+static void vrule_diff_body(PrApp *app, PrRect body, PrRect clip) {
+    PrUi *ui = &app->ui;
     float gutter_w = 46.0f;
-    pr_plat_push_rect(ui->plat, pr_rect(body.x0, body.y0, body.x0 + gutter_w, body.y1), pr_rgb(0x13161C), clip, 0.0f, 0.0f, 0.5f);
+    pr_plat_push_rect(ui->plat, pr_rect(body.x0, body.y0, body.x0 + gutter_w, body.y1), ui->theme.bg_sidebar, clip, 0.0f, 0.0f, 0.5f);
     pr_plat_push_rect(ui->plat, pr_rect(body.x0 + gutter_w, body.y0, body.x0 + gutter_w + 1.0f, body.y1), ui->theme.border, clip, 0.0f, 0.0f, 0.5f);
 
     PrFontMetrics fm = pr_plat_font_metrics(ui->plat, PR_FONT_MONO, 11.5f);
@@ -1906,6 +1859,122 @@ static void draw_view_file_viewer(PrApp *app, PrRect r, PrRect clip) {
         }
     }
     pr_ui_scroll_end(ui, &sc, (y + sc.scroll_y) - body.y0 + 24.0f);
+}
+
+static const PrViewRule VIEW_RULES[] = {
+    { PR_VIEWER_TEXT,  "Source", vrule_text_matches,  vrule_text_activate, vrule_text_toolbar,  vrule_text_title,  vrule_text_body  },
+    { PR_VIEWER_IMAGE, "Image",  vrule_image_matches, NULL,                vrule_image_toolbar, vrule_image_title, vrule_image_body },
+    { PR_VIEWER_TABLE, "Table",  vrule_table_matches, NULL,                NULL,                NULL,              vrule_table_body },
+    { PR_VIEWER_HEX,   "Hex",    vrule_hex_matches,   NULL,                NULL,                vrule_hex_title,   vrule_hex_body   },
+    { PR_VIEWER_DIFF,  "Diff",   vrule_diff_matches,  vrule_diff_activate, NULL,                NULL,              vrule_diff_body  },
+};
+
+static const PrViewRule *find_view_rule(PrViewerMode mode) {
+    const int n = (int)(sizeof(VIEW_RULES) / sizeof(VIEW_RULES[0]));
+    for (int i = 0; i < n; i++) {
+        if (VIEW_RULES[i].mode == mode) return &VIEW_RULES[i];
+    }
+    return &VIEW_RULES[0];
+}
+
+static void draw_view_file_viewer(PrApp *app, PrRect r, PrRect clip) {
+    PrUi *ui = &app->ui;
+    app->editor_drop_rect = r;
+    if (app->file_drag_active && !app->file_drag_is_dir &&
+        pr_rect_contains(r, ui->mouse) && pr_rect_contains(clip, ui->mouse)) {
+        app->file_drag_target = PR_FDROP_EDITOR;
+        pr_plat_push_rect(ui->plat, r, pr_rgba(0xE85D44, 0.05f), clip, 0.0f, 0.0f, 0.5f);
+        pr_plat_push_rect(ui->plat, pr_rect(r.x0 + 2.0f, r.y0 + 2.0f, r.x1 - 2.0f, r.y1 - 2.0f),
+                          pr_rgba(0xE85D44, 0.55f), clip, 6.0f, 1.5f, 0.5f);
+    }
+
+    PrRect hdr = pr_rect(r.x0, r.y0, r.x1, r.y0 + 32.0f);
+    pr_plat_push_rect(ui->plat, hdr, ui->theme.bg_panel, clip, 0.0f, 0.0f, 0.5f);
+    pr_plat_push_rect(ui->plat, pr_rect(hdr.x0, hdr.y1 - 1.0f, hdr.x1, hdr.y1), ui->theme.border, clip, 0.0f, 0.0f, 0.5f);
+
+    const PrViewRule *active_rule = find_view_rule(app->viewer_mode);
+    float rx = hdr.x1 - 10.0f;
+    float by0 = hdr.y0 + 4.0f, by1 = hdr.y1 - 5.0f;
+
+    /* Alternate View Rule switcher pills (automatically surfaces Table/Diff/etc. matching this target) */
+    const int n_rules = (int)(sizeof(VIEW_RULES) / sizeof(VIEW_RULES[0]));
+    for (int ri = n_rules - 1; ri >= 0; ri--) {
+        const PrViewRule *vr = &VIEW_RULES[ri];
+        if (vr->mode == PR_VIEWER_TEXT) continue; /* Source is the default when toggling off Diff/Table */
+        if (!vr->matches || !vr->matches(app)) continue;
+        if (vr->mode == PR_VIEWER_IMAGE || vr->mode == PR_VIEWER_HEX) continue;
+        bool is_act = (app->viewer_mode == vr->mode);
+        const char *blbl = is_act ? "Source" : vr->name;
+        float bw = pr_plat_measure_text(ui->plat, PR_FONT_UI_BOLD, 11.0f, blbl, strlen(blbl)) + 18.0f;
+        uint64_t rk = pr_ui_hash("vrule_btn") ^ ((uint64_t)(ri + 1) * 0x9E3779B97F4A7C15ULL);
+        if (pr_ui_button(ui, rk, pr_rect(rx - bw, by0, rx, by1), clip, blbl, is_act)) {
+            if (is_act) {
+                app->viewer_mode = PR_VIEWER_TEXT;
+                if (VIEW_RULES[0].on_activate) VIEW_RULES[0].on_activate(app);
+            } else {
+                if (vr->on_activate) vr->on_activate(app);
+                app->viewer_mode = vr->mode;
+            }
+            active_rule = find_view_rule(app->viewer_mode);
+        }
+        rx -= (bw + 4.0f);
+    }
+
+    /* Active rule's own toolbar controls */
+    if (active_rule->draw_toolbar) {
+        active_rule->draw_toolbar(app, hdr, clip, &rx);
+    }
+
+    /* Header title */
+    char ttl_buf[360];
+    if (active_rule->format_title) active_rule->format_title(app, ttl_buf, sizeof(ttl_buf));
+    else snprintf(ttl_buf, sizeof(ttl_buf), "%s", app->viewer_title[0] ? app->viewer_title : "Editor");
+    PrRect tclip = pr_rect_intersect(pr_rect(hdr.x0, hdr.y0, rx - 4.0f, hdr.y1), clip);
+    pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 12.0f, (PrVec2){hdr.x0 + 14.0f, hdr.y0 + 8.0f}, ui->theme.text, tclip, ttl_buf, strlen(ttl_buf));
+
+    /* Optional Cmd+F in-file search strip */
+    float top_y = hdr.y1;
+    if (app->viewer_find_open && app->viewer_mode == PR_VIEWER_TEXT) {
+        PrRect fr = pr_rect(r.x0, top_y, r.x1, top_y + 30.0f);
+        pr_plat_push_rect(ui->plat, fr, ui->theme.bg_header, clip, 0.0f, 0.0f, 0.5f);
+        pr_plat_push_rect(ui->plat, pr_rect(fr.x0, fr.y1 - 1.0f, fr.x1, fr.y1), ui->theme.border, clip, 0.0f, 0.0f, 0.5f);
+        PrRect fe = pr_rect(fr.x0 + 8.0f, fr.y0 + 3.0f, fr.x0 + 260.0f, fr.y1 - 4.0f);
+        bool fenter = pr_ui_text_edit(ui, pr_ui_hash("fv_find_edit"), fe, clip, &app->viewer_find_input, "Find in file...", false);
+        int n_matches = 0, jump_to = 0;
+        if (app->viewer_find_input.len > 0 && app->editor.buf && app->editor.len > 0) {
+            const char *p = app->editor.buf, *end = p + app->editor.len;
+            int ln = 1;
+            while (p < end) {
+                const char *nl = memchr(p, '\n', (size_t)(end - p));
+                size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
+                if (line_contains_ci(p, ll, app->viewer_find_input.buf, app->viewer_find_input.len)) {
+                    if (n_matches == app->viewer_find_idx) jump_to = ln;
+                    n_matches++;
+                }
+                if (!nl) break;
+                p = nl + 1;
+                ln++;
+            }
+            if (n_matches > 0 && app->viewer_find_idx >= n_matches) app->viewer_find_idx = 0;
+        }
+        bool next_c = pr_ui_button(ui, pr_ui_hash("fv_fnext"), pr_rect(fe.x1 + 6.0f, fr.y0 + 3.0f, fe.x1 + 52.0f, fr.y1 - 4.0f), clip, "Next", false);
+        if ((fenter || next_c) && n_matches > 0) {
+            app->viewer_find_idx = (app->viewer_find_idx + 1) % n_matches;
+            if (jump_to > 0) {
+                app->editor.highlight_line = jump_to;
+                app->editor.pending_scroll_line = jump_to;
+            }
+        }
+        char mb[48];
+        snprintf(mb, sizeof(mb), "%d matches", n_matches);
+        pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.5f, (PrVec2){fe.x1 + 60.0f, fr.y0 + 7.0f}, ui->theme.amber, clip, mb, strlen(mb));
+        top_y = fr.y1;
+    }
+
+    PrRect body = pr_rect(r.x0, top_y, r.x1, r.y1);
+    if (active_rule->draw_body) {
+        active_rule->draw_body(app, body, clip);
+    }
 }
 
 static void draw_view_telemetry(PrApp *app, PrRect r, PrRect clip) {
