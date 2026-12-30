@@ -226,8 +226,7 @@ static void focus_panel_view(PrApp *app, int view_id) {
     int ti = 0;
     PrPanel *p = pr_panel_find_view(app->root_panel, view_id, &ti);
     if (p) p->active_tab = ti;
-    if (view_id == VIEW_BACKLINKS || view_id == VIEW_TELEMETRY ||
-        view_id == VIEW_TRACE || view_id == VIEW_KV_INSPECTOR) {
+    if (view_id == VIEW_TELEMETRY || view_id == VIEW_TRACE || view_id == VIEW_KV_INSPECTOR) {
         app->hide_right = false;
     }
 }
@@ -257,8 +256,8 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
     if (strcmp(name, "narrow") == 0) {
         populate_telemetry(&app->ipc);
         focus_panel_view(app, VIEW_TELEMETRY);
-    } else if (strcmp(name, "editor-backlinks") == 0) {
-        /* Create a realistic mini vault in /tmp so Split Markdown Preview + [[links]] + Backlinks shine */
+    } else if (strcmp(name, "editor-preview") == 0) {
+        /* Create a realistic mini vault in /tmp so Split Markdown Preview + [[links]] shine */
         char vdir[256];
         snprintf(vdir, sizeof(vdir), "%s/demo_vault", out_dir);
         pr_vault_create_new(&app->vault_cfg, vdir, true);
@@ -268,7 +267,7 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
             "Building an **offline-first** Markdown & research space with on-demand local 95B AI.\n\n"
             "## Key Workflows\n"
             "- [x] Native Metal Markdown editor with Split/Preview\n"
-            "- [x] Fast [[Wiki Links]] and incoming backlinks\n"
+            "- [x] Fast [[Wiki Links]] with hover Quick-Peek\n"
             "- [ ] Custom graph / canvas plugin view\n\n"
             "> Plain `.md` files stay the single source of truth; wake Nano only when needed.\n\n"
             "Related: [[Home]] and [[Research Notes]].\n",
@@ -282,7 +281,6 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         pr_app_refresh_dir(app);
         pr_app_open_file(app, a1, r1);
         app->editor.mode = PR_EDIT_SPLIT;
-        focus_panel_view(app, VIEW_BACKLINKS);
     } else if (strcmp(name, "sessions-panel") == 0) {
         populate_telemetry(&app->ipc);
         populate_rich_conversation(&app->ipc);
@@ -870,7 +868,7 @@ int main(int argc, char **argv) {
     static const char *SCENARIOS[] = {
         "welcome",
         "narrow",
-        "editor-backlinks",
+        "editor-preview",
         "sessions-panel",
         "conversation-tools-diff",
         "composer-multiline",

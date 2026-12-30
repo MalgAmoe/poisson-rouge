@@ -18,7 +18,6 @@ static const char *VIEW_LABELS[VIEW_COUNT] = {
     "Notes",
     "Editor",
     "Conversation",
-    "Backlinks",
     "Telemetry",
     "Trace",
     "KV & Context",
@@ -292,12 +291,12 @@ static void app_build_default_panels(PrApp *app) {
     pr_panel_free(app->root_panel);
     int left_tabs[4]   = { VIEW_FILES, VIEW_SEARCH, VIEW_SESSIONS, VIEW_NOTES };
     int center_tabs[2] = { VIEW_FILE_VIEWER, VIEW_CONVERSATION };
-    int rtop_tabs[2]   = { VIEW_BACKLINKS, VIEW_TELEMETRY };
+    int rtop_tabs[1]   = { VIEW_TELEMETRY };
     int rbot_tabs[2]   = { VIEW_TRACE, VIEW_KV_INSPECTOR };
 
     PrPanel *left_p   = pr_panel_leaf(pr_ui_hash("panel_left"), left_tabs, 4);
     PrPanel *center_p = pr_panel_leaf(pr_ui_hash("panel_center"), center_tabs, 2);
-    PrPanel *rtop_p   = pr_panel_leaf(pr_ui_hash("panel_rtop"), rtop_tabs, 2);
+    PrPanel *rtop_p   = pr_panel_leaf(pr_ui_hash("panel_rtop"), rtop_tabs, 1);
     PrPanel *rbot_p   = pr_panel_leaf(pr_ui_hash("panel_rbot"), rbot_tabs, 2);
     PrPanel *right_p  = pr_panel_split(pr_ui_hash("split_right"), PR_SPLIT_Y, 0.46f, rtop_p, rbot_p);
     PrPanel *mid_r    = pr_panel_split(pr_ui_hash("split_mid_r"), PR_SPLIT_X, 0.67f, center_p, right_p);
@@ -315,8 +314,7 @@ static void app_focus_view(PrApp *app, int view_id) {
         p->active_tab = ti;
         p->collapsed = false;
         if (p == app->left_panel) app->hide_left = false;
-        if (view_id == VIEW_BACKLINKS || view_id == VIEW_TELEMETRY ||
-            view_id == VIEW_TRACE || view_id == VIEW_KV_INSPECTOR) {
+        if (view_id == VIEW_TELEMETRY || view_id == VIEW_TRACE || view_id == VIEW_KV_INSPECTOR) {
             app->hide_right = false;
         }
     }
@@ -2676,134 +2674,6 @@ static void draw_view_trace(PrApp *app, PrRect r, PrRect clip) {
     if (jump_abs[0]) pr_app_open_file_at(app, jump_abs, jump_ttl, jump_line);
 }
 
-static void draw_view_backlinks(PrApp *app, PrRect r, PrRect clip) {
-    PrUi *ui = &app->ui;
-    if (app->vault_idx.dirty) {
-        pr_vault_index_rebuild(&app->vault_idx, app->workspace_root);
-    }
-
-    PrRect hdr = pr_rect(r.x0, r.y0, r.x1, r.y0 + 28.0f);
-    pr_plat_push_rect(ui->plat, hdr, ui->theme.bg_sidebar, clip, 0.0f, 0.0f, 0.5f);
-    pr_plat_push_rect(ui->plat, pr_rect(hdr.x0, hdr.y1 - 1.0f, hdr.x1, hdr.y1), ui->theme.border, clip, 0.0f, 0.0f, 0.5f);
-    char hbuf[256];
-    if (app->viewer_title[0]) snprintf(hbuf, sizeof(hbuf), "Links for %s", app->viewer_title);
-    else                      snprintf(hbuf, sizeof(hbuf), "Vault Links (%d notes)", app->vault_idx.n_notes);
-    PrRect hclip = pr_rect_intersect(pr_rect(hdr.x0 + 8.0f, hdr.y0, hdr.x1 - 8.0f, hdr.y1), clip);
-    pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 11.0f, (PrVec2){hdr.x0 + 10.0f, hdr.y0 + 7.0f},
-                      ui->theme.text_muted, hclip, hbuf, strlen(hbuf));
-
-    PrRect body = pr_rect(r.x0, hdr.y1, r.x1, r.y1);
-    PrScrollCtx sc = pr_ui_scroll_begin(ui, pr_ui_hash("scroll_backlinks"), body, clip, false);
-    float pad = 10.0f;
-    float max_w = pr_rect_w(body) - 2.0f * pad - 6.0f;
-    float y = body.y0 + 10.0f - sc.scroll_y;
-
-    char open_rel[256] = {0};
-    int  open_line = 0;
-    char create_wl[160] = {0};
-
-    if (!app->viewer_title[0] || !app->editor.is_markdown) {
-        const char *msg = "Open a Markdown note to see outgoing [[links]] and incoming backlinks.";
-        y += pr_ui_draw_wrapped(ui, PR_FONT_UI, 11.5f, (PrVec2){body.x0 + pad, y}, max_w, ui->theme.text_dim, sc.clip, msg, strlen(msg)) + 8.0f;
-    } else {
-        /* 1. Outgoing [[Wiki Links]] from current note */
-        const PrVaultNote *cur_note = NULL;
-        for (int i = 0; i < app->vault_idx.n_notes; i++) {
-            if (strcasecmp(app->vault_idx.notes[i].rel_path, app->viewer_title) == 0) {
-                cur_note = &app->vault_idx.notes[i];
-                break;
-            }
-        }
-        char ohdr[64];
-        snprintf(ohdr, sizeof(ohdr), "OUTGOING LINKS (%d)", cur_note ? cur_note->n_links : 0);
-        pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 9.5f, (PrVec2){body.x0 + pad, y}, ui->theme.text_dim, sc.clip, ohdr, strlen(ohdr));
-        y += 18.0f;
-
-        if (cur_note && cur_note->n_links > 0) {
-            float px = body.x0 + pad;
-            for (int j = 0; j < cur_note->n_links; j++) {
-                char lbl[180];
-                snprintf(lbl, sizeof(lbl), "[[%s]]", cur_note->links[j].target);
-                float pw = pr_plat_measure_text(ui->plat, PR_FONT_UI_BOLD, 10.5f, lbl, strlen(lbl)) + 14.0f;
-                if (px + pw > body.x1 - pad - 6.0f && px > body.x0 + pad) { px = body.x0 + pad; y += 22.0f; }
-                PrRect pr = pr_rect(px, y, px + pw, y + 19.0f);
-                uint64_t k = pr_ui_hash("bl_out") ^ ((uint64_t)(j + 1) * 0x9E3779B97F4A7C15ULL);
-                if (pr_ui_pill(ui, k, pr, sc.clip, lbl, pr_rgba(0xB69AF7, 0.16f), ui->theme.purple)) {
-                    snprintf(create_wl, sizeof(create_wl), "%s", cur_note->links[j].target);
-                }
-                bool bbl = (pr_rect_w(ui->blacklist_rect) > 0.0f && pr_rect_contains(ui->blacklist_rect, ui->mouse));
-                if (!bbl && pr_rect_contains(pr, ui->mouse) && pr_rect_contains(sc.clip, ui->mouse)) {
-                    app_report_hover_peek(app, cur_note->links[j].target, 0, 0, true, pr);
-                }
-                px += pw + 6.0f;
-            }
-            y += 28.0f;
-        } else {
-            const char *none_out = "None yet — type [[Note Name]] to link.";
-            y += pr_ui_draw_wrapped(ui, PR_FONT_UI, 11.0f, (PrVec2){body.x0 + pad, y}, max_w,
-                                    ui->theme.text_dim, sc.clip, none_out, strlen(none_out)) + 8.0f;
-        }
-
-        /* 2. Incoming Backlinks */
-        PrBacklink bls[32];
-        int n_bl = pr_vault_get_backlinks(&app->vault_idx, app->viewer_title, bls, 32);
-        char ihdr[64];
-        snprintf(ihdr, sizeof(ihdr), "INCOMING BACKLINKS (%d)", n_bl);
-        pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 9.5f, (PrVec2){body.x0 + pad, y}, ui->theme.text_dim, sc.clip, ihdr, strlen(ihdr));
-        y += 18.0f;
-
-        if (n_bl == 0) {
-            const char *none_in = "No other notes link here yet.";
-            y += pr_ui_draw_wrapped(ui, PR_FONT_UI, 11.0f, (PrVec2){body.x0 + pad, y}, max_w,
-                                    ui->theme.text_dim, sc.clip, none_in, strlen(none_in)) + 6.0f;
-        } else {
-            for (int i = 0; i < n_bl; i++) {
-                float sh = pr_ui_measure_wrapped(ui, PR_FONT_MONO, 10.0f, max_w - 16.0f, bls[i].snippet, strlen(bls[i].snippet));
-                float ch = 22.0f + sh + 6.0f;
-                PrRect cr = pr_rect(body.x0 + pad, y, body.x1 - pad - 6.0f, y + ch);
-                if (cr.y1 >= sc.clip.y0 && cr.y0 <= sc.clip.y1) {
-                    uint64_t bk = pr_ui_hash("bl_in") ^ ((uint64_t)(i + 1) * 0x9E3779B97F4A7C15ULL);
-                    PrUiSignal sig = pr_ui_interact(ui, bk, cr, sc.clip);
-                    if (sig.hovered) pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
-                    if (sig.clicked) {
-                        snprintf(open_rel, sizeof(open_rel), "%s", bls[i].source_rel);
-                        open_line = bls[i].line;
-                    }
-                    pr_plat_push_rect(ui->plat, cr, sig.hovered ? ui->theme.bg_hover : ui->theme.bg_card, sc.clip, 6.0f, 0.0f, 0.5f);
-                    pr_plat_push_rect(ui->plat, pr_rect(cr.x0, cr.y0 + 4.0f, cr.x0 + 2.5f, cr.y1 - 4.0f), ui->theme.purple, sc.clip, 1.0f, 0.0f, 0.5f);
-                    pr_plat_push_rect(ui->plat, cr, ui->theme.border, sc.clip, 6.0f, 1.0f, 0.5f);
-                    char loc[280];
-                    snprintf(loc, sizeof(loc), "%s : L%d", bls[i].source_rel, bls[i].line);
-                    PrRect lclip = pr_rect_intersect(pr_rect(cr.x0 + 8.0f, cr.y0, cr.x1 - 6.0f, cr.y0 + 20.0f), sc.clip);
-                    pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 10.5f, (PrVec2){cr.x0 + 8.0f, cr.y0 + 4.0f},
-                                      ui->theme.blue, lclip, loc, strlen(loc));
-                    pr_ui_draw_wrapped(ui, PR_FONT_MONO, 10.0f, (PrVec2){cr.x0 + 8.0f, cr.y0 + 20.0f},
-                                       max_w - 16.0f, ui->theme.text_muted, sc.clip, bls[i].snippet, strlen(bls[i].snippet));
-                }
-                y += ch + 6.0f;
-            }
-        }
-    }
-    pr_ui_scroll_end(ui, &sc, (y + sc.scroll_y) - body.y0 + 16.0f);
-
-    if (open_rel[0]) {
-        char abs_p[1280];
-        snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, open_rel);
-        pr_app_open_file_at(app, abs_p, open_rel, open_line);
-    } else if (create_wl[0]) {
-        char rel[256], abs_p[1280];
-        if (pr_vault_resolve_wikilink(&app->vault_idx, create_wl, rel, sizeof(rel))) {
-            snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, rel);
-            pr_app_open_file(app, abs_p, rel);
-        } else if (pr_vault_create_note(app->workspace_root, rel, NULL, abs_p, sizeof(abs_p), rel, sizeof(rel))) {
-            app->vault_idx.dirty = true;
-            app->proj_index_dirty = true;
-            pr_app_refresh_dir(app);
-            pr_app_open_file(app, abs_p, rel);
-        }
-    }
-}
-
 static void draw_view_sessions(PrApp *app, PrRect r, PrRect clip) {
     PrUi *ui = &app->ui;
     float pad = 8.0f;
@@ -2923,7 +2793,6 @@ static PrViewDrawFn view_draw_fn(int vid) {
         [VIEW_NOTES]        = draw_view_notes,
         [VIEW_FILE_VIEWER]  = draw_view_file_viewer,
         [VIEW_CONVERSATION] = draw_view_conversation,
-        [VIEW_BACKLINKS]    = draw_view_backlinks,
         [VIEW_TELEMETRY]    = draw_view_telemetry,
         [VIEW_TRACE]        = draw_view_trace,
         [VIEW_KV_INSPECTOR] = draw_view_kv_inspector,
@@ -3729,6 +3598,9 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
     if (app->viewer_mode == PR_VIEWER_TEXT && pr_editor_tick(&app->editor, pr_plat_time_sec())) {
         app->vault_idx.dirty = true;
     }
+    if (app->vault_idx.dirty) {
+        pr_vault_index_rebuild(&app->vault_idx, app->workspace_root);
+    }
 
     /* Auto-save active persistent thread (.json + .prckpt) right after Nano finishes a turn,
      * live-refresh the vault tree on Nano file/folder mutations or macOS FSEvents,
@@ -3841,7 +3713,7 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
             } else if (e->key == PR_KEY_4 && (e->mods & PR_MOD_CMD)) {
                 app_focus_view(app, VIEW_SESSIONS);
             } else if (e->key == PR_KEY_5 && (e->mods & PR_MOD_CMD)) {
-                app_focus_view(app, VIEW_BACKLINKS);
+                app_focus_view(app, VIEW_TRACE);
             } else if (e->key == PR_KEY_ESCAPE) {
                 if (app->palette_open || app->quick_open_open || app->vault_modal_open ||
                     app->file_modal_kind != PR_FMODAL_NONE || app->file_menu_kind != PR_FMENU_NONE ||

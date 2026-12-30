@@ -19,7 +19,6 @@ typedef enum {
     VIEW_NOTES,
     VIEW_FILE_VIEWER, /* "Editor" — native Markdown Editor/Preview + Universal Media/Hex/CSV/Diff */
     VIEW_CONVERSATION,
-    VIEW_BACKLINKS,
     VIEW_TELEMETRY,
     VIEW_TRACE,
     VIEW_KV_INSPECTOR,

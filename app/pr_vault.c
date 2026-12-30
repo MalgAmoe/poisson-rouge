@@ -229,7 +229,7 @@ bool pr_vault_create_new(PrVaultConfig *cfg, const char *dir_path, bool write_st
                 fprintf(f,
                         "# %s\n\n"
                         "Welcome to your local Markdown vault.\n\n"
-                        "- Link notes with `[[Wiki Links]]` and inspect incoming links in **Backlinks**.\n"
+                        "- Link notes with `[[Wiki Links]]` or `[[Note#L10-L20|label]]` (hover to Quick-Peek, click to jump).\n"
                         "- Press `Cmd+P` to jump between notes, `Cmd+S` to save, `Cmd+E` to toggle Edit/Split/Preview.\n"
                         "- Click **Wake Nano** in the top bar whenever you want local 95B AI help organizing or researching.\n",
                         vname);
