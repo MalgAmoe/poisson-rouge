@@ -1523,8 +1523,9 @@ enum {
 typedef struct {
     size_t p_start;
     size_t p_end;
-    char   target[160];
-} MdWikiSpan;
+    bool   is_wiki;
+    char   target[512];
+} MdLinkSpan;
 
 static bool md_find_marker(const char *s, size_t len, size_t from, const char *m, size_t mlen, size_t *out_pos) {
     for (size_t i = from; i + mlen <= len; i++) {
@@ -1537,13 +1538,13 @@ static bool md_find_marker(const char *s, size_t len, size_t from, const char *m
     return false;
 }
 
-/* Parse inline Markdown (**bold**, __bold__, *italic*, `code`, [label](url), and optionally
- * [[Wiki Link]] / [[Wiki Link|alias]]) into parallel visible text + style bytes. */
+/* Parse inline Markdown (**bold**, __bold__, *italic*, `code`, [label](url), bare https://...,
+ * and optionally [[Wiki Link]] / [[Wiki Link|alias]]) into parallel visible text + style bytes. */
 static size_t md_parse_inline(
     const char *src, size_t len, char **out_plain, uint8_t **out_sty,
-    bool parse_wikilinks, MdWikiSpan *out_wl, int max_wl, int *out_n_wl
+    bool parse_wikilinks, MdLinkSpan *out_links, int max_links, int *out_n_links
 ) {
-    if (out_n_wl) *out_n_wl = 0;
+    if (out_n_links) *out_n_links = 0;
     size_t cap = len + 16;
     char *p = malloc(cap);
     uint8_t *st = malloc(cap);
@@ -1625,13 +1626,14 @@ static size_t md_parse_inline(
                         st[w] = MD_STY_WIKILINK;
                         w++;
                     }
-                    if (out_wl && out_n_wl && *out_n_wl < max_wl) {
-                        MdWikiSpan *ws = &out_wl[(*out_n_wl)++];
-                        ws->p_start = p_start;
-                        ws->p_end = w;
-                        size_t tc = tgt_l < sizeof(ws->target) - 1 ? tgt_l : sizeof(ws->target) - 1;
-                        memcpy(ws->target, tgt_s, tc);
-                        ws->target[tc] = '\0';
+                    if (out_links && out_n_links && *out_n_links < max_links) {
+                        MdLinkSpan *ls = &out_links[(*out_n_links)++];
+                        ls->p_start = p_start;
+                        ls->p_end = w;
+                        ls->is_wiki = true;
+                        size_t tc = tgt_l < sizeof(ls->target) - 1 ? tgt_l : sizeof(ls->target) - 1;
+                        memcpy(ls->target, tgt_s, tc);
+                        ls->target[tc] = '\0';
                     }
                     i = cl + 2;
                     continue;
@@ -1646,14 +1648,62 @@ static size_t md_parse_inline(
                 size_t rp = rb + 2;
                 while (rp < len && src[rp] != ')' && src[rp] != '\n') rp++;
                 if (rp < len && src[rp] == ')' && rb > i + 1) {
+                    size_t p_start = w;
                     for (size_t k = i + 1; k < rb; k++) {
                         p[w] = src[k];
                         st[w] = MD_STY_LINK;
                         w++;
                     }
+                    const char *u_s = src + rb + 2;
+                    size_t u_l = rp - (rb + 2);
+                    while (u_l > 0 && isspace((unsigned char)*u_s)) { u_s++; u_l--; }
+                    while (u_l > 0 && isspace((unsigned char)u_s[u_l - 1])) u_l--;
+                    if (u_l > 0 && out_links && out_n_links && *out_n_links < max_links) {
+                        MdLinkSpan *ls = &out_links[(*out_n_links)++];
+                        ls->p_start = p_start;
+                        ls->p_end = w;
+                        ls->is_wiki = false;
+                        size_t uc = u_l < sizeof(ls->target) - 1 ? u_l : sizeof(ls->target) - 1;
+                        memcpy(ls->target, u_s, uc);
+                        ls->target[uc] = '\0';
+                    }
                     i = rp + 1;
                     continue;
                 }
+            }
+        }
+        /* Bare http:// or https:// URL */
+        if ((i + 8 <= len && strncmp(src + i, "https://", 8) == 0) ||
+            (i + 7 <= len && strncmp(src + i, "http://", 7) == 0)) {
+            size_t ue = i;
+            while (ue < len && !isspace((unsigned char)src[ue]) &&
+                   src[ue] != '<' && src[ue] != '>' && src[ue] != '"' && src[ue] != '\'') {
+                ue++;
+            }
+            /* Trim common sentence-ending punctuation */
+            while (ue > i + 8 && (src[ue - 1] == '.' || src[ue - 1] == ',' || src[ue - 1] == ';' ||
+                                  src[ue - 1] == ':' || src[ue - 1] == '!' || src[ue - 1] == '?' ||
+                                  src[ue - 1] == ')' || src[ue - 1] == ']')) {
+                ue--;
+            }
+            if (ue > i + 8) {
+                size_t p_start = w;
+                for (size_t k = i; k < ue; k++) {
+                    p[w] = src[k];
+                    st[w] = MD_STY_LINK;
+                    w++;
+                }
+                if (out_links && out_n_links && *out_n_links < max_links) {
+                    MdLinkSpan *ls = &out_links[(*out_n_links)++];
+                    ls->p_start = p_start;
+                    ls->p_end = w;
+                    ls->is_wiki = false;
+                    size_t uc = (ue - i) < sizeof(ls->target) - 1 ? (ue - i) : sizeof(ls->target) - 1;
+                    memcpy(ls->target, src + i, uc);
+                    ls->target[uc] = '\0';
+                }
+                i = ue;
+                continue;
             }
         }
         p[w] = src[i];
@@ -1794,11 +1844,11 @@ static float md_draw_rich_text(
     if (!md_text || md_len == 0 || max_w < 16.0f) return 0.0f;
 
     bool allow_wl = (md_io && md_io->enable_wikilinks);
-    MdWikiSpan wls[16];
-    int n_wls = 0;
+    MdLinkSpan links[24];
+    int n_links = 0;
     char *plain = NULL;
     uint8_t *sty = NULL;
-    size_t plen = md_parse_inline(md_text, md_len, &plain, &sty, allow_wl, wls, 16, &n_wls);
+    size_t plen = md_parse_inline(md_text, md_len, &plain, &sty, allow_wl, links, 24, &n_links);
     if (!plain || plen == 0) { free(plain); free(sty); return 0.0f; }
 
     PrFontMetrics fm = pr_plat_font_metrics(ui->plat, base_font, base_pt);
@@ -1910,32 +1960,41 @@ static float md_draw_rich_text(
                 pr_plat_push_rect(ui->plat, pill, pr_rgba(0xFFFFFF, 0.10f), clip, 3.5f, 1.0f, 0.5f);
                 pr_plat_draw_text(ui->plat, fk, fpt, (PrVec2){rx + 3.0f, ry + 0.5f}, fc, clip, plain + p, q - p);
                 rx += rw + 6.0f;
-            } else if (s == MD_STY_WIKILINK) {
-                const MdWikiSpan *wl = NULL;
-                for (int wi = 0; wi < n_wls; wi++) {
-                    if (p >= wls[wi].p_start && p < wls[wi].p_end) { wl = &wls[wi]; break; }
+            } else if (s == MD_STY_WIKILINK || s == MD_STY_LINK) {
+                const MdLinkSpan *ls = NULL;
+                for (int li = 0; li < n_links; li++) {
+                    if (p >= links[li].p_start && p < links[li].p_end) { ls = &links[li]; break; }
                 }
                 PrRect lr = pr_rect(rx - 2.0f, ry, rx + rw + 2.0f, ry + lh - 1.5f);
                 bool bl = (pr_rect_w(ui->blacklist_rect) > 0.0f && pr_rect_contains(ui->blacklist_rect, ui->mouse));
                 bool hov = (!bl && pr_rect_contains(lr, ui->mouse) && pr_rect_contains(clip, ui->mouse));
-                if (wl) {
-                    pr_ui_obs_record(ui, "wikilink", wl->target, lr, clip, hov);
+                uint32_t tint_hex = (s == MD_STY_WIKILINK) ? 0xB388FFu : 0x7DA9D8u;
+                if (ls) {
+                    pr_ui_obs_record(ui, ls->is_wiki ? "wikilink" : "link", ls->target, lr, clip, hov);
                     if (hov) {
                         pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
                         if (md_io) {
-                            snprintf(md_io->hovered_wikilink, sizeof(md_io->hovered_wikilink), "%s", wl->target);
-                            md_io->hovered_wikilink_rect = lr;
-                            if (sig.clicked && sa == sb) {
-                                snprintf(md_io->clicked_wikilink, sizeof(md_io->clicked_wikilink), "%s", wl->target);
+                            if (ls->is_wiki) {
+                                snprintf(md_io->hovered_wikilink, sizeof(md_io->hovered_wikilink), "%s", ls->target);
+                                md_io->hovered_wikilink_rect = lr;
+                                if (sig.clicked && sa == sb) {
+                                    snprintf(md_io->clicked_wikilink, sizeof(md_io->clicked_wikilink), "%s", ls->target);
+                                }
+                            } else {
+                                snprintf(md_io->hovered_link, sizeof(md_io->hovered_link), "%s", ls->target);
+                                md_io->hovered_link_rect = lr;
+                                if (sig.clicked && sa == sb) {
+                                    snprintf(md_io->clicked_link, sizeof(md_io->clicked_link), "%s", ls->target);
+                                }
                             }
                         }
                     }
                 }
                 if (hov) {
-                    pr_plat_push_rect(ui->plat, lr, pr_rgba(0xB388FF, 0.14f), clip, 3.5f, 0.0f, 0.5f);
+                    pr_plat_push_rect(ui->plat, lr, pr_rgba(tint_hex, 0.14f), clip, 3.5f, 0.0f, 0.5f);
                 }
                 pr_plat_push_rect(ui->plat, pr_rect(rx, ry + lh - 2.5f, rx + rw, ry + lh - 1.5f),
-                                  pr_rgba(0xB388FF, hov ? 0.85f : 0.42f), clip, 0.0f, 0.0f, 0.5f);
+                                  pr_rgba(tint_hex, hov ? 0.85f : 0.42f), clip, 0.0f, 0.0f, 0.5f);
                 pr_plat_draw_text(ui->plat, fk, fpt, (PrVec2){rx, ry}, fc, clip, plain + p, q - p);
                 rx += rw;
             } else {
@@ -2232,7 +2291,7 @@ float pr_ui_draw_markdown(
                                                       (PrVec2){cx + 6.0f, ty + 4.0f}, cw,
                                                       ui->theme.text,
                                                       pr_rect_intersect(pr_rect(cx, rr.y0, cx + col_w[c], rr.y1), clip),
-                                                      trows[r].c[c].ptr, trows[r].c[c].len, allow_wl ? io_state : NULL);
+                                                      trows[r].c[c].ptr, trows[r].c[c].len, io_state);
                                 }
                                 cx += col_w[c];
                             }
@@ -2275,7 +2334,7 @@ float pr_ui_draw_markdown(
                 PrColor hcol = (lvl <= 2) ? ui->theme.text : ui->theme.text_muted;
                 y += (lvl == 1) ? 8.0f : 6.0f;
                 uint64_t hk = key ^ ((uint64_t)block_idx * 0x517CC1B727220A95ULL);
-                float hh = md_draw_rich_text(ui, hk, PR_FONT_UI_BOLD, hpt, (PrVec2){pos.x, y}, max_w, hcol, clip, txt, tlen, allow_wl ? io_state : NULL);
+                float hh = md_draw_rich_text(ui, hk, PR_FONT_UI_BOLD, hpt, (PrVec2){pos.x, y}, max_w, hcol, clip, txt, tlen, io_state);
                 y += hh + 4.0f;
                 if (lvl == 1 && y >= clip.y0 && y <= clip.y1) {
                     pr_plat_push_rect(ui->plat, pr_rect(pos.x, y, pos.x + max_w, y + 1.0f),
@@ -2335,7 +2394,7 @@ float pr_ui_draw_markdown(
                     pr_plat_push_rect(ui->plat, qr, ui->theme.bg_card, clip, 5.0f, 0.0f, 0.5f);
                     pr_plat_push_rect(ui->plat, pr_rect(qr.x0, qr.y0 + 3.0f, qr.x0 + 2.5f, qr.y1 - 3.0f), pr_rgba(0xE85D44, 0.55f), clip, 1.0f, 0.0f, 0.5f);
                     md_draw_rich_text(ui, qk, PR_FONT_UI, 12.5f, (PrVec2){qr.x0 + 13.0f, qr.y0 + 5.0f},
-                                      qw, ui->theme.text_muted, clip, qbuf, qlen, allow_wl ? io_state : NULL);
+                                      qw, ui->theme.text_muted, clip, qbuf, qlen, io_state);
                 }
                 y += pr_rect_h(qr) + 7.0f;
             }
@@ -2376,7 +2435,7 @@ float pr_ui_draw_markdown(
             float th = md_draw_rich_text(ui, pk, PR_FONT_UI, 13.0f, (PrVec2){x0 + 24.0f, y},
                                          max_w - (float)nest * 16.0f - 24.0f,
                                          checked ? ui->theme.text_dim : ui->theme.text,
-                                         clip, ls + lead + 6, ll - lead - 6, allow_wl ? io_state : NULL);
+                                         clip, ls + lead + 6, ll - lead - 6, io_state);
             y += th + 5.0f;
             off = (le < len) ? (le + 1) : len;
             block_idx++;
@@ -2418,7 +2477,7 @@ float pr_ui_draw_markdown(
 
         uint64_t pk = key ^ ((uint64_t)block_idx * 0x517CC1B727220A95ULL);
         float th = md_draw_rich_text(ui, pk, PR_FONT_UI, 13.0f, (PrVec2){pos.x + indent, y},
-                                     max_w - indent, ui->theme.text, clip, txt, tlen, allow_wl ? io_state : NULL);
+                                     max_w - indent, ui->theme.text, clip, txt, tlen, io_state);
         y += th + 4.0f;
 
         off = (le < len) ? (le + 1) : len;

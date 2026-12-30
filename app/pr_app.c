@@ -639,6 +639,55 @@ static bool app_load_peek_content(PrApp *app, const char *rel) {
     return true;
 }
 
+static bool is_http_url(const char *s) {
+    return s && (strncmp(s, "http://", 7) == 0 || strncmp(s, "https://", 8) == 0);
+}
+
+static bool resolve_local_md_link(const PrApp *app, const char *href, char *out_rel, size_t rel_cap) {
+    if (!href || !href[0] || is_http_url(href)) return false;
+    if (href[0] == '/' || href[0] == '#' || strstr(href, "..") != NULL) return false;
+    char clean[512];
+    snprintf(clean, sizeof(clean), "%s", href);
+    char *hash = strchr(clean, '#');
+    if (hash) *hash = '\0';
+    if (!clean[0]) return false;
+    char abs_p[1280];
+    snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, clean);
+    struct stat st;
+    if (stat(abs_p, &st) == 0 && S_ISREG(st.st_mode)) {
+        snprintf(out_rel, rel_cap, "%s", clean);
+        return true;
+    }
+    return false;
+}
+
+static void app_handle_md_link_click(PrApp *app, const char *url) {
+    if (!url || !url[0]) return;
+    if (is_http_url(url)) {
+        pr_plat_open_url(url);
+        return;
+    }
+    char rel[512];
+    if (resolve_local_md_link(app, url, rel, sizeof(rel))) {
+        char abs_p[1280];
+        snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, rel);
+        pr_app_open_file(app, abs_p, rel);
+    }
+}
+
+static void app_handle_md_link_hover(PrApp *app, const char *url, PrRect anchor) {
+    if (!url || !url[0]) return;
+    if (is_http_url(url)) {
+        snprintf(app->hover_url, sizeof(app->hover_url), "%s", url);
+        app->hover_url_rect = anchor;
+        return;
+    }
+    char rel[512];
+    if (resolve_local_md_link(app, url, rel, sizeof(rel))) {
+        app_report_hover_peek(app, rel, false, anchor);
+    }
+}
+
 static void draw_hover_peek_card(PrApp *app) {
     PrUi *ui = &app->ui;
     PrRect vp = ui->viewport;
@@ -1117,8 +1166,9 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
     PrRect warn_r = pr_rect(r.x0, r.y1 - composer_h - warn_h, r.x1, r.y1 - composer_h);
     PrRect comp_bar = pr_rect(r.x0, r.y1 - composer_h, r.x1, r.y1);
 
-    /* Pending file jump / trace inspect / clipboard copy (deferred until mutex released) */
+    /* Pending file jump / trace inspect / clipboard copy / link click (deferred until mutex released) */
     char jump_abs[1280] = {0}, jump_ttl[512] = {0};
+    char click_link[512] = {0};
     int  jump_line = 0;
     int  inspect_turn = -1;
     char *copy_buf = NULL;
@@ -1370,12 +1420,14 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
                 y += card_h + 6.0f;
             }
 
-            /* 3. Assistant answer (shared native Markdown renderer with drag-select + Cmd+C + code Copy) */
+            /* 3. Assistant answer (shared native Markdown renderer with drag-select + Cmd+C + code Copy + clickable links) */
             if (t->text.len > 0) {
                 uint64_t ak = pr_ui_hash("sel_asst") ^ ((uint64_t)(i + 1) * 0x517CC1B727220A95ULL);
                 PrMdState mds = { .enable_code_copy = true };
                 float ah = pr_ui_draw_markdown(ui, ak, (PrVec2){col_x0 + 4.0f, y},
                                                max_w - 8.0f, sc.clip, t->text.data, t->text.len, &mds);
+                if (mds.clicked_link[0]) snprintf(click_link, sizeof(click_link), "%s", mds.clicked_link);
+                if (mds.hovered_link[0]) app_handle_md_link_hover(app, mds.hovered_link, mds.hovered_link_rect);
                 y += ah + 8.0f;
             }
 
@@ -1451,6 +1503,7 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
     pr_ui_scroll_end(ui, &sc, (y + sc.scroll_y) - log_r.y0 + 18.0f);
 
     if (jump_abs[0]) pr_app_open_file_at(app, jump_abs, jump_ttl, jump_line);
+    if (click_link[0]) app_handle_md_link_click(app, click_link);
     if (inspect_turn >= 0) {
         app->trace_live = false;
         app->trace_turn_idx = inspect_turn;
@@ -1643,6 +1696,12 @@ static void vrule_text_body(PrApp *app, PrRect body, PrRect clip) {
     if (eev.saved) app->vault_idx.dirty = true;
     if (eev.hovered_wikilink[0]) {
         app_report_hover_peek(app, eev.hovered_wikilink, true, eev.hovered_wikilink_rect);
+    }
+    if (eev.hovered_link[0]) {
+        app_handle_md_link_hover(app, eev.hovered_link, eev.hovered_link_rect);
+    }
+    if (eev.clicked_link[0]) {
+        app_handle_md_link_click(app, eev.clicked_link);
     }
     if (eev.clicked_wikilink[0]) {
         char rel[256], abs_p[1280];
@@ -3626,6 +3685,7 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
     app->conv_drop_rect   = pr_rect(0, 0, 0, 0);
     app->editor_drop_rect = pr_rect(0, 0, 0, 0);
     app->peek_seen_this_frame = false;
+    app->hover_url[0] = '\0';
 
     /* RAD modal occlusion: blacklist background layer for modals, menus, or hovered Quick-Peek card */
     bool modal_open = app->palette_open || app->quick_open_open || app->vault_modal_open ||
@@ -3797,6 +3857,39 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
         if (app->peek_open) {
             pr_ui_set_blacklist(ui, pr_rect(0.0f, 0.0f, 0.0f, 0.0f));
             draw_hover_peek_card(app);
+        } else if (app->hover_url[0]) {
+            /* Right-click on a hovered HTTP link copies the URL directly to clipboard */
+            for (size_t ei = 0; ei < ui->n_events; ei++) {
+                PrEvent *ev = &ui->events[ei];
+                if (ev->kind == PR_EV_MOUSE_DOWN &&
+                    (ev->button == 1 || (ev->button == 0 && (ev->mods & PR_MOD_CTRL)))) {
+                    pr_plat_clipboard_set(app->hover_url, strlen(app->hover_url));
+                    app->url_copied_until_t = pr_plat_time_sec() + 1.2;
+                    ev->kind = PR_EV_NONE;
+                    break;
+                }
+            }
+            bool copied_now = (pr_plat_time_sec() < app->url_copied_until_t);
+            char tip[580];
+            if (copied_now) {
+                snprintf(tip, sizeof(tip), "Copied: %s", app->hover_url);
+            } else {
+                snprintf(tip, sizeof(tip), "%s   (right-click to copy)", app->hover_url);
+            }
+            float tw = pr_plat_measure_text(ui->plat, PR_FONT_MONO, 10.5f, tip, strlen(tip)) + 18.0f;
+            float max_tw = pr_rect_w(vp) - 32.0f;
+            if (tw > max_tw) tw = max_tw;
+            float tx = app->hover_url_rect.x0;
+            float ty = app->hover_url_rect.y1 + 5.0f;
+            if (tx + tw > vp.x1 - 12.0f) tx = vp.x1 - tw - 12.0f;
+            if (tx < 12.0f) tx = 12.0f;
+            if (ty + 24.0f > vp.y1 - 8.0f) ty = app->hover_url_rect.y0 - 29.0f;
+            PrRect tr = pr_rect(tx, ty, tx + tw, ty + 23.0f);
+            pr_plat_push_rect(ui->plat, tr, ui->theme.bg_card, vp, 5.0f, 0.0f, 0.5f);
+            pr_plat_push_rect(ui->plat, tr, copied_now ? ui->theme.green : pr_rgba(0xFFFFFF, 0.14f), vp, 5.0f, 1.0f, 0.5f);
+            PrRect tclip = pr_rect_intersect(pr_rect(tr.x0 + 8.0f, tr.y0, tr.x1 - 8.0f, tr.y1), vp);
+            pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.5f, (PrVec2){tr.x0 + 9.0f, tr.y0 + 5.0f},
+                              copied_now ? ui->theme.green : ui->theme.text_muted, tclip, tip, strlen(tip));
         }
     }
 

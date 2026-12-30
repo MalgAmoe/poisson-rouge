@@ -619,6 +619,13 @@ static void draw_preview_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, Pr
         snprintf(ev_out->hovered_wikilink, sizeof(ev_out->hovered_wikilink), "%s", mds.hovered_wikilink);
         ev_out->hovered_wikilink_rect = mds.hovered_wikilink_rect;
     }
+    if (mds.clicked_link[0]) {
+        snprintf(ev_out->clicked_link, sizeof(ev_out->clicked_link), "%s", mds.clicked_link);
+    }
+    if (mds.hovered_link[0]) {
+        snprintf(ev_out->hovered_link, sizeof(ev_out->hovered_link), "%s", mds.hovered_link);
+        ev_out->hovered_link_rect = mds.hovered_link_rect;
+    }
 
     pr_ui_scroll_end(ui, &sc, content_h + 52.0f);
 }

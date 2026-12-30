@@ -1343,6 +1343,16 @@ void pr_plat_clipboard_set(const char *utf8, size_t len) {
     }
 }
 
+void pr_plat_open_url(const char *url) {
+    if (!url || (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0)) return;
+    @autoreleasepool {
+        NSString *ns = [NSString stringWithUTF8String:url];
+        if (!ns) return;
+        NSURL *u = [NSURL URLWithString:ns];
+        if (u) [[NSWorkspace sharedWorkspace] openURL:u];
+    }
+}
+
 bool pr_plat_trash_file(const char *abs_path) {
     if (!abs_path || !abs_path[0]) return false;
     @autoreleasepool {

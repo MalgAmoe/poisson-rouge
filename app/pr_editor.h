@@ -68,6 +68,9 @@ typedef struct {
     char   clicked_wikilink[160];  /* non-empty when user clicks a [[Wiki Link]] in Preview */
     char   hovered_wikilink[160];  /* non-empty when user hovers a [[Wiki Link]] in Preview */
     PrRect hovered_wikilink_rect;
+    char   clicked_link[512];      /* non-empty when user clicks [label](url) or bare https://... */
+    char   hovered_link[512];      /* non-empty when user hovers a link */
+    PrRect hovered_link_rect;
 } PrEditorEvent;
 
 void pr_editor_init(PrEditor *ed);

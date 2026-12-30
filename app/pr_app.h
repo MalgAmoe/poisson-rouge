@@ -147,6 +147,11 @@ typedef struct {
     PrRect           peek_card_rect;
     bool             peek_seen_this_frame;
 
+    /* Subtle hover tooltip for http/https links + right-click copy feedback */
+    char             hover_url[512];
+    PrRect           hover_url_rect;
+    double           url_copied_until_t;
+
     PrViewerMode viewer_mode;
     char         viewer_title[256];
     char         viewer_abs_path[1024];

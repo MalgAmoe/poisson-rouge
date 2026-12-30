@@ -186,12 +186,15 @@ float pr_ui_draw_selectable_wrapped(
  * links, nested bullets & numbered lists, checkboxes, blockquotes, tables, and fenced code cards. */
 typedef struct {
     bool   enable_checkboxes;       /* allow clicking [ ] / [x] to toggle */
-    bool   enable_wikilinks;        /* render clickable [[Wiki Link]] pills */
+    bool   enable_wikilinks;        /* render clickable [[Wiki Link]] inline */
     bool   enable_code_copy;        /* show Copy button on fenced code blocks */
     int    toggled_check_off;       /* output: byte offset of toggled checkbox char (' '/'x'), or -1 */
     char   clicked_wikilink[160];   /* output: clicked [[target]] */
     char   hovered_wikilink[160];   /* output: hovered [[target]] (for Quick-Peek overlay) */
     PrRect hovered_wikilink_rect;   /* output: anchor rect of hovered [[target]] */
+    char   clicked_link[512];       /* output: clicked [label](url) or bare https://... */
+    char   hovered_link[512];       /* output: hovered [label](url) or bare https://... */
+    PrRect hovered_link_rect;       /* output: anchor rect of hovered link */
 } PrMdState;
 
 float pr_ui_draw_markdown(
