@@ -37,9 +37,9 @@ TOK_OBJS  := $(BUILD)/src/tokenizer.o $(BUILD)/src/metal_backend.o $(BUILD)/benc
 TOK_BIN   := $(BUILD)/test_tokenizer
 
 # Native macOS RAD-style Desktop App (C11 + ObjC ARC + Metal + CoreText)
-APP_CORE_C_SRCS := app/pr_ui.c app/pr_tools.c app/pr_web.c app/pr_ipc.c app/pr_vault.c app/pr_editor.c app/pr_sessions.c app/pr_app.c
+APP_CORE_C_SRCS := app/pr_ui.c app/pr_tools.c app/pr_ipc.c app/pr_vault.c app/pr_editor.c app/pr_sessions.c app/pr_app.c
 APP_C_SRCS := $(APP_CORE_C_SRCS) app/pr_app_main.c
-APP_M_SRCS := app/pr_platform_mac.m
+APP_M_SRCS := app/pr_platform_mac.m app/pr_web.m
 APP_CORE_OBJS := $(patsubst %.c,$(BUILD)/%.o,$(APP_CORE_C_SRCS)) $(patsubst %.m,$(BUILD)/%.o,$(APP_M_SRCS))
 APP_OBJS   := $(patsubst %.c,$(BUILD)/%.o,$(APP_C_SRCS)) $(patsubst %.m,$(BUILD)/%.o,$(APP_M_SRCS))
 APP_BIN    := $(BUILD)/poisson_rouge_app
@@ -119,13 +119,13 @@ test-python:
 	python3 tools/repack.py --self-test
 
 $(BUILD)/test_app_tools: $(BUILD)/app/pr_tools.o $(BUILD)/app/pr_web.o $(BUILD)/app/pr_vault.o $(BUILD)/app/pr_sessions.o $(BUILD)/app/pr_ipc.o $(BUILD)/bench/test_app_tools.o
-	$(CC) $(BUILD)/app/pr_tools.o $(BUILD)/app/pr_web.o $(BUILD)/app/pr_vault.o $(BUILD)/app/pr_sessions.o $(BUILD)/app/pr_ipc.o $(BUILD)/bench/test_app_tools.o -lpthread -o $@
+	$(CC) $(BUILD)/app/pr_tools.o $(BUILD)/app/pr_web.o $(BUILD)/app/pr_vault.o $(BUILD)/app/pr_sessions.o $(BUILD)/app/pr_ipc.o $(BUILD)/bench/test_app_tools.o -framework Foundation -lpthread -o $@
 
 test-app-tools: $(BUILD)/test_app_tools
 	$(call RUN_BIN,$(BUILD)/test_app_tools)
 
 $(BUILD)/test_app_e2e: $(BUILD)/app/pr_ipc.o $(BUILD)/app/pr_tools.o $(BUILD)/app/pr_web.o $(BUILD)/bench/test_app_e2e.o
-	$(CC) $(BUILD)/app/pr_ipc.o $(BUILD)/app/pr_tools.o $(BUILD)/app/pr_web.o $(BUILD)/bench/test_app_e2e.o -lpthread -o $(BUILD)/test_app_e2e
+	$(CC) $(BUILD)/app/pr_ipc.o $(BUILD)/app/pr_tools.o $(BUILD)/app/pr_web.o $(BUILD)/bench/test_app_e2e.o -framework Foundation -lpthread -o $(BUILD)/test_app_e2e
 
 test-app-e2e: $(BUILD)/test_app_e2e $(M3_BIN) $(M2_SHADER)
 	python3 tools/make_synth_model.py $(BUILD)/synth_e2e 262144 96

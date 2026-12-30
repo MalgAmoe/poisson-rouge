@@ -739,13 +739,13 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
 
     if (t->enable_web) {
         pr_buf_puts(out,
-            ",{\"type\":\"function\",\"function\":{\"name\":\"google_search\","
-            "\"description\":\"Search the web using an isolated local browser (requires user approval). Returns top visible links and text snapshot.\","
+            ",{\"type\":\"function\",\"function\":{\"name\":\"web_search\","
+            "\"description\":\"Search the web (requires user approval). Returns numbered titles, URLs, and snippets.\","
             "\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search query\"}},\"required\":[\"query\"]}}},"
 
             "{\"type\":\"function\",\"function\":{\"name\":\"visit_page\","
-            "\"description\":\"Open a URL in the isolated local browser (requires user approval) and extract readable markdown content and links.\","
-            "\"parameters\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"HTTP(S) URL to visit\"}},\"required\":[\"url\"]}}}"
+            "\"description\":\"Fetch an HTTP(S) URL (requires user approval) and extract readable markdown content and links.\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"HTTP(S) URL to fetch\"}},\"required\":[\"url\"]}}}"
         );
     }
 
@@ -2825,31 +2825,31 @@ static void exec_read_memory(PrTools *t, const char *args_json, PrToolResult *re
     pr_buf_free(&name);
 }
 
-/* ---------- Web Browser Tools (via pr_web.h) ---------- */
+/* ---------- Web Search & Page Fetch Tools (via pr_web.h) ---------- */
 
-static void exec_google_search(PrTools *t, const char *args_json, PrToolResult *res) {
+static void exec_web_search(PrTools *t, const char *args_json, PrToolResult *res) {
     PrBuf q = {0};
     pr_json_get_str(args_json, "query", &q);
     if (!q.data || !q.data[0]) {
         res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "google_search -> empty query");
-        pr_buf_puts(&res->output, "Error: google_search requires 'query'.");
+        snprintf(res->summary, sizeof(res->summary), "web_search -> empty query");
+        pr_buf_puts(&res->output, "Error: web_search requires 'query'.");
         pr_buf_free(&q);
         return;
     }
     if (!t->web) {
         res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "google_search -> browser unavailable");
-        pr_buf_puts(&res->output, "Error: local browser subsystem is not initialized.");
+        snprintf(res->summary, sizeof(res->summary), "web_search -> unavailable");
+        pr_buf_puts(&res->output, "Error: web subsystem is not initialized.");
         pr_buf_free(&q);
         return;
     }
     char err[256] = {0};
-    char *out = pr_web_google_search(t->web, q.data, err, sizeof(err));
+    char *out = pr_web_search(t->web, q.data, err, sizeof(err));
     if (!out) {
         res->ok = false;
         snprintf(res->summary, sizeof(res->summary), "search(\"%s\") -> %s", q.data, err[0] ? err : "failed");
-        pr_buf_printf(&res->output, "Error: google_search failed: %s", err[0] ? err : "unknown error");
+        pr_buf_printf(&res->output, "Error: web_search failed: %s", err[0] ? err : "unknown error");
     } else {
         res->ok = true;
         snprintf(res->summary, sizeof(res->summary), "search \"%s\"", q.data);
@@ -2871,8 +2871,8 @@ static void exec_visit_page(PrTools *t, const char *args_json, PrToolResult *res
     }
     if (!t->web) {
         res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "visit_page -> browser unavailable");
-        pr_buf_puts(&res->output, "Error: local browser subsystem is not initialized.");
+        snprintf(res->summary, sizeof(res->summary), "visit_page -> unavailable");
+        pr_buf_puts(&res->output, "Error: web subsystem is not initialized.");
         pr_buf_free(&url);
         return;
     }
@@ -3257,7 +3257,7 @@ void pr_tools_execute(PrTools *t, const PrToolCall *call, PrToolResult *out) {
     else if (strcmp(call->name, "pin_file") == 0)           exec_pin_file(t, args, out);
     else if (strcmp(call->name, "unpin_file") == 0)         exec_unpin_file(t, args, out);
     else if (strcmp(call->name, "read_tool_output") == 0)   exec_read_tool_output(t, args, out);
-    else if (strcmp(call->name, "google_search") == 0)      exec_google_search(t, args, out);
+    else if (strcmp(call->name, "web_search") == 0)         exec_web_search(t, args, out);
     else if (strcmp(call->name, "visit_page") == 0)         exec_visit_page(t, args, out);
     else {
         out->ok = false;

@@ -133,7 +133,7 @@ typedef struct PrTools {
     char   scratch_dir[512];    /* ephemeral /tmp/pr_research/<hash>/scratch (Seatbelt safe) */
 
     bool   read_only_mode;      /* when true: hides edit/write, sandboxes bash */
-    bool   enable_web;          /* when true: exposes google_search / visit_page */
+    bool   enable_web;          /* when true: exposes web_search / visit_page */
     bool   memories_dirty;      /* set when save_memory/delete_memory modifies memories on disk */
     bool   pins_dirty;          /* set when pin_file/unpin_file modifies pins */
     bool   memory_mounts_dirty; /* set when load_memory/unload_memory/save_memory updates mounted memories */

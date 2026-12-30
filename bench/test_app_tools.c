@@ -36,39 +36,12 @@ static PrWebDecision allow_once_cb(void *ud, const char *action, const char *tar
 
 typedef struct {
     int  listen_fd;
-    int  closed_tab;
+    int  hits;
     volatile int stop;
-} MockCdp;
+} MockHttp;
 
-static void mock_ws_send_text(int fd, const char *s) {
-    size_t n = strlen(s);
-    uint8_t hdr[4];
-    size_t hl = 0;
-    hdr[hl++] = 0x81u;
-    if (n < 126) {
-        hdr[hl++] = (uint8_t)n;
-    } else {
-        hdr[hl++] = 126u;
-        hdr[hl++] = (uint8_t)((n >> 8) & 0xFFu);
-        hdr[hl++] = (uint8_t)(n & 0xFFu);
-    }
-    (void)write(fd, hdr, hl);
-    (void)write(fd, s, n);
-}
-
-static bool mock_read_exact(int fd, void *buf, size_t n) {
-    uint8_t *p = (uint8_t *)buf;
-    size_t got = 0;
-    while (got < n) {
-        ssize_t r = read(fd, p + got, n - got);
-        if (r <= 0) return false;
-        got += (size_t)r;
-    }
-    return true;
-}
-
-static void *mock_cdp_thread(void *arg) {
-    MockCdp *m = (MockCdp *)arg;
+static void *mock_http_thread(void *arg) {
+    MockHttp *m = (MockHttp *)arg;
     while (!m->stop) {
         struct pollfd pfd = { .fd = m->listen_fd, .events = POLLIN };
         if (poll(&pfd, 1, 50) <= 0) continue;
@@ -84,67 +57,39 @@ static void *mock_cdp_thread(void *arg) {
             req[rlen] = '\0';
             if (rlen >= 4 && strcmp(req + rlen - 4, "\r\n\r\n") == 0) break;
         }
+        m->hits++;
 
-        if (strstr(req, "GET /json/version ")) {
-            const char *res = "HTTP/1.1 200 OK\r\nContent-Length: 24\r\n\r\n{\"Browser\":\"MockChrome\"}";
-            (void)write(cfd, res, strlen(res));
-        } else if (strstr(req, "PUT /json/new?")) {
-            const char *body = "{\"id\":\"TAB_TEST_1\",\"type\":\"page\"}";
-            char res[256];
-            int rn = snprintf(res, sizeof(res), "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n\r\n%s", strlen(body), body);
-            (void)write(cfd, res, (size_t)rn);
-        } else if (strstr(req, "GET /json/list ")) {
-            /* Pretty-printed Chrome /json/list with space after colon: triggers pr_web.c:578 bug */
-            const char *body =
-                "[\n"
-                "  { \"id\": \"TAB_0\", \"type\": \"page\" },\n"
-                "  { \"id\": \"TAB_TEST_1\", \"type\": \"page\" }\n"
-                "]\n";
-            char res[512];
-            int rn = snprintf(res, sizeof(res), "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n\r\n%s", strlen(body), body);
-            (void)write(cfd, res, (size_t)rn);
-        } else if (strstr(req, "GET /json/close/TAB_TEST_1 ")) {
-            m->closed_tab++;
-            const char *res = "HTTP/1.1 200 OK\r\nContent-Length: 17\r\n\r\nTarget is closing";
-            (void)write(cfd, res, strlen(res));
-        } else if (strstr(req, "GET /devtools/page/TAB_TEST_1 ")) {
-            const char *up =
-                "HTTP/1.1 101 Switching Protocols\r\n"
-                "Upgrade: websocket\r\n"
-                "Connection: Upgrade\r\n"
-                "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
-            (void)write(cfd, up, strlen(up));
-            for (;;) {
-                uint8_t h2[2];
-                if (!mock_read_exact(cfd, h2, 2)) break;
-                uint64_t plen = h2[1] & 0x7Fu;
-                if (plen == 126u) {
-                    uint8_t ext[2];
-                    if (!mock_read_exact(cfd, ext, 2)) break;
-                    plen = ((uint64_t)ext[0] << 8) | ext[1];
-                }
-                uint8_t mask[4] = {0};
-                if ((h2[1] & 0x80u) && !mock_read_exact(cfd, mask, 4)) break;
-                char *pay = malloc((size_t)plen + 1);
-                if (!pay || (plen > 0 && !mock_read_exact(cfd, pay, (size_t)plen))) { free(pay); break; }
-                if (h2[1] & 0x80u) {
-                    for (size_t i = 0; i < (size_t)plen; i++) pay[i] ^= (char)mask[i & 3u];
-                }
-                pay[plen] = '\0';
-                int id = 0;
-                (void)pr_json_get_int(pay, "id", &id);
-                char reply[512];
-                if (strstr(pay, "readyState")) {
-                    snprintf(reply, sizeof(reply), "{\"id\":%d,\"result\":{\"result\":{\"value\":\"complete|https://example.com\"}}}", id);
-                } else if (strstr(pay, "Runtime.evaluate")) {
-                    snprintf(reply, sizeof(reply), "{\"id\":%d,\"result\":{\"result\":{\"value\":\"# Mock Page\\nHello CDP\"}}}", id);
-                } else {
-                    snprintf(reply, sizeof(reply), "{\"id\":%d,\"result\":{}}", id);
-                }
-                mock_ws_send_text(cfd, reply);
-                free(pay);
-            }
+        const char *ct = "text/html; charset=utf-8";
+        const char *body = "";
+        if (strstr(req, "GET /doc.html ")) {
+            body =
+                "<!doctype html><html><head><title>Native &amp; Fast</title>"
+                "<style>body{color:red}</style><script>alert('hidden')</script></head>"
+                "<body><nav>Skip Nav</nav><main><h1>Poisson Rouge</h1>"
+                "<p>Zero Chrome &mdash; pure NSURLSession.</p>"
+                "<a href=\"/guide.html\">Read the Guide</a></main></body></html>";
+        } else if (strstr(req, "GET /ddg?")) {
+            body =
+                "<html><body><div class=\"result\">"
+                "<a class=\"result__a\" href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fmetal\">Apple <b>Metal</b> 4</a>"
+                "<a class=\"result__snippet\">Fast GPU compute &amp; tensors.</a>"
+                "</div></body></html>";
+        } else if (strstr(req, "GET /search?")) {
+            ct = "application/json";
+            body =
+                "{\"results\":[{\"title\":\"SearXNG Hit\",\"url\":\"https://example.net/doc\","
+                "\"content\":\"Clean structured JSON snippet.\"}]}";
+        } else {
+            ct = "text/plain";
+            body = "plain text body";
         }
+
+        char hdr[512];
+        int hn = snprintf(hdr, sizeof(hdr),
+                          "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                          ct, strlen(body));
+        (void)write(cfd, hdr, (size_t)hn);
+        (void)write(cfd, body, strlen(body));
         close(cfd);
     }
     return NULL;
@@ -202,8 +147,6 @@ int main(void) {
     pr_tools_init(&tools, tmp_dir, false);
     int approve_calls = 0;
     PrWebConfig wcfg = {
-        .port = 9399,
-        .profile_dir = "/tmp/pr_test_browser_unused",
         .approve = deny_all_cb,
         .approve_ud = &approve_calls,
     };
@@ -349,11 +292,11 @@ int main(void) {
     pr_tool_result_free(&r);
     printf("[OK] dynamic workspace memory (index-only prompt, append, load/unload, LRU, delete)\n");
 
-    /* 10. Browser approval gate (deny blocks cleanly without launching Chrome) */
-    exec_helper(&tools, "google_search", "{\"query\":\"poisson rouge\"}", &r);
+    /* 10. Web approval gate (deny blocks cleanly without any network call) */
+    exec_helper(&tools, "web_search", "{\"query\":\"poisson rouge\"}", &r);
     assert(!r.ok && approve_calls == 1 && strstr(r.output.data, "denied") != NULL);
     pr_tool_result_free(&r);
-    printf("[OK] browser approval gate blocks unapproved search\n");
+    printf("[OK] web approval gate blocks unapproved search\n");
 
     /* 11. run_python sandbox test (reads DATA_DIR, blocks writes to DATA_DIR) */
     exec_helper(&tools, "run_python",
@@ -513,7 +456,7 @@ int main(void) {
         printf("[OK] vault registry, [[wiki-link]] backlinks index, and persistent sessions (save/load/fork/delete)\n");
     }
 
-    /* 14. Mock local Chrome CDP end-to-end visit_page (regression for pr_web.c /json/list NULL strstr SIGSEGV) */
+    /* 14. Native NSURLSession visit_page + web_search (DDG HTML + SearXNG JSON) against local mock HTTP */
     {
         int lfd = socket(AF_INET, SOCK_STREAM, 0);
         assert(lfd >= 0);
@@ -528,24 +471,55 @@ int main(void) {
         assert(getsockname(lfd, (struct sockaddr *)&addr, &alen) == 0);
         int port = ntohs(addr.sin_port);
 
-        MockCdp mcdp = { .listen_fd = lfd, .closed_tab = 0, .stop = 0 };
+        MockHttp mhttp = { .listen_fd = lfd, .hits = 0, .stop = 0 };
         pthread_t th;
-        assert(pthread_create(&th, NULL, mock_cdp_thread, &mcdp) == 0);
+        assert(pthread_create(&th, NULL, mock_http_thread, &mhttp) == 0);
 
-        PrWebConfig mcfg = { .port = port, .approve = allow_once_cb };
+        PrWebConfig mcfg = { .approve = allow_once_cb };
         PrWeb *mweb = pr_web_create(&mcfg);
         assert(mweb != NULL);
-        char werr[256] = {0};
-        char *page = pr_web_visit_page(mweb, "https://example.com", werr, sizeof(werr));
-        assert(page != NULL && strstr(page, "Hello CDP") != NULL);
-        assert(mcdp.closed_tab == 1);
-        free(page);
-        pr_web_destroy(mweb);
+        char werr[256] = {0}, url[256];
 
-        mcdp.stop = 1;
+        /* 14a. visit_page HTML -> Markdown + link resolution + script/nav stripping */
+        snprintf(url, sizeof(url), "http://127.0.0.1:%d/doc.html", port);
+        char *page = pr_web_visit_page(mweb, url, werr, sizeof(werr));
+        assert(page != NULL);
+        assert(strstr(page, "# Native & Fast") != NULL);
+        assert(strstr(page, "# Poisson Rouge") != NULL);
+        assert(strstr(page, "Zero Chrome") != NULL);
+        assert(strstr(page, "alert('hidden')") == NULL);
+        assert(strstr(page, "Skip Nav") == NULL);
+        assert(strstr(page, "/guide.html") != NULL);
+        free(page);
+
+        /* 14b. web_search DuckDuckGo HTML (uddg unwrapping + snippets) */
+        unsetenv("PR_BRAVE_API_KEY");
+        unsetenv("PR_SEARXNG_URL");
+        snprintf(url, sizeof(url), "http://127.0.0.1:%d/ddg", port);
+        setenv("PR_DDG_HTML_URL", url, 1);
+        char *ddg = pr_web_search(mweb, "apple metal", werr, sizeof(werr));
+        assert(ddg != NULL);
+        assert(strstr(ddg, "[Apple Metal 4](https://example.org/metal)") != NULL);
+        assert(strstr(ddg, "Fast GPU compute & tensors.") != NULL);
+        free(ddg);
+        unsetenv("PR_DDG_HTML_URL");
+
+        /* 14c. web_search SearXNG JSON backend */
+        snprintf(url, sizeof(url), "http://127.0.0.1:%d", port);
+        setenv("PR_SEARXNG_URL", url, 1);
+        char *sx = pr_web_search(mweb, "metal 4", werr, sizeof(werr));
+        assert(sx != NULL);
+        assert(strstr(sx, "[SearXNG Hit](https://example.net/doc)") != NULL);
+        assert(strstr(sx, "Clean structured JSON snippet.") != NULL);
+        free(sx);
+        unsetenv("PR_SEARXNG_URL");
+
+        pr_web_destroy(mweb);
+        mhttp.stop = 1;
         pthread_join(th, NULL);
         close(lfd);
-        printf("[OK] Chrome CDP visit_page E2E + /json/list pretty-JSON page count + tab close\n");
+        assert(mhttp.hits == 3);
+        printf("[OK] native NSURLSession visit_page + web_search (DDG HTML & SearXNG JSON, zero Chrome)\n");
     }
 
     /* 15. Large dense Markdown file (ChatGPT transcript style): lossless read_file + more() cursor + giant single line */

@@ -1797,7 +1797,7 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
         }
     }
 
-    /* Inline Browser Approval Bar (when google_search / visit_page awaits user consent) */
+    /* Inline Web Approval Bar (when web_search / visit_page awaits user consent) */
     if (appr_pending) {
         pr_plat_push_rect(ui->plat, appr_r, pr_rgb(0x231719), clip, 0.0f, 0.0f, 0.5f);
         pr_plat_push_rect(ui->plat, pr_rect(appr_r.x0, appr_r.y0, appr_r.x1, appr_r.y0 + 2.0f), ui->theme.accent, clip, 0.0f, 0.0f, 0.5f);

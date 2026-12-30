@@ -2440,8 +2440,6 @@ void pr_ipc_init(PrIpc *ipc, PrPlatform *plat, const char *sock_path, const char
     ipc->tools.cancel_ud = ipc;
 
     PrWebConfig wcfg = {
-        .port = 9333,
-        .profile_dir = "/tmp/poisson-rouge-browser",
         .approve = ipc_web_approve_cb,
         .approve_ud = ipc,
         .is_cancelled = ipc_is_cancelled_cb,

@@ -318,7 +318,7 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         app->ipc.state = PR_CONN_TOOL_EXEC;
         app->ipc.agent_busy = true;
         app->ipc.approval.pending = true;
-        snprintf(app->ipc.approval.action, sizeof(app->ipc.approval.action), "google_search");
+        snprintf(app->ipc.approval.action, sizeof(app->ipc.approval.action), "web_search");
         snprintf(app->ipc.approval.target, sizeof(app->ipc.approval.target), "Apple M5 Metal 4 tensor ops documentation");
         snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg), "Waiting for browser approval...");
         PrTurn *u = &app->ipc.turns[app->ipc.n_turns++];
