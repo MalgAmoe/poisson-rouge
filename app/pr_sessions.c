@@ -233,8 +233,12 @@ static const char *next_json_obj(const char *p, char **out_obj) {
     int depth = 0;
     bool in_str = false;
     while (*p) {
-        if (*p == '"' && (p == start || p[-1] != '\\')) in_str = !in_str;
-        else if (!in_str) {
+        if (*p == '"') {
+            size_t bs = 0;
+            const char *q = p;
+            while (q > start && q[-1] == '\\') { bs++; q--; }
+            if ((bs & 1u) == 0) in_str = !in_str;
+        } else if (!in_str) {
             if (*p == '{') depth++;
             else if (*p == '}') { depth--; if (depth == 0) { p++; break; } }
         }

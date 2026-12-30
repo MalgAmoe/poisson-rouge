@@ -1774,7 +1774,13 @@ static int md_wrap_rich_rows(
         size_t nl = i;
         while (nl < len && plain[nl] != '\n') nl++;
         if (nl == i) {
-            if (n >= cap) { cap *= 2; rows = realloc(rows, (size_t)cap * sizeof(PrEditRow)); }
+            if (n >= cap) {
+                int ncap = cap * 2;
+                PrEditRow *nr = realloc(rows, (size_t)ncap * sizeof(PrEditRow));
+                if (!nr) break;
+                rows = nr;
+                cap = ncap;
+            }
             rows[n++] = (PrEditRow){i, i};
             if (nl >= len) break;
             i = nl + 1;
@@ -1803,7 +1809,13 @@ static int md_wrap_rich_rows(
                     while (end < nl && ((unsigned char)plain[end] & 0xC0u) == 0x80u) end++;
                 }
             }
-            if (n >= cap) { cap *= 2; rows = realloc(rows, (size_t)cap * sizeof(PrEditRow)); }
+            if (n >= cap) {
+                int ncap = cap * 2;
+                PrEditRow *nr = realloc(rows, (size_t)ncap * sizeof(PrEditRow));
+                if (!nr) break;
+                rows = nr;
+                cap = ncap;
+            }
             rows[n++] = (PrEditRow){cur, end};
             cur = end;
             while (cur < nl && plain[cur] == ' ') cur++;

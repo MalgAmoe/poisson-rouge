@@ -433,12 +433,14 @@ int main(void) {
         PrIpc mock_ipc;
         pr_ipc_init(&mock_ipc, NULL, "/tmp/pr_unit_unused.sock", vault_dir);
         mock_ipc.pos = 1420;
-        mock_ipc.n_turns = 2;
+        mock_ipc.n_turns = 3;
         mock_ipc.turns[0].role = PR_TURN_USER;
-        pr_str_append(&mock_ipc.turns[0].text, "Organize my Core Idea note", 25);
+        pr_str_append(&mock_ipc.turns[0].text, "Organize my Core Idea note \\", 28); /* trailing backslash regression! */
         mock_ipc.turns[1].role = PR_TURN_ASSISTANT;
         pr_str_append(&mock_ipc.turns[1].text, "Updated ideas/Core Idea.md with structure.", 42);
         mock_ipc.turns[1].think_toks = 44;
+        mock_ipc.turns[2].role = PR_TURN_USER;
+        pr_str_append(&mock_ipc.turns[2].text, "Follow-up after trailing backslash", 34);
 
         PrSessionStore ss;
         pr_sessions_init(&ss, vault_dir);
@@ -457,7 +459,9 @@ int main(void) {
         assert(mock_ipc.n_turns == 0);
         assert(pr_sessions_load(&ss, saved_id, &mock_ipc, ckpt_p, sizeof(ckpt_p)));
         assert(mock_ipc.kv_needs_sync && !mock_ipc.base_initialized);
-        assert(mock_ipc.n_turns == 2 && strstr(mock_ipc.turns[1].text.data, "Core Idea.md") != NULL);
+        assert(mock_ipc.n_turns == 3 &&
+               strstr(mock_ipc.turns[1].text.data, "Core Idea.md") != NULL &&
+               strcmp(mock_ipc.turns[2].text.data, "Follow-up after trailing backslash") == 0);
         assert(pr_sessions_delete(&ss, fork_id) && ss.count == 1);
 
         pr_ipc_destroy(&mock_ipc);

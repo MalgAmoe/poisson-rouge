@@ -747,7 +747,7 @@ static bool ensure_base_context(PrIpc *ipc, bool force_reset) {
     pthread_mutex_lock(&ipc->mu);
     bool need = force_reset || !ipc->base_initialized || ipc->pos == 0;
     char eff[16];
-    strncpy(eff, ipc->effort, sizeof(eff));
+    snprintf(eff, sizeof(eff), "%s", ipc->effort);
     bool use_tools = ipc->tools_enabled;
     pthread_mutex_unlock(&ipc->mu);
 
@@ -1594,7 +1594,7 @@ static void *agent_worker_main(void *arg) {
     }
     bool first_after_base = (ipc->pos == ipc->sys_tokens);
     char eff[16];
-    strncpy(eff, ipc->effort, sizeof(eff));
+    snprintf(eff, sizeof(eff), "%s", ipc->effort);
     uint32_t max_toks = ipc->max_tokens;
     uint32_t th_budget = ipc->think_budget;
     float temp = ipc->temp;
@@ -2095,6 +2095,14 @@ void pr_ipc_init(PrIpc *ipc, PrPlatform *plat, const char *sock_path, const char
 
 void pr_ipc_destroy(PrIpc *ipc) {
     pr_ipc_disconnect(ipc, true);
+    /* Wait briefly for any cancelled agent worker to release ipc->mu before tearing down */
+    for (int i = 0; i < 60; i++) {
+        pthread_mutex_lock(&ipc->mu);
+        bool busy = ipc->agent_busy;
+        pthread_mutex_unlock(&ipc->mu);
+        if (!busy) break;
+        usleep(25000);
+    }
     pr_tools_destroy(&ipc->tools);
     pr_web_destroy(ipc->web);
     ipc->web = NULL;
@@ -2154,15 +2162,31 @@ bool pr_ipc_connect(PrIpc *ipc) {
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sockbuf, sizeof(sockbuf));
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sockbuf, sizeof(sockbuf));
 
+    pthread_t old_reader;
+    bool join_old = false;
+    pthread_mutex_lock(&ipc->mu);
+    if (ipc->reader_joinable) {
+        old_reader = ipc->reader_th;
+        ipc->reader_joinable = false;
+        join_old = true;
+    }
+    pthread_mutex_unlock(&ipc->mu);
+    if (join_old && !pthread_equal(pthread_self(), old_reader)) {
+        pthread_join(old_reader, NULL);
+    }
+
     pthread_mutex_lock(&ipc->mu);
     ipc->sock_fd = fd;
     ipc->state = PR_CONN_READY;
     ipc->reader_running = true;
     snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Connected to %s", ipc->sock_path);
+    if (pthread_create(&ipc->reader_th, NULL, ipc_reader_main, ipc) == 0) {
+        ipc->reader_joinable = true;
+    } else {
+        ipc->reader_running = false;
+    }
     pthread_mutex_unlock(&ipc->mu);
 
-    pthread_create(&ipc->reader_th, NULL, ipc_reader_main, ipc);
-    pthread_detach(ipc->reader_th);
     pr_ipc_request_status(ipc);
     return true;
 }
@@ -2228,14 +2252,21 @@ static void *spawn_wait_thread(void *arg) {
         pthread_mutex_unlock(&ipc->mu);
         pr_plat_wakeup(ipc->plat);
 
-        for (int tries = 0; tries < 240; tries++) {
+        for (int tries = 0; tries < 1200; tries++) {
+            pthread_mutex_lock(&ipc->mu);
+            bool stop = ipc->spawn_cancel;
+            pthread_mutex_unlock(&ipc->mu);
+            if (stop) {
+                free(sa);
+                return NULL;
+            }
             if (pr_ipc_connect(ipc)) {
                 free(sa);
                 return NULL;
             }
             int st = 0;
             if (waitpid(pid, &st, WNOHANG) == pid) break;
-            usleep(250000);
+            usleep(50000);
         }
     }
 
@@ -2265,20 +2296,43 @@ bool pr_ipc_spawn_and_connect(PrIpc *ipc, const char *binary, const char *model_
     strncpy(sa->tekken, tekken, sizeof(sa->tekken) - 1);
     if (profile) strncpy(sa->profile, profile, sizeof(sa->profile) - 1);
 
+    pthread_t old_spawn;
+    bool join_old = false;
     pthread_mutex_lock(&ipc->mu);
+    if (ipc->spawn_joinable) {
+        ipc->spawn_cancel = true;
+        old_spawn = ipc->spawn_th;
+        ipc->spawn_joinable = false;
+        join_old = true;
+    }
+    pthread_mutex_unlock(&ipc->mu);
+    if (join_old && !pthread_equal(pthread_self(), old_spawn)) {
+        pthread_join(old_spawn, NULL);
+    }
+
+    pthread_mutex_lock(&ipc->mu);
+    ipc->spawn_cancel = false;
     ipc->state = PR_CONN_SPAWNING;
     snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Spawning Nano (%uK context)...", sa->max_seq / 1024u);
+    if (pthread_create(&ipc->spawn_th, NULL, spawn_wait_thread, sa) == 0) {
+        ipc->spawn_joinable = true;
+    } else {
+        ipc->state = PR_CONN_OFFLINE;
+        free(sa);
+        pthread_mutex_unlock(&ipc->mu);
+        return false;
+    }
     pthread_mutex_unlock(&ipc->mu);
-
-    pthread_t th;
-    pthread_create(&th, NULL, spawn_wait_thread, sa);
-    pthread_detach(th);
     return true;
 }
 
 void pr_ipc_disconnect(PrIpc *ipc, bool kill_spawned) {
+    pthread_t join_spawn, join_reader;
+    bool do_join_spawn = false, do_join_reader = false;
+
     pthread_mutex_lock(&ipc->mu);
     ipc->cancel_requested = true;
+    ipc->spawn_cancel = true;
     if (ipc->sock_fd >= 0) {
         if (kill_spawned && ipc->spawned_pid > 0) {
             const char *q = "{\"op\":\"shutdown\"}\n";
@@ -2291,14 +2345,38 @@ void pr_ipc_disconnect(PrIpc *ipc, bool kill_spawned) {
     pid_t sp = ipc->spawned_pid;
     if (kill_spawned) ipc->spawned_pid = -1;
     ipc->state = PR_CONN_OFFLINE;
+    if (ipc->spawn_joinable) {
+        join_spawn = ipc->spawn_th;
+        ipc->spawn_joinable = false;
+        do_join_spawn = true;
+    }
+    if (ipc->reader_joinable) {
+        join_reader = ipc->reader_th;
+        ipc->reader_joinable = false;
+        do_join_reader = true;
+    }
     pthread_cond_broadcast(&ipc->rpc_cv);
     pthread_cond_broadcast(&ipc->approval_cv);
     pthread_mutex_unlock(&ipc->mu);
 
+    if (do_join_spawn && !pthread_equal(pthread_self(), join_spawn)) {
+        pthread_join(join_spawn, NULL);
+    }
+    if (do_join_reader && !pthread_equal(pthread_self(), join_reader)) {
+        pthread_join(join_reader, NULL);
+    }
+
     if (kill_spawned && sp > 0) {
-        usleep(100000);
-        kill(sp, SIGTERM);
-        waitpid(sp, NULL, WNOHANG);
+        bool reaped = false;
+        for (int i = 0; i < 20; i++) {
+            if (waitpid(sp, NULL, WNOHANG) == sp) { reaped = true; break; }
+            if (i == 3) kill(sp, SIGTERM);
+            usleep(50000);
+        }
+        if (!reaped) {
+            kill(sp, SIGKILL);
+            (void)waitpid(sp, NULL, 0);
+        }
     }
 }
 

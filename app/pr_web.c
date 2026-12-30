@@ -226,9 +226,13 @@ static bool ensure_browser(PrWeb *w, char *err, size_t err_cap) {
     snprintf(port_arg, sizeof(port_arg), "--remote-debugging-port=%d", w->port);
     snprintf(prof_arg, sizeof(prof_arg), "--user-data-dir=%s", w->profile_dir);
 
+    /* Double-fork so Chromium is reparented to init/launchd and never becomes a zombie */
     pid_t pid = fork();
     if (pid == 0) {
         setsid();
+        pid_t grand = fork();
+        if (grand > 0) _exit(0);
+        if (grand < 0) _exit(127);
         int dn = open("/dev/null", O_RDWR);
         if (dn >= 0) {
             dup2(dn, STDIN_FILENO);
@@ -251,6 +255,7 @@ static bool ensure_browser(PrWeb *w, char *err, size_t err_cap) {
         web_err(err, err_cap, "failed to fork browser process");
         return false;
     }
+    (void)waitpid(pid, NULL, 0);
 
     /* Wait up to 8 seconds for CDP HTTP endpoint to respond */
     double deadline = web_now_ms() + 8000.0;

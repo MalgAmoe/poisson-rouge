@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static void undo_clear(PrEditor *ed) {
     for (int i = 0; i < ed->n_undo; i++) free(ed->undo[i].text);
@@ -132,16 +133,18 @@ bool pr_editor_load_file(PrEditor *ed, const char *abs_path, const char *rel_pat
 
 bool pr_editor_save(PrEditor *ed) {
     if (!ed || !ed->abs_path[0] || !ed->buf) return false;
-    FILE *f = fopen(ed->abs_path, "wb");
+    char tmp[1120];
+    snprintf(tmp, sizeof(tmp), "%s.prtmp.%d", ed->abs_path, (int)getpid());
+    FILE *f = fopen(tmp, "wb");
     if (!f) return false;
     bool ok = (ed->len == 0 || fwrite(ed->buf, 1, ed->len, f) == ed->len);
-    fclose(f);
-    if (ok) {
-        ed->dirty = false;
-        struct stat st;
-        if (stat(ed->abs_path, &st) == 0) ed->disk_mtime = st.st_mtime;
-    }
-    return ok;
+    if (fclose(f) != 0) ok = false;
+    if (!ok) { unlink(tmp); return false; }
+    if (rename(tmp, ed->abs_path) != 0) { unlink(tmp); return false; }
+    ed->dirty = false;
+    struct stat st;
+    if (stat(ed->abs_path, &st) == 0) ed->disk_mtime = st.st_mtime;
+    return true;
 }
 
 bool pr_editor_tick(PrEditor *ed, double now_sec) {
@@ -158,7 +161,9 @@ bool pr_editor_tick(PrEditor *ed, double now_sec) {
         if (stat(ed->abs_path, &st) == 0 && st.st_mtime != ed->disk_mtime) {
             size_t old_cur = ed->cursor;
             if (pr_editor_load_file(ed, ed->abs_path, ed->rel_path, 0)) {
-                ed->cursor = ed->sel_anchor = (old_cur <= ed->len) ? old_cur : ed->len;
+                size_t cur = (old_cur <= ed->len) ? old_cur : ed->len;
+                while (cur > 0 && ((unsigned char)ed->buf[cur] & 0xC0u) == 0x80u) cur--;
+                ed->cursor = ed->sel_anchor = cur;
                 return true;
             }
         }

@@ -1323,8 +1323,8 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
     pthread_mutex_lock(&app->ipc.mu);
     bool appr_pending = app->ipc.approval.pending;
     char appr_act[32], appr_tgt[512];
-    strncpy(appr_act, app->ipc.approval.action, sizeof(appr_act));
-    strncpy(appr_tgt, app->ipc.approval.target, sizeof(appr_tgt));
+    snprintf(appr_act, sizeof(appr_act), "%s", app->ipc.approval.action);
+    snprintf(appr_tgt, sizeof(appr_tgt), "%s", app->ipc.approval.target);
     bool is_busy = app->ipc.agent_busy ||
                    app->ipc.state == PR_CONN_STREAMING ||
                    app->ipc.state == PR_CONN_PREFILLING ||
@@ -2868,9 +2868,9 @@ static void draw_top_bar(PrApp *app, PrRect r, PrRect clip) {
     pthread_mutex_lock(&app->ipc.mu);
     PrConnState st = app->ipc.state;
     char eff[16];
-    strncpy(eff, app->ipc.effort, sizeof(eff));
+    snprintf(eff, sizeof(eff), "%s", app->ipc.effort);
     char smsg[256];
-    strncpy(smsg, app->ipc.status_msg, sizeof(smsg));
+    snprintf(smsg, sizeof(smsg), "%s", app->ipc.status_msg);
     bool ro_mode = app->ipc.tools.read_only_mode;
     bool tools_on = app->ipc.tools_enabled;
     int bg_jobs = pr_tools_active_jobs(&app->ipc.tools);
@@ -3984,7 +3984,7 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
             uint32_t pos = app->ipc.pos;
             int nt = app->ipc.n_turns;
             char smsg[256];
-            strncpy(smsg, app->ipc.status_msg, sizeof(smsg));
+            snprintf(smsg, sizeof(smsg), "%s", app->ipc.status_msg);
             pthread_mutex_unlock(&app->ipc.mu);
             if (!app->auto_prompt_sent || busy) {
                 pr_plat_request_anim(plat);

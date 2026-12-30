@@ -121,6 +121,10 @@ typedef struct {
     pthread_cond_t  approval_cv;
     pthread_t       reader_th;
     bool            reader_running;
+    bool            reader_joinable;
+    pthread_t       spawn_th;
+    bool            spawn_joinable;
+    bool            spawn_cancel;
     bool            agent_busy;
     bool            cancel_requested;
     int             sock_fd;
