@@ -288,8 +288,8 @@ int main(void) {
     /* 9. Dynamic workspace memory: index-only prompt, append, load/unload, LRU, delete */
     exec_helper(&tools, "save_memory",
                 "{\"name\":\"overview\",\"title\":\"Test Overview\",\"content\":\"Key fact: BETA_DELTA\"}", &r);
-    assert(r.ok && tools.notes_dirty);
-    assert(tools.n_mounted_notes == 0); /* saved to disk by default, loaded on demand */
+    assert(r.ok && tools.memories_dirty);
+    assert(tools.n_mounted_memories == 0); /* saved to disk by default, loaded on demand */
     pr_tool_result_free(&r);
 
     exec_helper(&tools, "save_memory",
@@ -315,35 +315,35 @@ int main(void) {
 
     /* load_memory / unload_memory + save_memory(load=true) + LRU sequence + compaction vs reset clear */
     exec_helper(&tools, "load_memory", "{\"name\":\"overview.md\"}", &r);
-    assert(r.ok && tools.n_mounted_notes == 1 && tools.note_mounts_dirty);
-    uint64_t seq1 = tools.mounted_notes[0].last_used_seq;
+    assert(r.ok && tools.n_mounted_memories == 1 && tools.memory_mounts_dirty);
+    uint64_t seq1 = tools.mounted_memories[0].last_used_seq;
     pr_tool_result_free(&r);
 
     exec_helper(&tools, "save_memory",
                 "{\"name\":\"scratch\",\"title\":\"Scratch\",\"content\":\"Temp map\",\"load\":true}", &r);
-    assert(r.ok && tools.n_mounted_notes == 2);
-    assert(tools.mounted_notes[1].last_used_seq > seq1);
+    assert(r.ok && tools.n_mounted_memories == 2);
+    assert(tools.mounted_memories[1].last_used_seq > seq1);
     pr_tool_result_free(&r);
 
     /* Simulate KV mount ranges then unload_memory queues KV eviction */
-    tools.mounted_notes[0].mounted = true;
-    tools.mounted_notes[0].kv_start = 100;
-    tools.mounted_notes[0].kv_end = 220;
-    tools.mounted_notes[0].tokens = 120;
+    tools.mounted_memories[0].mounted = true;
+    tools.mounted_memories[0].kv_start = 100;
+    tools.mounted_memories[0].kv_end = 220;
+    tools.mounted_memories[0].tokens = 120;
     exec_helper(&tools, "unload_memory", "{\"name\":\"overview\"}", &r);
-    assert(r.ok && tools.n_mounted_notes == 1 && tools.n_pending_unmounts == 1);
+    assert(r.ok && tools.n_mounted_memories == 1 && tools.n_pending_unmounts == 1);
     assert(tools.pending_unmount_start[0] == 100 && tools.pending_unmount_end[0] == 220);
     pr_tool_result_free(&r);
 
     /* Compaction clear preserves desired mounted list; session reset drops it */
-    tools.mounted_notes[0].mounted = true;
-    pr_tools_clear_note_mounts(&tools, false);
-    assert(tools.n_mounted_notes == 1 && !tools.mounted_notes[0].mounted && tools.note_mounts_dirty);
-    pr_tools_clear_note_mounts(&tools, true);
-    assert(tools.n_mounted_notes == 0);
+    tools.mounted_memories[0].mounted = true;
+    pr_tools_clear_memory_mounts(&tools, false);
+    assert(tools.n_mounted_memories == 1 && !tools.mounted_memories[0].mounted && tools.memory_mounts_dirty);
+    pr_tools_clear_memory_mounts(&tools, true);
+    assert(tools.n_mounted_memories == 0);
 
-    /* UI-side delete_note removes file cleanly */
-    assert(pr_tools_delete_note(&tools, "scratch"));
+    /* UI-side delete_memory removes file cleanly */
+    assert(pr_tools_delete_memory(&tools, "scratch"));
     exec_helper(&tools, "read_memory", "{\"name\":\"scratch\"}", &r);
     assert(!r.ok);
     pr_tool_result_free(&r);
@@ -708,7 +708,7 @@ int main(void) {
     /* 18. Durable App Data notes/kv dirs, Vault Markdown map, and pin_file/unpin_file persistence */
     {
         /* Durable notes & kv live under PR_APP_DATA_DIR; ephemeral Seatbelt scratch stays in /tmp */
-        assert(strstr(tools.notes_dir, test_app_data) != NULL);
+        assert(strstr(tools.memories_dir, test_app_data) != NULL);
         assert(strstr(tools.kv_dir, test_app_data) != NULL);
         assert(strstr(tools.scratch_dir, "/tmp/pr_research/") != NULL);
 

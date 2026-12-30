@@ -16,7 +16,7 @@ typedef enum {
     VIEW_FILES = 0,
     VIEW_SEARCH,
     VIEW_SESSIONS,
-    VIEW_NOTES,
+    VIEW_MEMORY,
     VIEW_FILE_VIEWER, /* "Editor" — native Markdown Editor/Preview + Universal Media/Hex/CSV/Diff */
     VIEW_CONVERSATION,
     VIEW_TELEMETRY,
@@ -195,10 +195,10 @@ typedef struct {
     char         attached_image_path[1024];
     int          attached_image_page;
 
-    /* Persistent notes viewer */
-    char         notes_dir[512];
-    PrDirEntry   notes[64];
-    int          n_notes;
+    /* Persistent agent memories viewer */
+    char         memories_dir[512];
+    PrDirEntry   memories[64];
+    int          n_memories;
 
     /* Composer & trace options */
     PrTextEdit    composer;
@@ -235,7 +235,7 @@ void pr_app_destroy(PrApp *app);
 void pr_app_frame(PrPlatform *plat, void *userdata, float dt);
 
 void pr_app_refresh_dir(PrApp *app);
-void pr_app_refresh_notes(PrApp *app);
+void pr_app_refresh_memories(PrApp *app);
 void pr_app_run_search(PrApp *app, const char *query);
 void pr_app_open_file(PrApp *app, const char *abs_path, const char *display_title);
 void pr_app_open_file_at(PrApp *app, const char *abs_path, const char *display_title, int target_line);

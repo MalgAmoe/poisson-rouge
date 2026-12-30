@@ -536,12 +536,12 @@ void pr_tools_set_workspace(PrTools *t, const char *workspace_root) {
     char app_data[400];
     get_durable_app_data_dir(app_data, sizeof(app_data));
     snprintf(t->research_dir, sizeof(t->research_dir), "%s/workspaces/%s", app_data, t->folder_hash);
-    snprintf(t->notes_dir, sizeof(t->notes_dir), "%s/notes", t->research_dir);
+    snprintf(t->memories_dir, sizeof(t->memories_dir), "%s/notes", t->research_dir);
     snprintf(t->kv_dir, sizeof(t->kv_dir), "%s/kv", t->research_dir);
     /* Keep ephemeral spills + Seatbelt run_python scratch in /tmp (never exposes $HOME to sandbox) */
     snprintf(t->scratch_dir, sizeof(t->scratch_dir), "/tmp/pr_research/%s/scratch", t->folder_hash);
 
-    mkdir_p(t->notes_dir);
+    mkdir_p(t->memories_dir);
     mkdir_p(t->kv_dir);
     mkdir_p(t->scratch_dir);
 
@@ -553,11 +553,11 @@ void pr_tools_set_workspace(PrTools *t, const char *workspace_root) {
     memset(t->read_stamps, 0, sizeof(t->read_stamps));
     t->read_stamp_next = 0;
     t->n_pins = 0;
-    t->n_mounted_notes = 0;
-    t->note_use_seq = 0;
+    t->n_mounted_memories = 0;
+    t->memory_use_seq = 0;
     t->n_pending_unmounts = 0;
     t->pins_dirty = false;
-    t->note_mounts_dirty = false;
+    t->memory_mounts_dirty = false;
     pr_tools_load_pins(t);
 }
 
@@ -880,27 +880,27 @@ void pr_tools_build_system_prompt(const PrTools *t, PrBuf *out) {
         pr_buf_puts(out, " (you can answer questions about them directly without re-reading unless you need exact line numbers for edit_file).\n");
     }
 
-    /* Compact 1-line-per-note index (notes are loaded on demand per session via load_note) */
-    DIR *d = opendir(t->notes_dir);
+    /* Compact 1-line-per-memory index (memories are loaded on demand per session via load_memory) */
+    DIR *d = opendir(t->memories_dir);
     if (!d) return;
 
     char *names[64];
-    int n_notes = 0;
+    int n_mems = 0;
     struct dirent *de;
-    while ((de = readdir(d)) != NULL && n_notes < 64) {
+    while ((de = readdir(d)) != NULL && n_mems < 64) {
         size_t l = strlen(de->d_name);
         if (l > 3 && strcmp(de->d_name + l - 3, ".md") == 0) {
-            names[n_notes++] = strdup(de->d_name);
+            names[n_mems++] = strdup(de->d_name);
         }
     }
     closedir(d);
 
-    if (n_notes > 0) {
-        qsort(names, (size_t)n_notes, sizeof(char *), cmp_str_ptr);
+    if (n_mems > 0) {
+        qsort(names, (size_t)n_mems, sizeof(char *), cmp_str_ptr);
         pr_buf_puts(out, "\nSaved memories for this workspace (on disk — call load_memory(name) to load into active memory, unload_memory(name) to free):\n");
-        for (int i = 0; i < n_notes; i++) {
+        for (int i = 0; i < n_mems; i++) {
             char p[1024];
-            snprintf(p, sizeof(p), "%s/%s", t->notes_dir, names[i]);
+            snprintf(p, sizeof(p), "%s/%s", t->memories_dir, names[i]);
             char slug[128];
             size_t sl = strlen(names[i]) - 3;
             if (sl >= sizeof(slug)) sl = sizeof(slug) - 1;
@@ -934,7 +934,7 @@ void pr_tools_build_system_prompt(const PrTools *t, PrBuf *out) {
             }
         }
     }
-    for (int i = 0; i < n_notes; i++) free(names[i]);
+    for (int i = 0; i < n_mems; i++) free(names[i]);
 }
 
 /* ---------- Individual Tool Implementations ---------- */
@@ -2445,7 +2445,7 @@ static void exec_run_python(PrTools *t, const char *args_json, PrToolResult *res
     char env_data[1200], env_scratch[600], env_notes[600], env_tmp[600];
     snprintf(env_data, sizeof(env_data), "DATA_DIR=%s", t->workspace_real);
     snprintf(env_scratch, sizeof(env_scratch), "SCRATCH_DIR=%s", t->scratch_dir);
-    snprintf(env_notes, sizeof(env_notes), "NOTES_DIR=%s", t->notes_dir);
+    snprintf(env_notes, sizeof(env_notes), "NOTES_DIR=%s", t->memories_dir);
     snprintf(env_tmp, sizeof(env_tmp), "TMPDIR=%s", t->scratch_dir);
 
     if (access("/usr/bin/sandbox-exec", X_OK) != 0) {
@@ -2474,10 +2474,10 @@ static void exec_run_python(PrTools *t, const char *args_json, PrToolResult *res
     pr_buf_free(&code);
 }
 
-/* ---------- Persistent Notes Tools ---------- */
+/* ---------- Persistent Memory Tools ---------- */
 
 static void sanitize_slug(const char *in, char out[96]) {
-    if (!in) { strcpy(out, "note"); return; }
+    if (!in) { strcpy(out, "memory"); return; }
     size_t in_len = strlen(in);
     if (in_len > 3 && strcasecmp(in + in_len - 3, ".md") == 0) in_len -= 3;
     size_t w = 0;
@@ -2487,111 +2487,111 @@ static void sanitize_slug(const char *in, char out[96]) {
         else if (w > 0 && out[w - 1] != '-') out[w++] = '-';
     }
     while (w > 0 && out[w - 1] == '-') w--;
-    if (w == 0) { strcpy(out, "note"); return; }
+    if (w == 0) { strcpy(out, "memory"); return; }
     out[w] = '\0';
 }
 
-int pr_tools_find_mounted_note(const PrTools *t, const char *name_or_slug) {
+int pr_tools_find_mounted_memory(const PrTools *t, const char *name_or_slug) {
     if (!t || !name_or_slug || !name_or_slug[0]) return -1;
     char slug[96];
     sanitize_slug(name_or_slug, slug);
-    for (int i = 0; i < t->n_mounted_notes; i++) {
-        if (strcmp(t->mounted_notes[i].slug, slug) == 0) return i;
+    for (int i = 0; i < t->n_mounted_memories; i++) {
+        if (strcmp(t->mounted_memories[i].slug, slug) == 0) return i;
     }
     return -1;
 }
 
-bool pr_tools_load_note(PrTools *t, const char *name_or_slug, char *err, size_t err_cap) {
+bool pr_tools_load_memory(PrTools *t, const char *name_or_slug, char *err, size_t err_cap) {
     if (err && err_cap > 0) err[0] = '\0';
     if (!t || !name_or_slug || !name_or_slug[0]) {
-        if (err && err_cap > 0) snprintf(err, err_cap, "note name is required.");
+        if (err && err_cap > 0) snprintf(err, err_cap, "memory name is required.");
         return false;
     }
     char slug[96];
     sanitize_slug(name_or_slug, slug);
     char md_path[640];
-    snprintf(md_path, sizeof(md_path), "%s/%s.md", t->notes_dir, slug);
+    snprintf(md_path, sizeof(md_path), "%s/%s.md", t->memories_dir, slug);
     struct stat st;
     if (stat(md_path, &st) != 0 || !S_ISREG(st.st_mode)) {
         if (err && err_cap > 0) snprintf(err, err_cap, "memory '%s' not found.", slug);
         return false;
     }
-    if ((size_t)st.st_size == 0 || (size_t)st.st_size > PR_NOTE_MAX_BYTES) {
+    if ((size_t)st.st_size == 0 || (size_t)st.st_size > PR_MEMORY_MAX_BYTES) {
         if (err && err_cap > 0) {
             snprintf(err, err_cap, "memory '%s' size must be between 1 B and %u KB.",
-                     slug, (unsigned)(PR_NOTE_MAX_BYTES / 1024));
+                     slug, (unsigned)(PR_MEMORY_MAX_BYTES / 1024));
         }
         return false;
     }
-    int idx = pr_tools_find_mounted_note(t, slug);
+    int idx = pr_tools_find_mounted_memory(t, slug);
     if (idx >= 0) {
-        t->mounted_notes[idx].last_used_seq = ++t->note_use_seq;
-        t->note_mounts_dirty = true;
+        t->mounted_memories[idx].last_used_seq = ++t->memory_use_seq;
+        t->memory_mounts_dirty = true;
         return true;
     }
-    if (t->n_mounted_notes >= PR_MAX_MOUNTED_NOTES) {
+    if (t->n_mounted_memories >= PR_MAX_MOUNTED_MEMORIES) {
         if (err && err_cap > 0) {
             snprintf(err, err_cap, "maximum of %d loaded memories reached (call unload_memory first).",
-                     PR_MAX_MOUNTED_NOTES);
+                     PR_MAX_MOUNTED_MEMORIES);
         }
         return false;
     }
-    PrMountedNote *mn = &t->mounted_notes[t->n_mounted_notes++];
-    memset(mn, 0, sizeof(*mn));
-    snprintf(mn->slug, sizeof(mn->slug), "%s", slug);
-    snprintf(mn->abs_path, sizeof(mn->abs_path), "%s", md_path);
-    mn->mtime_sec  = (int64_t)st.st_mtimespec.tv_sec;
-    mn->mtime_nsec = (int64_t)st.st_mtimespec.tv_nsec;
-    mn->size       = (size_t)st.st_size;
-    mn->last_used_seq = ++t->note_use_seq;
-    t->note_mounts_dirty = true;
+    PrMountedMemory *mm = &t->mounted_memories[t->n_mounted_memories++];
+    memset(mm, 0, sizeof(*mm));
+    snprintf(mm->slug, sizeof(mm->slug), "%s", slug);
+    snprintf(mm->abs_path, sizeof(mm->abs_path), "%s", md_path);
+    mm->mtime_sec  = (int64_t)st.st_mtimespec.tv_sec;
+    mm->mtime_nsec = (int64_t)st.st_mtimespec.tv_nsec;
+    mm->size       = (size_t)st.st_size;
+    mm->last_used_seq = ++t->memory_use_seq;
+    t->memory_mounts_dirty = true;
     return true;
 }
 
-bool pr_tools_unload_note(PrTools *t, const char *name_or_slug) {
+bool pr_tools_unload_memory(PrTools *t, const char *name_or_slug) {
     if (!t || !name_or_slug || !name_or_slug[0]) return false;
-    int idx = pr_tools_find_mounted_note(t, name_or_slug);
+    int idx = pr_tools_find_mounted_memory(t, name_or_slug);
     if (idx < 0) return false;
-    if (t->mounted_notes[idx].mounted &&
-        t->mounted_notes[idx].kv_end > t->mounted_notes[idx].kv_start &&
+    if (t->mounted_memories[idx].mounted &&
+        t->mounted_memories[idx].kv_end > t->mounted_memories[idx].kv_start &&
         t->n_pending_unmounts < PR_MAX_PENDING_UNMOUNTS) {
-        t->pending_unmount_start[t->n_pending_unmounts] = t->mounted_notes[idx].kv_start;
-        t->pending_unmount_end[t->n_pending_unmounts]   = t->mounted_notes[idx].kv_end;
+        t->pending_unmount_start[t->n_pending_unmounts] = t->mounted_memories[idx].kv_start;
+        t->pending_unmount_end[t->n_pending_unmounts]   = t->mounted_memories[idx].kv_end;
         t->n_pending_unmounts++;
     }
-    for (int i = idx; i + 1 < t->n_mounted_notes; i++) {
-        t->mounted_notes[i] = t->mounted_notes[i + 1];
+    for (int i = idx; i + 1 < t->n_mounted_memories; i++) {
+        t->mounted_memories[i] = t->mounted_memories[i + 1];
     }
-    t->n_mounted_notes--;
-    t->note_mounts_dirty = true;
+    t->n_mounted_memories--;
+    t->memory_mounts_dirty = true;
     return true;
 }
 
-void pr_tools_clear_note_mounts(PrTools *t, bool drop_list) {
+void pr_tools_clear_memory_mounts(PrTools *t, bool drop_list) {
     if (!t) return;
     if (drop_list) {
-        t->n_mounted_notes = 0;
-        t->note_mounts_dirty = false;
+        t->n_mounted_memories = 0;
+        t->memory_mounts_dirty = false;
     } else {
-        for (int i = 0; i < t->n_mounted_notes; i++) {
-            t->mounted_notes[i].mounted = false;
-            t->mounted_notes[i].kv_start = 0;
-            t->mounted_notes[i].kv_end = 0;
+        for (int i = 0; i < t->n_mounted_memories; i++) {
+            t->mounted_memories[i].mounted = false;
+            t->mounted_memories[i].kv_start = 0;
+            t->mounted_memories[i].kv_end = 0;
         }
-        if (t->n_mounted_notes > 0) t->note_mounts_dirty = true;
+        if (t->n_mounted_memories > 0) t->memory_mounts_dirty = true;
     }
     t->n_pending_unmounts = 0;
 }
 
-bool pr_tools_delete_note(PrTools *t, const char *name_or_slug) {
+bool pr_tools_delete_memory(PrTools *t, const char *name_or_slug) {
     if (!t || !name_or_slug || !name_or_slug[0]) return false;
     char slug[96];
     sanitize_slug(name_or_slug, slug);
-    (void)pr_tools_unload_note(t, slug);
+    (void)pr_tools_unload_memory(t, slug);
     char md_path[640];
-    snprintf(md_path, sizeof(md_path), "%s/%s.md", t->notes_dir, slug);
+    snprintf(md_path, sizeof(md_path), "%s/%s.md", t->memories_dir, slug);
     if (unlink(md_path) != 0) return false;
-    /* Clean up cached .prkv files for this note */
+    /* Clean up cached .prkv files for this memory */
     char hex[65], prefix[32];
     pr_sha256_hex(slug, strlen(slug), hex);
     snprintf(prefix, sizeof(prefix), "note_%.12s_", hex);
@@ -2608,11 +2608,11 @@ bool pr_tools_delete_note(PrTools *t, const char *name_or_slug) {
         }
         closedir(kd);
     }
-    t->notes_dirty = true;
+    t->memories_dirty = true;
     return true;
 }
 
-static void exec_save_note(PrTools *t, const char *args_json, PrToolResult *res) {
+static void exec_save_memory(PrTools *t, const char *args_json, PrToolResult *res) {
     PrBuf name = {0}, title = {0}, content = {0};
     bool append = false, load_now = false;
     pr_json_get_str(args_json, "name", &name);
@@ -2631,13 +2631,13 @@ static void exec_save_note(PrTools *t, const char *args_json, PrToolResult *res)
     char slug[96];
     sanitize_slug(name.data, slug);
     char md_path[640];
-    snprintf(md_path, sizeof(md_path), "%s/%s.md", t->notes_dir, slug);
+    snprintf(md_path, sizeof(md_path), "%s/%s.md", t->memories_dir, slug);
 
     PrBuf md = {0};
     bool appended_existing = false;
     if (append) {
         size_t elen = 0;
-        char *existing = read_entire_file(md_path, PR_NOTE_MAX_BYTES, &elen);
+        char *existing = read_entire_file(md_path, PR_MEMORY_MAX_BYTES, &elen);
         if (existing && elen > 0) {
             while (elen > 0 && (existing[elen - 1] == '\n' || existing[elen - 1] == '\r')) elen--;
             pr_buf_append(&md, existing, elen);
@@ -2654,12 +2654,12 @@ static void exec_save_note(PrTools *t, const char *args_json, PrToolResult *res)
                       content.data);
     }
 
-    if (md.len > PR_NOTE_MAX_BYTES) {
+    if (md.len > PR_MEMORY_MAX_BYTES) {
         pr_buf_free(&md);
         res->ok = false;
         snprintf(res->summary, sizeof(res->summary), "save_memory(%s) -> too large", slug);
         pr_buf_printf(&res->output, "Error: memory '%s' would exceed %u KB limit; split into separate memories or condense.",
-                      slug, (unsigned)(PR_NOTE_MAX_BYTES / 1024));
+                      slug, (unsigned)(PR_MEMORY_MAX_BYTES / 1024));
         goto done;
     }
 
@@ -2674,16 +2674,16 @@ static void exec_save_note(PrTools *t, const char *args_json, PrToolResult *res)
         goto done;
     }
 
-    t->notes_dirty = true;
-    int midx = pr_tools_find_mounted_note(t, slug);
+    t->memories_dirty = true;
+    int midx = pr_tools_find_mounted_memory(t, slug);
     bool will_mount = false;
     if (midx >= 0) {
-        t->mounted_notes[midx].last_used_seq = ++t->note_use_seq;
-        t->note_mounts_dirty = true;
+        t->mounted_memories[midx].last_used_seq = ++t->memory_use_seq;
+        t->memory_mounts_dirty = true;
         will_mount = true;
     } else if (load_now) {
         char lerr[160] = {0};
-        will_mount = pr_tools_load_note(t, slug, lerr, sizeof(lerr));
+        will_mount = pr_tools_load_memory(t, slug, lerr, sizeof(lerr));
     }
 
     res->ok = true;
@@ -2702,7 +2702,7 @@ done:
     pr_buf_free(&content);
 }
 
-static void exec_load_note(PrTools *t, const char *args_json, PrToolResult *res) {
+static void exec_load_memory(PrTools *t, const char *args_json, PrToolResult *res) {
     PrBuf name = {0};
     pr_json_get_str(args_json, "name", &name);
     if (!name.data || !name.data[0]) {
@@ -2714,7 +2714,7 @@ static void exec_load_note(PrTools *t, const char *args_json, PrToolResult *res)
     }
     char slug[96], err[192] = {0};
     sanitize_slug(name.data, slug);
-    if (!pr_tools_load_note(t, slug, err, sizeof(err))) {
+    if (!pr_tools_load_memory(t, slug, err, sizeof(err))) {
         res->ok = false;
         snprintf(res->summary, sizeof(res->summary), "load_memory(%s) -> failed", slug);
         pr_buf_printf(&res->output, "Error: %s Call list_memories() to see available memories.",
@@ -2730,7 +2730,7 @@ static void exec_load_note(PrTools *t, const char *args_json, PrToolResult *res)
     pr_buf_free(&name);
 }
 
-static void exec_unload_note(PrTools *t, const char *args_json, PrToolResult *res) {
+static void exec_unload_memory(PrTools *t, const char *args_json, PrToolResult *res) {
     PrBuf name = {0};
     pr_json_get_str(args_json, "name", &name);
     if (!name.data || !name.data[0]) {
@@ -2742,7 +2742,7 @@ static void exec_unload_note(PrTools *t, const char *args_json, PrToolResult *re
     }
     char slug[96];
     sanitize_slug(name.data, slug);
-    if (!pr_tools_unload_note(t, slug)) {
+    if (!pr_tools_unload_memory(t, slug)) {
         res->ok = false;
         snprintf(res->summary, sizeof(res->summary), "unload_memory(%s) -> not loaded", slug);
         pr_buf_printf(&res->output, "Memory '%s' is not currently loaded in active memory.", slug);
@@ -2755,8 +2755,8 @@ static void exec_unload_note(PrTools *t, const char *args_json, PrToolResult *re
     pr_buf_free(&name);
 }
 
-static void exec_list_notes(PrTools *t, PrToolResult *res) {
-    DIR *d = opendir(t->notes_dir);
+static void exec_list_memories(PrTools *t, PrToolResult *res) {
+    DIR *d = opendir(t->memories_dir);
     if (!d) {
         res->ok = true;
         snprintf(res->summary, sizeof(res->summary), "list_memories (0)");
@@ -2764,13 +2764,13 @@ static void exec_list_notes(PrTools *t, PrToolResult *res) {
         return;
     }
     int n = 0;
-    pr_buf_printf(&res->output, "Saved memories (%s):\n", t->notes_dir);
+    pr_buf_printf(&res->output, "Saved memories (%s):\n", t->memories_dir);
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         size_t l = strlen(de->d_name);
         if (l > 3 && strcmp(de->d_name + l - 3, ".md") == 0) {
             char p[640];
-            snprintf(p, sizeof(p), "%s/%s", t->notes_dir, de->d_name);
+            snprintf(p, sizeof(p), "%s/%s", t->memories_dir, de->d_name);
             struct stat st;
             char sz[32] = "";
             size_t fsz = 0;
@@ -2780,9 +2780,9 @@ static void exec_list_notes(PrTools *t, PrToolResult *res) {
             }
             char slug[96];
             sanitize_slug(de->d_name, slug);
-            int midx = pr_tools_find_mounted_note(t, slug);
+            int midx = pr_tools_find_mounted_memory(t, slug);
             const char *state = (midx >= 0)
-                ? (t->mounted_notes[midx].mounted ? "[in memory]" : "[loading]")
+                ? (t->mounted_memories[midx].mounted ? "[in memory]" : "[loading]")
                 : "[on disk]";
             pr_buf_printf(&res->output, "  - %s (%s, ~%zu tok) %s\n",
                           slug, sz, (fsz + 3u) / 4u, state);
@@ -2795,7 +2795,7 @@ static void exec_list_notes(PrTools *t, PrToolResult *res) {
     snprintf(res->summary, sizeof(res->summary), "list_memories (%d)", n);
 }
 
-static void exec_read_note(PrTools *t, const char *args_json, PrToolResult *res) {
+static void exec_read_memory(PrTools *t, const char *args_json, PrToolResult *res) {
     PrBuf name = {0};
     pr_json_get_str(args_json, "name", &name);
     if (!name.data || !name.data[0]) {
@@ -2808,7 +2808,7 @@ static void exec_read_note(PrTools *t, const char *args_json, PrToolResult *res)
     char slug[96];
     sanitize_slug(name.data, slug);
     char p[640];
-    snprintf(p, sizeof(p), "%s/%s.md", t->notes_dir, slug);
+    snprintf(p, sizeof(p), "%s/%s.md", t->memories_dir, slug);
     size_t flen = 0;
     char *txt = read_entire_file(p, 65536, &flen);
     if (!txt) {
@@ -3249,11 +3249,11 @@ void pr_tools_execute(PrTools *t, const PrToolCall *call, PrToolResult *out) {
     else if (strcmp(call->name, "bash_status") == 0)        exec_bash_status(t, args, out);
     else if (strcmp(call->name, "bash_stop") == 0)          exec_bash_stop(t, args, out);
     else if (strcmp(call->name, "run_python") == 0)         exec_run_python(t, args, out);
-    else if (strcmp(call->name, "save_memory") == 0)        exec_save_note(t, args, out);
-    else if (strcmp(call->name, "load_memory") == 0)        exec_load_note(t, args, out);
-    else if (strcmp(call->name, "unload_memory") == 0)      exec_unload_note(t, args, out);
-    else if (strcmp(call->name, "list_memories") == 0)      exec_list_notes(t, out);
-    else if (strcmp(call->name, "read_memory") == 0)        exec_read_note(t, args, out);
+    else if (strcmp(call->name, "save_memory") == 0)        exec_save_memory(t, args, out);
+    else if (strcmp(call->name, "load_memory") == 0)        exec_load_memory(t, args, out);
+    else if (strcmp(call->name, "unload_memory") == 0)      exec_unload_memory(t, args, out);
+    else if (strcmp(call->name, "list_memories") == 0)      exec_list_memories(t, out);
+    else if (strcmp(call->name, "read_memory") == 0)        exec_read_memory(t, args, out);
     else if (strcmp(call->name, "pin_file") == 0)           exec_pin_file(t, args, out);
     else if (strcmp(call->name, "unpin_file") == 0)         exec_unpin_file(t, args, out);
     else if (strcmp(call->name, "read_tool_output") == 0)   exec_read_tool_output(t, args, out);

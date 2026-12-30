@@ -116,27 +116,27 @@ void pr_app_refresh_dir(PrApp *app) {
     scan_dir_tree(app, app->workspace_root, "", 0);
 }
 
-void pr_app_refresh_notes(PrApp *app) {
-    app->n_notes = 0;
-    /* Scan current workspace's exact /tmp/pr_research/<sha256_12>/notes/ */
-    const char *ndir = app->ipc.tools.notes_dir;
-    if (!ndir[0]) return;
-    strncpy(app->notes_dir, ndir, sizeof(app->notes_dir) - 1);
-    DIR *nd = opendir(ndir);
-    if (!nd) return;
-    struct dirent *nf = NULL;
-    while ((nf = readdir(nd)) != NULL && app->n_notes < 64) {
-        if (nf->d_name[0] == '.') continue;
+void pr_app_refresh_memories(PrApp *app) {
+    app->n_memories = 0;
+    /* Scan current workspace's durable AppData memories directory */
+    const char *mdir = app->ipc.tools.memories_dir;
+    if (!mdir[0]) return;
+    strncpy(app->memories_dir, mdir, sizeof(app->memories_dir) - 1);
+    DIR *md = opendir(mdir);
+    if (!md) return;
+    struct dirent *mf = NULL;
+    while ((mf = readdir(md)) != NULL && app->n_memories < 64) {
+        if (mf->d_name[0] == '.') continue;
         char fp[800];
-        snprintf(fp, sizeof(fp), "%s/%s", ndir, nf->d_name);
+        snprintf(fp, sizeof(fp), "%s/%s", mdir, mf->d_name);
         struct stat st;
         if (stat(fp, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-        PrDirEntry *e = &app->notes[app->n_notes++];
-        strncpy(e->name, nf->d_name, sizeof(e->name) - 1);
+        PrDirEntry *e = &app->memories[app->n_memories++];
+        strncpy(e->name, mf->d_name, sizeof(e->name) - 1);
         e->is_dir = false;
         e->size = (size_t)st.st_size;
     }
-    closedir(nd);
+    closedir(md);
 }
 
 static void app_free_proj_index(PrApp *app) {
@@ -289,7 +289,7 @@ static void app_load_git_diff(PrApp *app) {
 
 static void app_build_default_panels(PrApp *app) {
     pr_panel_free(app->root_panel);
-    int left_tabs[4]   = { VIEW_FILES, VIEW_SEARCH, VIEW_SESSIONS, VIEW_NOTES };
+    int left_tabs[4]   = { VIEW_FILES, VIEW_SEARCH, VIEW_SESSIONS, VIEW_MEMORY };
     int center_tabs[2] = { VIEW_FILE_VIEWER, VIEW_CONVERSATION };
     int rtop_tabs[2]   = { VIEW_TELEMETRY, VIEW_KV_INSPECTOR };
     int rbot_tabs[1]   = { VIEW_TRACE };
@@ -442,7 +442,7 @@ static void app_set_workspace(PrApp *app, const char *new_path) {
     pr_sessions_init(&app->sessions, app->ipc.tools.workspace_real[0] ? app->ipc.tools.workspace_real : app->workspace_root);
     pr_plat_watch_dir(app->plat, app->ipc.tools.workspace_real[0] ? app->ipc.tools.workspace_real : app->workspace_root);
     pr_app_refresh_dir(app);
-    pr_app_refresh_notes(app);
+    pr_app_refresh_memories(app);
     app_open_starter_note(app);
 }
 
@@ -1006,7 +1006,7 @@ static void draw_view_files(PrApp *app, PrRect r, PrRect clip) {
     }
     if (pr_ui_button(ui, pr_ui_hash("btn_refresh_dir"), ref_r, clip, compact ? "Ref" : "Refresh", false)) {
         pr_app_refresh_dir(app);
-        pr_app_refresh_notes(app);
+        pr_app_refresh_memories(app);
         app->vault_idx.dirty = true;
     }
 
@@ -1127,15 +1127,15 @@ static void draw_view_files(PrApp *app, PrRect r, PrRect clip) {
     if (need_refresh) pr_app_refresh_dir(app);
 }
 
-static void draw_view_notes(PrApp *app, PrRect r, PrRect clip) {
+static void draw_view_memory(PrApp *app, PrRect r, PrRect clip) {
     PrUi *ui = &app->ui;
     float pad = 10.0f;
 
-    /* Snapshot mounted-note state under IPC mutex */
+    /* Snapshot mounted-memory state under IPC mutex */
     int n_in_kv = 0, n_queued = 0;
     pthread_mutex_lock(&app->ipc.mu);
-    for (int i = 0; i < app->ipc.tools.n_mounted_notes; i++) {
-        if (app->ipc.tools.mounted_notes[i].mounted) n_in_kv++;
+    for (int i = 0; i < app->ipc.tools.n_mounted_memories; i++) {
+        if (app->ipc.tools.mounted_memories[i].mounted) n_in_kv++;
         else n_queued++;
     }
     pthread_mutex_unlock(&app->ipc.mu);
@@ -1152,30 +1152,30 @@ static void draw_view_notes(PrApp *app, PrRect r, PrRect clip) {
                       clip, badge, strlen(badge));
 
     PrRect list_r = pr_rect(r.x0, r.y0 + 30.0f, r.x1, r.y1);
-    PrScrollCtx sc = pr_ui_scroll_begin(ui, pr_ui_hash("scroll_notes"), list_r, clip, false);
+    PrScrollCtx sc = pr_ui_scroll_begin(ui, pr_ui_hash("scroll_memories"), list_r, clip, false);
     float y = list_r.y0 + 4.0f - sc.scroll_y;
-    char del_note[128] = {0};
+    char del_mem[128] = {0};
 
-    if (app->n_notes == 0) {
+    if (app->n_memories == 0) {
         pr_ui_draw_wrapped(ui, PR_FONT_UI, 12.0f, (PrVec2){r.x0 + pad, y}, pr_rect_w(r) - 2.0f * pad,
                            ui->theme.text_dim, sc.clip,
                            "No saved memories yet. Memories Nano saves appear here and load into active memory on demand per session.", 105);
         y += 48.0f;
     } else {
-        for (int i = 0; i < app->n_notes; i++) {
-            PrDirEntry *e = &app->notes[i];
+        for (int i = 0; i < app->n_memories; i++) {
+            PrDirEntry *e = &app->memories[i];
             PrRect rr = pr_rect(list_r.x0 + 6.0f, y, list_r.x1 - 8.0f, y + 28.0f);
             if (rr.y1 >= sc.clip.y0 && rr.y0 <= sc.clip.y1) {
-                uint64_t k = pr_ui_hash("note_row") ^ ((uint64_t)(i + 1) * 0x517CC1B727220A95ULL);
+                uint64_t k = pr_ui_hash("memory_row") ^ ((uint64_t)(i + 1) * 0x517CC1B727220A95ULL);
 
                 bool is_loaded = false, is_mounted = false;
                 uint32_t mtoks = 0;
                 pthread_mutex_lock(&app->ipc.mu);
-                int midx = pr_tools_find_mounted_note(&app->ipc.tools, e->name);
+                int midx = pr_tools_find_mounted_memory(&app->ipc.tools, e->name);
                 if (midx >= 0) {
                     is_loaded = true;
-                    is_mounted = app->ipc.tools.mounted_notes[midx].mounted;
-                    mtoks = app->ipc.tools.mounted_notes[midx].tokens;
+                    is_mounted = app->ipc.tools.mounted_memories[midx].mounted;
+                    mtoks = app->ipc.tools.mounted_memories[midx].tokens;
                 }
                 pthread_mutex_unlock(&app->ipc.mu);
 
@@ -1192,7 +1192,7 @@ static void draw_view_notes(PrApp *app, PrRect r, PrRect clip) {
                 }
                 if (sig.clicked) {
                     char fp[800];
-                    snprintf(fp, sizeof(fp), "%s/%s", app->notes_dir, e->name);
+                    snprintf(fp, sizeof(fp), "%s/%s", app->memories_dir, e->name);
                     pr_app_open_file(app, fp, e->name);
                 }
 
@@ -1209,10 +1209,10 @@ static void draw_view_notes(PrApp *app, PrRect r, PrRect clip) {
                 if (psig.clicked) {
                     pthread_mutex_lock(&app->ipc.mu);
                     if (is_loaded) {
-                        pr_tools_unload_note(&app->ipc.tools, e->name);
+                        pr_tools_unload_memory(&app->ipc.tools, e->name);
                     } else {
                         char err[128] = {0};
-                        pr_tools_load_note(&app->ipc.tools, e->name, err, sizeof(err));
+                        pr_tools_load_memory(&app->ipc.tools, e->name, err, sizeof(err));
                     }
                     pthread_mutex_unlock(&app->ipc.mu);
                 }
@@ -1240,7 +1240,7 @@ static void draw_view_notes(PrApp *app, PrRect r, PrRect clip) {
                                   pfg, sc.clip, plbl, strlen(plbl));
 
                 if (pr_ui_button(ui, k ^ 0xDE1EULL, del_r, sc.clip, "x", false)) {
-                    snprintf(del_note, sizeof(del_note), "%s", e->name);
+                    snprintf(del_mem, sizeof(del_mem), "%s", e->name);
                 }
             }
             y += 30.0f;
@@ -1248,11 +1248,11 @@ static void draw_view_notes(PrApp *app, PrRect r, PrRect clip) {
     }
     pr_ui_scroll_end(ui, &sc, (y + sc.scroll_y) - list_r.y0 + 12.0f);
 
-    if (del_note[0]) {
+    if (del_mem[0]) {
         pthread_mutex_lock(&app->ipc.mu);
-        bool ok = pr_tools_delete_note(&app->ipc.tools, del_note);
+        bool ok = pr_tools_delete_memory(&app->ipc.tools, del_mem);
         pthread_mutex_unlock(&app->ipc.mu);
-        if (ok) pr_app_refresh_notes(app);
+        if (ok) pr_app_refresh_memories(app);
     }
 }
 
@@ -1433,11 +1433,11 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
     uint32_t cur_pos = app->ipc.pos;
     uint32_t max_seq = app->ipc.max_seq ? app->ipc.max_seq : 32768u;
     bool kv_high = (app->ipc.sock_fd >= 0 && cur_pos >= (max_seq * 78u / 100u));
-    bool notes_dirty = app->ipc.tools.notes_dirty;
-    if (notes_dirty) app->ipc.tools.notes_dirty = false;
+    bool memories_dirty = app->ipc.tools.memories_dirty;
+    if (memories_dirty) app->ipc.tools.memories_dirty = false;
     pthread_mutex_unlock(&app->ipc.mu);
 
-    if (notes_dirty) pr_app_refresh_notes(app);
+    if (memories_dirty) pr_app_refresh_memories(app);
 
     float appr_h = appr_pending ? 58.0f : 0.0f;
     float warn_h = (!appr_pending && kv_high) ? 32.0f : 0.0f;
@@ -2417,12 +2417,12 @@ static void draw_view_kv_inspector(PrApp *app, PrRect r, PrRect clip) {
     for (int i = 0; i < n_pins; i++) {
         if (app->ipc.tools.pins[i].mounted) pin_toks += app->ipc.tools.pins[i].tokens;
     }
-    int n_mnotes = 0;
-    uint32_t mnote_toks = 0;
-    for (int i = 0; i < app->ipc.tools.n_mounted_notes; i++) {
-        if (app->ipc.tools.mounted_notes[i].mounted) {
-            n_mnotes++;
-            mnote_toks += app->ipc.tools.mounted_notes[i].tokens;
+    int n_mmems = 0;
+    uint32_t mmem_toks = 0;
+    for (int i = 0; i < app->ipc.tools.n_mounted_memories; i++) {
+        if (app->ipc.tools.mounted_memories[i].mounted) {
+            n_mmems++;
+            mmem_toks += app->ipc.tools.mounted_memories[i].tokens;
         }
     }
     pthread_mutex_unlock(&app->ipc.mu);
@@ -2449,13 +2449,13 @@ static void draw_view_kv_inspector(PrApp *app, PrRect r, PrRect clip) {
     y += 22.0f;
 
     char leg[224];
-    if (n_pins > 0 || n_mnotes > 0) {
+    if (n_pins > 0 || n_mmems > 0) {
         if (compact_kv) {
             snprintf(leg, sizeof(leg), "S:%u T:%.0f P:%d M:%d(%ut)",
-                     sys_t, conv_t, n_pins, n_mnotes, pin_toks + mnote_toks);
+                     sys_t, conv_t, n_pins, n_mmems, pin_toks + mmem_toks);
         } else {
             snprintf(leg, sizeof(leg), "SYS:%u TURNS:%.0f P:%d(%ut) MEM:%d(%ut) GC:-%u/-%u",
-                     sys_t, conv_t, n_pins, pin_toks, n_mnotes, mnote_toks, th_gc, tool_gc);
+                     sys_t, conv_t, n_pins, pin_toks, n_mmems, mmem_toks, th_gc, tool_gc);
         }
     } else {
         if (compact_kv) snprintf(leg, sizeof(leg), "S:%u T:%.0f GC:-%u/-%u", sys_t, conv_t, th_gc, tool_gc);
@@ -2904,7 +2904,7 @@ static PrViewDrawFn view_draw_fn(int vid) {
         [VIEW_FILES]        = draw_view_files,
         [VIEW_SEARCH]       = draw_view_search,
         [VIEW_SESSIONS]     = draw_view_sessions,
-        [VIEW_NOTES]        = draw_view_notes,
+        [VIEW_MEMORY]       = draw_view_memory,
         [VIEW_FILE_VIEWER]  = draw_view_file_viewer,
         [VIEW_CONVERSATION] = draw_view_conversation,
         [VIEW_TELEMETRY]    = draw_view_telemetry,
@@ -3534,7 +3534,7 @@ static void draw_file_menu(PrApp *app) {
         app_trash_rel_path(app, tgt);
     } else if (chosen == ACT_REFRESH) {
         pr_app_refresh_dir(app);
-        pr_app_refresh_notes(app);
+        pr_app_refresh_memories(app);
         app->vault_idx.dirty = true;
     }
 }
@@ -3758,7 +3758,7 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
         app->proj_index_dirty = true;
         app->vault_idx.dirty = true;
         pr_app_refresh_dir(app);
-        pr_app_refresh_notes(app);
+        pr_app_refresh_memories(app);
     }
     if (just_finished) {
         app->vault_idx.dirty = true;
@@ -4189,7 +4189,7 @@ void pr_app_init(PrApp *app, PrPlatform *plat, const PrAppConfig *cfg) {
     pr_sessions_init(&app->sessions, app->ipc.tools.workspace_real[0] ? app->ipc.tools.workspace_real : app->workspace_root);
     pr_plat_watch_dir(app->plat, app->ipc.tools.workspace_real[0] ? app->ipc.tools.workspace_real : app->workspace_root);
     pr_app_refresh_dir(app);
-    pr_app_refresh_notes(app);
+    pr_app_refresh_memories(app);
     app_open_starter_note(app);
 }
 

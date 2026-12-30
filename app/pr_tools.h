@@ -13,11 +13,11 @@ extern "C" {
 #define PR_MAX_PARSED_CALLS  16
 #define PR_MAX_BG_JOBS       16
 #define PR_MAX_READ_STAMPS   16
-#define PR_MAX_PINNED_FILES    8
-#define PR_MAX_MOUNTED_NOTES   16
-#define PR_MAX_PENDING_UNMOUNTS (PR_MAX_PINNED_FILES + PR_MAX_MOUNTED_NOTES)
-#define PR_PIN_MAX_BYTES       (96 * 1024)
-#define PR_NOTE_MAX_BYTES      (64 * 1024)
+#define PR_MAX_PINNED_FILES      8
+#define PR_MAX_MOUNTED_MEMORIES  16
+#define PR_MAX_PENDING_UNMOUNTS  (PR_MAX_PINNED_FILES + PR_MAX_MOUNTED_MEMORIES)
+#define PR_PIN_MAX_BYTES         (96 * 1024)
+#define PR_MEMORY_MAX_BYTES      (64 * 1024)
 #define PR_MAX_TOOL_CHARS    12000
 #define PR_MAX_BATCH_CHARS   24000
 
@@ -89,7 +89,7 @@ typedef struct {
     bool     mounted;
 } PrPinnedFile;
 
-/* On-demand mounted workspace note backed by a bare-BOS .prkv cartridge (per session) */
+/* On-demand mounted workspace memory backed by a bare-BOS .prkv cartridge (per session) */
 typedef struct {
     char     slug[96];
     char     abs_path[640];
@@ -102,7 +102,7 @@ typedef struct {
     uint32_t kv_end;
     uint64_t last_used_seq;
     bool     mounted;
-} PrMountedNote;
+} PrMountedMemory;
 
 /* Execution result for one tool call */
 typedef struct {
@@ -128,15 +128,15 @@ typedef struct PrTools {
     char   workspace_real[1024];
     char   folder_hash[16];     /* 12-hex SHA-256 prefix matching research.py */
     char   research_dir[512];   /* durable <AppData>/workspaces/<hash> */
-    char   notes_dir[512];      /* durable <AppData>/workspaces/<hash>/notes */
+    char   memories_dir[512];   /* durable <AppData>/workspaces/<hash>/notes (on-disk path kept for compatibility) */
     char   kv_dir[512];         /* durable <AppData>/workspaces/<hash>/kv (.prckpt + .prkv) */
     char   scratch_dir[512];    /* ephemeral /tmp/pr_research/<hash>/scratch (Seatbelt safe) */
 
     bool   read_only_mode;      /* when true: hides edit/write, sandboxes bash */
     bool   enable_web;          /* when true: exposes google_search / visit_page */
-    bool   notes_dirty;         /* set when save_note/delete_note modifies notes on disk */
+    bool   memories_dirty;      /* set when save_memory/delete_memory modifies memories on disk */
     bool   pins_dirty;          /* set when pin_file/unpin_file modifies pins */
-    bool   note_mounts_dirty;   /* set when load_note/unload_note/save_note updates mounted notes */
+    bool   memory_mounts_dirty; /* set when load_memory/unload_memory/save_memory updates mounted memories */
 
     /* `more()` read cursor state (ds4 byte-offset + mid-line pattern) */
     char        last_read_rel[512];
@@ -153,10 +153,10 @@ typedef struct PrTools {
     PrPinnedFile pins[PR_MAX_PINNED_FILES];
     int          n_pins;
 
-    /* On-demand session-mounted workspace notes (backed by .prkv cartridges in kv_dir) */
-    PrMountedNote mounted_notes[PR_MAX_MOUNTED_NOTES];
-    int           n_mounted_notes;
-    uint64_t      note_use_seq;
+    /* On-demand session-mounted workspace memories (backed by .prkv cartridges in kv_dir) */
+    PrMountedMemory mounted_memories[PR_MAX_MOUNTED_MEMORIES];
+    int             n_mounted_memories;
+    uint64_t        memory_use_seq;
 
     /* Deferred KV slot evictions when user/tool unpins a file or unloads a note */
     uint32_t     pending_unmount_start[PR_MAX_PENDING_UNMOUNTS];
@@ -183,7 +183,7 @@ void pr_tools_destroy(PrTools *t);
 /* Build Mistral v15 [AVAILABLE_TOOLS] JSON schema */
 void pr_tools_build_schema_json(const PrTools *t, PrBuf *out);
 
-/* Build system prompt including workspace info & saved notes index + content */
+/* Build system prompt including workspace info & saved memories index */
 void pr_tools_build_system_prompt(const PrTools *t, PrBuf *out);
 
 /* Compute 16-hex SHA-256 of arbitrary bytes (for .prckpt prefix keys & folder hashes) */
@@ -207,12 +207,12 @@ void  pr_tools_load_pins(PrTools *t);
 void  pr_tools_save_pins(const PrTools *t);
 void  pr_tools_clear_pin_mounts(PrTools *t);
 
-/* Dynamic workspace notes (persisted as .md in notes_dir; mounted on demand per session via .prkv) */
-int   pr_tools_find_mounted_note(const PrTools *t, const char *name_or_slug);
-bool  pr_tools_load_note(PrTools *t, const char *name_or_slug, char *err, size_t err_cap);
-bool  pr_tools_unload_note(PrTools *t, const char *name_or_slug);
-void  pr_tools_clear_note_mounts(PrTools *t, bool drop_list);
-bool  pr_tools_delete_note(PrTools *t, const char *name_or_slug);
+/* Dynamic workspace memories (persisted as .md in memories_dir; mounted on demand per session via .prkv) */
+int   pr_tools_find_mounted_memory(const PrTools *t, const char *name_or_slug);
+bool  pr_tools_load_memory(PrTools *t, const char *name_or_slug, char *err, size_t err_cap);
+bool  pr_tools_unload_memory(PrTools *t, const char *name_or_slug);
+void  pr_tools_clear_memory_mounts(PrTools *t, bool drop_list);
+bool  pr_tools_delete_memory(PrTools *t, const char *name_or_slug);
 
 char *pr_tools_load_file_text(PrTools *t, const char *abs_p, size_t max_bytes, size_t *out_len);
 
