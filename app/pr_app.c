@@ -15,7 +15,7 @@ static const char *VIEW_LABELS[VIEW_COUNT] = {
     "Files",
     "Search",
     "Sessions",
-    "Notes",
+    "Memory",
     "Editor",
     "Conversation",
     "Telemetry",
@@ -1141,7 +1141,7 @@ static void draw_view_notes(PrApp *app, PrRect r, PrRect clip) {
     pthread_mutex_unlock(&app->ipc.mu);
 
     pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 11.5f, (PrVec2){r.x0 + pad, r.y0 + 8.0f}, ui->theme.text_muted, clip,
-                      "Workspace Notes", 15);
+                      "Memory", 6);
     char badge[48];
     if (n_in_kv > 0)       snprintf(badge, sizeof(badge), "%d IN KV", n_in_kv);
     else if (n_queued > 0) snprintf(badge, sizeof(badge), "%d QUEUED", n_queued);
@@ -1159,7 +1159,7 @@ static void draw_view_notes(PrApp *app, PrRect r, PrRect clip) {
     if (app->n_notes == 0) {
         pr_ui_draw_wrapped(ui, PR_FONT_UI, 12.0f, (PrVec2){r.x0 + pad, y}, pr_rect_w(r) - 2.0f * pad,
                            ui->theme.text_dim, sc.clip,
-                           "No workspace notes yet. Notes Nano saves appear here and load into KV on demand per session.", 92);
+                           "No saved memories yet. Memories Nano saves appear here and load into active memory on demand per session.", 105);
         y += 48.0f;
     } else {
         for (int i = 0; i < app->n_notes; i++) {
@@ -2451,10 +2451,10 @@ static void draw_view_kv_inspector(PrApp *app, PrRect r, PrRect clip) {
     char leg[224];
     if (n_pins > 0 || n_mnotes > 0) {
         if (compact_kv) {
-            snprintf(leg, sizeof(leg), "S:%u T:%.0f P:%d N:%d(%ut)",
+            snprintf(leg, sizeof(leg), "S:%u T:%.0f P:%d M:%d(%ut)",
                      sys_t, conv_t, n_pins, n_mnotes, pin_toks + mnote_toks);
         } else {
-            snprintf(leg, sizeof(leg), "SYS:%u TURNS:%.0f P:%d(%ut) N:%d(%ut) GC:-%u/-%u",
+            snprintf(leg, sizeof(leg), "SYS:%u TURNS:%.0f P:%d(%ut) MEM:%d(%ut) GC:-%u/-%u",
                      sys_t, conv_t, n_pins, pin_toks, n_mnotes, mnote_toks, th_gc, tool_gc);
         }
     } else {

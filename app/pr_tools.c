@@ -694,31 +694,31 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
         "\"timeout_s\":{\"type\":\"integer\",\"description\":\"Timeout in seconds (default 20, max 45)\"}},"
         "\"required\":[\"code\"]}}},"
 
-        "{\"type\":\"function\",\"function\":{\"name\":\"save_note\","
-        "\"description\":\"Save, update, or append to a persistent workspace markdown note (carries over across sessions; stored on disk by default, or set load=true to also mount into active KV memory).\","
+        "{\"type\":\"function\",\"function\":{\"name\":\"save_memory\","
+        "\"description\":\"Save, update, or append to a persistent memory entry for this workspace (stored in app data, separate from repo/vault files; persists across sessions; saved on disk by default, or set load=true to also mount into active memory).\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
         "\"name\":{\"type\":\"string\",\"description\":\"Short slug name (e.g. overview, architecture, findings)\"},"
         "\"title\":{\"type\":\"string\",\"description\":\"Human-readable title (optional when append=true)\"},"
         "\"content\":{\"type\":\"string\",\"description\":\"Concise markdown content with file paths/evidence\"},"
-        "\"append\":{\"type\":\"boolean\",\"description\":\"Append content to an existing note instead of replacing it (default false)\"},"
-        "\"load\":{\"type\":\"boolean\",\"description\":\"Also mount this note into active KV memory immediately (default false)\"}},"
+        "\"append\":{\"type\":\"boolean\",\"description\":\"Append content to an existing memory instead of replacing it (default false)\"},"
+        "\"load\":{\"type\":\"boolean\",\"description\":\"Also load this memory into active memory immediately (default false)\"}},"
         "\"required\":[\"name\",\"content\"]}}},"
 
-        "{\"type\":\"function\",\"function\":{\"name\":\"load_note\","
-        "\"description\":\"Mount a saved workspace note into active KV memory (~15ms cached) so you can reference it directly across turns and compaction. Call unload_note when done to free context space.\","
-        "\"parameters\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Note slug name\"}},\"required\":[\"name\"]}}},"
+        "{\"type\":\"function\",\"function\":{\"name\":\"load_memory\","
+        "\"description\":\"Load a saved memory entry into active memory so you can reference it directly across turns and compaction. Call unload_memory when done to free context space.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Memory slug name\"}},\"required\":[\"name\"]}}},"
 
-        "{\"type\":\"function\",\"function\":{\"name\":\"unload_note\","
-        "\"description\":\"Evict a loaded workspace note from active KV memory to free context space (the note stays saved on disk).\","
-        "\"parameters\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Note slug name\"}},\"required\":[\"name\"]}}},"
+        "{\"type\":\"function\",\"function\":{\"name\":\"unload_memory\","
+        "\"description\":\"Unload a memory entry from active memory to free context space (it stays saved on disk).\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Memory slug name\"}},\"required\":[\"name\"]}}},"
 
-        "{\"type\":\"function\",\"function\":{\"name\":\"list_notes\","
-        "\"description\":\"List persistent notes saved for this workspace with sizes and whether each is loaded in memory or on disk.\","
+        "{\"type\":\"function\",\"function\":{\"name\":\"list_memories\","
+        "\"description\":\"List persistent memory entries saved for this workspace with sizes and whether each is loaded in active memory or on disk.\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{}}}},"
 
-        "{\"type\":\"function\",\"function\":{\"name\":\"read_note\","
-        "\"description\":\"Read a persistent note's text as a one-off tool output without keeping it mounted in KV memory.\","
-        "\"parameters\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Note slug name\"}},\"required\":[\"name\"]}}},"
+        "{\"type\":\"function\",\"function\":{\"name\":\"read_memory\","
+        "\"description\":\"Read a saved memory entry's text once without keeping it loaded in active memory.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Memory slug name\"}},\"required\":[\"name\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"pin_file\","
         "\"description\":\"Pin a workspace text/Markdown/PDF file (<=96 KB) as a persistent reference document kept available across turns and sessions. For files >96 KB, use file_map and grep instead.\","
@@ -851,7 +851,7 @@ void pr_tools_build_system_prompt(const PrTools *t, PrBuf *out) {
         );
     }
     pr_buf_puts(out,
-        "- Workspace notes (save_note, load_note, unload_note, list_notes, read_note) are your persistent working memory across turns and sessions: jot concise findings/maps as you go (use append=true for running notes), call load_note(name) to mount relevant notes into active memory, and unload_note(name) when switching topics to preserve context headroom. Use pin_file/unpin_file to keep key workspace files loaded.\n"
+        "- Memory (save_memory, load_memory, unload_memory, list_memories, read_memory) is your own persistent working memory stored in app data (separate from workspace/git files and always available, even in read-only mode): jot concise findings or maps as you go (append=true for running entries), use load_memory(name) for memories you want kept active across turns and compaction, read_memory(name) for a quick one-off peek, and unload_memory(name) when switching topics to preserve headroom. Use pin_file/unpin_file to keep key workspace files loaded.\n"
         "- When making parallel tool calls, prefer 2-4 focused calls per step so results stay untruncated.\n"
     );
 
@@ -897,7 +897,7 @@ void pr_tools_build_system_prompt(const PrTools *t, PrBuf *out) {
 
     if (n_notes > 0) {
         qsort(names, (size_t)n_notes, sizeof(char *), cmp_str_ptr);
-        pr_buf_puts(out, "\nWorkspace notes index (on disk — call load_note(name) to mount into memory, unload_note(name) to free):\n");
+        pr_buf_puts(out, "\nSaved memories for this workspace (on disk — call load_memory(name) to load into active memory, unload_memory(name) to free):\n");
         for (int i = 0; i < n_notes; i++) {
             char p[1024];
             snprintf(p, sizeof(p), "%s/%s", t->notes_dir, names[i]);
@@ -2513,12 +2513,12 @@ bool pr_tools_load_note(PrTools *t, const char *name_or_slug, char *err, size_t 
     snprintf(md_path, sizeof(md_path), "%s/%s.md", t->notes_dir, slug);
     struct stat st;
     if (stat(md_path, &st) != 0 || !S_ISREG(st.st_mode)) {
-        if (err && err_cap > 0) snprintf(err, err_cap, "note '%s' not found.", slug);
+        if (err && err_cap > 0) snprintf(err, err_cap, "memory '%s' not found.", slug);
         return false;
     }
     if ((size_t)st.st_size == 0 || (size_t)st.st_size > PR_NOTE_MAX_BYTES) {
         if (err && err_cap > 0) {
-            snprintf(err, err_cap, "note '%s' size must be between 1 B and %u KB.",
+            snprintf(err, err_cap, "memory '%s' size must be between 1 B and %u KB.",
                      slug, (unsigned)(PR_NOTE_MAX_BYTES / 1024));
         }
         return false;
@@ -2531,7 +2531,7 @@ bool pr_tools_load_note(PrTools *t, const char *name_or_slug, char *err, size_t 
     }
     if (t->n_mounted_notes >= PR_MAX_MOUNTED_NOTES) {
         if (err && err_cap > 0) {
-            snprintf(err, err_cap, "maximum of %d loaded notes reached (call unload_note first).",
+            snprintf(err, err_cap, "maximum of %d loaded memories reached (call unload_memory first).",
                      PR_MAX_MOUNTED_NOTES);
         }
         return false;
@@ -2623,8 +2623,8 @@ static void exec_save_note(PrTools *t, const char *args_json, PrToolResult *res)
 
     if (!name.data || !name.data[0] || !content.data || !content.data[0]) {
         res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "save_note -> missing name/content");
-        pr_buf_puts(&res->output, "Error: save_note requires non-empty 'name' and 'content'.");
+        snprintf(res->summary, sizeof(res->summary), "save_memory -> missing name/content");
+        pr_buf_puts(&res->output, "Error: save_memory requires non-empty 'name' and 'content'.");
         goto done;
     }
 
@@ -2657,8 +2657,8 @@ static void exec_save_note(PrTools *t, const char *args_json, PrToolResult *res)
     if (md.len > PR_NOTE_MAX_BYTES) {
         pr_buf_free(&md);
         res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "save_note(%s) -> too large", slug);
-        pr_buf_printf(&res->output, "Error: note '%s' would exceed %u KB limit; split into separate notes or condense.",
+        snprintf(res->summary, sizeof(res->summary), "save_memory(%s) -> too large", slug);
+        pr_buf_printf(&res->output, "Error: memory '%s' would exceed %u KB limit; split into separate memories or condense.",
                       slug, (unsigned)(PR_NOTE_MAX_BYTES / 1024));
         goto done;
     }
@@ -2669,8 +2669,8 @@ static void exec_save_note(PrTools *t, const char *args_json, PrToolResult *res)
 
     if (!wrote) {
         res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "save_note(%s) -> write error", slug);
-        pr_buf_printf(&res->output, "Error: could not write note '%s'.", slug);
+        snprintf(res->summary, sizeof(res->summary), "save_memory(%s) -> write error", slug);
+        pr_buf_printf(&res->output, "Error: could not write memory '%s'.", slug);
         goto done;
     }
 
@@ -2687,14 +2687,14 @@ static void exec_save_note(PrTools *t, const char *args_json, PrToolResult *res)
     }
 
     res->ok = true;
-    snprintf(res->summary, sizeof(res->summary), "%s note '%s.md' (%zu B%s)",
+    snprintf(res->summary, sizeof(res->summary), "%s memory '%s' (%zu B%s)",
              appended_existing ? "appended" : "saved", slug, final_len,
-             will_mount ? ", KV sync" : "");
-    pr_buf_printf(&res->output, "%s workspace note '%s' (%zu B, ~%zu tok).%s",
+             will_mount ? ", loaded" : "");
+    pr_buf_printf(&res->output, "%s memory '%s' (%zu B, ~%zu tok).%s",
                   appended_existing ? "Appended to" : "Saved",
                   slug, final_len, (final_len + 3u) / 4u,
-                  will_mount ? " Mounted/refreshed in active KV memory."
-                             : " Stored on disk (call load_note to mount into KV later).");
+                  will_mount ? " Loaded/refreshed in active memory."
+                             : " Stored on disk (call load_memory to load into active memory later).");
 
 done:
     pr_buf_free(&name);
@@ -2707,8 +2707,8 @@ static void exec_load_note(PrTools *t, const char *args_json, PrToolResult *res)
     pr_json_get_str(args_json, "name", &name);
     if (!name.data || !name.data[0]) {
         res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "load_note -> missing name");
-        pr_buf_puts(&res->output, "Error: load_note requires 'name'.");
+        snprintf(res->summary, sizeof(res->summary), "load_memory -> missing name");
+        pr_buf_puts(&res->output, "Error: load_memory requires 'name'.");
         pr_buf_free(&name);
         return;
     }
@@ -2716,16 +2716,16 @@ static void exec_load_note(PrTools *t, const char *args_json, PrToolResult *res)
     sanitize_slug(name.data, slug);
     if (!pr_tools_load_note(t, slug, err, sizeof(err))) {
         res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "load_note(%s) -> failed", slug);
-        pr_buf_printf(&res->output, "Error: %s Call list_notes() to see available notes.",
-                      err[0] ? err : "could not load note.");
+        snprintf(res->summary, sizeof(res->summary), "load_memory(%s) -> failed", slug);
+        pr_buf_printf(&res->output, "Error: %s Call list_memories() to see available memories.",
+                      err[0] ? err : "could not load memory.");
         pr_buf_free(&name);
         return;
     }
     res->ok = true;
-    snprintf(res->summary, sizeof(res->summary), "loaded note '%s' into KV", slug);
+    snprintf(res->summary, sizeof(res->summary), "loaded memory '%s'", slug);
     pr_buf_printf(&res->output,
-                  "Loaded workspace note '%s' into active KV memory. You can reference it directly across turns and compaction; call unload_note('%s') when done to free context space.",
+                  "Loaded memory '%s' into active memory. You can reference it directly across turns and compaction; call unload_memory('%s') when done to free context space.",
                   slug, slug);
     pr_buf_free(&name);
 }
@@ -2735,8 +2735,8 @@ static void exec_unload_note(PrTools *t, const char *args_json, PrToolResult *re
     pr_json_get_str(args_json, "name", &name);
     if (!name.data || !name.data[0]) {
         res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "unload_note -> missing name");
-        pr_buf_puts(&res->output, "Error: unload_note requires 'name'.");
+        snprintf(res->summary, sizeof(res->summary), "unload_memory -> missing name");
+        pr_buf_puts(&res->output, "Error: unload_memory requires 'name'.");
         pr_buf_free(&name);
         return;
     }
@@ -2744,14 +2744,14 @@ static void exec_unload_note(PrTools *t, const char *args_json, PrToolResult *re
     sanitize_slug(name.data, slug);
     if (!pr_tools_unload_note(t, slug)) {
         res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "unload_note(%s) -> not loaded", slug);
-        pr_buf_printf(&res->output, "Note '%s' is not currently loaded in active KV memory.", slug);
+        snprintf(res->summary, sizeof(res->summary), "unload_memory(%s) -> not loaded", slug);
+        pr_buf_printf(&res->output, "Memory '%s' is not currently loaded in active memory.", slug);
         pr_buf_free(&name);
         return;
     }
     res->ok = true;
-    snprintf(res->summary, sizeof(res->summary), "unloaded note '%s' from KV", slug);
-    pr_buf_printf(&res->output, "Unloaded note '%s' from active KV memory (kept on disk).", slug);
+    snprintf(res->summary, sizeof(res->summary), "unloaded memory '%s'", slug);
+    pr_buf_printf(&res->output, "Unloaded memory '%s' from active memory (kept on disk).", slug);
     pr_buf_free(&name);
 }
 
@@ -2759,12 +2759,12 @@ static void exec_list_notes(PrTools *t, PrToolResult *res) {
     DIR *d = opendir(t->notes_dir);
     if (!d) {
         res->ok = true;
-        snprintf(res->summary, sizeof(res->summary), "list_notes (0)");
-        pr_buf_puts(&res->output, "No saved notes yet for this workspace.");
+        snprintf(res->summary, sizeof(res->summary), "list_memories (0)");
+        pr_buf_puts(&res->output, "No saved memories yet for this workspace.");
         return;
     }
     int n = 0;
-    pr_buf_printf(&res->output, "Workspace notes (%s):\n", t->notes_dir);
+    pr_buf_printf(&res->output, "Saved memories (%s):\n", t->notes_dir);
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         size_t l = strlen(de->d_name);
@@ -2790,9 +2790,9 @@ static void exec_list_notes(PrTools *t, PrToolResult *res) {
         }
     }
     closedir(d);
-    if (n == 0) pr_buf_puts(&res->output, "  (none yet — use save_note to persist working notes across turns/sessions)\n");
+    if (n == 0) pr_buf_puts(&res->output, "  (none yet — use save_memory to persist working memories across turns/sessions)\n");
     res->ok = true;
-    snprintf(res->summary, sizeof(res->summary), "list_notes (%d)", n);
+    snprintf(res->summary, sizeof(res->summary), "list_memories (%d)", n);
 }
 
 static void exec_read_note(PrTools *t, const char *args_json, PrToolResult *res) {
@@ -2800,8 +2800,8 @@ static void exec_read_note(PrTools *t, const char *args_json, PrToolResult *res)
     pr_json_get_str(args_json, "name", &name);
     if (!name.data || !name.data[0]) {
         res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "read_note -> missing name");
-        pr_buf_puts(&res->output, "Error: read_note requires 'name'.");
+        snprintf(res->summary, sizeof(res->summary), "read_memory -> missing name");
+        pr_buf_puts(&res->output, "Error: read_memory requires 'name'.");
         pr_buf_free(&name);
         return;
     }
@@ -2813,13 +2813,13 @@ static void exec_read_note(PrTools *t, const char *args_json, PrToolResult *res)
     char *txt = read_entire_file(p, 65536, &flen);
     if (!txt) {
         res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "read_note(%s) -> not found", slug);
-        pr_buf_printf(&res->output, "Error: note '%s' not found. Call list_notes() to see available notes.", slug);
+        snprintf(res->summary, sizeof(res->summary), "read_memory(%s) -> not found", slug);
+        pr_buf_printf(&res->output, "Error: memory '%s' not found. Call list_memories() to see available memories.", slug);
         pr_buf_free(&name);
         return;
     }
     res->ok = true;
-    snprintf(res->summary, sizeof(res->summary), "read note '%s.md'", slug);
+    snprintf(res->summary, sizeof(res->summary), "read memory '%s'", slug);
     pr_buf_append(&res->output, txt, flen);
     free(txt);
     pr_buf_free(&name);
@@ -3249,11 +3249,11 @@ void pr_tools_execute(PrTools *t, const PrToolCall *call, PrToolResult *out) {
     else if (strcmp(call->name, "bash_status") == 0)        exec_bash_status(t, args, out);
     else if (strcmp(call->name, "bash_stop") == 0)          exec_bash_stop(t, args, out);
     else if (strcmp(call->name, "run_python") == 0)         exec_run_python(t, args, out);
-    else if (strcmp(call->name, "save_note") == 0)          exec_save_note(t, args, out);
-    else if (strcmp(call->name, "load_note") == 0)          exec_load_note(t, args, out);
-    else if (strcmp(call->name, "unload_note") == 0)        exec_unload_note(t, args, out);
-    else if (strcmp(call->name, "list_notes") == 0)         exec_list_notes(t, out);
-    else if (strcmp(call->name, "read_note") == 0)          exec_read_note(t, args, out);
+    else if (strcmp(call->name, "save_memory") == 0)        exec_save_note(t, args, out);
+    else if (strcmp(call->name, "load_memory") == 0)        exec_load_note(t, args, out);
+    else if (strcmp(call->name, "unload_memory") == 0)      exec_unload_note(t, args, out);
+    else if (strcmp(call->name, "list_memories") == 0)      exec_list_notes(t, out);
+    else if (strcmp(call->name, "read_memory") == 0)        exec_read_note(t, args, out);
     else if (strcmp(call->name, "pin_file") == 0)           exec_pin_file(t, args, out);
     else if (strcmp(call->name, "unpin_file") == 0)         exec_unpin_file(t, args, out);
     else if (strcmp(call->name, "read_tool_output") == 0)   exec_read_tool_output(t, args, out);

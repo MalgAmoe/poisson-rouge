@@ -625,9 +625,9 @@ static bool ensure_note_prkv_encoded(PrIpc *ipc, int idx) {
     if (!txt || flen == 0) { free(txt); return false; }
 
     PrBuf doc = {0};
-    pr_buf_printf(&doc, "[Saved workspace note: %s]\n", slug);
+    pr_buf_printf(&doc, "[Memory: %s]\n", slug);
     pr_buf_append(&doc, txt, flen);
-    pr_buf_printf(&doc, "\n[End of saved note: %s]\n", slug);
+    pr_buf_printf(&doc, "\n[End of memory: %s]\n", slug);
     free(txt);
 
     TokVec ids = {0};
@@ -639,7 +639,7 @@ static bool ensure_note_prkv_encoded(PrIpc *ipc, int idx) {
     pthread_mutex_lock(&ipc->mu);
     uint32_t live_pos = ipc->pos;
     uint32_t mseq = ipc->max_seq ? ipc->max_seq : 65536u;
-    snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Caching note '%s' (%zu tok)...", slug, ids.len - 1);
+    snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Caching memory '%s' (%zu tok)...", slug, ids.len - 1);
     pthread_mutex_unlock(&ipc->mu);
     pr_plat_wakeup(ipc->plat);
 
@@ -911,7 +911,7 @@ static void sync_mounted_notes_kv(PrIpc *ipc, bool update_sys_tokens) {
                 ipc->tools.mounted_notes[i].mounted  = true;
             }
             snprintf(ipc->status_msg, sizeof(ipc->status_msg),
-                     "Loaded note '%s' (%u tok, .prkv)", slug, mounted);
+                     "Loaded memory '%s' (%u tok, .prkv)", slug, mounted);
             pthread_mutex_unlock(&ipc->mu);
             pr_plat_wakeup(ipc->plat);
         }
@@ -972,7 +972,7 @@ static uint32_t evict_lru_mounted_notes(PrIpc *ipc, uint32_t target_pos,
                 ipc->sys_tokens = (ipc->sys_tokens >= ev) ? (ipc->sys_tokens - ev) : 0;
             }
             snprintf(ipc->status_msg, sizeof(ipc->status_msg),
-                     "Evicted LRU note '%s' (-%u tok) to free KV", slug, ev);
+                     "Evicted LRU memory '%s' (-%u tok) to free KV", slug, ev);
             pthread_mutex_unlock(&ipc->mu);
             pr_plat_wakeup(ipc->plat);
         } else {
@@ -1732,7 +1732,7 @@ static bool perform_compaction(PrIpc *ipc, const char *reason, bool is_manual, i
             int shown = 0;
             for (int i = 0; i < ipc->tools.n_mounted_notes; i++) {
                 if (!ipc->tools.mounted_notes[i].mounted) continue;
-                if (shown == 0) pr_buf_puts(&handoff, "(Active workspace notes kept mounted in KV: ");
+                if (shown == 0) pr_buf_puts(&handoff, "(Active memories kept loaded: ");
                 else            pr_buf_puts(&handoff, ", ");
                 pr_buf_puts(&handoff, ipc->tools.mounted_notes[i].slug);
                 shown++;
@@ -2147,13 +2147,13 @@ static void *agent_worker_main(void *arg) {
                     if (has_notes) {
                         pr_buf_printf(&tres.output,
                                       "\n\n[Context notice: %u / %u tokens (%u%%). Before auto-compaction (~84%%), "
-                                      "save any key findings you'll need with save_note (append=true for running notes), "
-                                      "or call unload_note on finished notes to free KV.]",
+                                      "save any key findings you'll need with save_memory (append=true for running entries), "
+                                      "or call unload_memory on finished memories to free space.]",
                                       wpos, wmseq, pct);
                     } else {
                         pr_buf_printf(&tres.output,
                                       "\n\n[Context notice: %u / %u tokens (%u%%). Before auto-compaction (~84%%), "
-                                      "save any key findings you'll need with save_note (append=true for running notes).]",
+                                      "save any key findings you'll need with save_memory (append=true for running entries).]",
                                       wpos, wmseq, pct);
                     }
                     kv_warn_sent = true;
@@ -3025,7 +3025,7 @@ void pr_ipc_note_tool_mutation(PrIpc *ipc, const char *tool_name, const PrToolRe
         strcmp(tool_name, "edit_file") == 0 ||
         strcmp(tool_name, "bash") == 0 ||
         strcmp(tool_name, "bash_status") == 0 ||
-        strcmp(tool_name, "save_note") == 0 ||
+        strcmp(tool_name, "save_memory") == 0 ||
         strcmp(tool_name, "pin_file") == 0 ||
         strcmp(tool_name, "unpin_file") == 0;
     if (!may_mutate) return;
