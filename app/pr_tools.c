@@ -824,8 +824,7 @@ void pr_tools_build_system_prompt(const PrTools *t, PrBuf *out) {
         "Workspace: '%s' (cwd: %s%s%s | %s mode).\n"
         "- Explore files directly with your tools. Never invent facts, symbols, numbers, or paths.\n"
         "- Only cite file lines, counts, or command output directly visible in your current context. If an earlier tool output was evicted or truncated, call read_tool_output(id), re-read/re-run, or state that it was not verified.\n"
-        "- When referring to a whole note (in Chat or inside vault .md files), use Obsidian-style [[Note Name]] or [[Note Name|alias]] (auto-indexed for backlinks and clickable). Never write brittle line numbers inside vault .md notes.\n"
-        "- In Chat, when pointing to a specific passage or code line, use an inline clickable link like [section or symbol](path:line) or [path:line](path:line) instead of parenthetical prose like '(file.md, lines X-Y)'. Only include line numbers when actually pointing to a specific passage.\n"
+        "- Link vault notes with Obsidian-style [[Note]] (no .md extension) for whole notes, and [[Note#L42|short label]] (or [short label](path#L42) for non-Markdown files) whenever citing a specific passage — works in both Chat and vault .md notes with hover Quick-Peek, line jump, and Backlinks. Avoid verbose parentheticals like '(file.md, lines X-Y)'.\n"
         "- For large files (>24 KB — code, transcripts, logs, CSV, JSON), call file_map(path) FIRST to get an instant structural map, then use grep(pattern, path, context=1, start_line=...) or targeted read_file(path, start_line, end_line) instead of reading sequentially from line 1. Use run_python for bulk aggregation/parsing.\n",
         base,
         t->workspace_real,
