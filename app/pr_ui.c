@@ -2366,6 +2366,11 @@ float pr_ui_draw_markdown(
                             if (pr_ui_pill(ui, wk, pr, clip, lbl, pr_rgba(0xB388FF, 0.16f), ui->theme.purple)) {
                                 snprintf(io_state->clicked_wikilink, sizeof(io_state->clicked_wikilink), "%s", tgt);
                             }
+                            bool bl = (pr_rect_w(ui->blacklist_rect) > 0.0f && pr_rect_contains(ui->blacklist_rect, ui->mouse));
+                            if (!bl && pr_rect_contains(pr, ui->mouse) && pr_rect_contains(clip, ui->mouse)) {
+                                snprintf(io_state->hovered_wikilink, sizeof(io_state->hovered_wikilink), "%s", tgt);
+                                io_state->hovered_wikilink_rect = pr;
+                            }
                             px += pw + 6.0f;
                             any_wl = true;
                         }

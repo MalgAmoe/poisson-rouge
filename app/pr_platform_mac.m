@@ -526,7 +526,8 @@ static void render_frame(PrPlatform *p) {
         for (size_t i = 0; i < p->n_events; i++) {
             PrEventKind k = p->events[i].kind;
             if (k == PR_EV_MOUSE_DOWN || k == PR_EV_MOUSE_UP ||
-                k == PR_EV_KEY_DOWN || k == PR_EV_TEXT || k == PR_EV_SCROLL) {
+                k == PR_EV_KEY_DOWN || k == PR_EV_TEXT || k == PR_EV_SCROLL ||
+                k == PR_EV_FILE_DROP) {
                 if (p->frames_requested < 3) p->frames_requested = 3;
                 break;
             }
@@ -673,6 +674,43 @@ static void render_frame(PrPlatform *p) {
 
 - (void)mouseDragged:(NSEvent *)e {
     [self mouseMoved:e];
+}
+
+/* Native macOS Finder drag-and-drop into the Metal workbench window */
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    if ([sender.draggingPasteboard canReadObjectForClasses:@[[NSURL class]]
+                                                   options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}]) {
+        return NSDragOperationCopy;
+    }
+    return NSDragOperationNone;
+}
+
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
+    PrPlatform *p = self.plat;
+    NSPoint lp = [self convertPoint:sender.draggingLocation fromView:nil];
+    p->mouse_pos = (PrVec2){ (float)lp.x, (float)lp.y };
+    return [self draggingEntered:sender];
+}
+
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    PrPlatform *p = self.plat;
+    NSArray<NSURL *> *urls = [sender.draggingPasteboard
+        readObjectsForClasses:@[[NSURL class]]
+                      options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    if (!urls || urls.count == 0) return NO;
+    NSPoint lp = [self convertPoint:sender.draggingLocation fromView:nil];
+    PrVec2 pt = { (float)lp.x, (float)lp.y };
+    p->mouse_pos = pt;
+    for (NSURL *u in urls) {
+        if (!u.isFileURL || !u.path) continue;
+        const char *up = u.path.UTF8String;
+        if (!up || !up[0]) continue;
+        PrEvent ev = { .kind = PR_EV_FILE_DROP, .pos = pt };
+        strncpy(ev.path, up, sizeof(ev.path) - 1);
+        push_event(p, ev);
+    }
+    [self setNeedsDisplay:YES];
+    return YES;
 }
 
 - (void)scrollWheel:(NSEvent *)e {
@@ -930,6 +968,7 @@ PrPlatform *pr_plat_create(const PrWindowConfig *cfg) {
         p->view.plat = p;
         p->view.wantsLayer = YES;
         p->view.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
+        [p->view registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
         p->metal_layer = (CAMetalLayer *)p->view.layer;
         p->metal_layer.device = p->device;
         p->window.contentView = p->view;

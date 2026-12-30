@@ -185,11 +185,13 @@ float pr_ui_draw_selectable_wrapped(
 /* Shared native Markdown renderer (Chat & Editor Preview): headings, bold/italic/inline-code,
  * links, nested bullets & numbered lists, checkboxes, blockquotes, tables, and fenced code cards. */
 typedef struct {
-    bool enable_checkboxes;      /* allow clicking [ ] / [x] to toggle */
-    bool enable_wikilinks;       /* render clickable [[Wiki Link]] pills */
-    bool enable_code_copy;       /* show Copy button on fenced code blocks */
-    int  toggled_check_off;      /* output: byte offset of toggled checkbox char (' '/'x'), or -1 */
-    char clicked_wikilink[160];  /* output: clicked [[target]] */
+    bool   enable_checkboxes;       /* allow clicking [ ] / [x] to toggle */
+    bool   enable_wikilinks;        /* render clickable [[Wiki Link]] pills */
+    bool   enable_code_copy;        /* show Copy button on fenced code blocks */
+    int    toggled_check_off;       /* output: byte offset of toggled checkbox char (' '/'x'), or -1 */
+    char   clicked_wikilink[160];   /* output: clicked [[target]] */
+    char   hovered_wikilink[160];   /* output: hovered [[target]] (for Quick-Peek overlay) */
+    PrRect hovered_wikilink_rect;   /* output: anchor rect of hovered [[target]] */
 } PrMdState;
 
 float pr_ui_draw_markdown(

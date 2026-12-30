@@ -531,8 +531,150 @@ static bool drag_can_drop_on_dir(const char *src_rel, const char *dst_dir_rel) {
     return true;
 }
 
+static bool app_copy_external_file_into_vault(PrApp *app, const char *src_abs, const char *dst_dir_rel,
+                                              char *out_abs, size_t abs_cap, char *out_rel, size_t rel_cap) {
+    if (!src_abs || !src_abs[0]) return false;
+    struct stat st;
+    if (stat(src_abs, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+
+    const char *bn = strrchr(src_abs, '/');
+    bn = (bn && bn[1]) ? (bn + 1) : src_abs;
+    const char *dot = strrchr(bn, '.');
+    char stem[192], ext[64] = {0};
+    if (dot && dot > bn) {
+        size_t sl = (size_t)(dot - bn);
+        if (sl >= sizeof(stem)) sl = sizeof(stem) - 1;
+        memcpy(stem, bn, sl);
+        stem[sl] = '\0';
+        snprintf(ext, sizeof(ext), "%s", dot);
+    } else {
+        snprintf(stem, sizeof(stem), "%s", bn);
+    }
+
+    char rel[512], dst_abs[1280];
+    for (int tries = 0; tries < 100; tries++) {
+        char cand[256];
+        if (tries == 0) snprintf(cand, sizeof(cand), "%s%s", stem, ext);
+        else            snprintf(cand, sizeof(cand), "%s-%d%s", stem, tries, ext);
+        if (dst_dir_rel && dst_dir_rel[0]) snprintf(rel, sizeof(rel), "%s/%s", dst_dir_rel, cand);
+        else                               snprintf(rel, sizeof(rel), "%s", cand);
+        snprintf(dst_abs, sizeof(dst_abs), "%s/%s", app->workspace_root, rel);
+        if (access(dst_abs, F_OK) != 0) break;
+    }
+
+    FILE *in = fopen(src_abs, "rb");
+    if (!in) return false;
+    FILE *out = fopen(dst_abs, "wb");
+    if (!out) { fclose(in); return false; }
+    char buf[16384];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+        if (fwrite(buf, 1, n, out) != n) { fclose(in); fclose(out); unlink(dst_abs); return false; }
+    }
+    fclose(in);
+    fclose(out);
+    if (out_abs && abs_cap > 0) snprintf(out_abs, abs_cap, "%s", dst_abs);
+    if (out_rel && rel_cap > 0) snprintf(out_rel, rel_cap, "%s", rel);
+    return true;
+}
+
+static void app_report_hover_peek(PrApp *app, const char *target, bool is_wikilink, PrRect anchor) {
+    if (!target || !target[0] || app->file_drag_active) return;
+    char rel[512] = {0};
+    if (is_wikilink) {
+        if (!pr_vault_resolve_wikilink(&app->vault_idx, target, rel, sizeof(rel))) return;
+    } else {
+        snprintf(rel, sizeof(rel), "%s", target);
+    }
+    app->peek_seen_this_frame = true;
+    if (strcmp(app->peek_cand_rel, rel) != 0) {
+        snprintf(app->peek_cand_rel, sizeof(app->peek_cand_rel), "%s", rel);
+        app->peek_cand_rect = anchor;
+        app->peek_hover_sec = 0.0f;
+    } else {
+        app->peek_cand_rect = anchor;
+    }
+}
+
+static bool app_load_peek_content(PrApp *app, const char *rel) {
+    if (!rel || !rel[0]) return false;
+    if (strcmp(app->peek_rel, rel) == 0 && app->peek_text.len > 0) return true;
+    char abs_p[1280];
+    snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, rel);
+    FILE *f = fopen(abs_p, "rb");
+    if (!f) return false;
+    char tmp[16384];
+    size_t got = fread(tmp, 1, sizeof(tmp) - 1, f);
+    fclose(f);
+    tmp[got] = '\0';
+    /* Refuse binary files */
+    size_t chk = got < 512 ? got : 512;
+    for (size_t i = 0; i < chk; i++) {
+        if (tmp[i] == '\0') return false;
+    }
+    pr_str_clear(&app->peek_text);
+    pr_str_append(&app->peek_text, tmp, got);
+    snprintf(app->peek_rel, sizeof(app->peek_rel), "%s", rel);
+    return true;
+}
+
+static void draw_hover_peek_card(PrApp *app) {
+    PrUi *ui = &app->ui;
+    PrRect vp = ui->viewport;
+    float cw = 390.0f, ch = 260.0f;
+    float x0 = app->peek_anchor_rect.x0;
+    float y0 = app->peek_anchor_rect.y1 + 6.0f;
+    if (y0 + ch > vp.y1 - 12.0f) y0 = app->peek_anchor_rect.y0 - ch - 6.0f;
+    if (y0 < 46.0f) y0 = 46.0f;
+    if (x0 + cw > vp.x1 - 12.0f) x0 = vp.x1 - cw - 12.0f;
+    if (x0 < 12.0f) x0 = 12.0f;
+
+    PrRect card = pr_rect(x0, y0, x0 + cw, y0 + ch);
+    app->peek_card_rect = card;
+
+    /* Shadow + elevated warm charcoal card */
+    pr_plat_push_rect(ui->plat, pr_rect(card.x0 + 3.0f, card.y0 + 5.0f, card.x1 + 3.0f, card.y1 + 7.0f),
+                      pr_rgba(0x000000, 0.42f), vp, 9.0f, 0.0f, 2.5f);
+    pr_plat_push_rect(ui->plat, card, ui->theme.bg_card, vp, 8.0f, 0.0f, 0.5f);
+    pr_plat_push_rect(ui->plat, card, pr_rgba(0xFFFFFF, 0.14f), vp, 8.0f, 1.0f, 0.5f);
+    pr_ui_obs_record(ui, "hover_peek", app->peek_rel, card, vp, true);
+
+    /* Header: relative path + Open button */
+    PrRect hdr = pr_rect(card.x0, card.y0, card.x1, card.y0 + 30.0f);
+    pr_plat_push_rect(ui->plat, pr_rect(hdr.x0, hdr.y1 - 1.0f, hdr.x1, hdr.y1), ui->theme.border, card, 0.0f, 0.0f, 0.5f);
+    PrRect tclip = pr_rect_intersect(pr_rect(hdr.x0 + 10.0f, hdr.y0, hdr.x1 - 62.0f, hdr.y1), card);
+    pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 11.5f, (PrVec2){hdr.x0 + 12.0f, hdr.y0 + 7.0f},
+                      ui->theme.text, tclip, app->peek_rel, strlen(app->peek_rel));
+    if (pr_ui_button(ui, pr_ui_hash("peek_open_btn"), pr_rect(hdr.x1 - 54.0f, hdr.y0 + 4.0f, hdr.x1 - 8.0f, hdr.y1 - 5.0f),
+                     card, "Open", true)) {
+        char abs_p[1280], rel_copy[512];
+        snprintf(rel_copy, sizeof(rel_copy), "%s", app->peek_rel);
+        snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, rel_copy);
+        app->peek_open = false;
+        pr_app_open_file(app, abs_p, rel_copy);
+        return;
+    }
+
+    /* Scrollable body: Markdown for .md/.markdown, crisp mono for code/text */
+    PrRect body = pr_rect(card.x0, hdr.y1, card.x1, card.y1);
+    PrScrollCtx sc = pr_ui_scroll_begin(ui, pr_ui_hash("scroll_peek"), body, card, false);
+    float pad = 12.0f;
+    float max_w = pr_rect_w(body) - 2.0f * pad - 6.0f;
+    float h = 0.0f;
+    if (has_ext_ci(app->peek_rel, ".md") || has_ext_ci(app->peek_rel, ".markdown")) {
+        PrMdState mds = {0};
+        h = pr_ui_draw_markdown(ui, pr_ui_hash("peek_md"), (PrVec2){body.x0 + pad, body.y0 + 8.0f - sc.scroll_y},
+                                max_w, sc.clip, app->peek_text.data, app->peek_text.len, &mds);
+    } else {
+        h = pr_ui_draw_wrapped(ui, PR_FONT_MONO, 11.0f, (PrVec2){body.x0 + pad, body.y0 + 8.0f - sc.scroll_y},
+                               max_w, ui->theme.text_muted, sc.clip, app->peek_text.data, app->peek_text.len);
+    }
+    pr_ui_scroll_end(ui, &sc, h + 18.0f);
+}
+
 static void draw_view_files(PrApp *app, PrRect r, PrRect clip) {
     PrUi *ui = &app->ui;
+    app->files_drop_rect = r;
     float pad = 8.0f;
     PrRect hdr = pr_rect(r.x0 + pad, r.y0 + 6.0f, r.x1 - pad, r.y0 + 32.0f);
 
@@ -564,7 +706,6 @@ static void draw_view_files(PrApp *app, PrRect r, PrRect clip) {
             ui->active_key = 0;
         }
     }
-    app->file_drag_hover_valid = false;
 
     /* Minimal calm header: Vault root breadcrumb (also root drop-zone) + single '+' menu + quiet Refresh */
     float hw = pr_rect_w(hdr);
@@ -577,8 +718,8 @@ static void draw_view_files(PrApp *app, PrRect r, PrRect clip) {
 
     if (app->file_drag_active && pr_rect_contains(root_r, ui->mouse) &&
         drag_can_drop_on_dir(app->file_drag_src, "")) {
+        app->file_drag_target = PR_FDROP_FILES_DIR;
         app->file_drag_hover_dir[0] = '\0';
-        app->file_drag_hover_valid = true;
         pr_plat_push_rect(ui->plat, root_r, pr_rgba(0xE85D44, 0.16f), clip, 5.0f, 0.0f, 0.5f);
         pr_plat_push_rect(ui->plat, root_r, pr_rgba(0xE85D44, 0.60f), clip, 5.0f, 1.0f, 0.5f);
     }
@@ -587,15 +728,15 @@ static void draw_view_files(PrApp *app, PrRect r, PrRect clip) {
     const char *base = strrchr(ws_disp, '/');
     base = (base && base[1]) ? (base + 1) : ws_disp;
     char crumb[256];
-    if (app->file_drag_active && app->file_drag_hover_valid && !app->file_drag_hover_dir[0]) {
+    bool hover_root_drop = (app->file_drag_active && app->file_drag_target == PR_FDROP_FILES_DIR && !app->file_drag_hover_dir[0]);
+    if (hover_root_drop) {
         snprintf(crumb, sizeof(crumb), "Move to %s/", base);
     } else {
         snprintf(crumb, sizeof(crumb), "%s/", base);
     }
     PrRect cclip = pr_rect_intersect(root_r, clip);
     pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 11.5f, (PrVec2){root_r.x0 + 4.0f, root_r.y0 + 5.0f},
-                      (app->file_drag_active && app->file_drag_hover_valid && !app->file_drag_hover_dir[0])
-                          ? ui->theme.accent : ui->theme.text_muted,
+                      hover_root_drop ? ui->theme.accent : ui->theme.text_muted,
                       cclip, crumb, strlen(crumb));
 
     if (pr_ui_button(ui, pr_ui_hash("btn_files_plus"), plus_r, clip, "+", true)) {
@@ -648,8 +789,8 @@ static void draw_view_files(PrApp *app, PrRect r, PrRect clip) {
             if (app->file_drag_active && e->is_dir && pr_rect_contains(rr, ui->mouse) &&
                 pr_rect_contains(sc.clip, ui->mouse) && drag_can_drop_on_dir(app->file_drag_src, e->rel)) {
                 is_drop_target = true;
+                app->file_drag_target = PR_FDROP_FILES_DIR;
                 snprintf(app->file_drag_hover_dir, sizeof(app->file_drag_hover_dir), "%s", e->rel);
-                app->file_drag_hover_valid = true;
             }
 
             bool is_open_file = (!e->is_dir && app->viewer_title[0] && strcmp(e->rel, app->viewer_title) == 0);
@@ -723,17 +864,6 @@ static void draw_view_files(PrApp *app, PrRect r, PrRect clip) {
 
     float total_h = (y + sc.scroll_y) - list_r.y0 + 16.0f;
     pr_ui_scroll_end(ui, &sc, total_h);
-
-    /* Finish drag-to-move on mouse release */
-    if (app->file_drag_armed && !ui->mouse_down) {
-        if (app->file_drag_active && app->file_drag_hover_valid) {
-            char merr[128] = {0};
-            (void)app_move_path_to_dir(app, app->file_drag_src, app->file_drag_hover_dir, merr, sizeof(merr));
-            need_refresh = false; /* already refreshed */
-        }
-        app->file_drag_armed = false;
-        app->file_drag_active = false;
-    }
 
     if (need_refresh) pr_app_refresh_dir(app);
 }
@@ -926,6 +1056,14 @@ static int extract_verified_citations(const char *ws_root, const char *text, siz
 
 static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
     PrUi *ui = &app->ui;
+    app->conv_drop_rect = r;
+    if (app->file_drag_active && !app->file_drag_is_dir &&
+        pr_rect_contains(r, ui->mouse) && pr_rect_contains(clip, ui->mouse)) {
+        app->file_drag_target = PR_FDROP_CHAT;
+        pr_plat_push_rect(ui->plat, r, pr_rgba(0xE85D44, 0.06f), clip, 0.0f, 0.0f, 0.5f);
+        pr_plat_push_rect(ui->plat, pr_rect(r.x0 + 2.0f, r.y0 + 2.0f, r.x1 - 2.0f, r.y1 - 2.0f),
+                          pr_rgba(0xE85D44, 0.55f), clip, 6.0f, 1.5f, 0.5f);
+    }
     float btn_w = 78.0f;
     float ed_w = pr_rect_w(r) - btn_w - 28.0f;
     float max_comp_h = fminf(220.0f, fmaxf(96.0f, pr_rect_h(r) * 0.42f));
@@ -1244,6 +1382,10 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
                         snprintf(jump_ttl, sizeof(jump_ttl), "%s", t->citations[ci].rel);
                         jump_line = t->citations[ci].line;
                     }
+                    bool cbl = (pr_rect_w(ui->blacklist_rect) > 0.0f && pr_rect_contains(ui->blacklist_rect, ui->mouse));
+                    if (!cbl && pr_rect_contains(cr, ui->mouse) && pr_rect_contains(sc.clip, ui->mouse)) {
+                        app_report_hover_peek(app, t->citations[ci].rel, false, cr);
+                    }
                     cx += cw + 6.0f;
                     drew_row = true;
                 }
@@ -1405,6 +1547,14 @@ static bool line_contains_ci(const char *s, size_t slen, const char *ned, size_t
 
 static void draw_view_file_viewer(PrApp *app, PrRect r, PrRect clip) {
     PrUi *ui = &app->ui;
+    app->editor_drop_rect = r;
+    if (app->file_drag_active && !app->file_drag_is_dir &&
+        pr_rect_contains(r, ui->mouse) && pr_rect_contains(clip, ui->mouse)) {
+        app->file_drag_target = PR_FDROP_EDITOR;
+        pr_plat_push_rect(ui->plat, r, pr_rgba(0xE85D44, 0.05f), clip, 0.0f, 0.0f, 0.5f);
+        pr_plat_push_rect(ui->plat, pr_rect(r.x0 + 2.0f, r.y0 + 2.0f, r.x1 - 2.0f, r.y1 - 2.0f),
+                          pr_rgba(0xE85D44, 0.55f), clip, 6.0f, 1.5f, 0.5f);
+    }
     PrRect hdr = pr_rect(r.x0, r.y0, r.x1, r.y0 + 32.0f);
     pr_plat_push_rect(ui->plat, hdr, ui->theme.bg_panel, clip, 0.0f, 0.0f, 0.5f);
     pr_plat_push_rect(ui->plat, pr_rect(hdr.x0, hdr.y1 - 1.0f, hdr.x1, hdr.y1), ui->theme.border, clip, 0.0f, 0.0f, 0.5f);
@@ -1673,6 +1823,9 @@ static void draw_view_file_viewer(PrApp *app, PrRect r, PrRect clip) {
         const char *fq = (app->viewer_find_open && app->viewer_find_input.len > 0) ? app->viewer_find_input.buf : NULL;
         PrEditorEvent eev = pr_editor_draw(&app->editor, ui, pr_ui_hash("md_editor"), body, clip, fq);
         if (eev.saved) app->vault_idx.dirty = true;
+        if (eev.hovered_wikilink[0]) {
+            app_report_hover_peek(app, eev.hovered_wikilink, true, eev.hovered_wikilink_rect);
+        }
         if (eev.clicked_wikilink[0]) {
             char rel[256], abs_p[1280];
             if (pr_vault_resolve_wikilink(&app->vault_idx, eev.clicked_wikilink, rel, sizeof(rel))) {
@@ -2270,6 +2423,10 @@ static void draw_view_backlinks(PrApp *app, PrRect r, PrRect clip) {
                 uint64_t k = pr_ui_hash("bl_out") ^ ((uint64_t)(j + 1) * 0x9E3779B97F4A7C15ULL);
                 if (pr_ui_pill(ui, k, pr, sc.clip, lbl, pr_rgba(0xB388FF, 0.16f), ui->theme.purple)) {
                     snprintf(create_wl, sizeof(create_wl), "%s", cur_note->links[j].target);
+                }
+                bool bbl = (pr_rect_w(ui->blacklist_rect) > 0.0f && pr_rect_contains(ui->blacklist_rect, ui->mouse));
+                if (!bbl && pr_rect_contains(pr, ui->mouse) && pr_rect_contains(sc.clip, ui->mouse)) {
+                    app_report_hover_peek(app, cur_note->links[j].target, true, pr);
                 }
                 px += pw + 6.0f;
             }
@@ -3274,12 +3431,13 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
             } else if (e->key == PR_KEY_ESCAPE) {
                 if (app->palette_open || app->quick_open_open || app->vault_modal_open ||
                     app->file_modal_kind != PR_FMODAL_NONE || app->file_menu_kind != PR_FMENU_NONE ||
-                    app->viewer_find_open) {
+                    app->peek_open || app->viewer_find_open) {
                     app->palette_open = false;
                     app->quick_open_open = false;
                     app->vault_modal_open = false;
                     app->file_modal_kind = PR_FMODAL_NONE;
                     app->file_menu_kind = PR_FMENU_NONE;
+                    app->peek_open = false;
                     app->viewer_find_open = false;
                 } else {
                     pr_ipc_cancel(&app->ipc);
@@ -3292,12 +3450,22 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
     PrRect top_r = pr_rect(vp.x0, vp.y0, vp.x1, vp.y0 + 40.0f);
     PrRect body_r = pr_rect(vp.x0, vp.y0 + 40.0f, vp.x1, vp.y1);
 
-    /* RAD modal occlusion: when any modal or context menu is open, blacklist background layer pointer events! */
+    /* Reset per-frame drop targets & hover-peek tracker */
+    app->file_drag_target = PR_FDROP_NONE;
+    app->files_drop_rect  = pr_rect(0, 0, 0, 0);
+    app->conv_drop_rect   = pr_rect(0, 0, 0, 0);
+    app->editor_drop_rect = pr_rect(0, 0, 0, 0);
+    app->peek_seen_this_frame = false;
+
+    /* RAD modal occlusion: blacklist background layer for modals, menus, or hovered Quick-Peek card */
     bool modal_open = app->palette_open || app->quick_open_open || app->vault_modal_open ||
                       app->file_modal_kind != PR_FMODAL_NONE;
     bool overlay_open = modal_open || (app->file_menu_kind != PR_FMENU_NONE);
     if (overlay_open) {
+        app->peek_open = false;
         pr_ui_set_blacklist(ui, vp);
+    } else if (app->peek_open && pr_rect_contains(app->peek_card_rect, ui->mouse)) {
+        pr_ui_set_blacklist(ui, app->peek_card_rect);
     }
 
     draw_top_bar(app, top_r, vp);
@@ -3329,18 +3497,137 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
         app->left_panel   = pr_panel_find_view(app->root_panel, VIEW_FILES, NULL);
     }
 
-    /* Floating ghost pill while dragging a file/folder in the tree */
+    /* Unified intra-app drag-and-drop completion (Files folder move, Chat attach/pin, Editor link/open) */
+    if (app->file_drag_armed && !ui->mouse_down) {
+        if (app->file_drag_active && app->file_drag_src[0]) {
+            if (app->file_drag_target == PR_FDROP_FILES_DIR) {
+                char merr[128] = {0};
+                (void)app_move_path_to_dir(app, app->file_drag_src, app->file_drag_hover_dir, merr, sizeof(merr));
+            } else if (app->file_drag_target == PR_FDROP_CHAT && !app->file_drag_is_dir) {
+                if (is_image_or_pdf_path(app->file_drag_src)) {
+                    snprintf(app->attached_image_path, sizeof(app->attached_image_path),
+                             "%s/%s", app->workspace_root, app->file_drag_src);
+                    app->attached_image_page = 0;
+                } else if (pr_tools_find_pin(&app->ipc.tools, app->file_drag_src) < 0) {
+                    char perr[256] = {0};
+                    (void)pr_ipc_toggle_pin(&app->ipc, app->file_drag_src, perr, sizeof(perr));
+                }
+                ui->focus_key = pr_ui_hash("composer_edit");
+            } else if (app->file_drag_target == PR_FDROP_EDITOR && !app->file_drag_is_dir) {
+                bool drop_is_md = has_ext_ci(app->file_drag_src, ".md") || has_ext_ci(app->file_drag_src, ".markdown");
+                bool can_insert_wl = (app->viewer_mode == PR_VIEWER_TEXT && app->editor.is_markdown &&
+                                      app->editor.mode != PR_EDIT_PREVIEW && app->viewer_title[0] &&
+                                      drop_is_md && strcmp(app->file_drag_src, app->viewer_title) != 0);
+                if (can_insert_wl) {
+                    const char *bn = strrchr(app->file_drag_src, '/');
+                    bn = bn ? (bn + 1) : app->file_drag_src;
+                    const char *dot = strrchr(bn, '.');
+                    size_t sl = (dot && dot > bn) ? (size_t)(dot - bn) : strlen(bn);
+                    char wl[220];
+                    snprintf(wl, sizeof(wl), "[[%.*s]]", (int)sl, bn);
+                    pr_editor_insert_text(&app->editor, wl, strlen(wl));
+                    app->vault_idx.dirty = true;
+                    ui->focus_key = pr_ui_hash("md_editor");
+                } else {
+                    char abs_p[1280];
+                    snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, app->file_drag_src);
+                    pr_app_open_file(app, abs_p, app->file_drag_src);
+                }
+            }
+        }
+        app->file_drag_armed = false;
+        app->file_drag_active = false;
+    }
+
+    /* Native macOS Finder file drop (PR_EV_FILE_DROP) */
+    for (size_t ei = 0; ei < ui->n_events; ei++) {
+        if (ui->events[ei].kind != PR_EV_FILE_DROP || !ui->events[ei].path[0]) continue;
+        const char *ext_abs = ui->events[ei].path;
+        PrVec2 pt = ui->events[ei].pos;
+        if (pr_rect_w(app->conv_drop_rect) > 0 && pr_rect_contains(app->conv_drop_rect, pt)) {
+            if (is_image_or_pdf_path(ext_abs)) {
+                snprintf(app->attached_image_path, sizeof(app->attached_image_path), "%s", ext_abs);
+                app->attached_image_page = 0;
+            } else {
+                char c_abs[1280], c_rel[512];
+                if (app_copy_external_file_into_vault(app, ext_abs, "", c_abs, sizeof(c_abs), c_rel, sizeof(c_rel))) {
+                    app->vault_idx.dirty = true;
+                    app->proj_index_dirty = true;
+                    pr_app_refresh_dir(app);
+                    char perr[256] = {0};
+                    (void)pr_ipc_toggle_pin(&app->ipc, c_rel, perr, sizeof(perr));
+                }
+            }
+            ui->focus_key = pr_ui_hash("composer_edit");
+        } else {
+            char c_abs[1280], c_rel[512];
+            if (app_copy_external_file_into_vault(app, ext_abs, "", c_abs, sizeof(c_abs), c_rel, sizeof(c_rel))) {
+                app->vault_idx.dirty = true;
+                app->proj_index_dirty = true;
+                pr_app_refresh_dir(app);
+                if (!pr_rect_contains(app->files_drop_rect, pt)) {
+                    pr_app_open_file(app, c_abs, c_rel);
+                }
+            }
+        }
+    }
+
+    /* Floating ghost pill while dragging a file/folder */
     if (app->file_drag_active && app->file_drag_src[0]) {
         const char *bn = strrchr(app->file_drag_src, '/');
         bn = bn ? (bn + 1) : app->file_drag_src;
-        char glbl[240];
-        snprintf(glbl, sizeof(glbl), "Move %s%s", bn, app->file_drag_is_dir ? "/" : "");
+        char glbl[260];
+        if (app->file_drag_target == PR_FDROP_CHAT) {
+            snprintf(glbl, sizeof(glbl), "%s %s",
+                     is_image_or_pdf_path(app->file_drag_src) ? "Attach to Chat:" : "Pin for Nano:", bn);
+        } else if (app->file_drag_target == PR_FDROP_EDITOR) {
+            bool drop_is_md = has_ext_ci(app->file_drag_src, ".md") || has_ext_ci(app->file_drag_src, ".markdown");
+            bool can_wl = (app->viewer_mode == PR_VIEWER_TEXT && app->editor.is_markdown &&
+                           app->editor.mode != PR_EDIT_PREVIEW && drop_is_md &&
+                           strcmp(app->file_drag_src, app->viewer_title) != 0);
+            snprintf(glbl, sizeof(glbl), "%s %s", can_wl ? "Insert [[link]]:" : "Open:", bn);
+        } else {
+            snprintf(glbl, sizeof(glbl), "Move %s%s", bn, app->file_drag_is_dir ? "/" : "");
+        }
         float gw = pr_plat_measure_text(ui->plat, PR_FONT_UI_BOLD, 11.5f, glbl, strlen(glbl)) + 20.0f;
         PrRect gr = pr_rect(ui->mouse.x + 12.0f, ui->mouse.y - 12.0f, ui->mouse.x + 12.0f + gw, ui->mouse.y + 12.0f);
         pr_plat_push_rect(ui->plat, gr, ui->theme.bg_card, vp, 6.0f, 0.0f, 0.5f);
-        pr_plat_push_rect(ui->plat, gr, app->file_drag_hover_valid ? ui->theme.accent : pr_rgba(0xFFFFFF, 0.16f), vp, 6.0f, 1.0f, 0.5f);
+        pr_plat_push_rect(ui->plat, gr, (app->file_drag_target != PR_FDROP_NONE) ? ui->theme.accent : pr_rgba(0xFFFFFF, 0.16f), vp, 6.0f, 1.0f, 0.5f);
         pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 11.5f, (PrVec2){gr.x0 + 10.0f, gr.y0 + 4.0f},
                           ui->theme.text, vp, glbl, strlen(glbl));
+    }
+
+    /* Hover Quick-Peek dwell timer & floating preview overlay */
+    if (!overlay_open && !app->file_drag_active) {
+        if (app->peek_seen_this_frame) {
+            app->peek_hover_sec += dt;
+            if (app->peek_hover_sec >= 0.22f) {
+                if (app_load_peek_content(app, app->peek_cand_rel)) {
+                    app->peek_open = true;
+                    app->peek_anchor_rect = app->peek_cand_rect;
+                }
+            } else {
+                pr_plat_request_anim(plat);
+            }
+        } else if (app->peek_open) {
+            /* Keep card open while pointer is inside the card or bridging smoothly from anchor */
+            PrRect safe_card = pr_rect(app->peek_card_rect.x0 - 12.0f, app->peek_card_rect.y0 - 12.0f,
+                                       app->peek_card_rect.x1 + 12.0f, app->peek_card_rect.y1 + 12.0f);
+            PrRect safe_anc  = pr_rect(app->peek_anchor_rect.x0 - 8.0f, app->peek_anchor_rect.y0 - 8.0f,
+                                       app->peek_anchor_rect.x1 + 8.0f, app->peek_anchor_rect.y1 + 8.0f);
+            if (!pr_rect_contains(safe_card, ui->mouse) && !pr_rect_contains(safe_anc, ui->mouse)) {
+                app->peek_open = false;
+                app->peek_cand_rel[0] = '\0';
+                app->peek_hover_sec = 0.0f;
+            }
+        } else {
+            app->peek_cand_rel[0] = '\0';
+            app->peek_hover_sec = 0.0f;
+        }
+        if (app->peek_open) {
+            pr_ui_set_blacklist(ui, pr_rect(0.0f, 0.0f, 0.0f, 0.0f));
+            draw_hover_peek_card(app);
+        }
     }
 
     if (overlay_open) {
@@ -3487,4 +3774,5 @@ void pr_app_destroy(PrApp *app) {
     pr_text_edit_free(&app->file_modal_input);
     pr_str_free(&app->viewer_text);
     pr_str_free(&app->viewer_diff_text);
+    pr_str_free(&app->peek_text);
 }

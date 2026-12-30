@@ -63,9 +63,11 @@ typedef struct {
 } PrEditor;
 
 typedef struct {
-    bool saved;
-    bool modified;
-    char clicked_wikilink[160]; /* non-empty when user clicks a [[Wiki Link]] in Preview */
+    bool   saved;
+    bool   modified;
+    char   clicked_wikilink[160];  /* non-empty when user clicks a [[Wiki Link]] in Preview */
+    char   hovered_wikilink[160];  /* non-empty when user hovers a [[Wiki Link]] in Preview */
+    PrRect hovered_wikilink_rect;
 } PrEditorEvent;
 
 void pr_editor_init(PrEditor *ed);
@@ -73,6 +75,7 @@ void pr_editor_free(PrEditor *ed);
 
 bool pr_editor_load_file(PrEditor *ed, const char *abs_path, const char *rel_path, int jump_line);
 bool pr_editor_save(PrEditor *ed);
+void pr_editor_insert_text(PrEditor *ed, const char *utf8, size_t len);
 
 /* Poll disk mtime (~1 Hz) and auto-save dirty buffers after idle; returns true if disk changed */
 bool pr_editor_tick(PrEditor *ed, double now_sec);

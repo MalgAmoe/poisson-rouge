@@ -70,6 +70,13 @@ typedef enum {
     PR_FMODAL_MOVE,
 } PrFileModalKind;
 
+typedef enum {
+    PR_FDROP_NONE = 0,
+    PR_FDROP_FILES_DIR, /* move into vault folder / root */
+    PR_FDROP_CHAT,      /* attach image/PDF for Vision, or pin text file for Nano */
+    PR_FDROP_EDITOR,    /* insert [[Wiki Link]] in Markdown editor, or open file */
+} PrDropTargetKind;
+
 typedef struct {
     char rel[256];
     int  line;
@@ -113,18 +120,32 @@ typedef struct {
     uint64_t     expanded_dirs[PR_MAX_EXPANDED_DIRS];
     int          n_expanded_dirs;
 
-    /* Files panel right-click / '+' context menu & drag-to-move */
-    PrFileMenuKind file_menu_kind;
-    PrVec2         file_menu_pos;
-    char           file_menu_target[512];
-    bool           file_menu_is_dir;
-    bool           file_drag_armed;
-    bool           file_drag_active;
-    PrVec2         file_drag_start;
-    char           file_drag_src[512];
-    bool           file_drag_is_dir;
-    char           file_drag_hover_dir[512];
-    bool           file_drag_hover_valid;
+    /* Files panel right-click / '+' context menu & unified drag-and-drop */
+    PrFileMenuKind   file_menu_kind;
+    PrVec2           file_menu_pos;
+    char             file_menu_target[512];
+    bool             file_menu_is_dir;
+    bool             file_drag_armed;
+    bool             file_drag_active;
+    PrVec2           file_drag_start;
+    char             file_drag_src[512];
+    bool             file_drag_is_dir;
+    PrDropTargetKind file_drag_target;
+    char             file_drag_hover_dir[512];
+    PrRect           files_drop_rect;
+    PrRect           conv_drop_rect;
+    PrRect           editor_drop_rect;
+
+    /* Hover Quick-Peek overlay (RAD hover_eval pattern for [[Wiki Links]] & Chat citations) */
+    char             peek_cand_rel[512];
+    PrRect           peek_cand_rect;
+    float            peek_hover_sec;
+    bool             peek_open;
+    char             peek_rel[512];
+    PrStr            peek_text;
+    PrRect           peek_anchor_rect;
+    PrRect           peek_card_rect;
+    bool             peek_seen_this_frame;
 
     PrViewerMode viewer_mode;
     char         viewer_title[256];

@@ -544,6 +544,74 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         pr_plat_inject_event(plat, (PrEvent){ .kind = PR_EV_MOUSE_DOWN, .pos = { 105.0f, 147.0f }, .button = 1, .clicks = 1 });
         pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
         pr_plat_inject_event(plat, (PrEvent){ .kind = PR_EV_MOUSE_UP,   .pos = { 105.0f, 147.0f }, .button = 1 });
+    } else if (strcmp(name, "hover-quick-peek") == 0) {
+        char vdir[256], rm_v[320];
+        snprintf(vdir, sizeof(vdir), "%s/peek_vault", out_dir);
+        snprintf(rm_v, sizeof(rm_v), "rm -rf '%s'", vdir);
+        (void)system(rm_v);
+        pr_vault_create_new(&app->vault_cfg, vdir, true);
+        char a1[512], r1[128], a2[512], r2[128];
+        pr_vault_create_note(vdir, "Architecture",
+            "# Architecture\n\nSee [[Research Notes]] for empirical findings and [[Home]] for overview.\n",
+            a1, sizeof(a1), r1, sizeof(r1));
+        pr_vault_create_note(vdir, "Research Notes",
+            "# Research Notes\n\nKey takeaway: **NoPE SparseMQA** lets us mount pre-encoded `.prkv` slices in **8 ms**.\n\n"
+            "- 100% Top-1 parity\n- Zero shader changes\n",
+            a2, sizeof(a2), r2, sizeof(r2));
+        strncpy(app->workspace_root, vdir, sizeof(app->workspace_root) - 1);
+        pr_ipc_set_workspace(&app->ipc, vdir);
+        pr_vault_index_rebuild(&app->vault_idx, vdir);
+        pr_app_refresh_dir(app);
+        pr_app_open_file(app, a1, r1);
+        app->editor.mode = PR_EDIT_SPLIT;
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+        PrVec2 wl_pt = {0, 0};
+        if (find_widget_center(obs, "pill", "[[Research Notes]]", &wl_pt)) {
+            pr_plat_inject_event(plat, (PrEvent){ .kind = PR_EV_MOUSE_MOVE, .pos = wl_pt });
+            pr_plat_step_headless(plat, pr_app_frame, app, 0.12f, NULL);
+            pr_plat_step_headless(plat, pr_app_frame, app, 0.25f, NULL);
+        }
+    } else if (strcmp(name, "unified-drag-drop") == 0) {
+        char vdir[256], rm_v[320];
+        snprintf(vdir, sizeof(vdir), "%s/dnd_vault", out_dir);
+        snprintf(rm_v, sizeof(rm_v), "rm -rf '%s'", vdir);
+        (void)system(rm_v);
+        pr_vault_create_new(&app->vault_cfg, vdir, true);
+        char a1[512], r1[128], a2[512], r2[128];
+        pr_vault_create_note(vdir, "Alpha", "# Alpha\n\nLink: ", a1, sizeof(a1), r1, sizeof(r1));
+        pr_vault_create_note(vdir, "Beta",  "# Beta\n\nReference note.\n", a2, sizeof(a2), r2, sizeof(r2));
+        strncpy(app->workspace_root, vdir, sizeof(app->workspace_root) - 1);
+        pr_ipc_set_workspace(&app->ipc, vdir);
+        pr_vault_index_rebuild(&app->vault_idx, vdir);
+        pr_app_refresh_dir(app);
+        pr_app_open_file(app, a1, r1);
+        app->editor.mode = PR_EDIT_SPLIT;
+        app->editor.cursor = app->editor.len;
+        app->editor.sel_anchor = app->editor.len;
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+
+        /* 1. Drag Beta.md (row 1, y=147) onto Editor pane (x=600, y=300) -> inserts [[Beta]] */
+        pr_plat_inject_event(plat, (PrEvent){ .kind = PR_EV_MOUSE_DOWN, .pos = { 90.0f, 147.0f }, .button = 0, .clicks = 1 });
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+        pr_plat_inject_event(plat, (PrEvent){ .kind = PR_EV_MOUSE_MOVE, .pos = { 600.0f, 300.0f } });
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+        pr_plat_inject_event(plat, (PrEvent){ .kind = PR_EV_MOUSE_UP,   .pos = { 600.0f, 300.0f }, .button = 0 });
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+
+        /* 2. Switch to Conversation, drag Home.md (row 2, y=172) onto Chat -> pins Home.md */
+        focus_panel_view(app, VIEW_CONVERSATION);
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+        pr_plat_inject_event(plat, (PrEvent){ .kind = PR_EV_MOUSE_DOWN, .pos = { 90.0f, 172.0f }, .button = 0, .clicks = 1 });
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+        pr_plat_inject_event(plat, (PrEvent){ .kind = PR_EV_MOUSE_MOVE, .pos = { 700.0f, 400.0f } });
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+        pr_plat_inject_event(plat, (PrEvent){ .kind = PR_EV_MOUSE_UP,   .pos = { 700.0f, 400.0f }, .button = 0 });
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+
+        /* 3. Native Finder drop (PR_EV_FILE_DROP) of an image onto Chat -> attaches to Vision */
+        PrEvent drop_ev = { .kind = PR_EV_FILE_DROP, .pos = { 700.0f, 400.0f } };
+        snprintf(drop_ev.path, sizeof(drop_ev.path), "%s/welcome.png", out_dir);
+        pr_plat_inject_event(plat, drop_ev);
     }
 
     /* Warmup frame so layout/animations settle, then capture PNG + JSON */
@@ -627,6 +695,25 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
             ok = false;
         }
     }
+    if (ok && strcmp(name, "hover-quick-peek") == 0) {
+        if (!app->peek_open || strcmp(app->peek_rel, "Research Notes.md") != 0) {
+            fprintf(stderr, "[inspect_ui] FAIL hover-quick-peek: expected peek_open=1 rel='Research Notes.md', got open=%d rel='%s'\n",
+                    (int)app->peek_open, app->peek_rel);
+            ok = false;
+        }
+    }
+    if (ok && strcmp(name, "unified-drag-drop") == 0) {
+        if (!app->editor.buf || strstr(app->editor.buf, "[[Beta]]") == NULL) {
+            fprintf(stderr, "[inspect_ui] FAIL unified-drag-drop: expected [[Beta]] inserted in editor\n");
+            ok = false;
+        } else if (pr_tools_find_pin(&app->ipc.tools, "Home.md") < 0) {
+            fprintf(stderr, "[inspect_ui] FAIL unified-drag-drop: expected Home.md pinned after drag to Chat\n");
+            ok = false;
+        } else if (strstr(app->attached_image_path, "welcome.png") == NULL) {
+            fprintf(stderr, "[inspect_ui] FAIL unified-drag-drop: expected welcome.png attached via PR_EV_FILE_DROP\n");
+            ok = false;
+        }
+    }
     if (ok) {
         printf("[inspect_ui] PASS %-24s (%dx%d @ %.0fx, %d widgets) -> %s\n",
                name, w, h, (double)scale, obs->count, png_path);
@@ -672,6 +759,8 @@ int main(int argc, char **argv) {
         "hex-viewer",
         "image-viewer",
         "files-context-menu",
+        "hover-quick-peek",
+        "unified-drag-drop",
     };
     const int n_sc = (int)(sizeof(SCENARIOS) / sizeof(SCENARIOS[0]));
 

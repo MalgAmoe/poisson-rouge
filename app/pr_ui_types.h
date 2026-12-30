@@ -101,6 +101,7 @@ typedef enum {
     PR_EV_SCROLL,
     PR_EV_KEY_DOWN,
     PR_EV_TEXT,
+    PR_EV_FILE_DROP,
 } PrEventKind;
 
 typedef enum {
@@ -157,7 +158,8 @@ typedef struct {
     int         clicks;
     PrKey       key;
     uint32_t    mods;
-    char        text[32]; /* UTF-8 text input */
+    char        text[32];  /* UTF-8 text input */
+    char        path[512]; /* OS Finder file drop absolute path (PR_EV_FILE_DROP) */
 } PrEvent;
 
 typedef enum {
