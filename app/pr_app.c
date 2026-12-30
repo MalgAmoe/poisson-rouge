@@ -291,13 +291,13 @@ static void app_build_default_panels(PrApp *app) {
     pr_panel_free(app->root_panel);
     int left_tabs[4]   = { VIEW_FILES, VIEW_SEARCH, VIEW_SESSIONS, VIEW_NOTES };
     int center_tabs[2] = { VIEW_FILE_VIEWER, VIEW_CONVERSATION };
-    int rtop_tabs[1]   = { VIEW_TELEMETRY };
-    int rbot_tabs[2]   = { VIEW_TRACE, VIEW_KV_INSPECTOR };
+    int rtop_tabs[2]   = { VIEW_TELEMETRY, VIEW_KV_INSPECTOR };
+    int rbot_tabs[1]   = { VIEW_TRACE };
 
     PrPanel *left_p   = pr_panel_leaf(pr_ui_hash("panel_left"), left_tabs, 4);
     PrPanel *center_p = pr_panel_leaf(pr_ui_hash("panel_center"), center_tabs, 2);
-    PrPanel *rtop_p   = pr_panel_leaf(pr_ui_hash("panel_rtop"), rtop_tabs, 1);
-    PrPanel *rbot_p   = pr_panel_leaf(pr_ui_hash("panel_rbot"), rbot_tabs, 2);
+    PrPanel *rtop_p   = pr_panel_leaf(pr_ui_hash("panel_rtop"), rtop_tabs, 2);
+    PrPanel *rbot_p   = pr_panel_leaf(pr_ui_hash("panel_rbot"), rbot_tabs, 1);
     PrPanel *right_p  = pr_panel_split(pr_ui_hash("split_right"), PR_SPLIT_Y, 0.46f, rtop_p, rbot_p);
     PrPanel *mid_r    = pr_panel_split(pr_ui_hash("split_mid_r"), PR_SPLIT_X, 0.67f, center_p, right_p);
     app->root_panel   = pr_panel_split(pr_ui_hash("split_root"), PR_SPLIT_X, 0.22f, left_p, mid_r);
