@@ -501,7 +501,7 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
     }
 
     /* Gutter background */
-    pr_plat_push_rect(ui->plat, pr_rect(r.x0, r.y0, r.x0 + gutter_w, r.y1), pr_rgb(0x13161C), sc.clip, 0.0f, 0.0f, 0.5f);
+    pr_plat_push_rect(ui->plat, pr_rect(r.x0, r.y0, r.x0 + gutter_w, r.y1), ui->theme.bg_sidebar, sc.clip, 0.0f, 0.0f, 0.5f);
     pr_plat_push_rect(ui->plat, pr_rect(r.x0 + gutter_w, r.y0, r.x0 + gutter_w + 1.0f, r.y1), ui->theme.border, sc.clip, 0.0f, 0.0f, 0.5f);
 
     /* Render lines */
@@ -522,13 +522,13 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
         if (y + lh >= sc.clip.y0 && y <= sc.clip.y1) {
             if (has_caret && focused) {
                 pr_plat_push_rect(ui->plat, pr_rect(r.x0 + gutter_w + 1.0f, y - 1.0f, r.x1 - 4.0f, y + lh - 1.0f),
-                                  pr_rgba(0xFFFFFF, 0.035f), sc.clip, 0.0f, 0.0f, 0.5f);
+                                  pr_rgba(0x7EB0F5, 0.06f), sc.clip, 0.0f, 0.0f, 0.5f);
             } else if (lno == ed->highlight_line) {
                 pr_plat_push_rect(ui->plat, pr_rect(r.x0 + gutter_w + 1.0f, y - 1.0f, r.x1 - 4.0f, y + lh - 1.0f),
-                                  pr_rgba(0xE06C50, 0.16f), sc.clip, 0.0f, 0.0f, 0.5f);
+                                  pr_rgba(0xEB5E43, 0.16f), sc.clip, 0.0f, 0.0f, 0.5f);
             } else if (fq_len > 0 && ci_contains(ed->buf + off, ll, find_query, fq_len)) {
                 pr_plat_push_rect(ui->plat, pr_rect(r.x0 + gutter_w + 1.0f, y - 1.0f, r.x1 - 4.0f, y + lh - 1.0f),
-                                  pr_rgba(0xE5C07B, 0.16f), sc.clip, 0.0f, 0.0f, 0.5f);
+                                  pr_rgba(0xECC276, 0.16f), sc.clip, 0.0f, 0.0f, 0.5f);
             }
 
             /* Selection highlight on this line */

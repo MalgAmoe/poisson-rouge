@@ -8,24 +8,24 @@
 
 PrTheme pr_theme_rad_dark(void) {
     PrTheme t;
-    /* Warm-charcoal studio palette harmonized with Poisson Rouge coral (#E85D44) */
-    t.bg_sidebar   = pr_rgb(0x111317);
-    t.bg_panel     = pr_rgb(0x17191E);
-    t.bg_header    = pr_rgb(0x13151A);
-    t.bg_card      = pr_rgb(0x1D2027);
-    t.bg_input     = pr_rgb(0x101216);
-    t.bg_hover     = pr_rgba(0xFFFFFF, 0.055f);
-    t.bg_active    = pr_rgba(0xFFFFFF, 0.105f);
-    t.border       = pr_rgba(0xFFFFFF, 0.075f);
-    t.accent       = pr_rgb(0xE85D44); /* Poisson Rouge coral */
-    t.blue         = pr_rgb(0x6FA8F5);
-    t.amber        = pr_rgb(0xE2B96F);
-    t.green        = pr_rgb(0x4EC9B0);
-    t.purple       = pr_rgb(0xB595F5);
-    t.red          = pr_rgb(0xE56B6F);
-    t.text         = pr_rgb(0xECEAE4); /* warm stone off-white */
-    t.text_muted   = pr_rgb(0x94928C);
-    t.text_dim     = pr_rgb(0x5E5D59);
+    /* Oceanic midnight-blue palette harmonized with Poisson Rouge coral-red (#EB5E43) */
+    t.bg_sidebar   = pr_rgb(0x0D1523);
+    t.bg_panel     = pr_rgb(0x131E30);
+    t.bg_header    = pr_rgb(0x0F1828);
+    t.bg_card      = pr_rgb(0x1B2A42);
+    t.bg_input     = pr_rgb(0x0A111C);
+    t.bg_hover     = pr_rgba(0x7EB0F5, 0.09f);
+    t.bg_active    = pr_rgba(0x7EB0F5, 0.16f);
+    t.border       = pr_rgba(0x7DAEE8, 0.13f);
+    t.accent       = pr_rgb(0xEB5E43); /* Poisson Rouge coral-red */
+    t.blue         = pr_rgb(0x6EB8FF);
+    t.amber        = pr_rgb(0xECC276);
+    t.green        = pr_rgb(0x4FD1B8);
+    t.purple       = pr_rgb(0xB69AF7);
+    t.red          = pr_rgb(0xF06E6A);
+    t.text         = pr_rgb(0xEDF3FA); /* cool moonlight off-white */
+    t.text_muted   = pr_rgb(0x94ACC9);
+    t.text_dim     = pr_rgb(0x5C7594);
     return t;
 }
 
@@ -195,9 +195,9 @@ bool pr_ui_button(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char *lab
     animate_t(ui->plat, &sl->active_t, sig.dragging || sig.pressed, ui->dt);
 
     if (active_accent) {
-        PrColor bg = pr_color_lerp(pr_rgba(0xE85D44, 0.17f), pr_rgba(0xE85D44, 0.27f), sl->hot_t);
-        bg = pr_color_lerp(bg, pr_rgba(0xE85D44, 0.34f), sl->active_t);
-        PrColor bdr = pr_rgba(0xE85D44, 0.38f + 0.20f * sl->hot_t);
+        PrColor bg = pr_color_lerp(pr_rgba(0xEB5E43, 0.17f), pr_rgba(0xEB5E43, 0.27f), sl->hot_t);
+        bg = pr_color_lerp(bg, pr_rgba(0xEB5E43, 0.34f), sl->active_t);
+        PrColor bdr = pr_rgba(0xEB5E43, 0.40f + 0.20f * sl->hot_t);
         pr_plat_push_rect(ui->plat, r, bg, clip, 5.0f, 0.0f, 0.5f);
         pr_plat_push_rect(ui->plat, r, bdr, clip, 5.0f, 1.0f, 0.5f);
     } else {
@@ -265,7 +265,7 @@ int pr_ui_segmented(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char **
 
         if (is_act) {
             pr_plat_push_rect(ui->plat, sr, ui->theme.bg_card, clip, 4.5f, 0.0f, 0.5f);
-            pr_plat_push_rect(ui->plat, sr, pr_rgba(0xFFFFFF, 0.11f), clip, 4.5f, 1.0f, 0.5f);
+            pr_plat_push_rect(ui->plat, sr, pr_rgba(0x7DAEE8, 0.22f), clip, 4.5f, 1.0f, 0.5f);
         } else if (sig.hovered) {
             pr_plat_push_rect(ui->plat, sr, ui->theme.bg_hover, clip, 4.5f, 0.0f, 0.5f);
         }
@@ -334,7 +334,7 @@ int pr_ui_tab_bar(PrUi *ui, PrPanel *panel, PrRect r, PrRect clip, const char **
 
         if (is_act) {
             pr_plat_push_rect(ui->plat, tr, tab_bg, tabs_clip, 4.0f, 0.0f, 0.5f);
-            PrColor bar_c = focused ? ui->theme.accent : pr_rgba(0xFFFFFF, 0.22f);
+            PrColor bar_c = focused ? ui->theme.accent : pr_rgba(0x7DAEE8, 0.30f);
             pr_plat_push_rect(ui->plat, pr_rect(tr.x0 + 6.0f, tr.y1 - 2.0f, tr.x1 - 6.0f, tr.y1), bar_c, tabs_clip, 1.0f, 0.0f, 0.5f);
         } else if (sig.hovered) {
             pr_plat_push_rect(ui->plat, tr, ui->theme.bg_hover, tabs_clip, 4.0f, 0.0f, 0.5f);
@@ -435,7 +435,7 @@ void pr_ui_scroll_end(PrUi *ui, PrScrollCtx *sc, float total_content_h) {
         float t = sl->scroll_y / max_scroll;
         float ty = sc->rect.y0 + t * (view_h - thumb_h);
         PrRect sb = pr_rect(sc->rect.x1 - 5.0f, ty + 2.0f, sc->rect.x1 - 1.5f, ty + thumb_h - 2.0f);
-        pr_plat_push_rect(ui->plat, sb, pr_rgba(0x9BA3B0, 0.30f), sc->clip, 2.0f, 0.0f, 0.5f);
+        pr_plat_push_rect(ui->plat, sb, pr_rgba(0x7DAEE8, 0.30f), sc->clip, 2.0f, 0.0f, 0.5f);
     }
 }
 
@@ -1262,7 +1262,7 @@ bool pr_ui_text_edit(
             float t = ed->scroll_y / max_scroll;
             float sby = r.y0 + 5.0f + t * (track_h - thumb_h);
             PrRect sb_r = pr_rect(r.x1 - 6.0f, sby, r.x1 - 2.5f, sby + thumb_h);
-            pr_plat_push_rect(ui->plat, sb_r, pr_rgba(0x9BA3B0, 0.35f), clip, 2.0f, 0.0f, 0.5f);
+            pr_plat_push_rect(ui->plat, sb_r, pr_rgba(0x7DAEE8, 0.34f), clip, 2.0f, 0.0f, 0.5f);
         }
         free(rows);
     } else {
@@ -1460,7 +1460,7 @@ bool pr_panel_handle_tab_drag(PrUi *ui, PrPanel **io_root, PrRect clip) {
 
         if (dst && zone != PR_DROP_NONE) {
             PrRect dr = drop_zone_rect(dst->computed_rect, zone);
-            pr_plat_push_rect(ui->plat, dr, pr_rgba(0xE06C50, 0.16f), clip, 4.0f, 0.0f, 0.5f);
+            pr_plat_push_rect(ui->plat, dr, pr_rgba(0xEB5E43, 0.16f), clip, 4.0f, 0.0f, 0.5f);
             pr_plat_push_rect(ui->plat, dr, ui->theme.accent, clip, 4.0f, 1.5f, 0.5f);
         }
 
@@ -1956,8 +1956,8 @@ static float md_draw_rich_text(
             float rw = pr_plat_measure_text(ui->plat, fk, fpt, plain + p, q - p);
             if (s == MD_STY_CODE) {
                 PrRect pill = pr_rect(rx, ry, rx + rw + 6.0f, ry + lh - 1.5f);
-                pr_plat_push_rect(ui->plat, pill, pr_rgba(0xFFFFFF, 0.065f), clip, 3.5f, 0.0f, 0.5f);
-                pr_plat_push_rect(ui->plat, pill, pr_rgba(0xFFFFFF, 0.10f), clip, 3.5f, 1.0f, 0.5f);
+                pr_plat_push_rect(ui->plat, pill, pr_rgba(0x7EB0F5, 0.10f), clip, 3.5f, 0.0f, 0.5f);
+                pr_plat_push_rect(ui->plat, pill, pr_rgba(0x7EB0F5, 0.16f), clip, 3.5f, 1.0f, 0.5f);
                 pr_plat_draw_text(ui->plat, fk, fpt, (PrVec2){rx + 3.0f, ry + 0.5f}, fc, clip, plain + p, q - p);
                 rx += rw + 6.0f;
             } else if (s == MD_STY_WIKILINK || s == MD_STY_LINK) {
@@ -2268,7 +2268,7 @@ float pr_ui_draw_markdown(
                                 if (r == 0) {
                                     pr_plat_push_rect(ui->plat, rr, ui->theme.bg_card, clip, 4.0f, 0.0f, 0.5f);
                                 } else if (r % 2 == 0) {
-                                    pr_plat_push_rect(ui->plat, rr, pr_rgba(0xFFFFFF, 0.02f), clip, 0.0f, 0.0f, 0.5f);
+                                    pr_plat_push_rect(ui->plat, rr, pr_rgba(0x7EB0F5, 0.03f), clip, 0.0f, 0.0f, 0.5f);
                                 } else {
                                     pr_plat_push_rect(ui->plat, rr, ui->theme.bg_panel, clip, 0.0f, 0.0f, 0.5f);
                                 }
@@ -2281,7 +2281,7 @@ float pr_ui_draw_markdown(
                             for (int c = 0; c < ncols; c++) {
                                 if (c > 0 && rr.y1 >= clip.y0 && rr.y0 <= clip.y1) {
                                     pr_plat_push_rect(ui->plat, pr_rect(cx, rr.y0, cx + 1.0f, rr.y1),
-                                                      pr_rgba(0xFFFFFF, 0.05f), clip, 0.0f, 0.0f, 0.5f);
+                                                      pr_rgba(0x7DAEE8, 0.10f), clip, 0.0f, 0.0f, 0.5f);
                                 }
                                 if (c < trows[r].nc && trows[r].c[c].len > 0) {
                                     float cw = col_w[c] - 12.0f;
@@ -2338,7 +2338,7 @@ float pr_ui_draw_markdown(
                 y += hh + 4.0f;
                 if (lvl == 1 && y >= clip.y0 && y <= clip.y1) {
                     pr_plat_push_rect(ui->plat, pr_rect(pos.x, y, pos.x + max_w, y + 1.0f),
-                                      pr_rgba(0xE85D44, 0.35f), clip, 0.0f, 0.0f, 0.5f);
+                                      pr_rgba(0xEB5E43, 0.38f), clip, 0.0f, 0.0f, 0.5f);
                     y += 7.0f;
                 }
                 off = (le < len) ? (le + 1) : len;
@@ -2392,7 +2392,7 @@ float pr_ui_draw_markdown(
                 PrRect qr = pr_rect(pos.x, y + 2.0f, pos.x + max_w, y + 2.0f + qh + 10.0f);
                 if ((qr.y1 >= clip.y0 && qr.y0 <= clip.y1) || ui->text_sel.owner_key == qk) {
                     pr_plat_push_rect(ui->plat, qr, ui->theme.bg_card, clip, 5.0f, 0.0f, 0.5f);
-                    pr_plat_push_rect(ui->plat, pr_rect(qr.x0, qr.y0 + 3.0f, qr.x0 + 2.5f, qr.y1 - 3.0f), pr_rgba(0xE85D44, 0.55f), clip, 1.0f, 0.0f, 0.5f);
+                    pr_plat_push_rect(ui->plat, pr_rect(qr.x0, qr.y0 + 3.0f, qr.x0 + 2.5f, qr.y1 - 3.0f), pr_rgba(0xEB5E43, 0.60f), clip, 1.0f, 0.0f, 0.5f);
                     md_draw_rich_text(ui, qk, PR_FONT_UI, 12.5f, (PrVec2){qr.x0 + 13.0f, qr.y0 + 5.0f},
                                       qw, ui->theme.text_muted, clip, qbuf, qlen, io_state);
                 }
@@ -2424,7 +2424,7 @@ float pr_ui_draw_markdown(
                         checked = !checked;
                     }
                 }
-                pr_plat_push_rect(ui->plat, cb, checked ? pr_rgba(0x4EC9B0, 0.25f) : ui->theme.bg_input, clip, 3.0f, 0.0f, 0.5f);
+                pr_plat_push_rect(ui->plat, cb, checked ? pr_rgba(0x4FD1B8, 0.25f) : ui->theme.bg_input, clip, 3.0f, 0.0f, 0.5f);
                 pr_plat_push_rect(ui->plat, cb, checked ? ui->theme.green : ui->theme.border, clip, 3.0f, 1.0f, 0.5f);
                 if (checked) {
                     pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 10.0f, (PrVec2){cb.x0 + 3.0f, cb.y0},

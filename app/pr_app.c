@@ -706,7 +706,7 @@ static void draw_hover_peek_card(PrApp *app) {
     pr_plat_push_rect(ui->plat, pr_rect(card.x0 + 3.0f, card.y0 + 5.0f, card.x1 + 3.0f, card.y1 + 7.0f),
                       pr_rgba(0x000000, 0.42f), vp, 9.0f, 0.0f, 2.5f);
     pr_plat_push_rect(ui->plat, card, ui->theme.bg_card, vp, 8.0f, 0.0f, 0.5f);
-    pr_plat_push_rect(ui->plat, card, pr_rgba(0xFFFFFF, 0.14f), vp, 8.0f, 1.0f, 0.5f);
+    pr_plat_push_rect(ui->plat, card, pr_rgba(0x7DAEE8, 0.24f), vp, 8.0f, 1.0f, 0.5f);
     pr_ui_obs_record(ui, "hover_peek", app->peek_rel, card, vp, true);
 
     /* Header: relative path + Open button */
@@ -790,8 +790,8 @@ static void draw_view_files(PrApp *app, PrRect r, PrRect clip) {
         drag_can_drop_on_dir(app->file_drag_src, "")) {
         app->file_drag_target = PR_FDROP_FILES_DIR;
         app->file_drag_hover_dir[0] = '\0';
-        pr_plat_push_rect(ui->plat, root_r, pr_rgba(0xE85D44, 0.16f), clip, 5.0f, 0.0f, 0.5f);
-        pr_plat_push_rect(ui->plat, root_r, pr_rgba(0xE85D44, 0.60f), clip, 5.0f, 1.0f, 0.5f);
+        pr_plat_push_rect(ui->plat, root_r, pr_rgba(0xEB5E43, 0.16f), clip, 5.0f, 0.0f, 0.5f);
+        pr_plat_push_rect(ui->plat, root_r, pr_rgba(0xEB5E43, 0.60f), clip, 5.0f, 1.0f, 0.5f);
     }
 
     const char *ws_disp = app->ipc.tools.workspace_real[0] ? app->ipc.tools.workspace_real : app->workspace_root;
@@ -867,10 +867,10 @@ static void draw_view_files(PrApp *app, PrRect r, PrRect clip) {
             bool is_drag_src  = (app->file_drag_active && strcmp(e->rel, app->file_drag_src) == 0);
 
             if (is_drop_target) {
-                pr_plat_push_rect(ui->plat, rr, pr_rgba(0xE85D44, 0.16f), sc.clip, 5.0f, 0.0f, 0.5f);
-                pr_plat_push_rect(ui->plat, rr, pr_rgba(0xE85D44, 0.65f), sc.clip, 5.0f, 1.0f, 0.5f);
+                pr_plat_push_rect(ui->plat, rr, pr_rgba(0xEB5E43, 0.16f), sc.clip, 5.0f, 0.0f, 0.5f);
+                pr_plat_push_rect(ui->plat, rr, pr_rgba(0xEB5E43, 0.65f), sc.clip, 5.0f, 1.0f, 0.5f);
             } else if (is_open_file) {
-                pr_plat_push_rect(ui->plat, rr, pr_rgba(0xFFFFFF, 0.055f), sc.clip, 5.0f, 0.0f, 0.5f);
+                pr_plat_push_rect(ui->plat, rr, pr_rgba(0x7EB0F5, 0.085f), sc.clip, 5.0f, 0.0f, 0.5f);
                 pr_plat_push_rect(ui->plat, pr_rect(rr.x0, rr.y0 + 5.0f, rr.x0 + 2.0f, rr.y1 - 5.0f),
                                   ui->theme.accent, sc.clip, 1.0f, 0.0f, 0.5f);
             } else if (sig.hovered && !app->file_drag_active) {
@@ -901,7 +901,7 @@ static void draw_view_files(PrApp *app, PrRect r, PrRect clip) {
                 right_pad = sw + 14.0f;
                 if (is_pinned) {
                     PrRect pb = pr_rect(rr.x1 - sw - 38.0f, rr.y0 + 4.0f, rr.x1 - sw - 12.0f, rr.y1 - 4.0f);
-                    pr_ui_pill(ui, 0, pb, sc.clip, "PIN", pr_rgba(0xDFB775, 0.16f), ui->theme.amber);
+                    pr_ui_pill(ui, 0, pb, sc.clip, "PIN", pr_rgba(0xECC276, 0.16f), ui->theme.amber);
                     right_pad = sw + 44.0f;
                 }
             }
@@ -1130,9 +1130,9 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
     if (app->file_drag_active && !app->file_drag_is_dir &&
         pr_rect_contains(r, ui->mouse) && pr_rect_contains(clip, ui->mouse)) {
         app->file_drag_target = PR_FDROP_CHAT;
-        pr_plat_push_rect(ui->plat, r, pr_rgba(0xE85D44, 0.06f), clip, 0.0f, 0.0f, 0.5f);
+        pr_plat_push_rect(ui->plat, r, pr_rgba(0xEB5E43, 0.06f), clip, 0.0f, 0.0f, 0.5f);
         pr_plat_push_rect(ui->plat, pr_rect(r.x0 + 2.0f, r.y0 + 2.0f, r.x1 - 2.0f, r.y1 - 2.0f),
-                          pr_rgba(0xE85D44, 0.55f), clip, 6.0f, 1.5f, 0.5f);
+                          pr_rgba(0xEB5E43, 0.55f), clip, 6.0f, 1.5f, 0.5f);
     }
     float btn_w = 78.0f;
     float ed_w = pr_rect_w(r) - btn_w - 28.0f;
@@ -1576,7 +1576,7 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
         else                              snprintf(albl, sizeof(albl), "IMG: %s", bn);
         float aw = pr_plat_measure_text(ui->plat, PR_FONT_UI_BOLD, 10.5f, albl, strlen(albl)) + 16.0f;
         pr_ui_pill(ui, 0, pr_rect(att_r.x0 + 10.0f, att_r.y0 + 3.0f, att_r.x0 + 10.0f + aw, att_r.y1 - 3.0f),
-                   clip, albl, pr_rgba(0xB388FF, 0.18f), ui->theme.purple);
+                   clip, albl, pr_rgba(0xB69AF7, 0.18f), ui->theme.purple);
         if (pr_ui_button(ui, pr_ui_hash("att_clear"), pr_rect(att_r.x0 + 16.0f + aw, att_r.y0 + 3.0f, att_r.x0 + 38.0f + aw, att_r.y1 - 3.0f),
                          clip, "x", false)) {
             app->attached_image_path[0] = '\0';
@@ -1768,7 +1768,7 @@ static void vrule_image_title(const PrApp *app, char *out, size_t cap) {
 static void vrule_image_body(PrApp *app, PrRect body, PrRect clip) {
     PrUi *ui = &app->ui;
     if (!app->viewer_img) return;
-    pr_plat_push_rect(ui->plat, body, pr_rgb(0x0D0F13), clip, 0.0f, 0.0f, 0.5f);
+    pr_plat_push_rect(ui->plat, body, ui->theme.bg_input, clip, 0.0f, 0.0f, 0.5f);
     float bw = pr_rect_w(body) - 32.0f;
     float bh = pr_rect_h(body) - 32.0f;
     if (bw > 20.0f && bh > 20.0f && app->viewer_img_w > 0 && app->viewer_img_h > 0) {
@@ -1806,7 +1806,7 @@ static void vrule_table_body(PrApp *app, PrRect body, PrRect clip) {
         if (y + row_h >= sc.clip.y0 && y <= sc.clip.y1) {
             PrRect rr = pr_rect(body.x0 + 6.0f, y, body.x1 - 12.0f, y + row_h);
             if (ridx == 0) pr_plat_push_rect(ui->plat, rr, ui->theme.bg_card, sc.clip, 2.0f, 0.0f, 0.5f);
-            else if (ridx % 2 == 0) pr_plat_push_rect(ui->plat, rr, pr_rgba(0xFFFFFF, 0.025f), sc.clip, 0.0f, 0.0f, 0.5f);
+            else if (ridx % 2 == 0) pr_plat_push_rect(ui->plat, rr, pr_rgba(0x7EB0F5, 0.035f), sc.clip, 0.0f, 0.0f, 0.5f);
             const char *cp = p, *cend = p + ll;
             int col = 0;
             float col_w = fmaxf(90.0f, (pr_rect_w(rr) - 12.0f) / 6.0f);
@@ -1942,9 +1942,9 @@ static void draw_view_file_viewer(PrApp *app, PrRect r, PrRect clip) {
     if (app->file_drag_active && !app->file_drag_is_dir &&
         pr_rect_contains(r, ui->mouse) && pr_rect_contains(clip, ui->mouse)) {
         app->file_drag_target = PR_FDROP_EDITOR;
-        pr_plat_push_rect(ui->plat, r, pr_rgba(0xE85D44, 0.05f), clip, 0.0f, 0.0f, 0.5f);
+        pr_plat_push_rect(ui->plat, r, pr_rgba(0xEB5E43, 0.05f), clip, 0.0f, 0.0f, 0.5f);
         pr_plat_push_rect(ui->plat, pr_rect(r.x0 + 2.0f, r.y0 + 2.0f, r.x1 - 2.0f, r.y1 - 2.0f),
-                          pr_rgba(0xE85D44, 0.55f), clip, 6.0f, 1.5f, 0.5f);
+                          pr_rgba(0xEB5E43, 0.55f), clip, 6.0f, 1.5f, 0.5f);
     }
 
     PrRect hdr = pr_rect(r.x0, r.y0, r.x1, r.y0 + 32.0f);
@@ -2099,7 +2099,7 @@ static void draw_view_telemetry(PrApp *app, PrRect r, PrRect clip) {
 
     for (int i = 0; i < 5; i++) {
         PrRect rr = pr_rect(r.x0 + pad, y, r.x1 - pad, y + row_h);
-        if (i % 2 == 0) pr_plat_push_rect(ui->plat, rr, pr_rgba(0xFFFFFF, 0.025f), clip, 3.0f, 0.0f, 0.5f);
+        if (i % 2 == 0) pr_plat_push_rect(ui->plat, rr, pr_rgba(0x7EB0F5, 0.035f), clip, 3.0f, 0.0f, 0.5f);
         float vw = pr_plat_measure_text(ui->plat, PR_FONT_MONO_BOLD, 11.0f, vals[i], strlen(vals[i]));
         PrRect lclip = pr_rect_intersect(pr_rect(rr.x0, rr.y0, rr.x1 - vw - 12.0f, rr.y1), clip);
         pr_plat_draw_text(ui->plat, PR_FONT_UI, 11.0f, (PrVec2){rr.x0 + 6.0f, rr.y0 + 3.0f}, ui->theme.text_muted, lclip, labels[i], strlen(labels[i]));
@@ -2361,7 +2361,7 @@ static void draw_view_trace(PrApp *app, PrRect r, PrRect clip) {
                 float ch = 22.0f + body_h;
                 PrRect tc = pr_rect(body.x0 + pad, y, body.x1 - pad - 6.0f, y + ch);
                 if (tc.y1 >= sc.clip.y0 && tc.y0 <= sc.clip.y1) {
-                    pr_plat_push_rect(ui->plat, tc, pr_rgb(0x14171D), sc.clip, 4.0f, 0.0f, 0.5f);
+                    pr_plat_push_rect(ui->plat, tc, ui->theme.bg_card, sc.clip, 4.0f, 0.0f, 0.5f);
                     pr_plat_push_rect(ui->plat, pr_rect(tc.x0, tc.y0, tc.x0 + 2.5f, tc.y1), ui->theme.amber, sc.clip, 0.0f, 0.0f, 0.5f);
                     PrRect hhit = pr_rect(tc.x0, tc.y0, tc.x1, tc.y0 + 22.0f);
                     uint64_t hk = pr_ui_hash("tr_th") ^ ((uint64_t)(cur_turn * 300 + k + 1) * 0x9E3779B97F4A7C15ULL);
@@ -2393,7 +2393,7 @@ static void draw_view_trace(PrApp *app, PrRect r, PrRect clip) {
                 if (tc.y1 >= sc.clip.y0 && tc.y0 <= sc.clip.y1) {
                     PrColor stripe = (te->status == PR_TOOL_DONE) ? ui->theme.green
                                    : (te->status == PR_TOOL_ERROR ? ui->theme.red : ui->theme.purple);
-                    pr_plat_push_rect(ui->plat, tc, pr_rgb(0x161B23), sc.clip, 4.0f, 0.0f, 0.5f);
+                    pr_plat_push_rect(ui->plat, tc, ui->theme.bg_card, sc.clip, 4.0f, 0.0f, 0.5f);
                     pr_plat_push_rect(ui->plat, pr_rect(tc.x0, tc.y0, tc.x0 + 2.5f, tc.y1), stripe, sc.clip, 0.0f, 0.0f, 0.5f);
                     pr_plat_push_rect(ui->plat, tc, ui->theme.border, sc.clip, 4.0f, 1.0f, 0.5f);
 
@@ -2570,7 +2570,7 @@ static void draw_view_backlinks(PrApp *app, PrRect r, PrRect clip) {
                 if (px + pw > body.x1 - pad - 6.0f && px > body.x0 + pad) { px = body.x0 + pad; y += 22.0f; }
                 PrRect pr = pr_rect(px, y, px + pw, y + 19.0f);
                 uint64_t k = pr_ui_hash("bl_out") ^ ((uint64_t)(j + 1) * 0x9E3779B97F4A7C15ULL);
-                if (pr_ui_pill(ui, k, pr, sc.clip, lbl, pr_rgba(0xB388FF, 0.16f), ui->theme.purple)) {
+                if (pr_ui_pill(ui, k, pr, sc.clip, lbl, pr_rgba(0xB69AF7, 0.16f), ui->theme.purple)) {
                     snprintf(create_wl, sizeof(create_wl), "%s", cur_note->links[j].target);
                 }
                 bool bbl = (pr_rect_w(ui->blacklist_rect) > 0.0f && pr_rect_contains(ui->blacklist_rect, ui->mouse));
@@ -2715,7 +2715,7 @@ static void draw_view_sessions(PrApp *app, PrRect r, PrRect clip) {
                 if (sig.hovered) pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
                 if (sig.clicked) snprintf(load_id, sizeof(load_id), "%s", m->id);
 
-                PrColor bg = is_act ? pr_rgba(0xE85D44, 0.14f) : (sig.hovered ? ui->theme.bg_hover : ui->theme.bg_card);
+                PrColor bg = is_act ? pr_rgba(0xEB5E43, 0.14f) : (sig.hovered ? ui->theme.bg_hover : ui->theme.bg_card);
                 pr_plat_push_rect(ui->plat, row, bg, sc.clip, 6.0f, 0.0f, 0.5f);
                 if (is_act) {
                     pr_plat_push_rect(ui->plat, pr_rect(row.x0, row.y0 + 5.0f, row.x0 + 2.5f, row.y1 - 5.0f), ui->theme.accent, sc.clip, 1.0f, 0.0f, 0.5f);
@@ -2917,7 +2917,7 @@ static void draw_top_bar(PrApp *app, PrRect r, PrRect clip) {
 
         if (pr_ui_pill(ui, pr_ui_hash("top_tools_btn"), pr_rect(rx - 54.0f, cy + 1.0f, rx, cy + 21.0f), clip,
                        tools_on ? "Tools" : "No Tools",
-                       tools_on ? ui->theme.bg_card : pr_rgba(0xDFB775, 0.14f),
+                       tools_on ? ui->theme.bg_card : pr_rgba(0xECC276, 0.14f),
                        tools_on ? ui->theme.text_muted : ui->theme.amber)) {
             pr_ipc_set_tools_enabled(&app->ipc, !tools_on);
         }
@@ -2925,7 +2925,7 @@ static void draw_top_bar(PrApp *app, PrRect r, PrRect clip) {
 
         if (pr_ui_pill(ui, pr_ui_hash("top_ro_btn"), pr_rect(rx - 78.0f, cy + 1.0f, rx, cy + 21.0f), clip,
                        ro_mode ? "Read-Only" : "Read-Write",
-                       ro_mode ? pr_rgba(0xDFB775, 0.16f) : ui->theme.bg_card,
+                       ro_mode ? pr_rgba(0xECC276, 0.16f) : ui->theme.bg_card,
                        ro_mode ? ui->theme.amber : ui->theme.text_muted)) {
             pr_ipc_set_read_only(&app->ipc, !ro_mode);
         }
@@ -3240,7 +3240,7 @@ static void draw_vault_modal(PrApp *app) {
         PrUiSignal sig = pr_ui_interact(ui, vk, rr, box);
         if (sig.hovered) pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
         if (sig.clicked) snprintf(switch_to, sizeof(switch_to), "%s", ve->path);
-        pr_plat_push_rect(ui->plat, rr, (i == 0) ? pr_rgba(0xB388FF, 0.14f) : (sig.hovered ? ui->theme.bg_hover : pr_rgb(0x13161C)),
+        pr_plat_push_rect(ui->plat, rr, (i == 0) ? pr_rgba(0xB69AF7, 0.16f) : (sig.hovered ? ui->theme.bg_hover : ui->theme.bg_card),
                           box, 4.0f, 0.0f, 0.5f);
         pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 12.0f, (PrVec2){rr.x0 + 10.0f, rr.y0 + 6.0f},
                           ui->theme.text, box, ve->name, strlen(ve->name));
@@ -3325,7 +3325,7 @@ static void draw_file_menu(PrApp *app) {
     pr_plat_push_rect(ui->plat, pr_rect(box.x0 + 2.0f, box.y0 + 4.0f, box.x1 + 2.0f, box.y1 + 6.0f),
                       pr_rgba(0x000000, 0.38f), vp, 8.0f, 0.0f, 2.0f);
     pr_plat_push_rect(ui->plat, box, ui->theme.bg_card, vp, 7.0f, 0.0f, 0.5f);
-    pr_plat_push_rect(ui->plat, box, pr_rgba(0xFFFFFF, 0.13f), vp, 7.0f, 1.0f, 0.5f);
+    pr_plat_push_rect(ui->plat, box, pr_rgba(0x7DAEE8, 0.24f), vp, 7.0f, 1.0f, 0.5f);
 
     int chosen = 0;
     float y = box.y0 + 5.0f;
@@ -3341,10 +3341,10 @@ static void draw_file_menu(PrApp *app) {
         pr_ui_obs_record(ui, "menu_item", items[i].label, rr, box, sig.hovered);
         if (sig.hovered) {
             pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
-            PrColor hbg = items[i].danger ? pr_rgba(0xE06C75, 0.16f) : ui->theme.bg_hover;
+            PrColor hbg = items[i].danger ? pr_rgba(0xF06E6A, 0.16f) : ui->theme.bg_hover;
             pr_plat_push_rect(ui->plat, rr, hbg, box, 5.0f, 0.0f, 0.5f);
         }
-        PrColor fg = items[i].danger ? (sig.hovered ? ui->theme.red : pr_rgba(0xE06C75, 0.85f))
+        PrColor fg = items[i].danger ? (sig.hovered ? ui->theme.red : pr_rgba(0xF06E6A, 0.85f))
                                      : (sig.hovered ? ui->theme.text : ui->theme.text_muted);
         pr_plat_draw_text(ui->plat, PR_FONT_UI, 12.0f, (PrVec2){rr.x0 + 9.0f, rr.y0 + 5.0f},
                           fg, box, items[i].label, strlen(items[i].label));
@@ -3822,7 +3822,7 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
         float gw = pr_plat_measure_text(ui->plat, PR_FONT_UI_BOLD, 11.5f, glbl, strlen(glbl)) + 20.0f;
         PrRect gr = pr_rect(ui->mouse.x + 12.0f, ui->mouse.y - 12.0f, ui->mouse.x + 12.0f + gw, ui->mouse.y + 12.0f);
         pr_plat_push_rect(ui->plat, gr, ui->theme.bg_card, vp, 6.0f, 0.0f, 0.5f);
-        pr_plat_push_rect(ui->plat, gr, (app->file_drag_target != PR_FDROP_NONE) ? ui->theme.accent : pr_rgba(0xFFFFFF, 0.16f), vp, 6.0f, 1.0f, 0.5f);
+        pr_plat_push_rect(ui->plat, gr, (app->file_drag_target != PR_FDROP_NONE) ? ui->theme.accent : pr_rgba(0x7DAEE8, 0.24f), vp, 6.0f, 1.0f, 0.5f);
         pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 11.5f, (PrVec2){gr.x0 + 10.0f, gr.y0 + 4.0f},
                           ui->theme.text, vp, glbl, strlen(glbl));
     }
@@ -3886,7 +3886,7 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
             if (ty + 24.0f > vp.y1 - 8.0f) ty = app->hover_url_rect.y0 - 29.0f;
             PrRect tr = pr_rect(tx, ty, tx + tw, ty + 23.0f);
             pr_plat_push_rect(ui->plat, tr, ui->theme.bg_card, vp, 5.0f, 0.0f, 0.5f);
-            pr_plat_push_rect(ui->plat, tr, copied_now ? ui->theme.green : pr_rgba(0xFFFFFF, 0.14f), vp, 5.0f, 1.0f, 0.5f);
+            pr_plat_push_rect(ui->plat, tr, copied_now ? ui->theme.green : pr_rgba(0x7DAEE8, 0.22f), vp, 5.0f, 1.0f, 0.5f);
             PrRect tclip = pr_rect_intersect(pr_rect(tr.x0 + 8.0f, tr.y0, tr.x1 - 8.0f, tr.y1), vp);
             pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.5f, (PrVec2){tr.x0 + 9.0f, tr.y0 + 5.0f},
                               copied_now ? ui->theme.green : ui->theme.text_muted, tclip, tip, strlen(tip));

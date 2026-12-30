@@ -399,7 +399,7 @@ static id<MTLCommandBuffer> encode_rects_pass(PrPlatform *p, id<MTLTexture> targ
     rp.colorAttachments[0].texture = target_tex;
     rp.colorAttachments[0].loadAction = MTLLoadActionClear;
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-    rp.colorAttachments[0].clearColor = MTLClearColorMake(0.063, 0.071, 0.086, 1.0); /* #101216 */
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0.051, 0.082, 0.137, 1.0); /* #0D1523 */
 
     id<MTLCommandBuffer> cb = [p->queue commandBuffer];
     dispatch_semaphore_t sem = p->inflight_sem;
@@ -960,7 +960,7 @@ PrPlatform *pr_plat_create(const PrWindowConfig *cfg) {
         p->window.titleVisibility = NSWindowTitleHidden;
         p->window.titlebarAppearsTransparent = YES;
         p->window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-        p->window.backgroundColor = [NSColor colorWithRed:0.067 green:0.075 blue:0.090 alpha:1.0];
+        p->window.backgroundColor = [NSColor colorWithRed:0.051 green:0.082 blue:0.137 alpha:1.0];
         p->window.acceptsMouseMovedEvents = YES;
         [p->window center];
 
