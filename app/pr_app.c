@@ -320,6 +320,25 @@ static void app_focus_view(PrApp *app, int view_id) {
     }
 }
 
+static void app_sync_active_editor_hint(PrApp *app) {
+    if (!app->viewer_abs_path[0]) {
+        pr_ipc_set_active_note(&app->ipc, "");
+        return;
+    }
+    size_t mlen = strlen(app->memories_dir);
+    if (mlen > 0 && strncmp(app->viewer_abs_path, app->memories_dir, mlen) == 0 &&
+        app->viewer_abs_path[mlen] == '/') {
+        const char *bn = app->viewer_abs_path + mlen + 1;
+        size_t bl = strlen(bn);
+        if (bl > 3 && strcasecmp(bn + bl - 3, ".md") == 0) bl -= 3;
+        char hint[160];
+        snprintf(hint, sizeof(hint), "memory:%.*s", (int)(bl < 120 ? bl : 120), bn);
+        pr_ipc_set_active_note(&app->ipc, hint);
+    } else {
+        pr_ipc_set_active_note(&app->ipc, app->viewer_title);
+    }
+}
+
 void pr_app_open_file_at(PrApp *app, const char *abs_path, const char *display_title, int target_line) {
     if (!abs_path || !abs_path[0]) return;
     strncpy(app->viewer_abs_path, abs_path, sizeof(app->viewer_abs_path) - 1);
@@ -389,7 +408,7 @@ void pr_app_open_file_at(PrApp *app, const char *abs_path, const char *display_t
         free(raw);
         app->viewer_mode = PR_VIEWER_TEXT;
         if (pr_editor_load_file(&app->editor, abs_path, app->viewer_title, target_line)) {
-            pr_ipc_set_active_note(&app->ipc, app->viewer_title);
+            app_sync_active_editor_hint(app);
         } else if (app->editor.abs_path[0]) {
             snprintf(app->viewer_abs_path, sizeof(app->viewer_abs_path), "%s", app->editor.abs_path);
             snprintf(app->viewer_title, sizeof(app->viewer_title), "%s", app->editor.rel_path);
@@ -1871,7 +1890,7 @@ static bool vrule_text_matches(const PrApp *app) { return vrule_is_text_like(app
 static void vrule_text_activate(PrApp *app) {
     if (app->viewer_abs_path[0] && strcmp(app->editor.abs_path, app->viewer_abs_path) != 0) {
         (void)pr_editor_load_file(&app->editor, app->viewer_abs_path, app->viewer_title, 0);
-        pr_ipc_set_active_note(&app->ipc, app->viewer_title);
+        app_sync_active_editor_hint(app);
     }
 }
 static void vrule_text_toolbar(PrApp *app, PrRect hdr, PrRect clip, float *io_rx) {

@@ -159,6 +159,14 @@ int main(void) {
     assert(r.ok && strstr(r.output.data, "BETA_DELTA") != NULL && strstr(r.output.data, "GAMMA_OMEGA") != NULL);
     pr_tool_result_free(&r);
 
+    /* Trying read_file / file_map on a saved memory redirects clearly to load_memory / read_memory */
+    exec_helper(&tools, "read_file", "{\"path\":\"overview.md\"}", &r);
+    assert(!r.ok && strstr(r.output.data, "load_memory('overview')") != NULL);
+    pr_tool_result_free(&r);
+    exec_helper(&tools, "file_map", "{\"path\":\"notes/overview.md\"}", &r);
+    assert(!r.ok && strstr(r.output.data, "read_memory('overview')") != NULL);
+    pr_tool_result_free(&r);
+
     /* System prompt carries compact 1-line index with title + 1-line preview (no full body dump!) */
     PrBuf sysp = {0};
     pr_tools_build_system_prompt(&tools, &sysp);

@@ -887,7 +887,7 @@ void pr_tools_build_system_prompt(const PrTools *t, PrBuf *out) {
 
     if (n_mems > 0) {
         qsort(names, (size_t)n_mems, sizeof(char *), cmp_str_ptr);
-        pr_buf_puts(out, "\nSaved memories for this workspace (on disk — call load_memory(name) to load into active memory, unload_memory(name) to free):\n");
+        pr_buf_puts(out, "\nSaved memories for this workspace (stored in app data, NOT inside the workspace folder — use load_memory(name) or read_memory(name), never read_file/grep/bash):\n");
         for (int i = 0; i < n_mems; i++) {
             char p[1024];
             snprintf(p, sizeof(p), "%s/%s", t->memories_dir, names[i]);
@@ -1252,6 +1252,20 @@ static void append_trimmed_snippet(PrBuf *out, const char *s, size_t len, size_t
 }
 
 /* Universal <2ms C11 structural map of ANY file (code, CSV/TSV, JSON/YAML/TOML, Markdown, logs, transcripts) */
+static void sanitize_slug(const char *in, char out[96]);
+
+static bool match_saved_memory_hint(const PrTools *t, const char *path_arg, char out_slug[96]) {
+    if (!t || !t->memories_dir[0] || !path_arg || !path_arg[0]) return false;
+    const char *base = strrchr(path_arg, '/');
+    base = base ? (base + 1) : path_arg;
+    if (!base[0]) return false;
+    sanitize_slug(base, out_slug);
+    char mp[640];
+    snprintf(mp, sizeof(mp), "%s/%s.md", t->memories_dir, out_slug);
+    struct stat st;
+    return (stat(mp, &st) == 0 && S_ISREG(st.st_mode));
+}
+
 static void exec_file_map(PrTools *t, const char *args_json, PrToolResult *res) {
     PrBuf path_arg = {0};
     pr_json_get_str(args_json, "path", &path_arg);
@@ -1266,8 +1280,16 @@ static void exec_file_map(PrTools *t, const char *args_json, PrToolResult *res) 
     char abs_p[1024], norm_rel[512];
     if (!resolve_scoped_path(t, path_arg.data, false, abs_p, norm_rel)) {
         res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "file_map(%s) -> not found", path_arg.data);
-        pr_buf_printf(&res->output, "Error: file '%s' not found inside workspace.", path_arg.data);
+        char mslug[96];
+        if (match_saved_memory_hint(t, path_arg.data, mslug)) {
+            snprintf(res->summary, sizeof(res->summary), "file_map(%s) -> saved memory", path_arg.data);
+            pr_buf_printf(&res->output,
+                          "Error: '%s' is not a workspace file — it is a saved Memory in app data. Call load_memory('%s') or read_memory('%s') instead.",
+                          path_arg.data, mslug, mslug);
+        } else {
+            snprintf(res->summary, sizeof(res->summary), "file_map(%s) -> not found", path_arg.data);
+            pr_buf_printf(&res->output, "Error: file '%s' not found inside workspace.", path_arg.data);
+        }
         pr_buf_free(&path_arg);
         return;
     }
@@ -1665,8 +1687,16 @@ static void exec_grep(PrTools *t, const char *args_json, PrToolResult *res) {
     const char *rel = path_arg.data ? path_arg.data : "";
     if (!resolve_scoped_path(t, rel, false, abs_p, norm_rel)) {
         res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "grep(%s) -> bad path", pat.data);
-        pr_buf_printf(&res->output, "Error: path '%s' not found inside workspace.", rel);
+        char mslug[96];
+        if (match_saved_memory_hint(t, rel, mslug)) {
+            snprintf(res->summary, sizeof(res->summary), "grep(%s) -> saved memory", pat.data);
+            pr_buf_printf(&res->output,
+                          "Error: '%s' is not a workspace file — it is a saved Memory in app data. Call load_memory('%s') or read_memory('%s') instead.",
+                          rel, mslug, mslug);
+        } else {
+            snprintf(res->summary, sizeof(res->summary), "grep(%s) -> bad path", pat.data);
+            pr_buf_printf(&res->output, "Error: path '%s' not found inside workspace.", rel);
+        }
         goto done;
     }
 
@@ -1794,8 +1824,16 @@ static void read_file_range(PrTools *t, const char *rel, int start_line, int end
     char abs_p[1024], norm_rel[512];
     if (!resolve_scoped_path(t, rel, false, abs_p, norm_rel)) {
         res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "read(%s) -> not found", rel);
-        pr_buf_printf(&res->output, "Error: file '%s' not found inside workspace.", rel);
+        char mslug[96];
+        if (match_saved_memory_hint(t, rel, mslug)) {
+            snprintf(res->summary, sizeof(res->summary), "read(%s) -> saved memory", rel);
+            pr_buf_printf(&res->output,
+                          "Error: '%s' is not a workspace file — it is a saved Memory in app data. Call load_memory('%s') or read_memory('%s') instead.",
+                          rel, mslug, mslug);
+        } else {
+            snprintf(res->summary, sizeof(res->summary), "read(%s) -> not found", rel);
+            pr_buf_printf(&res->output, "Error: file '%s' not found inside workspace.", rel);
+        }
         return;
     }
 

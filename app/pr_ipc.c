@@ -1887,7 +1887,14 @@ static void *agent_worker_main(void *arg) {
     PrBuf full_user = {0};
     pthread_mutex_lock(&ipc->mu);
     if (ipc->active_note_rel[0]) {
-        pr_buf_printf(&full_user, "[Currently open in editor: %s]\n", ipc->active_note_rel);
+        if (strncmp(ipc->active_note_rel, "memory:", 7) == 0 && ipc->active_note_rel[7]) {
+            const char *ms = ipc->active_note_rel + 7;
+            pr_buf_printf(&full_user,
+                          "[Currently open in editor: saved memory '%s' (stored in app data, NOT a workspace file — use load_memory('%s') or read_memory('%s'), not read_file)]\n",
+                          ms, ms, ms);
+        } else {
+            pr_buf_printf(&full_user, "[Currently open in editor: %s]\n", ipc->active_note_rel);
+        }
     }
     if (ipc->tools.n_mounted_memories > 0) {
         int shown = 0;
