@@ -1538,24 +1538,6 @@ static bool md_find_marker(const char *s, size_t len, size_t from, const char *m
     return false;
 }
 
-static int md_parse_trailing_line(const char *s, size_t len) {
-    size_t p = 0;
-    while (p < len && (s[p] == ' ' || s[p] == '\t' || s[p] == ',' || s[p] == ':' || s[p] == '(' || s[p] == '`')) p++;
-    if (p >= len) return 0;
-    if (p + 5 <= len && strncasecmp(s + p, "lines", 5) == 0 && (p + 5 == len || !isalpha((unsigned char)s[p + 5]))) {
-        p += 5;
-    } else if (p + 4 <= len && strncasecmp(s + p, "line", 4) == 0 && (p + 4 == len || !isalpha((unsigned char)s[p + 4]))) {
-        p += 4;
-    } else if ((s[p] == 'L' || s[p] == 'l') && p + 1 < len && isdigit((unsigned char)s[p + 1])) {
-        p += 1;
-    } else {
-        return 0;
-    }
-    while (p < len && (s[p] == ' ' || s[p] == '\t' || s[p] == ':' || s[p] == '#' || s[p] == 'L' || s[p] == 'l')) p++;
-    if (p < len && isdigit((unsigned char)s[p])) return atoi(s + p);
-    return 0;
-}
-
 /* Parse inline Markdown (**bold**, __bold__, *italic*, `code`, [label](url), bare https://...,
  * and optionally [[Wiki Link]] / [[Wiki Link|alias]]) into parallel visible text + style bytes. */
 static size_t md_parse_inline(
@@ -1652,12 +1634,6 @@ static size_t md_parse_inline(
                         size_t tc = tgt_l < sizeof(ls->target) - 1 ? tgt_l : sizeof(ls->target) - 1;
                         memcpy(ls->target, tgt_s, tc);
                         ls->target[tc] = '\0';
-                        if (!strchr(ls->target, ':') && !strchr(ls->target, '#')) {
-                            int tln = md_parse_trailing_line(src + cl + 2, len - (cl + 2));
-                            if (tln > 0 && tc + 12 < sizeof(ls->target)) {
-                                snprintf(ls->target + tc, sizeof(ls->target) - tc, ":%d", tln);
-                            }
-                        }
                     }
                     i = cl + 2;
                     continue;
@@ -1690,13 +1666,6 @@ static size_t md_parse_inline(
                         size_t uc = u_l < sizeof(ls->target) - 1 ? u_l : sizeof(ls->target) - 1;
                         memcpy(ls->target, u_s, uc);
                         ls->target[uc] = '\0';
-                        if (strncmp(ls->target, "http://", 7) != 0 && strncmp(ls->target, "https://", 8) != 0 &&
-                            !strchr(ls->target, ':') && !strchr(ls->target, '#')) {
-                            int tln = md_parse_trailing_line(src + rp + 1, len - (rp + 1));
-                            if (tln > 0 && uc + 12 < sizeof(ls->target)) {
-                                snprintf(ls->target + uc, sizeof(ls->target) - uc, ":%d", tln);
-                            }
-                        }
                     }
                     i = rp + 1;
                     continue;

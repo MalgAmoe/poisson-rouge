@@ -700,21 +700,7 @@ static bool resolve_local_md_link(const PrApp *app, const char *href,
     const char *p = href;
     if (strncmp(p, "./", 2) == 0) p += 2;
     char clean[512];
-    snprintf(clean, sizeof(clean), "%s", p);
-
-    int line = 0;
-    char *hash = strchr(clean, '#');
-    if (hash) {
-        const char *lp = hash + 1;
-        if (*lp == 'L' || *lp == 'l') lp++;
-        if (isdigit((unsigned char)*lp)) line = atoi(lp);
-        *hash = '\0';
-    }
-    char *colon = strrchr(clean, ':');
-    if (colon && isdigit((unsigned char)colon[1])) {
-        if (line == 0) line = atoi(colon + 1);
-        *colon = '\0';
-    }
+    int line = split_target_line(p, clean, sizeof(clean));
     if (!clean[0]) return false;
     char abs_p[1280];
     snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, clean);
@@ -1246,25 +1232,6 @@ static int extract_verified_citations(const char *ws_root, const char *text, siz
         if (strstr(cand, "://") != NULL) continue; /* skip URLs */
 
         int line = split_target_line(cand, cand, sizeof(cand));
-        if (line == 0 && i < len) {
-            /* Also catch prose forms like "(wiring.md, lines 9764-9796)" or "wiring.md (line 42)" */
-            size_t p = i;
-            while (p < len && (text[p] == ' ' || text[p] == '\t' || text[p] == ',' ||
-                               text[p] == ':' || text[p] == '(' || text[p] == '`' || text[p] == ']')) p++;
-            if (p + 5 <= len && strncasecmp(text + p, "lines", 5) == 0 &&
-                (p + 5 == len || !isalpha((unsigned char)text[p + 5]))) {
-                p += 5;
-                while (p < len && (text[p] == ' ' || text[p] == '\t' || text[p] == ':' || text[p] == '#' || text[p] == 'L' || text[p] == 'l')) p++;
-                if (p < len && isdigit((unsigned char)text[p])) line = atoi(text + p);
-            } else if (p + 4 <= len && strncasecmp(text + p, "line", 4) == 0 &&
-                       (p + 4 == len || !isalpha((unsigned char)text[p + 4]))) {
-                p += 4;
-                while (p < len && (text[p] == ' ' || text[p] == '\t' || text[p] == ':' || text[p] == '#' || text[p] == 'L' || text[p] == 'l')) p++;
-                if (p < len && isdigit((unsigned char)text[p])) line = atoi(text + p);
-            } else if (p + 1 < len && (text[p] == 'L' || text[p] == 'l') && isdigit((unsigned char)text[p + 1])) {
-                line = atoi(text + p + 1);
-            }
-        }
         if (cand[0] == '/' || strstr(cand, "..") != NULL) continue;
 
         /* Deduplicate */
