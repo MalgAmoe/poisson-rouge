@@ -21,8 +21,6 @@ extern "C" {
 #define PR_MAX_TOOL_CHARS    12000
 #define PR_MAX_BATCH_CHARS   24000
 
-struct PrWeb;
-
 typedef struct {
     char  *data;
     size_t len;
@@ -133,7 +131,6 @@ typedef struct PrTools {
     char   scratch_dir[512];    /* ephemeral /tmp/pr_research/<hash>/scratch (Seatbelt safe) */
 
     bool   read_only_mode;      /* when true: hides edit/write, sandboxes bash */
-    bool   enable_web;          /* when true: exposes web_search / visit_page */
     bool   memories_dirty;      /* set when save_memory/delete_memory modifies memories on disk */
     bool   pins_dirty;          /* set when pin_file/unpin_file modifies pins */
     bool   memory_mounts_dirty; /* set when load_memory/unload_memory/save_memory updates mounted memories */
@@ -167,9 +164,6 @@ typedef struct PrTools {
     PrBgJob jobs[PR_MAX_BG_JOBS];
     int     next_job_id;
     int     next_output_id;
-
-    /* Optional local browser subsystem */
-    struct PrWeb *web;
 
     /* Optional cancellation check */
     bool (*is_cancelled)(void *ud);

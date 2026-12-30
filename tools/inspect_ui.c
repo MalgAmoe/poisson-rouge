@@ -25,7 +25,6 @@ static void write_snapshot_json(const PrApp *app, const PrUiObs *obs,
     pr_buf_printf(&j, "  \"pos\": %u,\n  \"max_seq\": %u,\n", app->ipc.pos, app->ipc.max_seq);
     pr_buf_printf(&j, "  \"n_turns\": %d,\n", app->ipc.n_turns);
     pr_buf_printf(&j, "  \"palette_open\": %s,\n", app->palette_open ? "true" : "false");
-    pr_buf_printf(&j, "  \"approval_pending\": %s,\n", app->ipc.approval.pending ? "true" : "false");
     pr_buf_puts(&j, "  \"status_msg\": ");
     pr_buf_json_str(&j, app->ipc.status_msg, strlen(app->ipc.status_msg));
     pr_buf_puts(&j, ",\n  \"widgets\": [\n");
@@ -311,19 +310,6 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         a->role = PR_TURN_ASSISTANT;
         const char *st = "[TOOL_CALLS]run_python[CALL_ID]call_01[ARGS]{\"code\":\"import hashlib, os\\nfor root, _, files in os.walk('.'):\\n    for f in files:\\n        ...";
         pr_str_append(&a->streaming_tools, st, strlen(st));
-    } else if (strcmp(name, "browser-approval") == 0) {
-        populate_telemetry(&app->ipc);
-        focus_panel_view(app, VIEW_CONVERSATION);
-        focus_panel_view(app, VIEW_TELEMETRY);
-        app->ipc.state = PR_CONN_TOOL_EXEC;
-        app->ipc.agent_busy = true;
-        app->ipc.approval.pending = true;
-        snprintf(app->ipc.approval.action, sizeof(app->ipc.approval.action), "web_search");
-        snprintf(app->ipc.approval.target, sizeof(app->ipc.approval.target), "Apple M5 Metal 4 tensor ops documentation");
-        snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg), "Waiting for browser approval...");
-        PrTurn *u = &app->ipc.turns[app->ipc.n_turns++];
-        u->role = PR_TURN_USER;
-        pr_str_append(&u->text, "Look up Apple Metal 4 tensor op docs online.", 44);
     } else if (strcmp(name, "command-palette") == 0) {
         populate_telemetry(&app->ipc);
         /* Step 1: initial frame + find Read-Write pill coords behind modal */
@@ -875,7 +861,6 @@ int main(int argc, char **argv) {
         "text-selection",
         "markdown-chat",
         "streaming-tool-viz",
-        "browser-approval",
         "command-palette",
         "file-viewer",
         "kv-inspector",

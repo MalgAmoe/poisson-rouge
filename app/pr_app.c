@@ -1420,12 +1420,8 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
     float ed_pref_h = pr_ui_text_edit_preferred_height(ui, &app->composer, ed_w, 48.0f, max_comp_h - 20.0f);
     float composer_h = ed_pref_h + 20.0f;
 
-    /* Check if a browser approval banner is pending or KV context is nearly full */
+    /* Check if KV context is nearly full */
     pthread_mutex_lock(&app->ipc.mu);
-    bool appr_pending = app->ipc.approval.pending;
-    char appr_act[32], appr_tgt[512];
-    snprintf(appr_act, sizeof(appr_act), "%s", app->ipc.approval.action);
-    snprintf(appr_tgt, sizeof(appr_tgt), "%s", app->ipc.approval.target);
     bool is_busy = app->ipc.agent_busy ||
                    app->ipc.state == PR_CONN_STREAMING ||
                    app->ipc.state == PR_CONN_PREFILLING ||
@@ -1439,10 +1435,8 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
 
     if (memories_dirty) pr_app_refresh_memories(app);
 
-    float appr_h = appr_pending ? 58.0f : 0.0f;
-    float warn_h = (!appr_pending && kv_high) ? 32.0f : 0.0f;
-    PrRect log_r = pr_rect(r.x0, r.y0, r.x1, r.y1 - composer_h - appr_h - warn_h - 1.0f);
-    PrRect appr_r = pr_rect(r.x0, r.y1 - composer_h - appr_h, r.x1, r.y1 - composer_h);
+    float warn_h = kv_high ? 32.0f : 0.0f;
+    PrRect log_r = pr_rect(r.x0, r.y0, r.x1, r.y1 - composer_h - warn_h - 1.0f);
     PrRect warn_r = pr_rect(r.x0, r.y1 - composer_h - warn_h, r.x1, r.y1 - composer_h);
     PrRect comp_bar = pr_rect(r.x0, r.y1 - composer_h, r.x1, r.y1);
 
@@ -1776,7 +1770,7 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
     }
 
     /* Inline Context-Nearly-Full Warning Banner with 1-click Compact Now */
-    if (!appr_pending && kv_high) {
+    if (kv_high) {
         pr_plat_push_rect(ui->plat, warn_r, pr_rgb(0x241D14), clip, 0.0f, 0.0f, 0.5f);
         pr_plat_push_rect(ui->plat, pr_rect(warn_r.x0, warn_r.y0, warn_r.x1, warn_r.y0 + 1.5f), ui->theme.amber, clip, 0.0f, 0.0f, 0.5f);
         char wmsg[160];
@@ -1794,31 +1788,6 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
                              clip, "Reset", false)) {
                 pr_ipc_reset(&app->ipc);
             }
-        }
-    }
-
-    /* Inline Web Approval Bar (when web_search / visit_page awaits user consent) */
-    if (appr_pending) {
-        pr_plat_push_rect(ui->plat, appr_r, pr_rgb(0x231719), clip, 0.0f, 0.0f, 0.5f);
-        pr_plat_push_rect(ui->plat, pr_rect(appr_r.x0, appr_r.y0, appr_r.x1, appr_r.y0 + 2.0f), ui->theme.accent, clip, 0.0f, 0.0f, 0.5f);
-        char msg[600];
-        snprintf(msg, sizeof(msg), "BROWSER APPROVAL (%s): %s", appr_act, appr_tgt);
-        PrRect mclip = pr_rect_intersect(pr_rect(appr_r.x0 + 12.0f, appr_r.y0 + 6.0f, appr_r.x1 - 12.0f, appr_r.y0 + 26.0f), clip);
-        pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 11.5f, (PrVec2){appr_r.x0 + 12.0f, appr_r.y0 + 8.0f},
-                          ui->theme.accent, mclip, msg, strlen(msg));
-
-        float bx = appr_r.x0 + 12.0f;
-        float by = appr_r.y0 + 28.0f;
-        if (pr_ui_button(ui, pr_ui_hash("web_allow_once"), pr_rect(bx, by, bx + 92.0f, by + 22.0f), clip, "Allow Once", true)) {
-            pr_ipc_resolve_approval(&app->ipc, PR_WEB_ALLOW_ONCE);
-        }
-        bx += 98.0f;
-        if (pr_ui_button(ui, pr_ui_hash("web_allow_sess"), pr_rect(bx, by, bx + 114.0f, by + 22.0f), clip, "Allow Session", false)) {
-            pr_ipc_resolve_approval(&app->ipc, PR_WEB_ALLOW_SESSION);
-        }
-        bx += 120.0f;
-        if (pr_ui_button(ui, pr_ui_hash("web_deny"), pr_rect(bx, by, bx + 68.0f, by + 22.0f), clip, "Deny", false)) {
-            pr_ipc_resolve_approval(&app->ipc, PR_WEB_DENY);
         }
     }
 

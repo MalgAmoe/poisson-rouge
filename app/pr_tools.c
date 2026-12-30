@@ -1,7 +1,6 @@
 #define _DARWIN_C_SOURCE 1
 
 #include "pr_tools.h"
-#include "pr_web.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -564,7 +563,6 @@ void pr_tools_set_workspace(PrTools *t, const char *workspace_root) {
 void pr_tools_init(PrTools *t, const char *workspace_root, bool read_only_mode) {
     memset(t, 0, sizeof(*t));
     t->read_only_mode = read_only_mode;
-    t->enable_web = true;
     t->next_job_id = 1;
     pr_tools_set_workspace(t, workspace_root ? workspace_root : ".");
 }
@@ -736,18 +734,6 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
         "\"end_line\":{\"type\":\"integer\",\"description\":\"1-indexed inclusive end line (default start+149)\"}},"
         "\"required\":[\"id\"]}}}"
     );
-
-    if (t->enable_web) {
-        pr_buf_puts(out,
-            ",{\"type\":\"function\",\"function\":{\"name\":\"web_search\","
-            "\"description\":\"Search the web (requires user approval). Returns numbered titles, URLs, and snippets.\","
-            "\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search query\"}},\"required\":[\"query\"]}}},"
-
-            "{\"type\":\"function\",\"function\":{\"name\":\"visit_page\","
-            "\"description\":\"Fetch an HTTP(S) URL (requires user approval) and extract readable markdown content and links.\","
-            "\"parameters\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"HTTP(S) URL to fetch\"}},\"required\":[\"url\"]}}}"
-        );
-    }
 
     pr_buf_puts(out, "]");
 }
@@ -2825,72 +2811,6 @@ static void exec_read_memory(PrTools *t, const char *args_json, PrToolResult *re
     pr_buf_free(&name);
 }
 
-/* ---------- Web Search & Page Fetch Tools (via pr_web.h) ---------- */
-
-static void exec_web_search(PrTools *t, const char *args_json, PrToolResult *res) {
-    PrBuf q = {0};
-    pr_json_get_str(args_json, "query", &q);
-    if (!q.data || !q.data[0]) {
-        res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "web_search -> empty query");
-        pr_buf_puts(&res->output, "Error: web_search requires 'query'.");
-        pr_buf_free(&q);
-        return;
-    }
-    if (!t->web) {
-        res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "web_search -> unavailable");
-        pr_buf_puts(&res->output, "Error: web subsystem is not initialized.");
-        pr_buf_free(&q);
-        return;
-    }
-    char err[256] = {0};
-    char *out = pr_web_search(t->web, q.data, err, sizeof(err));
-    if (!out) {
-        res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "search(\"%s\") -> %s", q.data, err[0] ? err : "failed");
-        pr_buf_printf(&res->output, "Error: web_search failed: %s", err[0] ? err : "unknown error");
-    } else {
-        res->ok = true;
-        snprintf(res->summary, sizeof(res->summary), "search \"%s\"", q.data);
-        pr_buf_puts(&res->output, out);
-        free(out);
-    }
-    pr_buf_free(&q);
-}
-
-static void exec_visit_page(PrTools *t, const char *args_json, PrToolResult *res) {
-    PrBuf url = {0};
-    pr_json_get_str(args_json, "url", &url);
-    if (!url.data || !url.data[0]) {
-        res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "visit_page -> empty url");
-        pr_buf_puts(&res->output, "Error: visit_page requires 'url'.");
-        pr_buf_free(&url);
-        return;
-    }
-    if (!t->web) {
-        res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "visit_page -> unavailable");
-        pr_buf_puts(&res->output, "Error: web subsystem is not initialized.");
-        pr_buf_free(&url);
-        return;
-    }
-    char err[256] = {0};
-    char *out = pr_web_visit_page(t->web, url.data, err, sizeof(err));
-    if (!out) {
-        res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "visit(%s) -> %s", url.data, err[0] ? err : "failed");
-        pr_buf_printf(&res->output, "Error: visit_page failed: %s", err[0] ? err : "unknown error");
-    } else {
-        res->ok = true;
-        snprintf(res->summary, sizeof(res->summary), "visited %s", url.data);
-        pr_buf_puts(&res->output, out);
-        free(out);
-    }
-    pr_buf_free(&url);
-}
-
 static bool is_supported_visual_ext(const char *path) {
     const char *dot = strrchr(path, '.');
     if (!dot) return false;
@@ -3257,8 +3177,6 @@ void pr_tools_execute(PrTools *t, const PrToolCall *call, PrToolResult *out) {
     else if (strcmp(call->name, "pin_file") == 0)           exec_pin_file(t, args, out);
     else if (strcmp(call->name, "unpin_file") == 0)         exec_unpin_file(t, args, out);
     else if (strcmp(call->name, "read_tool_output") == 0)   exec_read_tool_output(t, args, out);
-    else if (strcmp(call->name, "web_search") == 0)         exec_web_search(t, args, out);
-    else if (strcmp(call->name, "visit_page") == 0)         exec_visit_page(t, args, out);
     else {
         out->ok = false;
         snprintf(out->summary, sizeof(out->summary), "unknown tool '%s'", call->name);

@@ -9,7 +9,6 @@
 
 #include "pr_platform.h"
 #include "pr_tools.h"
-#include "pr_web.h"
 
 #define PR_SPARK_LEN      48
 #define PR_MAX_TURNS      128
@@ -107,19 +106,9 @@ typedef enum {
     PR_CONN_TOOL_EXEC,
 } PrConnState;
 
-/* Inline browser approval prompt (blocking agent worker, non-blocking UI) */
-typedef struct {
-    bool          pending;
-    bool          decided;
-    PrWebDecision decision;
-    char          action[32];
-    char          target[512];
-} PrApprovalReq;
-
 typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t  rpc_cv;
-    pthread_cond_t  approval_cv;
     pthread_t       reader_th;
     bool            reader_running;
     bool            reader_joinable;
@@ -142,9 +131,8 @@ typedef struct {
     char            rpc_expect_op[32]; /* optional op filter when expect_ev == "ok" */
     PrStr           rpc_last_line;
 
-    /* Native C11 companion tools & isolated browser */
+    /* Native C11 companion tools */
     PrTools         tools;
-    PrWeb          *web;
     bool            tools_enabled;
     bool            gc_tools;
     bool            base_initialized;
@@ -164,7 +152,6 @@ typedef struct {
     PrStr           compact_buf;          /* captured compaction summary (isolated from UI turns) */
     bool            kv_needs_sync;        /* true after loading a saved thread until KV is synced */
     char            pending_restore_ckpt[1024]; /* .prckpt to restore when Nano wakes / syncs */
-    PrApprovalReq   approval;
 
     char            sock_path[256];
     char            effort[16]; /* "low" | "high" | "max" */
@@ -237,7 +224,6 @@ void pr_ipc_set_active_note(PrIpc *ipc, const char *rel_path);
 void pr_ipc_set_effort(PrIpc *ipc, const char *effort);
 void pr_ipc_set_spawn_max_seq(PrIpc *ipc, uint32_t max_seq);
 bool pr_ipc_toggle_pin(PrIpc *ipc, const char *rel_path, char *err, size_t err_cap);
-void pr_ipc_resolve_approval(PrIpc *ipc, PrWebDecision decision);
 void pr_ipc_note_tool_mutation(PrIpc *ipc, const char *tool_name, const PrToolResult *tres);
 
 /* String helpers */

@@ -6,7 +6,7 @@
 
 #include "pr_ipc.h"
 
-/* Stubs so we can exercise the REAL pr_ipc.c + pr_tools.c + pr_web.c
+/* Stubs so we can exercise the REAL pr_ipc.c + pr_tools.c
  * end-to-end against a live `build/poisson_rouge --serve-sock` daemon. */
 void pr_plat_wakeup(PrPlatform *p) { (void)p; }
 double pr_plat_time_sec(void) {

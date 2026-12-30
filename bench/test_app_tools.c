@@ -1,99 +1,17 @@
-#include <arpa/inet.h>
 #include <assert.h>
-#include <netinet/in.h>
-#include <poll.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include "pr_tools.h"
-#include "pr_web.h"
 #include "pr_vault.h"
 #include "pr_sessions.h"
 
 /* Minimal platform stubs for linking pr_ipc.o in unit tests */
 void   pr_plat_wakeup(PrPlatform *p) { (void)p; }
 double pr_plat_time_sec(void) { return 0.0; }
-
-static PrWebDecision deny_all_cb(void *ud, const char *action, const char *target) {
-    int *cnt = (int *)ud;
-    (*cnt)++;
-    (void)action;
-    (void)target;
-    return PR_WEB_DENY;
-}
-
-static PrWebDecision allow_once_cb(void *ud, const char *action, const char *target) {
-    (void)ud;
-    (void)action;
-    (void)target;
-    return PR_WEB_ALLOW_ONCE;
-}
-
-typedef struct {
-    int  listen_fd;
-    int  hits;
-    volatile int stop;
-} MockHttp;
-
-static void *mock_http_thread(void *arg) {
-    MockHttp *m = (MockHttp *)arg;
-    while (!m->stop) {
-        struct pollfd pfd = { .fd = m->listen_fd, .events = POLLIN };
-        if (poll(&pfd, 1, 50) <= 0) continue;
-        int cfd = accept(m->listen_fd, NULL, NULL);
-        if (cfd < 0) continue;
-
-        char req[2048];
-        size_t rlen = 0;
-        while (rlen + 1 < sizeof(req)) {
-            ssize_t r = read(cfd, req + rlen, 1);
-            if (r <= 0) break;
-            rlen += (size_t)r;
-            req[rlen] = '\0';
-            if (rlen >= 4 && strcmp(req + rlen - 4, "\r\n\r\n") == 0) break;
-        }
-        m->hits++;
-
-        const char *ct = "text/html; charset=utf-8";
-        const char *body = "";
-        if (strstr(req, "GET /doc.html ")) {
-            body =
-                "<!doctype html><html><head><title>Native &amp; Fast</title>"
-                "<style>body{color:red}</style><script>alert('hidden')</script></head>"
-                "<body><nav>Skip Nav</nav><main><h1>Poisson Rouge</h1>"
-                "<p>Zero Chrome &mdash; pure NSURLSession.</p>"
-                "<a href=\"/guide.html\">Read the Guide</a></main></body></html>";
-        } else if (strstr(req, "GET /ddg?")) {
-            body =
-                "<html><body><div class=\"result\">"
-                "<a class=\"result__a\" href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fmetal\">Apple <b>Metal</b> 4</a>"
-                "<a class=\"result__snippet\">Fast GPU compute &amp; tensors.</a>"
-                "</div></body></html>";
-        } else if (strstr(req, "GET /search?")) {
-            ct = "application/json";
-            body =
-                "{\"results\":[{\"title\":\"SearXNG Hit\",\"url\":\"https://example.net/doc\","
-                "\"content\":\"Clean structured JSON snippet.\"}]}";
-        } else {
-            ct = "text/plain";
-            body = "plain text body";
-        }
-
-        char hdr[512];
-        int hn = snprintf(hdr, sizeof(hdr),
-                          "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-                          ct, strlen(body));
-        (void)write(cfd, hdr, (size_t)hn);
-        (void)write(cfd, body, strlen(body));
-        close(cfd);
-    }
-    return NULL;
-}
 
 static void exec_helper(PrTools *t, const char *name, const char *args_json, PrToolResult *out) {
     PrToolCall tc;
@@ -145,13 +63,6 @@ int main(void) {
 
     PrTools tools;
     pr_tools_init(&tools, tmp_dir, false);
-    int approve_calls = 0;
-    PrWebConfig wcfg = {
-        .approve = deny_all_cb,
-        .approve_ud = &approve_calls,
-    };
-    PrWeb *web = pr_web_create(&wcfg);
-    tools.web = web;
 
     /* 4. write_file + list_dir + grep */
     PrToolResult r;
@@ -291,12 +202,6 @@ int main(void) {
     assert(!r.ok);
     pr_tool_result_free(&r);
     printf("[OK] dynamic workspace memory (index-only prompt, append, load/unload, LRU, delete)\n");
-
-    /* 10. Web approval gate (deny blocks cleanly without any network call) */
-    exec_helper(&tools, "web_search", "{\"query\":\"poisson rouge\"}", &r);
-    assert(!r.ok && approve_calls == 1 && strstr(r.output.data, "denied") != NULL);
-    pr_tool_result_free(&r);
-    printf("[OK] web approval gate blocks unapproved search\n");
 
     /* 11. run_python sandbox test (reads DATA_DIR, blocks writes to DATA_DIR) */
     exec_helper(&tools, "run_python",
@@ -454,72 +359,6 @@ int main(void) {
         pr_ipc_destroy(&mock_ipc);
         setenv("PR_APP_DATA_DIR", test_app_data, 1);
         printf("[OK] vault registry, [[wiki-link]] backlinks index, and persistent sessions (save/load/fork/delete)\n");
-    }
-
-    /* 14. Native NSURLSession visit_page + web_search (DDG HTML + SearXNG JSON) against local mock HTTP */
-    {
-        int lfd = socket(AF_INET, SOCK_STREAM, 0);
-        assert(lfd >= 0);
-        struct sockaddr_in addr;
-        memset(&addr, 0, sizeof(addr));
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        addr.sin_port = 0;
-        assert(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
-        assert(listen(lfd, 8) == 0);
-        socklen_t alen = sizeof(addr);
-        assert(getsockname(lfd, (struct sockaddr *)&addr, &alen) == 0);
-        int port = ntohs(addr.sin_port);
-
-        MockHttp mhttp = { .listen_fd = lfd, .hits = 0, .stop = 0 };
-        pthread_t th;
-        assert(pthread_create(&th, NULL, mock_http_thread, &mhttp) == 0);
-
-        PrWebConfig mcfg = { .approve = allow_once_cb };
-        PrWeb *mweb = pr_web_create(&mcfg);
-        assert(mweb != NULL);
-        char werr[256] = {0}, url[256];
-
-        /* 14a. visit_page HTML -> Markdown + link resolution + script/nav stripping */
-        snprintf(url, sizeof(url), "http://127.0.0.1:%d/doc.html", port);
-        char *page = pr_web_visit_page(mweb, url, werr, sizeof(werr));
-        assert(page != NULL);
-        assert(strstr(page, "# Native & Fast") != NULL);
-        assert(strstr(page, "# Poisson Rouge") != NULL);
-        assert(strstr(page, "Zero Chrome") != NULL);
-        assert(strstr(page, "alert('hidden')") == NULL);
-        assert(strstr(page, "Skip Nav") == NULL);
-        assert(strstr(page, "/guide.html") != NULL);
-        free(page);
-
-        /* 14b. web_search DuckDuckGo HTML (uddg unwrapping + snippets) */
-        unsetenv("PR_BRAVE_API_KEY");
-        unsetenv("PR_SEARXNG_URL");
-        snprintf(url, sizeof(url), "http://127.0.0.1:%d/ddg", port);
-        setenv("PR_DDG_HTML_URL", url, 1);
-        char *ddg = pr_web_search(mweb, "apple metal", werr, sizeof(werr));
-        assert(ddg != NULL);
-        assert(strstr(ddg, "[Apple Metal 4](https://example.org/metal)") != NULL);
-        assert(strstr(ddg, "Fast GPU compute & tensors.") != NULL);
-        free(ddg);
-        unsetenv("PR_DDG_HTML_URL");
-
-        /* 14c. web_search SearXNG JSON backend */
-        snprintf(url, sizeof(url), "http://127.0.0.1:%d", port);
-        setenv("PR_SEARXNG_URL", url, 1);
-        char *sx = pr_web_search(mweb, "metal 4", werr, sizeof(werr));
-        assert(sx != NULL);
-        assert(strstr(sx, "[SearXNG Hit](https://example.net/doc)") != NULL);
-        assert(strstr(sx, "Clean structured JSON snippet.") != NULL);
-        free(sx);
-        unsetenv("PR_SEARXNG_URL");
-
-        pr_web_destroy(mweb);
-        mhttp.stop = 1;
-        pthread_join(th, NULL);
-        close(lfd);
-        assert(mhttp.hits == 3);
-        printf("[OK] native NSURLSession visit_page + web_search (DDG HTML & SearXNG JSON, zero Chrome)\n");
     }
 
     /* 15. Large dense Markdown file (ChatGPT transcript style): lossless read_file + more() cursor + giant single line */
@@ -753,7 +592,6 @@ int main(void) {
     }
 
     pr_tools_destroy(&tools);
-    pr_web_destroy(web);
 
     /* Cleanup temp dirs */
     char rm_cmd[900];
@@ -761,6 +599,6 @@ int main(void) {
     (void)system(rm_cmd);
     unsetenv("PR_APP_DATA_DIR");
 
-    printf("[PASS] all app tool, parser, notes, bg-job, and browser-gate tests passed!\n");
+    printf("[PASS] all app tool, parser, memory, and bg-job tests passed!\n");
     return 0;
 }

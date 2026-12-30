@@ -288,39 +288,6 @@ static bool ipc_is_cancelled_cb(void *ud) {
     return c;
 }
 
-static PrWebDecision ipc_web_approve_cb(void *ud, const char *action, const char *target) {
-    PrIpc *ipc = (PrIpc *)ud;
-    pthread_mutex_lock(&ipc->mu);
-    ipc->approval.pending = true;
-    ipc->approval.decided = false;
-    ipc->approval.decision = PR_WEB_DENY;
-    snprintf(ipc->approval.action, sizeof(ipc->approval.action), "%s", action ? action : "web");
-    snprintf(ipc->approval.target, sizeof(ipc->approval.target), "%s", target ? target : "");
-    snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Waiting for browser approval (%s)...", ipc->approval.action);
-    pthread_mutex_unlock(&ipc->mu);
-    pr_plat_wakeup(ipc->plat);
-
-    pthread_mutex_lock(&ipc->mu);
-    while (!ipc->approval.decided && !ipc->cancel_requested && ipc->sock_fd >= 0) {
-        pthread_cond_wait(&ipc->approval_cv, &ipc->mu);
-    }
-    PrWebDecision dec = ipc->cancel_requested ? PR_WEB_DENY : ipc->approval.decision;
-    ipc->approval.pending = false;
-    pthread_mutex_unlock(&ipc->mu);
-    pr_plat_wakeup(ipc->plat);
-    return dec;
-}
-
-void pr_ipc_resolve_approval(PrIpc *ipc, PrWebDecision decision) {
-    pthread_mutex_lock(&ipc->mu);
-    ipc->approval.decision = decision;
-    ipc->approval.decided = true;
-    ipc->approval.pending = false;
-    pthread_cond_broadcast(&ipc->approval_cv);
-    pthread_mutex_unlock(&ipc->mu);
-    pr_plat_wakeup(ipc->plat);
-}
-
 /* ---------- Synchronous RPC Helper (called ONLY from Agent Worker Thread) ---------- */
 
 static bool ipc_rpc_call(PrIpc *ipc, const char *cmd_line, size_t cmd_len,
@@ -1374,7 +1341,6 @@ static void *ipc_reader_main(void *arg) {
     ipc->rpc_done = true;
     ipc->rpc_ok = false;
     pthread_cond_broadcast(&ipc->rpc_cv);
-    pthread_cond_broadcast(&ipc->approval_cv);
     snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Disconnected");
     pthread_mutex_unlock(&ipc->mu);
     pr_plat_wakeup(ipc->plat);
@@ -2417,7 +2383,6 @@ void pr_ipc_init(PrIpc *ipc, PrPlatform *plat, const char *sock_path, const char
     memset(ipc, 0, sizeof(*ipc));
     pthread_mutex_init(&ipc->mu, NULL);
     pthread_cond_init(&ipc->rpc_cv, NULL);
-    pthread_cond_init(&ipc->approval_cv, NULL);
     ipc->plat = plat;
     ipc->sock_fd = -1;
     ipc->spawned_pid = -1;
@@ -2438,15 +2403,6 @@ void pr_ipc_init(PrIpc *ipc, PrPlatform *plat, const char *sock_path, const char
     pr_tools_init(&ipc->tools, workspace_root ? workspace_root : ".", false);
     ipc->tools.is_cancelled = ipc_is_cancelled_cb;
     ipc->tools.cancel_ud = ipc;
-
-    PrWebConfig wcfg = {
-        .approve = ipc_web_approve_cb,
-        .approve_ud = ipc,
-        .is_cancelled = ipc_is_cancelled_cb,
-        .cancel_ud = ipc,
-    };
-    ipc->web = pr_web_create(&wcfg);
-    ipc->tools.web = ipc->web;
 }
 
 void pr_ipc_destroy(PrIpc *ipc) {
@@ -2464,13 +2420,10 @@ void pr_ipc_destroy(PrIpc *ipc) {
         pthread_join(join_agent, NULL);
     }
     pr_tools_destroy(&ipc->tools);
-    pr_web_destroy(ipc->web);
-    ipc->web = NULL;
     for (int i = 0; i < ipc->n_turns; i++) turn_free(&ipc->turns[i]);
     pr_str_free(&ipc->kv_history_dump);
     pr_str_free(&ipc->rpc_last_line);
     pr_str_free(&ipc->compact_buf);
-    pthread_cond_destroy(&ipc->approval_cv);
     pthread_cond_destroy(&ipc->rpc_cv);
     pthread_mutex_destroy(&ipc->mu);
 }
@@ -2716,7 +2669,6 @@ void pr_ipc_disconnect(PrIpc *ipc, bool kill_spawned) {
         do_join_reader = true;
     }
     pthread_cond_broadcast(&ipc->rpc_cv);
-    pthread_cond_broadcast(&ipc->approval_cv);
     pthread_mutex_unlock(&ipc->mu);
 
     if (do_join_spawn && !pthread_equal(pthread_self(), join_spawn)) {
@@ -2878,10 +2830,6 @@ void pr_ipc_compact(PrIpc *ipc) {
 void pr_ipc_cancel(PrIpc *ipc) {
     pthread_mutex_lock(&ipc->mu);
     ipc->cancel_requested = true;
-    ipc->approval.decision = PR_WEB_DENY;
-    ipc->approval.decided = true;
-    ipc->approval.pending = false;
-    pthread_cond_broadcast(&ipc->approval_cv);
     if (ipc->sock_fd >= 0) {
         const char *c = "{\"op\":\"cancel\"}\n";
         send_raw_line(ipc, c, strlen(c));
