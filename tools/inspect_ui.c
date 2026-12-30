@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "pr_app.h"
 #include "pr_tools.h"
@@ -335,7 +336,7 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         PrEvent k = { .kind = PR_EV_KEY_DOWN, .key = PR_KEY_K, .mods = PR_MOD_CMD };
         pr_plat_inject_event(plat, k);
         pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
-        /* Step 3: click directly on Read-Write pill behind modal -> MUST be blocked by blacklist_rect! */
+        /* Step 3: click directly on Read-Write pill behind modal -> MUST dismiss modal without bleeding through! */
         if (found_ro) {
             PrEvent md = { .kind = PR_EV_MOUSE_DOWN, .pos = ro_pt, .button = 0 };
             PrEvent mu = { .kind = PR_EV_MOUSE_UP,   .pos = ro_pt, .button = 0 };
@@ -346,6 +347,9 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
                 fprintf(stderr, "[inspect_ui] FAIL command-palette: modal click bled through to Read-Write pill!\n");
                 pr_app_destroy(app); free(obs); free(app); return false;
             }
+            /* Re-open palette with Cmd+K to capture filtered palette state */
+            pr_plat_inject_event(plat, k);
+            pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
         }
         /* Step 4: type "comp" into palette */
         PrEvent t = { .kind = PR_EV_TEXT };
@@ -612,6 +616,38 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         PrEvent drop_ev = { .kind = PR_EV_FILE_DROP, .pos = { 700.0f, 400.0f } };
         snprintf(drop_ev.path, sizeof(drop_ev.path), "%s/welcome.png", out_dir);
         pr_plat_inject_event(plat, drop_ev);
+    } else if (strcmp(name, "move-folder-picker") == 0) {
+        char vdir[256], rm_v[320];
+        snprintf(vdir, sizeof(vdir), "%s/picker_vault", out_dir);
+        snprintf(rm_v, sizeof(rm_v), "rm -rf '%s'", vdir);
+        (void)system(rm_v);
+        pr_vault_create_new(&app->vault_cfg, vdir, true);
+        char fa[512], fr[256];
+        pr_vault_create_folder(vdir, "projects/alpha", fa, sizeof(fa), fr, sizeof(fr));
+        pr_vault_create_folder(vdir, "projects/beta",  fa, sizeof(fa), fr, sizeof(fr));
+        pr_vault_create_folder(vdir, "archive/2026",   fa, sizeof(fa), fr, sizeof(fr));
+        strncpy(app->workspace_root, vdir, sizeof(app->workspace_root) - 1);
+        pr_ipc_set_workspace(&app->ipc, vdir);
+        pr_vault_index_rebuild(&app->vault_idx, vdir);
+        app->proj_index_dirty = true;
+        pr_app_refresh_dir(app);
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+
+        /* Right-click Home.md (row 2 after archive/, projects/ -> y=172), click "Move to...", type "alp" */
+        pr_plat_inject_event(plat, (PrEvent){ .kind = PR_EV_MOUSE_DOWN, .pos = { 90.0f, 172.0f }, .button = 1, .clicks = 1 });
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+        pr_plat_inject_event(plat, (PrEvent){ .kind = PR_EV_MOUSE_UP,   .pos = { 90.0f, 172.0f }, .button = 1 });
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+        PrVec2 mv_pt = {0, 0};
+        if (find_widget_center(obs, "menu_item", "Move to...", &mv_pt)) {
+            pr_plat_inject_event(plat, (PrEvent){ .kind = PR_EV_MOUSE_DOWN, .pos = mv_pt, .button = 0, .clicks = 1 });
+            pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+            pr_plat_inject_event(plat, (PrEvent){ .kind = PR_EV_MOUSE_UP,   .pos = mv_pt, .button = 0 });
+            pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+            PrEvent tx = { .kind = PR_EV_TEXT };
+            snprintf(tx.text, sizeof(tx.text), "alp");
+            pr_plat_inject_event(plat, tx);
+        }
     }
 
     /* Warmup frame so layout/animations settle, then capture PNG + JSON */
@@ -714,6 +750,22 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
             ok = false;
         }
     }
+    if (ok && strcmp(name, "move-folder-picker") == 0) {
+        if (app->file_modal_kind != PR_FMODAL_MOVE) {
+            fprintf(stderr, "[inspect_ui] FAIL move-folder-picker: expected Move modal open, got %d\n", (int)app->file_modal_kind);
+            ok = false;
+        } else {
+            /* Press Enter to confirm moving Home.md into fuzzy-matched projects/alpha! */
+            pr_plat_inject_event(plat, (PrEvent){ .kind = PR_EV_KEY_DOWN, .key = PR_KEY_ENTER });
+            pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+            char moved_p[512];
+            snprintf(moved_p, sizeof(moved_p), "%s/projects/alpha/Home.md", app->workspace_root);
+            if (access(moved_p, F_OK) != 0) {
+                fprintf(stderr, "[inspect_ui] FAIL move-folder-picker: expected '%s' to exist after Enter\n", moved_p);
+                ok = false;
+            }
+        }
+    }
     if (ok) {
         printf("[inspect_ui] PASS %-24s (%dx%d @ %.0fx, %d widgets) -> %s\n",
                name, w, h, (double)scale, obs->count, png_path);
@@ -761,6 +813,7 @@ int main(int argc, char **argv) {
         "files-context-menu",
         "hover-quick-peek",
         "unified-drag-drop",
+        "move-folder-picker",
     };
     const int n_sc = (int)(sizeof(SCENARIOS) / sizeof(SCENARIOS[0]));
 

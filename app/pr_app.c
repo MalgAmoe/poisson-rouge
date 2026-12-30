@@ -141,19 +141,26 @@ void pr_app_refresh_notes(PrApp *app) {
 }
 
 static void app_free_proj_index(PrApp *app) {
-    if (!app->proj_files) return;
-    for (int i = 0; i < app->n_proj_files; i++) free(app->proj_files[i]);
-    free(app->proj_files);
-    app->proj_files = NULL;
-    app->n_proj_files = 0;
+    if (app->proj_files) {
+        for (int i = 0; i < app->n_proj_files; i++) free(app->proj_files[i]);
+        free(app->proj_files);
+        app->proj_files = NULL;
+        app->n_proj_files = 0;
+    }
+    if (app->proj_dirs) {
+        for (int i = 0; i < app->n_proj_dirs; i++) free(app->proj_dirs[i]);
+        free(app->proj_dirs);
+        app->proj_dirs = NULL;
+        app->n_proj_dirs = 0;
+    }
 }
 
 static void walk_proj_files(PrApp *app, const char *abs_dir, const char *rel_prefix, int depth) {
-    if (depth > 8 || app->n_proj_files >= PR_MAX_PROJ_FILES) return;
+    if (depth > 8 || (app->n_proj_files >= PR_MAX_PROJ_FILES && app->n_proj_dirs >= 512)) return;
     DIR *d = opendir(abs_dir);
     if (!d) return;
     struct dirent *de;
-    while ((de = readdir(d)) != NULL && app->n_proj_files < PR_MAX_PROJ_FILES) {
+    while ((de = readdir(d)) != NULL) {
         if (de->d_name[0] == '.' && (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0 ||
             strcmp(de->d_name, ".git") == 0 || strcmp(de->d_name, ".DS_Store") == 0)) continue;
         if (strcmp(de->d_name, "build") == 0 || strcmp(de->d_name, "node_modules") == 0 ||
@@ -165,20 +172,33 @@ static void walk_proj_files(PrApp *app, const char *abs_dir, const char *rel_pre
         struct stat st;
         if (lstat(child_abs, &st) != 0 || S_ISLNK(st.st_mode)) continue;
         if (S_ISDIR(st.st_mode)) {
+            if (app->proj_dirs && app->n_proj_dirs < 512) {
+                app->proj_dirs[app->n_proj_dirs++] = strdup(child_rel);
+            }
             walk_proj_files(app, child_abs, child_rel, depth + 1);
         } else if (S_ISREG(st.st_mode)) {
-            app->proj_files[app->n_proj_files++] = strdup(child_rel);
+            if (app->proj_files && app->n_proj_files < PR_MAX_PROJ_FILES) {
+                app->proj_files[app->n_proj_files++] = strdup(child_rel);
+            }
         }
     }
     closedir(d);
+}
+
+static int cmp_cstr_ci(const void *a, const void *b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcasecmp(sa, sb);
 }
 
 static void app_ensure_proj_index(PrApp *app) {
     if (!app->proj_index_dirty && app->proj_files) return;
     app_free_proj_index(app);
     app->proj_files = calloc(PR_MAX_PROJ_FILES, sizeof(char *));
-    if (!app->proj_files) return;
+    app->proj_dirs  = calloc(512, sizeof(char *));
+    if (!app->proj_files || !app->proj_dirs) return;
     walk_proj_files(app, app->workspace_root, "", 0);
+    if (app->n_proj_dirs > 1) qsort(app->proj_dirs, (size_t)app->n_proj_dirs, sizeof(char *), cmp_cstr_ci);
     app->proj_index_dirty = false;
 }
 
@@ -431,6 +451,7 @@ static void app_open_file_modal(PrApp *app, PrFileModalKind kind, const char *ta
     app->file_modal_kind = kind;
     snprintf(app->file_modal_target, sizeof(app->file_modal_target), "%s", target_rel ? target_rel : "");
     app->file_modal_err[0] = '\0';
+    app->file_modal_sel = 0;
     pr_text_edit_clear(&app->file_modal_input);
     if (prefill && prefill[0]) {
         size_t n = strlen(prefill);
@@ -2790,108 +2811,199 @@ static void draw_top_bar(PrApp *app, PrRect r, PrRect clip) {
     }
 }
 
-static void draw_command_palette(PrApp *app) {
-    PrUi *ui = &app->ui;
+/* ---------- Shared Fuzzy Picker (Cmd+K, Cmd+P, Move-to Folder Autocomplete) ---------- */
+
+typedef struct {
+    const char *label;
+    const char *detail;
+    int         id;
+} PrPickerItem;
+
+static int fuzzy_match_score(const char *hay, const char *ned, size_t nlen) {
+    if (!ned || nlen == 0) return 1;
+    if (!hay || !hay[0]) return 0;
+    size_t hlen = strlen(hay);
+    /* Direct case-insensitive substring bonus */
+    if (line_contains_ci(hay, hlen, ned, nlen)) {
+        int bonus = 200 - (int)(hlen > 120 ? 120 : hlen);
+        if (strncasecmp(hay, ned, nlen) == 0) bonus += 80;
+        return bonus > 10 ? bonus : 10;
+    }
+    /* Subsequence fuzzy match with word-boundary & consecutive bonuses */
+    size_t ni = 0;
+    int score = 0;
+    int streak = 0;
+    for (size_t hi = 0; hi < hlen && ni < nlen; hi++) {
+        if (tolower((unsigned char)hay[hi]) == tolower((unsigned char)ned[ni])) {
+            score += 4 + streak * 3;
+            if (hi == 0 || hay[hi - 1] == '/' || hay[hi - 1] == '_' ||
+                hay[hi - 1] == '-' || hay[hi - 1] == ' ') {
+                score += 12;
+            }
+            streak++;
+            ni++;
+        } else {
+            streak = 0;
+        }
+    }
+    return (ni == nlen) ? (score > 0 ? score : 1) : 0;
+}
+
+/* Returns selected item's id (>=0), -1 if open, or -2 if dismissed by clicking backdrop */
+static int draw_fuzzy_picker(
+    PrUi *ui, uint64_t key, const char *title, const char *placeholder,
+    PrTextEdit *input, int *io_sel, const PrPickerItem *items, int n_items,
+    bool mono_rows, PrColor accent_col, const char *err_msg
+) {
     PrRect vp = ui->viewport;
     pr_plat_push_rect(ui->plat, vp, pr_rgba(0x000000, 0.55f), vp, 0.0f, 0.0f, 0.5f);
 
-    static const char *CMDS[] = {
-        "New Markdown Note  (Cmd+N)",
-        "New Folder in Vault",
-        "Switch / Create Vault",
-        "Open Workspace Folder...  (Cmd+O)",
-        "Wake Nano (95.2B Local Engine)",
-        "Sleep Nano (Unload 95.2B / 0 MiB)",
-        "Quick Ask (Ephemeral Chat)",
-        "New Persistent Project Thread",
-        "Compact Conversation  (/compact)",
-        "Toggle Read-Only Sandbox Mode",
-        "Toggle Companion Tools ON / OFF",
-        "Toggle Left Sidebar  (Cmd+B)",
-        "Toggle Right Panels  (Cmd+I)",
-        "Reset Panel Layout",
-        "Dump Live KV History",
-        "Reset KV Context",
-        "Set Effort: low",
-        "Set Effort: high",
-        "Set Effort: max",
-        "Set Context: 32K  (352 MiB KV)",
-        "Set Context: 64K  (704 MiB KV)",
-        "Set Context: 128K (1.38 GiB KV)",
-    };
-    const int n_cmds = (int)(sizeof(CMDS) / sizeof(CMDS[0]));
-
-    /* Filter first so the modal box hugs its matching commands tightly */
-    int matched[24];
+    typedef struct { int idx; int score; } MatchEnt;
+    MatchEnt top[14];
     int n_m = 0;
-    for (int i = 0; i < n_cmds; i++) {
-        if (app->palette_input.len == 0) {
-            matched[n_m++] = i;
-        } else {
-            const char *hay = CMDS[i];
-            const char *ned = app->palette_input.buf;
-            size_t nl = app->palette_input.len;
-            bool ok = false;
-            for (const char *h = hay; *h; h++) {
-                size_t k = 0;
-                while (k < nl && h[k] && tolower((unsigned char)h[k]) == tolower((unsigned char)ned[k])) k++;
-                if (k == nl) { ok = true; break; }
-            }
-            if (ok) matched[n_m++] = i;
+    for (int i = 0; i < n_items; i++) {
+        int sc = fuzzy_match_score(items[i].label, input->buf, input->len);
+        if (sc <= 0) continue;
+        /* Insertion-sort into top 14 (stable by original order on ties) */
+        int pos = n_m < 14 ? n_m : 13;
+        if (n_m == 14 && sc <= top[13].score) continue;
+        if (n_m < 14) n_m++;
+        while (pos > 0 && top[pos - 1].score < sc) {
+            top[pos] = top[pos - 1];
+            pos--;
         }
+        top[pos] = (MatchEnt){ i, sc };
+    }
+    if (*io_sel >= n_m) *io_sel = (n_m > 0) ? (n_m - 1) : 0;
+    if (*io_sel < 0) *io_sel = 0;
+
+    float hdr_extra = (title && title[0]) ? 24.0f : 0.0f;
+    float err_extra = (err_msg && err_msg[0]) ? 20.0f : 0.0f;
+    float row_h = 27.0f;
+    float pw = 520.0f;
+    float ph = 62.0f + hdr_extra + err_extra + (float)(n_m > 0 ? n_m : 1) * row_h;
+    if (ph < 96.0f + hdr_extra) ph = 96.0f + hdr_extra;
+    if (ph > 460.0f) ph = 460.0f;
+    PrRect box = pr_rect(0.5f * (vp.x1 - pw), 84.0f, 0.5f * (vp.x1 + pw), 84.0f + ph);
+
+    pr_plat_push_rect(ui->plat, pr_rect(box.x0 + 3.0f, box.y0 + 6.0f, box.x1 + 3.0f, box.y1 + 8.0f),
+                      pr_rgba(0x000000, 0.42f), vp, 10.0f, 0.0f, 3.0f);
+    pr_plat_push_rect(ui->plat, box, ui->theme.bg_panel, vp, 8.0f, 0.0f, 0.5f);
+    pr_plat_push_rect(ui->plat, box, accent_col, vp, 8.0f, 1.0f, 0.5f);
+
+    float y = box.y0 + 12.0f;
+    if (title && title[0]) {
+        PrRect tclip = pr_rect_intersect(pr_rect(box.x0 + 14.0f, y, box.x1 - 14.0f, y + 20.0f), box);
+        pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 12.0f, (PrVec2){box.x0 + 14.0f, y},
+                          ui->theme.text_muted, tclip, title, strlen(title));
+        y += 24.0f;
     }
 
-    float pw = 500.0f;
-    float ph = 64.0f + (float)(n_m > 0 ? n_m : 1) * 28.0f;
-    if (ph < 96.0f) ph = 96.0f;
-    if (ph > 428.0f) ph = 428.0f;
-    PrRect box = pr_rect(0.5f * (vp.x1 - pw), 86.0f, 0.5f * (vp.x1 + pw), 86.0f + ph);
-    pr_plat_push_rect(ui->plat, box, ui->theme.bg_panel, vp, 8.0f, 0.0f, 0.5f);
-    pr_plat_push_rect(ui->plat, box, ui->theme.accent, vp, 8.0f, 1.0f, 0.5f);
+    PrRect in_r = pr_rect(box.x0 + 12.0f, y, box.x1 - 12.0f, y + 32.0f);
+    bool enter = pr_ui_text_edit(ui, key, in_r, box, input, placeholder, false);
+    y += 40.0f;
 
-    PrRect in_r = pr_rect(box.x0 + 12.0f, box.y0 + 12.0f, box.x1 - 12.0f, box.y0 + 44.0f);
-    bool enter = pr_ui_text_edit(ui, pr_ui_hash("palette_edit"), in_r, box, &app->palette_input, "Type a command...", false);
-    if (app->palette_sel >= n_m) app->palette_sel = (n_m > 0) ? (n_m - 1) : 0;
+    if (err_msg && err_msg[0]) {
+        pr_plat_draw_text(ui->plat, PR_FONT_UI, 11.0f, (PrVec2){box.x0 + 14.0f, y - 2.0f},
+                          ui->theme.red, box, err_msg, strlen(err_msg));
+        y += 20.0f;
+    }
 
     for (size_t i = 0; i < ui->n_events; i++) {
         if (ui->events[i].kind == PR_EV_KEY_DOWN) {
-            if (ui->events[i].key == PR_KEY_DOWN && n_m > 0) app->palette_sel = (app->palette_sel + 1) % n_m;
-            if (ui->events[i].key == PR_KEY_UP && n_m > 0)   app->palette_sel = (app->palette_sel + n_m - 1) % n_m;
+            if (ui->events[i].key == PR_KEY_DOWN && n_m > 0) *io_sel = (*io_sel + 1) % n_m;
+            if (ui->events[i].key == PR_KEY_UP && n_m > 0)   *io_sel = (*io_sel + n_m - 1) % n_m;
         }
     }
 
-    int exec_cmd = -1;
-    if (enter && n_m > 0) exec_cmd = matched[app->palette_sel];
+    int chosen_id = -1;
+    if (enter && n_m > 0) chosen_id = items[top[*io_sel].idx].id;
 
-    float y = box.y0 + 54.0f;
-    for (int mi = 0; mi < n_m && y + 26.0f < box.y1 - 8.0f; mi++) {
-        int ci = matched[mi];
-        PrRect rr = pr_rect(box.x0 + 10.0f, y, box.x1 - 10.0f, y + 26.0f);
-        bool hov = pr_rect_contains(rr, ui->mouse);
-        if (hov) {
-            app->palette_sel = mi;
+    if (n_m == 0) {
+        pr_plat_draw_text(ui->plat, PR_FONT_UI, 12.0f, (PrVec2){box.x0 + 18.0f, y + 4.0f},
+                          ui->theme.text_dim, box, "No matches", 10);
+    }
+    for (int mi = 0; mi < n_m && y + row_h - 2.0f < box.y1 - 6.0f; mi++) {
+        const PrPickerItem *it = &items[top[mi].idx];
+        PrRect rr = pr_rect(box.x0 + 10.0f, y, box.x1 - 10.0f, y + row_h - 2.0f);
+        uint64_t rk = key ^ ((uint64_t)(mi + 1) * 0x9E3779B97F4A7C15ULL);
+        PrUiSignal sig = pr_ui_interact(ui, rk, rr, box);
+        pr_ui_obs_record(ui, "picker_row", it->label, rr, box, mi == *io_sel);
+        if (sig.hovered) {
+            *io_sel = mi;
             pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
-            if (ui->mouse_released) exec_cmd = ci;
         }
-        if (mi == app->palette_sel) {
-            pr_plat_push_rect(ui->plat, rr, pr_rgba(0xE06C50, 0.22f), box, 4.0f, 0.0f, 0.5f);
+        if (sig.clicked) chosen_id = it->id;
+        if (mi == *io_sel) {
+            PrColor sel_bg = accent_col;
+            sel_bg.a = 0.20f;
+            pr_plat_push_rect(ui->plat, rr, sel_bg, box, 5.0f, 0.0f, 0.5f);
         }
-        pr_plat_draw_text(ui->plat, PR_FONT_UI, 12.5f, (PrVec2){rr.x0 + 10.0f, rr.y0 + 4.0f},
-                          (mi == app->palette_sel) ? ui->theme.text : ui->theme.text_muted,
-                          box, CMDS[ci], strlen(CMDS[ci]));
-        y += 28.0f;
+        float right_pad = 10.0f;
+        if (it->detail && it->detail[0]) {
+            float dw = pr_plat_measure_text(ui->plat, PR_FONT_MONO, 10.5f, it->detail, strlen(it->detail));
+            pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.5f, (PrVec2){rr.x1 - dw - 10.0f, rr.y0 + 5.0f},
+                              ui->theme.text_dim, box, it->detail, strlen(it->detail));
+            right_pad = dw + 20.0f;
+        }
+        PrRect lclip = pr_rect_intersect(pr_rect(rr.x0 + 10.0f, rr.y0, rr.x1 - right_pad, rr.y1), box);
+        pr_plat_draw_text(ui->plat, mono_rows ? PR_FONT_MONO : PR_FONT_UI, mono_rows ? 12.0f : 12.5f,
+                          (PrVec2){rr.x0 + 10.0f, rr.y0 + 4.0f},
+                          (mi == *io_sel) ? ui->theme.text : ui->theme.text_muted,
+                          lclip, it->label, strlen(it->label));
+        y += row_h;
     }
 
+    if (chosen_id < 0) {
+        for (size_t ei = 0; ei < ui->n_events; ei++) {
+            if (ui->events[ei].kind == PR_EV_MOUSE_DOWN && !pr_rect_contains(box, ui->events[ei].pos)) {
+                return -2;
+            }
+        }
+    }
+    return chosen_id;
+}
+
+static void draw_command_palette(PrApp *app) {
+    static const PrPickerItem CMDS[] = {
+        { "New Markdown Note",               "Cmd+N",    0  },
+        { "New Folder in Vault",             NULL,       1  },
+        { "Switch / Create Vault",           NULL,       2  },
+        { "Open Workspace Folder...",        "Cmd+O",    3  },
+        { "Wake Nano (95.2B Local Engine)",  NULL,       4  },
+        { "Sleep Nano (Unload 95.2B)",       "0 MiB",    5  },
+        { "Quick Ask (Ephemeral Chat)",      NULL,       6  },
+        { "New Persistent Project Thread",   NULL,       7  },
+        { "Compact Conversation",            "/compact", 8  },
+        { "Toggle Read-Only Sandbox Mode",   NULL,       9  },
+        { "Toggle Companion Tools ON / OFF", NULL,       10 },
+        { "Toggle Left Sidebar",             "Cmd+B",    11 },
+        { "Toggle Right X-Ray Drawer",       "Cmd+I",    12 },
+        { "Reset Panel Layout",              NULL,       13 },
+        { "Dump Live KV History",            NULL,       14 },
+        { "Reset KV Context",                NULL,       15 },
+        { "Set Effort: low",                 NULL,       16 },
+        { "Set Effort: high",                NULL,       17 },
+        { "Set Effort: max",                 NULL,       18 },
+        { "Set Context: 32K",                "352 MiB",  19 },
+        { "Set Context: 64K",                "704 MiB",  20 },
+        { "Set Context: 128K",               "1.38 GiB", 21 },
+    };
+    const int n_cmds = (int)(sizeof(CMDS) / sizeof(CMDS[0]));
+    int exec_cmd = draw_fuzzy_picker(&app->ui, pr_ui_hash("palette_edit"), NULL, "Type a command...",
+                                     &app->palette_input, &app->palette_sel, CMDS, n_cmds,
+                                     false, app->ui.theme.accent, NULL);
+    if (exec_cmd == -2) { app->palette_open = false; return; }
     if (exec_cmd >= 0) {
         app->palette_open = false;
-        ui->focus_key = pr_ui_hash("composer_edit");
+        app->ui.focus_key = pr_ui_hash("composer_edit");
         switch (exec_cmd) {
             case 0: app_open_file_modal(app, PR_FMODAL_NEW_NOTE, "", NULL); break;
             case 1: app_open_file_modal(app, PR_FMODAL_NEW_FOLDER, "", NULL); break;
             case 2:
                 app->vault_modal_open = true;
                 pr_text_edit_clear(&app->vault_new_input);
-                ui->focus_key = pr_ui_hash("vault_new_edit");
+                app->ui.focus_key = pr_ui_hash("vault_new_edit");
                 break;
             case 3: pr_plat_pick_folder_async(app->plat, app->workspace_root); break;
             case 4:
@@ -2930,64 +3042,18 @@ static void draw_command_palette(PrApp *app) {
 }
 
 static void draw_quick_open(PrApp *app) {
-    PrUi *ui = &app->ui;
-    PrRect vp = ui->viewport;
-    pr_plat_push_rect(ui->plat, vp, pr_rgba(0x000000, 0.55f), vp, 0.0f, 0.0f, 0.5f);
     app_ensure_proj_index(app);
-
-    int matched[14];
-    int n_m = 0;
-    const char *q = app->quick_open_input.buf;
-    size_t ql = app->quick_open_input.len;
-    for (int i = 0; i < app->n_proj_files && n_m < 14; i++) {
-        if (ql == 0 || line_contains_ci(app->proj_files[i], strlen(app->proj_files[i]), q, ql)) {
-            matched[n_m++] = i;
-        }
+    PrPickerItem *items = calloc((size_t)(app->n_proj_files > 0 ? app->n_proj_files : 1), sizeof(PrPickerItem));
+    if (!items) return;
+    for (int i = 0; i < app->n_proj_files; i++) {
+        items[i] = (PrPickerItem){ app->proj_files[i], NULL, i };
     }
-    if (app->quick_open_sel >= n_m) app->quick_open_sel = (n_m > 0) ? (n_m - 1) : 0;
-
-    float pw = 540.0f;
-    float ph = 64.0f + (float)(n_m > 0 ? n_m : 1) * 26.0f;
-    if (ph < 94.0f) ph = 94.0f;
-    if (ph > 440.0f) ph = 440.0f;
-    PrRect box = pr_rect(0.5f * (vp.x1 - pw), 86.0f, 0.5f * (vp.x1 + pw), 86.0f + ph);
-    pr_plat_push_rect(ui->plat, box, ui->theme.bg_panel, vp, 8.0f, 0.0f, 0.5f);
-    pr_plat_push_rect(ui->plat, box, ui->theme.blue, vp, 8.0f, 1.0f, 0.5f);
-
-    PrRect in_r = pr_rect(box.x0 + 12.0f, box.y0 + 12.0f, box.x1 - 12.0f, box.y0 + 44.0f);
-    bool enter = pr_ui_text_edit(ui, pr_ui_hash("quick_open_edit"), in_r, box, &app->quick_open_input, "Quick Open file (Cmd+P)...", false);
-
-    for (size_t i = 0; i < ui->n_events; i++) {
-        if (ui->events[i].kind == PR_EV_KEY_DOWN) {
-            if (ui->events[i].key == PR_KEY_DOWN && n_m > 0) app->quick_open_sel = (app->quick_open_sel + 1) % n_m;
-            if (ui->events[i].key == PR_KEY_UP && n_m > 0)   app->quick_open_sel = (app->quick_open_sel + n_m - 1) % n_m;
-        }
-    }
-
-    int open_idx = -1;
-    if (enter && n_m > 0) open_idx = matched[app->quick_open_sel];
-
-    float y = box.y0 + 54.0f;
-    for (int mi = 0; mi < n_m && y + 24.0f < box.y1 - 8.0f; mi++) {
-        int fi = matched[mi];
-        PrRect rr = pr_rect(box.x0 + 10.0f, y, box.x1 - 10.0f, y + 24.0f);
-        uint64_t rk = pr_ui_hash("qrow") ^ ((uint64_t)(mi + 1) * 0x9E3779B97F4A7C15ULL);
-        PrUiSignal sig = pr_ui_interact(ui, rk, rr, box);
-        if (sig.hovered) {
-            app->quick_open_sel = mi;
-            pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
-        }
-        if (sig.clicked) open_idx = fi;
-        if (mi == app->quick_open_sel) {
-            pr_plat_push_rect(ui->plat, rr, pr_rgba(0x58A6FF, 0.20f), box, 4.0f, 0.0f, 0.5f);
-        }
-        pr_plat_draw_text(ui->plat, PR_FONT_MONO, 12.0f, (PrVec2){rr.x0 + 10.0f, rr.y0 + 4.0f},
-                          (mi == app->quick_open_sel) ? ui->theme.text : ui->theme.text_muted,
-                          box, app->proj_files[fi], strlen(app->proj_files[fi]));
-        y += 26.0f;
-    }
-
-    if (open_idx >= 0) {
+    int open_idx = draw_fuzzy_picker(&app->ui, pr_ui_hash("quick_open_edit"), NULL, "Quick Open file (Cmd+P)...",
+                                     &app->quick_open_input, &app->quick_open_sel, items, app->n_proj_files,
+                                     true, app->ui.theme.blue, NULL);
+    free(items);
+    if (open_idx == -2) { app->quick_open_open = false; return; }
+    if (open_idx >= 0 && open_idx < app->n_proj_files) {
         app->quick_open_open = false;
         char abs_p[1024];
         snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, app->proj_files[open_idx]);
@@ -3186,14 +3252,7 @@ static void draw_file_menu(PrApp *app) {
         bn = bn ? (bn + 1) : tgt;
         app_open_file_modal(app, PR_FMODAL_RENAME, tgt, bn);
     } else if (chosen == ACT_MOVE && tgt[0]) {
-        const char *sl = strrchr(tgt, '/');
-        char parent[512] = {0};
-        if (sl) {
-            size_t pl = (size_t)(sl - tgt);
-            if (pl >= sizeof(parent)) pl = sizeof(parent) - 1;
-            memcpy(parent, tgt, pl);
-        }
-        app_open_file_modal(app, PR_FMODAL_MOVE, tgt, parent);
+        app_open_file_modal(app, PR_FMODAL_MOVE, tgt, NULL);
     } else if (chosen == ACT_TOGGLE_PIN && tgt[0]) {
         char perr[256] = {0};
         (void)pr_ipc_toggle_pin(&app->ipc, tgt, perr, sizeof(perr));
@@ -3212,6 +3271,51 @@ static void draw_file_menu(PrApp *app) {
 
 static void draw_file_modal(PrApp *app) {
     PrUi *ui = &app->ui;
+
+    /* Move-to uses the shared fuzzy folder picker so you never type paths from memory! */
+    if (app->file_modal_kind == PR_FMODAL_MOVE) {
+        app_ensure_proj_index(app);
+        PrPickerItem items[516];
+        int n_items = 0;
+        if (drag_can_drop_on_dir(app->file_modal_target, "")) {
+            items[n_items++] = (PrPickerItem){ "(vault root)", "/", 0 };
+        }
+        for (int i = 0; i < app->n_proj_dirs && n_items < 514; i++) {
+            if (drag_can_drop_on_dir(app->file_modal_target, app->proj_dirs[i])) {
+                items[n_items++] = (PrPickerItem){ app->proj_dirs[i], "folder", i + 1 };
+            }
+        }
+        /* Optional live "Create & move into '<typed>'" fallback when user types a new folder name */
+        char create_lbl[300] = {0};
+        if (app->file_modal_input.len > 0) {
+            bool exact = false;
+            for (int i = 0; i < app->n_proj_dirs; i++) {
+                if (strcmp(app->proj_dirs[i], app->file_modal_input.buf) == 0) { exact = true; break; }
+            }
+            if (!exact) {
+                snprintf(create_lbl, sizeof(create_lbl), "Create folder & move -> %s/", app->file_modal_input.buf);
+                items[n_items++] = (PrPickerItem){ create_lbl, "new", 9999 };
+            }
+        }
+        char title_buf[600];
+        snprintf(title_buf, sizeof(title_buf), "Move '%s' to folder", app->file_modal_target);
+        int picked = draw_fuzzy_picker(ui, pr_ui_hash("file_modal_edit"), title_buf,
+                                       "Filter vault folders (or type a new folder)...",
+                                       &app->file_modal_input, &app->file_modal_sel,
+                                       items, n_items, true, ui->theme.accent, app->file_modal_err);
+        if (picked == -2) { app->file_modal_kind = PR_FMODAL_NONE; return; }
+        if (picked >= 0) {
+            const char *dst_dir = (picked == 0) ? ""
+                                : (picked == 9999) ? app->file_modal_input.buf
+                                : app->proj_dirs[picked - 1];
+            if (app_move_path_to_dir(app, app->file_modal_target, dst_dir,
+                                     app->file_modal_err, sizeof(app->file_modal_err))) {
+                app->file_modal_kind = PR_FMODAL_NONE;
+            }
+        }
+        return;
+    }
+
     PrRect vp = ui->viewport;
     pr_plat_push_rect(ui->plat, vp, pr_rgba(0x000000, 0.55f), vp, 0.0f, 0.0f, 0.5f);
 
@@ -3226,18 +3330,13 @@ static void draw_file_modal(PrApp *app) {
         title = "Rename";
         ph_str = "new-name.md";
         btn_lbl = "Rename";
-    } else if (app->file_modal_kind == PR_FMODAL_MOVE) {
-        title = "Move to Folder";
-        ph_str = "folder/sub (empty = vault root)";
-        btn_lbl = "Move";
     }
 
     char sub[560] = {0};
     if ((app->file_modal_kind == PR_FMODAL_NEW_NOTE || app->file_modal_kind == PR_FMODAL_NEW_FOLDER) &&
         app->file_modal_target[0]) {
         snprintf(sub, sizeof(sub), "in %s/", app->file_modal_target);
-    } else if ((app->file_modal_kind == PR_FMODAL_RENAME || app->file_modal_kind == PR_FMODAL_MOVE) &&
-               app->file_modal_target[0]) {
+    } else if (app->file_modal_kind == PR_FMODAL_RENAME && app->file_modal_target[0]) {
         snprintf(sub, sizeof(sub), "%s", app->file_modal_target);
     }
 
@@ -3314,10 +3413,12 @@ static void draw_file_modal(PrApp *app) {
                 app_after_path_moved(app, app->file_modal_target, dst_rel);
                 app->file_modal_kind = PR_FMODAL_NONE;
             }
-        } else if (app->file_modal_kind == PR_FMODAL_MOVE) {
-            if (app_move_path_to_dir(app, app->file_modal_target, val,
-                                     app->file_modal_err, sizeof(app->file_modal_err))) {
+        }
+    } else {
+        for (size_t ei = 0; ei < ui->n_events; ei++) {
+            if (ui->events[ei].kind == PR_EV_MOUSE_DOWN && !pr_rect_contains(box, ui->events[ei].pos)) {
                 app->file_modal_kind = PR_FMODAL_NONE;
+                break;
             }
         }
     }

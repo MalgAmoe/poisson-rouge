@@ -164,12 +164,14 @@ typedef struct {
     PrTextEdit   viewer_find_input;
     int          viewer_find_idx;
 
-    /* Project-wide fuzzy index (Cmd+P Quick Open) */
+    /* Project-wide fuzzy index (Cmd+P Quick Open & Move-to folder autocomplete) */
     bool         quick_open_open;
     PrTextEdit   quick_open_input;
     int          quick_open_sel;
     char       **proj_files;
     int          n_proj_files;
+    char       **proj_dirs;
+    int          n_proj_dirs;
     bool         proj_index_dirty;
 
     /* Project Search view (Cmd+Shift+F) */
@@ -199,6 +201,7 @@ typedef struct {
     char            file_modal_target[512];
     char            file_modal_err[128];
     PrTextEdit      file_modal_input;
+    int             file_modal_sel;
 
     bool          palette_open;
     PrTextEdit   palette_input;
