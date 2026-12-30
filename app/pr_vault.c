@@ -525,3 +525,116 @@ bool pr_vault_create_note(const char *vault_root, const char *rel_or_name,
     if (out_rel && rel_cap > 0) snprintf(out_rel, rel_cap, "%s", rel);
     return true;
 }
+
+static bool vault_normalize_rel(const char *in, char *out, size_t cap) {
+    if (!in || !out || cap < 2) return false;
+    while (*in == '/' || isspace((unsigned char)*in)) in++;
+    size_t len = strlen(in);
+    while (len > 0 && (in[len - 1] == '/' || isspace((unsigned char)in[len - 1]))) len--;
+    if (len == 0 || len >= cap) return false;
+    memcpy(out, in, len);
+    out[len] = '\0';
+    /* Reject path traversal ("..") or NUL/control characters */
+    const char *p = out;
+    while (*p) {
+        const char *sl = strchr(p, '/');
+        size_t cl = sl ? (size_t)(sl - p) : strlen(p);
+        if (cl == 0 || (cl == 1 && p[0] == '.') || (cl == 2 && p[0] == '.' && p[1] == '.')) return false;
+        if (!sl) break;
+        p = sl + 1;
+    }
+    return true;
+}
+
+bool pr_vault_create_folder(const char *vault_root, const char *rel_path,
+                            char *out_abs, size_t abs_cap,
+                            char *out_rel, size_t rel_cap) {
+    if (!vault_root || !vault_root[0]) return false;
+    char rel[512];
+    if (!vault_normalize_rel(rel_path, rel, sizeof(rel))) return false;
+    char abs_p[1280];
+    snprintf(abs_p, sizeof(abs_p), "%s/%s", vault_root, rel);
+    ensure_dir_p(abs_p);
+    struct stat st;
+    if (stat(abs_p, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+    if (out_abs && abs_cap > 0) snprintf(out_abs, abs_cap, "%s", abs_p);
+    if (out_rel && rel_cap > 0) snprintf(out_rel, rel_cap, "%s", rel);
+    return true;
+}
+
+bool pr_vault_move_path(const char *vault_root, const char *src_rel, const char *dst_rel,
+                        char *err_buf, size_t err_cap) {
+    if (!vault_root || !vault_root[0]) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "Invalid vault root");
+        return false;
+    }
+    char srel[512], drel[512];
+    if (!vault_normalize_rel(src_rel, srel, sizeof(srel)) ||
+        !vault_normalize_rel(dst_rel, drel, sizeof(drel))) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "Invalid path");
+        return false;
+    }
+    if (strcmp(srel, drel) == 0) return true;
+
+    size_t slen = strlen(srel);
+    if (strncmp(drel, srel, slen) == 0 && drel[slen] == '/') {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "Cannot move a folder into itself");
+        return false;
+    }
+
+    char src_abs[1280], dst_abs[1280];
+    snprintf(src_abs, sizeof(src_abs), "%s/%s", vault_root, srel);
+    snprintf(dst_abs, sizeof(dst_abs), "%s/%s", vault_root, drel);
+
+    struct stat sst;
+    if (lstat(src_abs, &sst) != 0) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "Source not found");
+        return false;
+    }
+    /* Allow case-only rename on case-insensitive APFS, otherwise refuse to overwrite existing target */
+    bool case_only = (strcasecmp(srel, drel) == 0);
+    if (!case_only && access(dst_abs, F_OK) == 0) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "Target already exists");
+        return false;
+    }
+
+    char *slash = strrchr(dst_abs, '/');
+    if (slash) {
+        *slash = '\0';
+        ensure_dir_p(dst_abs);
+        *slash = '/';
+    }
+    if (rename(src_abs, dst_abs) != 0) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "Rename failed");
+        return false;
+    }
+    return true;
+}
+
+bool pr_vault_move_into_dir(const char *vault_root, const char *src_rel, const char *dst_dir_rel,
+                            char *out_new_rel, size_t new_rel_cap,
+                            char *err_buf, size_t err_cap) {
+    char srel[512];
+    if (!vault_normalize_rel(src_rel, srel, sizeof(srel))) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "Invalid source path");
+        return false;
+    }
+    const char *base = strrchr(srel, '/');
+    base = base ? (base + 1) : srel;
+
+    char drel[512];
+    if (dst_dir_rel && dst_dir_rel[0]) {
+        char norm_dir[512];
+        if (!vault_normalize_rel(dst_dir_rel, norm_dir, sizeof(norm_dir))) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "Invalid destination folder");
+            return false;
+        }
+        snprintf(drel, sizeof(drel), "%s/%s", norm_dir, base);
+    } else {
+        snprintf(drel, sizeof(drel), "%s", base);
+    }
+
+    if (!pr_vault_move_path(vault_root, srel, drel, err_buf, err_cap)) return false;
+    if (out_new_rel && new_rel_cap > 0) snprintf(out_new_rel, new_rel_cap, "%s", drel);
+    return true;
+}

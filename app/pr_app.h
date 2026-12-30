@@ -40,15 +40,35 @@ typedef enum {
     PR_VIEWER_DIFF,
 } PrViewerMode;
 
-#define PR_MAX_DIR_ENTRIES  256
-#define PR_MAX_PROJ_FILES   2048
-#define PR_MAX_SEARCH_HITS  128
+#define PR_MAX_DIR_ENTRIES    512
+#define PR_MAX_EXPANDED_DIRS  128
+#define PR_MAX_PROJ_FILES     2048
+#define PR_MAX_SEARCH_HITS    128
 
 typedef struct {
     char   name[192];
+    char   rel[512];
     bool   is_dir;
+    bool   expanded;
+    int    depth;
     size_t size;
 } PrDirEntry;
+
+typedef enum {
+    PR_FMENU_NONE = 0,
+    PR_FMENU_PLUS,
+    PR_FMENU_EMPTY,
+    PR_FMENU_FILE,
+    PR_FMENU_DIR,
+} PrFileMenuKind;
+
+typedef enum {
+    PR_FMODAL_NONE = 0,
+    PR_FMODAL_NEW_NOTE,
+    PR_FMODAL_NEW_FOLDER,
+    PR_FMODAL_RENAME,
+    PR_FMODAL_MOVE,
+} PrFileModalKind;
 
 typedef struct {
     char rel[256];
@@ -86,11 +106,25 @@ typedef struct {
     PrEditor       editor;
     PrSessionStore sessions;
 
-    /* Workspace & Universal RAD File Viewer */
+    /* Workspace & Collapsible File Tree */
     char         workspace_root[512];
-    char         cur_rel_dir[512];
     PrDirEntry   entries[PR_MAX_DIR_ENTRIES];
     int          n_entries;
+    uint64_t     expanded_dirs[PR_MAX_EXPANDED_DIRS];
+    int          n_expanded_dirs;
+
+    /* Files panel right-click / '+' context menu & drag-to-move */
+    PrFileMenuKind file_menu_kind;
+    PrVec2         file_menu_pos;
+    char           file_menu_target[512];
+    bool           file_menu_is_dir;
+    bool           file_drag_armed;
+    bool           file_drag_active;
+    PrVec2         file_drag_start;
+    char           file_drag_src[512];
+    bool           file_drag_is_dir;
+    char           file_drag_hover_dir[512];
+    bool           file_drag_hover_valid;
 
     PrViewerMode viewer_mode;
     char         viewer_title[256];
@@ -137,11 +171,13 @@ typedef struct {
     bool          trace_live;
     int           trace_turn_idx;
     PrTraceFilter trace_filter;
-    /* Vault switcher & New Note modals */
-    bool          vault_modal_open;
-    PrTextEdit    vault_new_input;
-    bool          new_note_modal_open;
-    PrTextEdit    new_note_input;
+    /* Vault switcher & File Action modal (New Note / New Folder / Rename / Move) */
+    bool            vault_modal_open;
+    PrTextEdit      vault_new_input;
+    PrFileModalKind file_modal_kind;
+    char            file_modal_target[512];
+    char            file_modal_err[128];
+    PrTextEdit      file_modal_input;
 
     bool          palette_open;
     PrTextEdit   palette_input;

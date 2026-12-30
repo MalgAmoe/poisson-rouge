@@ -24,7 +24,47 @@ static const char *VIEW_LABELS[VIEW_COUNT] = {
     "KV & Context",
 };
 
-/* ---------- Workspace Directory Scanning ---------- */
+/* ---------- Workspace Collapsible Tree Scanning ---------- */
+
+static bool app_is_dir_expanded(const PrApp *app, const char *rel) {
+    if (!rel || !rel[0]) return false;
+    uint64_t h = pr_ui_hash(rel);
+    for (int i = 0; i < app->n_expanded_dirs; i++) {
+        if (app->expanded_dirs[i] == h) return true;
+    }
+    return false;
+}
+
+static void app_set_dir_expanded(PrApp *app, const char *rel, bool expanded) {
+    if (!rel || !rel[0]) return;
+    uint64_t h = pr_ui_hash(rel);
+    int idx = -1;
+    for (int i = 0; i < app->n_expanded_dirs; i++) {
+        if (app->expanded_dirs[i] == h) { idx = i; break; }
+    }
+    if (expanded) {
+        if (idx < 0 && app->n_expanded_dirs < PR_MAX_EXPANDED_DIRS) {
+            app->expanded_dirs[app->n_expanded_dirs++] = h;
+        }
+    } else if (idx >= 0) {
+        memmove(&app->expanded_dirs[idx], &app->expanded_dirs[idx + 1],
+                (size_t)(app->n_expanded_dirs - idx - 1) * sizeof(uint64_t));
+        app->n_expanded_dirs--;
+    }
+}
+
+static void app_expand_ancestors(PrApp *app, const char *rel) {
+    if (!rel || !rel[0]) return;
+    char tmp[512];
+    snprintf(tmp, sizeof(tmp), "%s", rel);
+    for (char *p = tmp; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            app_set_dir_expanded(app, tmp, true);
+            *p = '/';
+        }
+    }
+}
 
 static int cmp_dir_entries(const void *a, const void *b) {
     const PrDirEntry *ea = (const PrDirEntry *)a;
@@ -33,35 +73,48 @@ static int cmp_dir_entries(const void *a, const void *b) {
     return strcasecmp(ea->name, eb->name);
 }
 
-void pr_app_refresh_dir(PrApp *app) {
-    app->n_entries = 0;
-    char full[1024];
-    if (app->cur_rel_dir[0]) {
-        snprintf(full, sizeof(full), "%s/%s", app->workspace_root, app->cur_rel_dir);
-    } else {
-        snprintf(full, sizeof(full), "%s", app->workspace_root);
-    }
-
-    DIR *d = opendir(full);
+static void scan_dir_tree(PrApp *app, const char *abs_dir, const char *rel_prefix, int depth) {
+    if (depth > 8 || app->n_entries >= PR_MAX_DIR_ENTRIES) return;
+    DIR *d = opendir(abs_dir);
     if (!d) return;
+
+    PrDirEntry local[256];
+    int n_loc = 0;
     struct dirent *de = NULL;
-    while ((de = readdir(d)) != NULL && app->n_entries < PR_MAX_DIR_ENTRIES) {
+    while ((de = readdir(d)) != NULL && n_loc < 256) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
         if (strcmp(de->d_name, ".DS_Store") == 0 || strcmp(de->d_name, ".git") == 0) continue;
         char ep[1280];
-        snprintf(ep, sizeof(ep), "%s/%s", full, de->d_name);
+        snprintf(ep, sizeof(ep), "%s/%s", abs_dir, de->d_name);
         struct stat st;
         if (stat(ep, &st) != 0) continue;
-        PrDirEntry *e = &app->entries[app->n_entries++];
-        strncpy(e->name, de->d_name, sizeof(e->name) - 1);
-        e->name[sizeof(e->name) - 1] = '\0';
+        PrDirEntry *e = &local[n_loc++];
+        memset(e, 0, sizeof(*e));
+        snprintf(e->name, sizeof(e->name), "%s", de->d_name);
+        if (rel_prefix[0]) snprintf(e->rel, sizeof(e->rel), "%s/%s", rel_prefix, de->d_name);
+        else               snprintf(e->rel, sizeof(e->rel), "%s", de->d_name);
         e->is_dir = S_ISDIR(st.st_mode);
+        e->expanded = e->is_dir ? app_is_dir_expanded(app, e->rel) : false;
+        e->depth = depth;
         e->size = (size_t)st.st_size;
     }
     closedir(d);
-    if (app->n_entries > 1) {
-        qsort(app->entries, (size_t)app->n_entries, sizeof(PrDirEntry), cmp_dir_entries);
+
+    if (n_loc > 1) qsort(local, (size_t)n_loc, sizeof(PrDirEntry), cmp_dir_entries);
+
+    for (int i = 0; i < n_loc && app->n_entries < PR_MAX_DIR_ENTRIES; i++) {
+        app->entries[app->n_entries++] = local[i];
+        if (local[i].is_dir && local[i].expanded && depth < 8) {
+            char child_abs[1280];
+            snprintf(child_abs, sizeof(child_abs), "%s/%s", abs_dir, local[i].name);
+            scan_dir_tree(app, child_abs, local[i].rel, depth + 1);
+        }
     }
+}
+
+void pr_app_refresh_dir(PrApp *app) {
+    app->n_entries = 0;
+    scan_dir_tree(app, app->workspace_root, "", 0);
 }
 
 void pr_app_refresh_notes(PrApp *app) {
@@ -353,7 +406,11 @@ static void app_set_workspace(PrApp *app, const char *new_path) {
     if (app->editor.dirty) (void)pr_editor_save(&app->editor);
     strncpy(app->workspace_root, new_path, sizeof(app->workspace_root) - 1);
     app->workspace_root[sizeof(app->workspace_root) - 1] = '\0';
-    app->cur_rel_dir[0] = '\0';
+    app->n_expanded_dirs = 0;
+    app->file_menu_kind = PR_FMENU_NONE;
+    app->file_modal_kind = PR_FMODAL_NONE;
+    app->file_drag_armed = false;
+    app->file_drag_active = false;
     app->proj_index_dirty = true;
     app->n_search_hits = 0;
     app->search_ran = false;
@@ -366,107 +423,264 @@ static void app_set_workspace(PrApp *app, const char *new_path) {
     app_open_starter_note(app);
 }
 
+static void app_open_file_modal(PrApp *app, PrFileModalKind kind, const char *target_rel, const char *prefill) {
+    app->file_menu_kind = PR_FMENU_NONE;
+    app->palette_open = false;
+    app->quick_open_open = false;
+    app->vault_modal_open = false;
+    app->file_modal_kind = kind;
+    snprintf(app->file_modal_target, sizeof(app->file_modal_target), "%s", target_rel ? target_rel : "");
+    app->file_modal_err[0] = '\0';
+    pr_text_edit_clear(&app->file_modal_input);
+    if (prefill && prefill[0]) {
+        size_t n = strlen(prefill);
+        if (n >= app->file_modal_input.cap) n = app->file_modal_input.cap - 1;
+        memcpy(app->file_modal_input.buf, prefill, n);
+        app->file_modal_input.buf[n] = '\0';
+        app->file_modal_input.len = n;
+        app->file_modal_input.sel_anchor = 0;
+        app->file_modal_input.cursor = n;
+    }
+    app->ui.focus_key = pr_ui_hash("file_modal_edit");
+}
+
+static void app_after_path_moved(PrApp *app, const char *old_rel, const char *new_rel) {
+    if (!old_rel || !new_rel || strcmp(old_rel, new_rel) == 0) return;
+
+    /* Migrate expanded state if a folder was moved/renamed */
+    if (app_is_dir_expanded(app, old_rel)) {
+        app_set_dir_expanded(app, old_rel, false);
+        app_set_dir_expanded(app, new_rel, true);
+    }
+    app_expand_ancestors(app, new_rel);
+
+    /* Keep open Editor synced if the active file (or an ancestor folder) moved */
+    size_t olen = strlen(old_rel);
+    if (app->viewer_title[0] &&
+        (strcmp(app->viewer_title, old_rel) == 0 ||
+         (strncmp(app->viewer_title, old_rel, olen) == 0 && app->viewer_title[olen] == '/'))) {
+        char updated_rel[512];
+        if (app->viewer_title[olen] == '/') {
+            snprintf(updated_rel, sizeof(updated_rel), "%s%s", new_rel, app->viewer_title + olen);
+        } else {
+            snprintf(updated_rel, sizeof(updated_rel), "%s", new_rel);
+        }
+        snprintf(app->viewer_title, sizeof(app->viewer_title), "%s", updated_rel);
+        snprintf(app->viewer_abs_path, sizeof(app->viewer_abs_path), "%s/%s", app->workspace_root, updated_rel);
+        if (app->viewer_mode == PR_VIEWER_TEXT) {
+            snprintf(app->editor.rel_path, sizeof(app->editor.rel_path), "%s", updated_rel);
+            snprintf(app->editor.abs_path, sizeof(app->editor.abs_path), "%s", app->viewer_abs_path);
+            pr_ipc_set_active_note(&app->ipc, app->viewer_title);
+        }
+    }
+
+    app->vault_idx.dirty = true;
+    app->proj_index_dirty = true;
+    pr_app_refresh_dir(app);
+}
+
+static bool app_move_path_to_dir(PrApp *app, const char *src_rel, const char *dst_dir_rel, char *err_buf, size_t err_cap) {
+    if (app->editor.dirty) (void)pr_editor_save(&app->editor);
+    char new_rel[512] = {0};
+    if (!pr_vault_move_into_dir(app->workspace_root, src_rel, dst_dir_rel, new_rel, sizeof(new_rel), err_buf, err_cap)) {
+        return false;
+    }
+    if (dst_dir_rel && dst_dir_rel[0]) app_set_dir_expanded(app, dst_dir_rel, true);
+    app_after_path_moved(app, src_rel, new_rel);
+    return true;
+}
+
+static void app_trash_rel_path(PrApp *app, const char *rel) {
+    if (!rel || !rel[0]) return;
+    char abs_p[1280];
+    snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, rel);
+    if (!pr_plat_trash_file(abs_p)) return;
+
+    size_t rlen = strlen(rel);
+    if (app->viewer_title[0] &&
+        (strcmp(app->viewer_title, rel) == 0 ||
+         (strncmp(app->viewer_title, rel, rlen) == 0 && app->viewer_title[rlen] == '/'))) {
+        app->viewer_title[0] = '\0';
+        app->viewer_abs_path[0] = '\0';
+        app->editor.dirty = false;
+        app->editor.abs_path[0] = '\0';
+        app->editor.rel_path[0] = '\0';
+    }
+    app_set_dir_expanded(app, rel, false);
+    app->vault_idx.dirty = true;
+    app->proj_index_dirty = true;
+    pr_app_refresh_dir(app);
+}
+
+static bool drag_can_drop_on_dir(const char *src_rel, const char *dst_dir_rel) {
+    if (!src_rel || !src_rel[0]) return false;
+    const char *sl = strrchr(src_rel, '/');
+    char cur_parent[512] = {0};
+    if (sl) {
+        size_t plen = (size_t)(sl - src_rel);
+        if (plen >= sizeof(cur_parent)) plen = sizeof(cur_parent) - 1;
+        memcpy(cur_parent, src_rel, plen);
+        cur_parent[plen] = '\0';
+    }
+    const char *dst = dst_dir_rel ? dst_dir_rel : "";
+    if (strcmp(cur_parent, dst) == 0) return false; /* already in this folder */
+    if (!dst[0]) return true;                        /* moving to vault root */
+    size_t slen = strlen(src_rel);
+    if (strcmp(dst, src_rel) == 0) return false;
+    if (strncmp(dst, src_rel, slen) == 0 && dst[slen] == '/') return false;
+    return true;
+}
+
 static void draw_view_files(PrApp *app, PrRect r, PrRect clip) {
     PrUi *ui = &app->ui;
     float pad = 8.0f;
-    PrRect hdr = pr_rect(r.x0 + pad, r.y0 + 6.0f, r.x1 - pad, r.y0 + 30.0f);
+    PrRect hdr = pr_rect(r.x0 + pad, r.y0 + 6.0f, r.x1 - pad, r.y0 + 32.0f);
+
+    /* Right-click / Ctrl-click detection on Files panel (works with MacBook two-finger tap & Ctrl+click) */
+    bool rclick = false;
+    PrVec2 rclick_pos = {0, 0};
+    int rclick_ev_idx = -1;
+    if (app->file_menu_kind == PR_FMENU_NONE && !app->palette_open &&
+        !app->quick_open_open && !app->vault_modal_open && app->file_modal_kind == PR_FMODAL_NONE) {
+        for (size_t ei = 0; ei < ui->n_events; ei++) {
+            PrEvent *ev = &ui->events[ei];
+            if (ev->kind == PR_EV_MOUSE_DOWN &&
+                (ev->button == 1 || (ev->button == 0 && (ev->mods & PR_MOD_CTRL))) &&
+                pr_rect_contains(r, ev->pos) && pr_rect_contains(clip, ev->pos)) {
+                rclick = true;
+                rclick_pos = ev->pos;
+                rclick_ev_idx = (int)ei;
+                break;
+            }
+        }
+    }
+
+    /* Promote armed drag to active drag after 5px movement */
+    if (app->file_drag_armed && ui->mouse_down) {
+        float dx = ui->mouse.x - app->file_drag_start.x;
+        float dy = ui->mouse.y - app->file_drag_start.y;
+        if (!app->file_drag_active && (dx * dx + dy * dy) > 25.0f) {
+            app->file_drag_active = true;
+            ui->active_key = 0;
+        }
+    }
+    app->file_drag_hover_valid = false;
+
+    /* Minimal calm header: Vault root breadcrumb (also root drop-zone) + single '+' menu + quiet Refresh */
     float hw = pr_rect_w(hdr);
-    bool compact = (hw < 238.0f);
-    float gap = compact ? 5.0f : 6.0f;
-    float b1 = compact ? 54.0f : 66.0f;
-    float b3 = compact ? 42.0f : 60.0f;
-    float b2 = compact ? fmaxf(52.0f, hw - b1 - b3 - 2.0f * gap) : 96.0f;
-    if (pr_ui_button(ui, pr_ui_hash("btn_new_note"), pr_rect(hdr.x0, hdr.y0, hdr.x0 + b1, hdr.y1), clip, "+ Note", true)) {
-        app->new_note_modal_open = true;
-        pr_text_edit_clear(&app->new_note_input);
-        ui->focus_key = pr_ui_hash("new_note_edit");
+    bool compact = (hw < 210.0f);
+    float ref_w = compact ? 34.0f : 54.0f;
+    float plus_w = 24.0f;
+    PrRect ref_r  = pr_rect(hdr.x1 - ref_w, hdr.y0 + 1.0f, hdr.x1, hdr.y1 - 1.0f);
+    PrRect plus_r = pr_rect(ref_r.x0 - 4.0f - plus_w, hdr.y0 + 1.0f, ref_r.x0 - 4.0f, hdr.y1 - 1.0f);
+    PrRect root_r = pr_rect(hdr.x0, hdr.y0, plus_r.x0 - 6.0f, hdr.y1);
+
+    if (app->file_drag_active && pr_rect_contains(root_r, ui->mouse) &&
+        drag_can_drop_on_dir(app->file_drag_src, "")) {
+        app->file_drag_hover_dir[0] = '\0';
+        app->file_drag_hover_valid = true;
+        pr_plat_push_rect(ui->plat, root_r, pr_rgba(0xE85D44, 0.16f), clip, 5.0f, 0.0f, 0.5f);
+        pr_plat_push_rect(ui->plat, root_r, pr_rgba(0xE85D44, 0.60f), clip, 5.0f, 1.0f, 0.5f);
     }
-    if (pr_ui_button(ui, pr_ui_hash("btn_open_folder"), pr_rect(hdr.x0 + b1 + gap, hdr.y0, hdr.x0 + b1 + gap + b2, hdr.y1), clip,
-                     compact ? "Folder" : "Open Folder...", false)) {
-        pr_plat_pick_folder_async(app->plat, app->workspace_root);
+
+    const char *ws_disp = app->ipc.tools.workspace_real[0] ? app->ipc.tools.workspace_real : app->workspace_root;
+    const char *base = strrchr(ws_disp, '/');
+    base = (base && base[1]) ? (base + 1) : ws_disp;
+    char crumb[256];
+    if (app->file_drag_active && app->file_drag_hover_valid && !app->file_drag_hover_dir[0]) {
+        snprintf(crumb, sizeof(crumb), "Move to %s/", base);
+    } else {
+        snprintf(crumb, sizeof(crumb), "%s/", base);
     }
-    if (pr_ui_button(ui, pr_ui_hash("btn_refresh_dir"), pr_rect(hdr.x0 + b1 + gap + b2 + gap, hdr.y0, hdr.x0 + b1 + gap + b2 + gap + b3, hdr.y1), clip,
-                     compact ? "Ref" : "Refresh", false)) {
+    PrRect cclip = pr_rect_intersect(root_r, clip);
+    pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 11.5f, (PrVec2){root_r.x0 + 4.0f, root_r.y0 + 5.0f},
+                      (app->file_drag_active && app->file_drag_hover_valid && !app->file_drag_hover_dir[0])
+                          ? ui->theme.accent : ui->theme.text_muted,
+                      cclip, crumb, strlen(crumb));
+
+    if (pr_ui_button(ui, pr_ui_hash("btn_files_plus"), plus_r, clip, "+", true)) {
+        app->file_menu_kind = PR_FMENU_PLUS;
+        app->file_menu_pos = (PrVec2){ plus_r.x0 - 80.0f, plus_r.y1 + 4.0f };
+        app->file_menu_target[0] = '\0';
+        app->file_menu_is_dir = true;
+    }
+    if (pr_ui_button(ui, pr_ui_hash("btn_refresh_dir"), ref_r, clip, compact ? "Ref" : "Refresh", false)) {
         pr_app_refresh_dir(app);
         pr_app_refresh_notes(app);
         app->vault_idx.dirty = true;
     }
 
-    /* Current path breadcrumb (use resolved real path so "." displays actual folder name) */
-    const char *ws_disp = app->ipc.tools.workspace_real[0] ? app->ipc.tools.workspace_real : app->workspace_root;
-    const char *base = strrchr(ws_disp, '/');
-    base = (base && base[1]) ? (base + 1) : ws_disp;
-    char crumb[640];
-    if (app->cur_rel_dir[0]) snprintf(crumb, sizeof(crumb), "%s/%s", base, app->cur_rel_dir);
-    else snprintf(crumb, sizeof(crumb), "%s/", base);
-    pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.5f, (PrVec2){r.x0 + pad + 2.0f, r.y0 + 38.0f}, ui->theme.text_dim, clip, crumb, strlen(crumb));
-
-    PrRect list_r = pr_rect(r.x0, r.y0 + 58.0f, r.x1, r.y1);
+    PrRect list_r = pr_rect(r.x0, r.y0 + 38.0f, r.x1, r.y1);
     PrScrollCtx sc = pr_ui_scroll_begin(ui, pr_ui_hash("scroll_files"), list_r, clip, false);
     float y = list_r.y0 + 2.0f - sc.scroll_y;
     float row_h = 25.0f;
 
-    /* Parent ".." row when inside subdir */
-    if (app->cur_rel_dir[0]) {
-        PrRect rr = pr_rect(list_r.x0 + 6.0f, y, list_r.x1 - 8.0f, y + row_h);
-        PrUiSignal sig = pr_ui_interact(ui, pr_ui_hash("dir_parent"), rr, sc.clip);
-        if (sig.hovered) {
-            pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
-            pr_plat_push_rect(ui->plat, rr, ui->theme.bg_hover, sc.clip, 5.0f, 0.0f, 0.5f);
-        }
-        if (sig.clicked) {
-            char *sl = strrchr(app->cur_rel_dir, '/');
-            if (sl) *sl = '\0';
-            else app->cur_rel_dir[0] = '\0';
-            pr_app_refresh_dir(app);
-        }
-        pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 12.0f, (PrVec2){rr.x0 + 8.0f, rr.y0 + 4.0f}, ui->theme.amber, sc.clip, "../", 3);
-        y += row_h;
-    }
+    bool rclick_handled = false;
+    bool need_refresh = false;
 
     for (int i = 0; i < app->n_entries; i++) {
         PrDirEntry *e = &app->entries[i];
         PrRect rr = pr_rect(list_r.x0 + 6.0f, y, list_r.x1 - 8.0f, y + row_h);
         if (rr.y1 >= sc.clip.y0 && rr.y0 <= sc.clip.y1) {
-            uint64_t k = pr_ui_hash("fentry") ^ ((uint64_t)(i + 1) * 0x9E3779B97F4A7C15ULL);
+            uint64_t k = pr_ui_hash("fentry") ^ (pr_ui_hash(e->rel) * 0x9E3779B97F4A7C15ULL);
             PrUiSignal sig = pr_ui_interact(ui, k, rr, sc.clip);
-            if (sig.hovered) {
+
+            /* Check right-click on this row */
+            if (rclick && pr_rect_contains(rr, rclick_pos) && pr_rect_contains(sc.clip, rclick_pos)) {
+                app->file_menu_kind = e->is_dir ? PR_FMENU_DIR : PR_FMENU_FILE;
+                app->file_menu_pos = rclick_pos;
+                snprintf(app->file_menu_target, sizeof(app->file_menu_target), "%s", e->rel);
+                app->file_menu_is_dir = e->is_dir;
+                rclick_handled = true;
+                if (rclick_ev_idx >= 0) ui->events[rclick_ev_idx].kind = PR_EV_NONE;
+            }
+
+            /* Arm drag on normal left-press */
+            if (sig.pressed && !rclick_handled) {
+                app->file_drag_armed = true;
+                app->file_drag_active = false;
+                app->file_drag_start = ui->mouse;
+                snprintf(app->file_drag_src, sizeof(app->file_drag_src), "%s", e->rel);
+                app->file_drag_is_dir = e->is_dir;
+            }
+
+            bool is_drop_target = false;
+            if (app->file_drag_active && e->is_dir && pr_rect_contains(rr, ui->mouse) &&
+                pr_rect_contains(sc.clip, ui->mouse) && drag_can_drop_on_dir(app->file_drag_src, e->rel)) {
+                is_drop_target = true;
+                snprintf(app->file_drag_hover_dir, sizeof(app->file_drag_hover_dir), "%s", e->rel);
+                app->file_drag_hover_valid = true;
+            }
+
+            bool is_open_file = (!e->is_dir && app->viewer_title[0] && strcmp(e->rel, app->viewer_title) == 0);
+            bool is_drag_src  = (app->file_drag_active && strcmp(e->rel, app->file_drag_src) == 0);
+
+            if (is_drop_target) {
+                pr_plat_push_rect(ui->plat, rr, pr_rgba(0xE85D44, 0.16f), sc.clip, 5.0f, 0.0f, 0.5f);
+                pr_plat_push_rect(ui->plat, rr, pr_rgba(0xE85D44, 0.65f), sc.clip, 5.0f, 1.0f, 0.5f);
+            } else if (is_open_file) {
+                pr_plat_push_rect(ui->plat, rr, pr_rgba(0xFFFFFF, 0.055f), sc.clip, 5.0f, 0.0f, 0.5f);
+                pr_plat_push_rect(ui->plat, pr_rect(rr.x0, rr.y0 + 5.0f, rr.x0 + 2.0f, rr.y1 - 5.0f),
+                                  ui->theme.accent, sc.clip, 1.0f, 0.0f, 0.5f);
+            } else if (sig.hovered && !app->file_drag_active) {
                 pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
                 pr_plat_push_rect(ui->plat, rr, ui->theme.bg_hover, sc.clip, 5.0f, 0.0f, 0.5f);
             }
-            if (sig.clicked) {
+
+            if (sig.clicked && !app->file_drag_active) {
                 if (e->is_dir) {
-                    if (app->cur_rel_dir[0]) {
-                        size_t l = strlen(app->cur_rel_dir);
-                        snprintf(app->cur_rel_dir + l, sizeof(app->cur_rel_dir) - l, "/%s", e->name);
-                    } else {
-                        strncpy(app->cur_rel_dir, e->name, sizeof(app->cur_rel_dir) - 1);
-                    }
-                    pr_app_refresh_dir(app);
+                    app_set_dir_expanded(app, e->rel, !e->expanded);
+                    need_refresh = true;
                 } else {
-                    char abs_p[1280], title[512];
-                    if (app->cur_rel_dir[0]) {
-                        snprintf(abs_p, sizeof(abs_p), "%s/%s/%s", app->workspace_root, app->cur_rel_dir, e->name);
-                        snprintf(title, sizeof(title), "%s/%s", app->cur_rel_dir, e->name);
-                    } else {
-                        snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, e->name);
-                        snprintf(title, sizeof(title), "%s", e->name);
-                    }
-                    pr_app_open_file(app, abs_p, title);
+                    char abs_p[1280];
+                    snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, e->rel);
+                    pr_app_open_file(app, abs_p, e->rel);
                 }
             }
 
-            char disp[210];
-            if (e->is_dir) snprintf(disp, sizeof(disp), "%s/", e->name);
-            else snprintf(disp, sizeof(disp), "%s", e->name);
-
-            bool is_pinned = false;
             float right_pad = 8.0f;
             if (!e->is_dir) {
-                char rel_check[512];
-                if (app->cur_rel_dir[0]) snprintf(rel_check, sizeof(rel_check), "%s/%s", app->cur_rel_dir, e->name);
-                else                     snprintf(rel_check, sizeof(rel_check), "%s", e->name);
-                is_pinned = (pr_tools_find_pin(&app->ipc.tools, rel_check) >= 0);
+                bool is_pinned = (pr_tools_find_pin(&app->ipc.tools, e->rel) >= 0);
                 char sz[32];
                 if (e->size >= 1048576) snprintf(sz, sizeof(sz), "%.1fM", (double)e->size / 1048576.0);
                 else if (e->size >= 1024) snprintf(sz, sizeof(sz), "%.1fK", (double)e->size / 1024.0);
@@ -481,16 +695,47 @@ static void draw_view_files(PrApp *app, PrRect r, PrRect clip) {
                 }
             }
 
+            float indent = 8.0f + (float)e->depth * 14.0f;
             PrRect nclip = pr_rect_intersect(pr_rect(rr.x0, rr.y0, rr.x1 - right_pad, rr.y1), sc.clip);
+            if (e->is_dir) {
+                const char *chev = e->expanded ? "v" : ">";
+                pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.0f, (PrVec2){rr.x0 + indent, rr.y0 + 6.0f},
+                                  is_drop_target ? ui->theme.accent : ui->theme.text_dim, nclip, chev, 1);
+            }
             PrFontKind fk = e->is_dir ? PR_FONT_UI_BOLD : PR_FONT_UI;
-            PrColor fc = e->is_dir ? ui->theme.text_muted : ui->theme.text;
-            pr_plat_draw_text(ui->plat, fk, 12.5f, (PrVec2){rr.x0 + 8.0f, rr.y0 + 4.0f}, fc, nclip, disp, strlen(disp));
+            PrColor fc = is_drag_src ? ui->theme.text_dim
+                       : (is_drop_target ? ui->theme.accent
+                       : (e->is_dir ? ui->theme.text_muted : ui->theme.text));
+            pr_plat_draw_text(ui->plat, fk, 12.5f, (PrVec2){rr.x0 + indent + 13.0f, rr.y0 + 4.0f},
+                              fc, nclip, e->name, strlen(e->name));
         }
         y += row_h;
     }
 
-    float total_h = (y + sc.scroll_y) - list_r.y0 + 12.0f;
+    /* Right-click on empty sidebar area or header -> New Note / New Folder / Refresh menu */
+    if (rclick && !rclick_handled) {
+        app->file_menu_kind = PR_FMENU_EMPTY;
+        app->file_menu_pos = rclick_pos;
+        app->file_menu_target[0] = '\0';
+        app->file_menu_is_dir = true;
+        if (rclick_ev_idx >= 0) ui->events[rclick_ev_idx].kind = PR_EV_NONE;
+    }
+
+    float total_h = (y + sc.scroll_y) - list_r.y0 + 16.0f;
     pr_ui_scroll_end(ui, &sc, total_h);
+
+    /* Finish drag-to-move on mouse release */
+    if (app->file_drag_armed && !ui->mouse_down) {
+        if (app->file_drag_active && app->file_drag_hover_valid) {
+            char merr[128] = {0};
+            (void)app_move_path_to_dir(app, app->file_drag_src, app->file_drag_hover_dir, merr, sizeof(merr));
+            need_refresh = false; /* already refreshed */
+        }
+        app->file_drag_armed = false;
+        app->file_drag_active = false;
+    }
+
+    if (need_refresh) pr_app_refresh_dir(app);
 }
 
 static void draw_view_notes(PrApp *app, PrRect r, PrRect clip) {
@@ -2277,7 +2522,8 @@ static void draw_top_bar(PrApp *app, PrRect r, PrRect clip) {
         app->vault_modal_open = !app->vault_modal_open;
         app->palette_open = false;
         app->quick_open_open = false;
-        app->new_note_modal_open = false;
+        app->file_modal_kind = PR_FMODAL_NONE;
+        app->file_menu_kind = PR_FMENU_NONE;
         if (app->vault_modal_open) {
             pr_text_edit_clear(&app->vault_new_input);
             ui->focus_key = pr_ui_hash("vault_new_edit");
@@ -2394,6 +2640,7 @@ static void draw_command_palette(PrApp *app) {
 
     static const char *CMDS[] = {
         "New Markdown Note  (Cmd+N)",
+        "New Folder in Vault",
         "Switch / Create Vault",
         "Open Workspace Folder...  (Cmd+O)",
         "Wake Nano (95.2B Local Engine)",
@@ -2482,47 +2729,44 @@ static void draw_command_palette(PrApp *app) {
         app->palette_open = false;
         ui->focus_key = pr_ui_hash("composer_edit");
         switch (exec_cmd) {
-            case 0:
-                app->new_note_modal_open = true;
-                pr_text_edit_clear(&app->new_note_input);
-                ui->focus_key = pr_ui_hash("new_note_edit");
-                break;
-            case 1:
+            case 0: app_open_file_modal(app, PR_FMODAL_NEW_NOTE, "", NULL); break;
+            case 1: app_open_file_modal(app, PR_FMODAL_NEW_FOLDER, "", NULL); break;
+            case 2:
                 app->vault_modal_open = true;
                 pr_text_edit_clear(&app->vault_new_input);
                 ui->focus_key = pr_ui_hash("vault_new_edit");
                 break;
-            case 2: pr_plat_pick_folder_async(app->plat, app->workspace_root); break;
-            case 3:
+            case 3: pr_plat_pick_folder_async(app->plat, app->workspace_root); break;
+            case 4:
                 if (!pr_ipc_connect(&app->ipc)) {
                     pr_ipc_spawn_and_connect(&app->ipc, app->engine_bin, app->model_dir, app->kernels_metallib, app->tekken_path, app->profile_path);
                 }
                 break;
-            case 4: pr_ipc_sleep_engine(&app->ipc); break;
-            case 5:
+            case 5: pr_ipc_sleep_engine(&app->ipc); break;
+            case 6:
                 pr_ipc_reset(&app->ipc);
                 pr_sessions_enter_quick_ask(&app->sessions);
                 app_focus_view(app, VIEW_CONVERSATION);
                 break;
-            case 6:
+            case 7:
                 pr_ipc_reset(&app->ipc);
                 pr_sessions_new_thread(&app->sessions, NULL);
                 app_focus_view(app, VIEW_CONVERSATION);
                 break;
-            case 7: pr_ipc_compact(&app->ipc); break;
-            case 8: pr_ipc_set_read_only(&app->ipc, !app->ipc.tools.read_only_mode); break;
-            case 9: pr_ipc_set_tools_enabled(&app->ipc, !app->ipc.tools_enabled); break;
-            case 10: app->hide_left = !app->hide_left; break;
-            case 11: app->hide_right = !app->hide_right; break;
-            case 12: app_build_default_panels(app); break;
-            case 13: pr_ipc_request_history(&app->ipc); break;
-            case 14: pr_ipc_reset(&app->ipc); break;
-            case 15: pr_ipc_set_effort(&app->ipc, "low"); break;
-            case 16: pr_ipc_set_effort(&app->ipc, "high"); break;
-            case 17: pr_ipc_set_effort(&app->ipc, "max"); break;
-            case 18: app_set_context_size(app, 32768u); break;
-            case 19: app_set_context_size(app, 65536u); break;
-            case 20: app_set_context_size(app, 131072u); break;
+            case 8: pr_ipc_compact(&app->ipc); break;
+            case 9: pr_ipc_set_read_only(&app->ipc, !app->ipc.tools.read_only_mode); break;
+            case 10: pr_ipc_set_tools_enabled(&app->ipc, !app->ipc.tools_enabled); break;
+            case 11: app->hide_left = !app->hide_left; break;
+            case 12: app->hide_right = !app->hide_right; break;
+            case 13: app_build_default_panels(app); break;
+            case 14: pr_ipc_request_history(&app->ipc); break;
+            case 15: pr_ipc_reset(&app->ipc); break;
+            case 16: pr_ipc_set_effort(&app->ipc, "low"); break;
+            case 17: pr_ipc_set_effort(&app->ipc, "high"); break;
+            case 18: pr_ipc_set_effort(&app->ipc, "max"); break;
+            case 19: app_set_context_size(app, 32768u); break;
+            case 20: app_set_context_size(app, 65536u); break;
+            case 21: app_set_context_size(app, 131072u); break;
             default: break;
         }
     }
@@ -2661,33 +2905,263 @@ static void draw_vault_modal(PrApp *app) {
     }
 }
 
-static void draw_new_note_modal(PrApp *app) {
+static void draw_file_menu(PrApp *app) {
+    PrUi *ui = &app->ui;
+    PrRect vp = ui->viewport;
+
+    typedef struct {
+        const char *label;
+        int         action;
+        bool        danger;
+        bool        sep_before;
+    } MenuItem;
+
+    enum {
+        ACT_NEW_NOTE = 1,
+        ACT_NEW_FOLDER,
+        ACT_OPEN,
+        ACT_RENAME,
+        ACT_MOVE,
+        ACT_TOGGLE_PIN,
+        ACT_REVEAL,
+        ACT_TRASH,
+        ACT_REFRESH,
+    };
+
+    MenuItem items[8];
+    int n_items = 0;
+    bool is_pinned = (app->file_menu_kind == PR_FMENU_FILE &&
+                      pr_tools_find_pin(&app->ipc.tools, app->file_menu_target) >= 0);
+
+    if (app->file_menu_kind == PR_FMENU_PLUS) {
+        items[n_items++] = (MenuItem){ "New Note    Cmd+N", ACT_NEW_NOTE,   false, false };
+        items[n_items++] = (MenuItem){ "New Folder",        ACT_NEW_FOLDER, false, false };
+    } else if (app->file_menu_kind == PR_FMENU_EMPTY) {
+        items[n_items++] = (MenuItem){ "New Note",          ACT_NEW_NOTE,   false, false };
+        items[n_items++] = (MenuItem){ "New Folder",        ACT_NEW_FOLDER, false, false };
+        items[n_items++] = (MenuItem){ "Refresh",           ACT_REFRESH,    false, true  };
+    } else if (app->file_menu_kind == PR_FMENU_DIR) {
+        items[n_items++] = (MenuItem){ "New Note Here",     ACT_NEW_NOTE,   false, false };
+        items[n_items++] = (MenuItem){ "New Folder Here",   ACT_NEW_FOLDER, false, false };
+        items[n_items++] = (MenuItem){ "Rename...",         ACT_RENAME,     false, true  };
+        items[n_items++] = (MenuItem){ "Move to...",        ACT_MOVE,       false, false };
+        items[n_items++] = (MenuItem){ "Reveal in Finder",  ACT_REVEAL,     false, true  };
+        items[n_items++] = (MenuItem){ "Move to Trash",     ACT_TRASH,      true,  false };
+    } else if (app->file_menu_kind == PR_FMENU_FILE) {
+        items[n_items++] = (MenuItem){ "Open",              ACT_OPEN,       false, false };
+        items[n_items++] = (MenuItem){ "Rename...",         ACT_RENAME,     false, true  };
+        items[n_items++] = (MenuItem){ "Move to...",        ACT_MOVE,       false, false };
+        items[n_items++] = (MenuItem){ is_pinned ? "Unpin from Nano" : "Pin for Nano", ACT_TOGGLE_PIN, false, false };
+        items[n_items++] = (MenuItem){ "Reveal in Finder",  ACT_REVEAL,     false, true  };
+        items[n_items++] = (MenuItem){ "Move to Trash",     ACT_TRASH,      true,  false };
+    }
+
+    float mw = 178.0f;
+    float row_h = 26.0f;
+    float sep_extra = 0.0f;
+    for (int i = 0; i < n_items; i++) if (items[i].sep_before) sep_extra += 7.0f;
+    float mh = 10.0f + (float)n_items * row_h + sep_extra;
+
+    float mx = app->file_menu_pos.x;
+    float my = app->file_menu_pos.y;
+    if (mx + mw > vp.x1 - 8.0f) mx = vp.x1 - mw - 8.0f;
+    if (my + mh > vp.y1 - 8.0f) my = vp.y1 - mh - 8.0f;
+    if (mx < 8.0f) mx = 8.0f;
+    if (my < 44.0f) my = 44.0f;
+
+    PrRect box = pr_rect(mx, my, mx + mw, my + mh);
+    /* Subtle shadow + elevated card */
+    pr_plat_push_rect(ui->plat, pr_rect(box.x0 + 2.0f, box.y0 + 4.0f, box.x1 + 2.0f, box.y1 + 6.0f),
+                      pr_rgba(0x000000, 0.38f), vp, 8.0f, 0.0f, 2.0f);
+    pr_plat_push_rect(ui->plat, box, ui->theme.bg_card, vp, 7.0f, 0.0f, 0.5f);
+    pr_plat_push_rect(ui->plat, box, pr_rgba(0xFFFFFF, 0.13f), vp, 7.0f, 1.0f, 0.5f);
+
+    int chosen = 0;
+    float y = box.y0 + 5.0f;
+    for (int i = 0; i < n_items; i++) {
+        if (items[i].sep_before) {
+            pr_plat_push_rect(ui->plat, pr_rect(box.x0 + 8.0f, y + 3.0f, box.x1 - 8.0f, y + 4.0f),
+                              ui->theme.border, box, 0.0f, 0.0f, 0.5f);
+            y += 7.0f;
+        }
+        PrRect rr = pr_rect(box.x0 + 5.0f, y, box.x1 - 5.0f, y + row_h);
+        uint64_t mk = pr_ui_hash("fmenu_item") ^ ((uint64_t)(i + 1) * 0x9E3779B97F4A7C15ULL);
+        PrUiSignal sig = pr_ui_interact(ui, mk, rr, box);
+        pr_ui_obs_record(ui, "menu_item", items[i].label, rr, box, sig.hovered);
+        if (sig.hovered) {
+            pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
+            PrColor hbg = items[i].danger ? pr_rgba(0xE06C75, 0.16f) : ui->theme.bg_hover;
+            pr_plat_push_rect(ui->plat, rr, hbg, box, 5.0f, 0.0f, 0.5f);
+        }
+        PrColor fg = items[i].danger ? (sig.hovered ? ui->theme.red : pr_rgba(0xE06C75, 0.85f))
+                                     : (sig.hovered ? ui->theme.text : ui->theme.text_muted);
+        pr_plat_draw_text(ui->plat, PR_FONT_UI, 12.0f, (PrVec2){rr.x0 + 9.0f, rr.y0 + 5.0f},
+                          fg, box, items[i].label, strlen(items[i].label));
+        if (sig.clicked) chosen = items[i].action;
+        y += row_h;
+    }
+
+    /* Dismiss on click outside the menu */
+    if (!chosen) {
+        for (size_t ei = 0; ei < ui->n_events; ei++) {
+            if (ui->events[ei].kind == PR_EV_MOUSE_DOWN && !pr_rect_contains(box, ui->events[ei].pos)) {
+                app->file_menu_kind = PR_FMENU_NONE;
+                break;
+            }
+        }
+        return;
+    }
+
+    char tgt[512];
+    snprintf(tgt, sizeof(tgt), "%s", app->file_menu_target);
+    app->file_menu_kind = PR_FMENU_NONE;
+
+    if (chosen == ACT_NEW_NOTE) {
+        app_open_file_modal(app, PR_FMODAL_NEW_NOTE, tgt, NULL);
+    } else if (chosen == ACT_NEW_FOLDER) {
+        app_open_file_modal(app, PR_FMODAL_NEW_FOLDER, tgt, NULL);
+    } else if (chosen == ACT_OPEN && tgt[0]) {
+        char abs_p[1280];
+        snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, tgt);
+        pr_app_open_file(app, abs_p, tgt);
+    } else if (chosen == ACT_RENAME && tgt[0]) {
+        const char *bn = strrchr(tgt, '/');
+        bn = bn ? (bn + 1) : tgt;
+        app_open_file_modal(app, PR_FMODAL_RENAME, tgt, bn);
+    } else if (chosen == ACT_MOVE && tgt[0]) {
+        const char *sl = strrchr(tgt, '/');
+        char parent[512] = {0};
+        if (sl) {
+            size_t pl = (size_t)(sl - tgt);
+            if (pl >= sizeof(parent)) pl = sizeof(parent) - 1;
+            memcpy(parent, tgt, pl);
+        }
+        app_open_file_modal(app, PR_FMODAL_MOVE, tgt, parent);
+    } else if (chosen == ACT_TOGGLE_PIN && tgt[0]) {
+        char perr[256] = {0};
+        (void)pr_ipc_toggle_pin(&app->ipc, tgt, perr, sizeof(perr));
+    } else if (chosen == ACT_REVEAL && tgt[0]) {
+        char abs_p[1280];
+        snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, tgt);
+        pr_plat_reveal_in_finder(abs_p);
+    } else if (chosen == ACT_TRASH && tgt[0]) {
+        app_trash_rel_path(app, tgt);
+    } else if (chosen == ACT_REFRESH) {
+        pr_app_refresh_dir(app);
+        pr_app_refresh_notes(app);
+        app->vault_idx.dirty = true;
+    }
+}
+
+static void draw_file_modal(PrApp *app) {
     PrUi *ui = &app->ui;
     PrRect vp = ui->viewport;
     pr_plat_push_rect(ui->plat, vp, pr_rgba(0x000000, 0.55f), vp, 0.0f, 0.0f, 0.5f);
 
-    float pw = 440.0f, ph = 92.0f;
+    const char *title = "New Markdown Note";
+    const char *ph_str = "ideas/my-note.md";
+    const char *btn_lbl = "Create";
+    if (app->file_modal_kind == PR_FMODAL_NEW_FOLDER) {
+        title = "New Folder";
+        ph_str = "projects/research";
+        btn_lbl = "Create";
+    } else if (app->file_modal_kind == PR_FMODAL_RENAME) {
+        title = "Rename";
+        ph_str = "new-name.md";
+        btn_lbl = "Rename";
+    } else if (app->file_modal_kind == PR_FMODAL_MOVE) {
+        title = "Move to Folder";
+        ph_str = "folder/sub (empty = vault root)";
+        btn_lbl = "Move";
+    }
+
+    char sub[560] = {0};
+    if ((app->file_modal_kind == PR_FMODAL_NEW_NOTE || app->file_modal_kind == PR_FMODAL_NEW_FOLDER) &&
+        app->file_modal_target[0]) {
+        snprintf(sub, sizeof(sub), "in %s/", app->file_modal_target);
+    } else if ((app->file_modal_kind == PR_FMODAL_RENAME || app->file_modal_kind == PR_FMODAL_MOVE) &&
+               app->file_modal_target[0]) {
+        snprintf(sub, sizeof(sub), "%s", app->file_modal_target);
+    }
+
+    float pw = 450.0f;
+    float ph = 94.0f + (sub[0] ? 16.0f : 0.0f) + (app->file_modal_err[0] ? 20.0f : 0.0f);
     PrRect box = pr_rect(0.5f * (vp.x1 - pw), 120.0f, 0.5f * (vp.x1 + pw), 120.0f + ph);
     pr_plat_push_rect(ui->plat, box, ui->theme.bg_panel, vp, 8.0f, 0.0f, 0.5f);
     pr_plat_push_rect(ui->plat, box, ui->theme.accent, vp, 8.0f, 1.0f, 0.5f);
 
-    pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 12.0f, (PrVec2){box.x0 + 14.0f, box.y0 + 12.0f},
-                      ui->theme.text, box, "Create New Markdown Note", 24);
-    PrRect in_r = pr_rect(box.x0 + 14.0f, box.y0 + 40.0f, box.x1 - 92.0f, box.y0 + 70.0f);
-    bool enter = pr_ui_text_edit(ui, pr_ui_hash("new_note_edit"), in_r, box, &app->new_note_input,
-                                 "ideas/my-note.md", false);
-    bool ok_btn = pr_ui_button(ui, pr_ui_hash("nn_ok"), pr_rect(box.x1 - 84.0f, box.y0 + 40.0f, box.x1 - 14.0f, box.y0 + 70.0f),
-                               box, "Create", true);
-    if ((enter || ok_btn) && app->new_note_input.len > 0) {
-        char abs_p[1280], rel[256];
-        if (pr_vault_create_note(app->workspace_root, app->new_note_input.buf, NULL,
-                                 abs_p, sizeof(abs_p), rel, sizeof(rel))) {
-            app->new_note_modal_open = false;
-            app->vault_idx.dirty = true;
-            app->proj_index_dirty = true;
-            pr_app_refresh_dir(app);
-            pr_app_open_file(app, abs_p, rel);
-            ui->focus_key = pr_ui_hash("md_editor");
+    float y = box.y0 + 12.0f;
+    pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 12.5f, (PrVec2){box.x0 + 14.0f, y},
+                      ui->theme.text, box, title, strlen(title));
+    y += 20.0f;
+    if (sub[0]) {
+        PrRect sclip = pr_rect_intersect(pr_rect(box.x0 + 14.0f, y, box.x1 - 14.0f, y + 18.0f), box);
+        pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.5f, (PrVec2){box.x0 + 14.0f, y},
+                          ui->theme.text_dim, sclip, sub, strlen(sub));
+        y += 18.0f;
+    }
+
+    PrRect in_r = pr_rect(box.x0 + 14.0f, y + 4.0f, box.x1 - 94.0f, y + 34.0f);
+    bool enter = pr_ui_text_edit(ui, pr_ui_hash("file_modal_edit"), in_r, box, &app->file_modal_input, ph_str, false);
+    bool ok_btn = pr_ui_button(ui, pr_ui_hash("fm_ok"), pr_rect(box.x1 - 86.0f, y + 4.0f, box.x1 - 14.0f, y + 34.0f),
+                               box, btn_lbl, true);
+    if (app->file_modal_err[0]) {
+        pr_plat_draw_text(ui->plat, PR_FONT_UI, 11.0f, (PrVec2){box.x0 + 14.0f, y + 40.0f},
+                          ui->theme.red, box, app->file_modal_err, strlen(app->file_modal_err));
+    }
+
+    if (enter || ok_btn) {
+        const char *val = app->file_modal_input.buf;
+        if (app->file_modal_kind == PR_FMODAL_NEW_NOTE && val[0]) {
+            char rel_in[768];
+            if (app->file_modal_target[0]) snprintf(rel_in, sizeof(rel_in), "%s/%s", app->file_modal_target, val);
+            else                           snprintf(rel_in, sizeof(rel_in), "%s", val);
+            char abs_p[1280], rel[256];
+            if (pr_vault_create_note(app->workspace_root, rel_in, NULL, abs_p, sizeof(abs_p), rel, sizeof(rel))) {
+                app->file_modal_kind = PR_FMODAL_NONE;
+                app_expand_ancestors(app, rel);
+                app->vault_idx.dirty = true;
+                app->proj_index_dirty = true;
+                pr_app_refresh_dir(app);
+                pr_app_open_file(app, abs_p, rel);
+                ui->focus_key = pr_ui_hash("md_editor");
+            } else {
+                snprintf(app->file_modal_err, sizeof(app->file_modal_err), "Could not create note (check path)");
+            }
+        } else if (app->file_modal_kind == PR_FMODAL_NEW_FOLDER && val[0]) {
+            char rel_in[768];
+            if (app->file_modal_target[0]) snprintf(rel_in, sizeof(rel_in), "%s/%s", app->file_modal_target, val);
+            else                           snprintf(rel_in, sizeof(rel_in), "%s", val);
+            char abs_p[1280], rel[512];
+            if (pr_vault_create_folder(app->workspace_root, rel_in, abs_p, sizeof(abs_p), rel, sizeof(rel))) {
+                app->file_modal_kind = PR_FMODAL_NONE;
+                app_expand_ancestors(app, rel);
+                app_set_dir_expanded(app, rel, true);
+                app->proj_index_dirty = true;
+                pr_app_refresh_dir(app);
+            } else {
+                snprintf(app->file_modal_err, sizeof(app->file_modal_err), "Could not create folder (check path)");
+            }
+        } else if (app->file_modal_kind == PR_FMODAL_RENAME && val[0]) {
+            if (app->editor.dirty) (void)pr_editor_save(&app->editor);
+            const char *sl = strrchr(app->file_modal_target, '/');
+            char dst_rel[768];
+            if (sl) {
+                size_t pl = (size_t)(sl - app->file_modal_target);
+                snprintf(dst_rel, sizeof(dst_rel), "%.*s/%s", (int)pl, app->file_modal_target, val);
+            } else {
+                snprintf(dst_rel, sizeof(dst_rel), "%s", val);
+            }
+            if (pr_vault_move_path(app->workspace_root, app->file_modal_target, dst_rel,
+                                   app->file_modal_err, sizeof(app->file_modal_err))) {
+                app_after_path_moved(app, app->file_modal_target, dst_rel);
+                app->file_modal_kind = PR_FMODAL_NONE;
+            }
+        } else if (app->file_modal_kind == PR_FMODAL_MOVE) {
+            if (app_move_path_to_dir(app, app->file_modal_target, val,
+                                     app->file_modal_err, sizeof(app->file_modal_err))) {
+                app->file_modal_kind = PR_FMODAL_NONE;
+            }
         }
     }
 }
@@ -2780,13 +3254,10 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
                 app_focus_view(app, VIEW_CONVERSATION);
                 ui->focus_key = pr_ui_hash("composer_edit");
             } else if (e->key == PR_KEY_N && (e->mods & PR_MOD_CMD)) {
-                app->palette_open = false;
-                app->quick_open_open = false;
-                app->vault_modal_open = false;
-                app->new_note_modal_open = !app->new_note_modal_open;
-                if (app->new_note_modal_open) {
-                    pr_text_edit_clear(&app->new_note_input);
-                    ui->focus_key = pr_ui_hash("new_note_edit");
+                if (app->file_modal_kind == PR_FMODAL_NEW_NOTE) {
+                    app->file_modal_kind = PR_FMODAL_NONE;
+                } else {
+                    app_open_file_modal(app, PR_FMODAL_NEW_NOTE, "", NULL);
                 }
             } else if (e->key == PR_KEY_E && (e->mods & PR_MOD_CMD) && app->editor.is_markdown) {
                 app->editor.mode = (PrEditMode)((app->editor.mode + 1) % 3);
@@ -2802,11 +3273,13 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
                 app_focus_view(app, VIEW_BACKLINKS);
             } else if (e->key == PR_KEY_ESCAPE) {
                 if (app->palette_open || app->quick_open_open || app->vault_modal_open ||
-                    app->new_note_modal_open || app->viewer_find_open) {
+                    app->file_modal_kind != PR_FMODAL_NONE || app->file_menu_kind != PR_FMENU_NONE ||
+                    app->viewer_find_open) {
                     app->palette_open = false;
                     app->quick_open_open = false;
                     app->vault_modal_open = false;
-                    app->new_note_modal_open = false;
+                    app->file_modal_kind = PR_FMODAL_NONE;
+                    app->file_menu_kind = PR_FMENU_NONE;
                     app->viewer_find_open = false;
                 } else {
                     pr_ipc_cancel(&app->ipc);
@@ -2819,9 +3292,11 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
     PrRect top_r = pr_rect(vp.x0, vp.y0, vp.x1, vp.y0 + 40.0f);
     PrRect body_r = pr_rect(vp.x0, vp.y0 + 40.0f, vp.x1, vp.y1);
 
-    /* RAD modal occlusion: when any modal is open, blacklist background layer pointer events! */
-    bool modal_open = app->palette_open || app->quick_open_open || app->vault_modal_open || app->new_note_modal_open;
-    if (modal_open) {
+    /* RAD modal occlusion: when any modal or context menu is open, blacklist background layer pointer events! */
+    bool modal_open = app->palette_open || app->quick_open_open || app->vault_modal_open ||
+                      app->file_modal_kind != PR_FMODAL_NONE;
+    bool overlay_open = modal_open || (app->file_menu_kind != PR_FMENU_NONE);
+    if (overlay_open) {
         pr_ui_set_blacklist(ui, vp);
     }
 
@@ -2849,17 +3324,32 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
     }
 
     /* RAD drag-and-drop tab move & dynamic panel splitting */
-    if (!modal_open && pr_panel_handle_tab_drag(ui, &app->root_panel, vp)) {
+    if (!overlay_open && pr_panel_handle_tab_drag(ui, &app->root_panel, vp)) {
         app->center_panel = pr_panel_find_view(app->root_panel, VIEW_CONVERSATION, NULL);
         app->left_panel   = pr_panel_find_view(app->root_panel, VIEW_FILES, NULL);
     }
 
-    if (modal_open) {
+    /* Floating ghost pill while dragging a file/folder in the tree */
+    if (app->file_drag_active && app->file_drag_src[0]) {
+        const char *bn = strrchr(app->file_drag_src, '/');
+        bn = bn ? (bn + 1) : app->file_drag_src;
+        char glbl[240];
+        snprintf(glbl, sizeof(glbl), "Move %s%s", bn, app->file_drag_is_dir ? "/" : "");
+        float gw = pr_plat_measure_text(ui->plat, PR_FONT_UI_BOLD, 11.5f, glbl, strlen(glbl)) + 20.0f;
+        PrRect gr = pr_rect(ui->mouse.x + 12.0f, ui->mouse.y - 12.0f, ui->mouse.x + 12.0f + gw, ui->mouse.y + 12.0f);
+        pr_plat_push_rect(ui->plat, gr, ui->theme.bg_card, vp, 6.0f, 0.0f, 0.5f);
+        pr_plat_push_rect(ui->plat, gr, app->file_drag_hover_valid ? ui->theme.accent : pr_rgba(0xFFFFFF, 0.16f), vp, 6.0f, 1.0f, 0.5f);
+        pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 11.5f, (PrVec2){gr.x0 + 10.0f, gr.y0 + 4.0f},
+                          ui->theme.text, vp, glbl, strlen(glbl));
+    }
+
+    if (overlay_open) {
         pr_ui_set_blacklist(ui, pr_rect(0.0f, 0.0f, 0.0f, 0.0f));
         if (app->palette_open) draw_command_palette(app);
         else if (app->quick_open_open) draw_quick_open(app);
         else if (app->vault_modal_open) draw_vault_modal(app);
-        else if (app->new_note_modal_open) draw_new_note_modal(app);
+        else if (app->file_modal_kind != PR_FMODAL_NONE) draw_file_modal(app);
+        else if (app->file_menu_kind != PR_FMENU_NONE) draw_file_menu(app);
     }
 
     pr_ui_end_frame(ui);
@@ -2940,7 +3430,7 @@ void pr_app_init(PrApp *app, PrPlatform *plat, const PrAppConfig *cfg) {
     pr_text_edit_init(&app->viewer_find_input, 256);
     pr_text_edit_init(&app->search_input, 256);
     pr_text_edit_init(&app->vault_new_input, 512);
-    pr_text_edit_init(&app->new_note_input, 256);
+    pr_text_edit_init(&app->file_modal_input, 256);
     app->proj_index_dirty = true;
     app->viewer_zoom = 1.0f;
 
@@ -2994,7 +3484,7 @@ void pr_app_destroy(PrApp *app) {
     pr_text_edit_free(&app->viewer_find_input);
     pr_text_edit_free(&app->search_input);
     pr_text_edit_free(&app->vault_new_input);
-    pr_text_edit_free(&app->new_note_input);
+    pr_text_edit_free(&app->file_modal_input);
     pr_str_free(&app->viewer_text);
     pr_str_free(&app->viewer_diff_text);
 }

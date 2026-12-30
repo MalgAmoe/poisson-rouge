@@ -1285,6 +1285,27 @@ void pr_plat_clipboard_set(const char *utf8, size_t len) {
     }
 }
 
+bool pr_plat_trash_file(const char *abs_path) {
+    if (!abs_path || !abs_path[0]) return false;
+    @autoreleasepool {
+        NSString *ns = [NSString stringWithUTF8String:abs_path];
+        if (!ns) return false;
+        NSURL *url = [NSURL fileURLWithPath:ns];
+        NSError *err = nil;
+        return [[NSFileManager defaultManager] trashItemAtURL:url resultingItemURL:nil error:&err] ? true : false;
+    }
+}
+
+void pr_plat_reveal_in_finder(const char *abs_path) {
+    if (!abs_path || !abs_path[0]) return;
+    @autoreleasepool {
+        NSString *ns = [NSString stringWithUTF8String:abs_path];
+        if (!ns) return;
+        NSURL *url = [NSURL fileURLWithPath:ns];
+        [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[url]];
+    }
+}
+
 void pr_plat_pick_folder_async(PrPlatform *p, const char *start_dir) {
     if (!p || p->headless || p->picker_open) return;
     p->picker_open = true;

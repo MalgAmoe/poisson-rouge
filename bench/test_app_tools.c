@@ -701,6 +701,35 @@ int main(void) {
         printf("[OK] durable AppData notes/kv + Vault Markdown map + pin_file/unpin_file persistence\n");
     }
 
+    /* 19. Vault folder creation, rename, drag-move into subfolder & back to root, and safety guards */
+    {
+        char f_abs[512], f_rel[256], n_abs[512], n_rel[256], moved_rel[256], err[128];
+        assert(pr_vault_create_folder(tmp_dir, "projects/alpha", f_abs, sizeof(f_abs), f_rel, sizeof(f_rel)));
+        assert(strcmp(f_rel, "projects/alpha") == 0);
+        assert(pr_vault_create_note(tmp_dir, "LooseIdea", "# Loose\n", n_abs, sizeof(n_abs), n_rel, sizeof(n_rel)));
+        assert(strcmp(n_rel, "LooseIdea.md") == 0);
+
+        /* Move note into projects/alpha */
+        assert(pr_vault_move_into_dir(tmp_dir, "LooseIdea.md", "projects/alpha", moved_rel, sizeof(moved_rel), err, sizeof(err)));
+        assert(strcmp(moved_rel, "projects/alpha/LooseIdea.md") == 0);
+
+        /* Rename inside folder */
+        assert(pr_vault_move_path(tmp_dir, "projects/alpha/LooseIdea.md", "projects/alpha/Refined.md", err, sizeof(err)));
+        char check_p[512];
+        snprintf(check_p, sizeof(check_p), "%s/projects/alpha/Refined.md", tmp_dir);
+        assert(access(check_p, F_OK) == 0);
+
+        /* Move back to vault root */
+        assert(pr_vault_move_into_dir(tmp_dir, "projects/alpha/Refined.md", "", moved_rel, sizeof(moved_rel), err, sizeof(err)));
+        assert(strcmp(moved_rel, "Refined.md") == 0);
+
+        /* Safety guards: reject moving folder into itself, path traversal, and overwriting existing file */
+        assert(!pr_vault_move_path(tmp_dir, "projects", "projects/alpha/projects", err, sizeof(err)));
+        assert(!pr_vault_move_path(tmp_dir, "Refined.md", "../escape.md", err, sizeof(err)));
+        assert(!pr_vault_move_path(tmp_dir, "Refined.md", "chatgpt_long.md", err, sizeof(err)));
+        printf("[OK] vault folder creation, rename, move-into-dir, and safety guards\n");
+    }
+
     pr_tools_destroy(&tools);
     pr_web_destroy(web);
 

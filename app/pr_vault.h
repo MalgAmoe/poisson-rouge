@@ -103,6 +103,20 @@ bool pr_vault_create_note(const char *vault_root, const char *rel_or_name,
                           const char *initial_body, char *out_abs, size_t abs_cap,
                           char *out_rel, size_t rel_cap);
 
+/* Create a new folder safely inside vault_root */
+bool pr_vault_create_folder(const char *vault_root, const char *rel_path,
+                            char *out_abs, size_t abs_cap,
+                            char *out_rel, size_t rel_cap);
+
+/* Safely rename or move a file/folder inside vault_root (no traversal, no clobber, no self-nesting) */
+bool pr_vault_move_path(const char *vault_root, const char *src_rel, const char *dst_rel,
+                        char *err_buf, size_t err_cap);
+
+/* Move src_rel into dst_dir_rel (empty string = vault root), writing the resulting relative path */
+bool pr_vault_move_into_dir(const char *vault_root, const char *src_rel, const char *dst_dir_rel,
+                            char *out_new_rel, size_t new_rel_cap,
+                            char *err_buf, size_t err_cap);
+
 #ifdef __cplusplus
 }
 #endif

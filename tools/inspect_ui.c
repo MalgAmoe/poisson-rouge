@@ -510,6 +510,40 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
             "[INST]Check write_all_fd in src/server.c[/INST]\n"
             "Fixed in src/server.c:722. write_all_fd() now polls POLLOUT on EAGAIN...";
         pr_str_append(&app->ipc.kv_history_dump, dump, strlen(dump));
+    } else if (strcmp(name, "files-context-menu") == 0) {
+        /* Build a clean mini-vault, expand 'projects', drag 'Draft.md' into 'projects', then right-click it */
+        char vdir[256], rm_v[320];
+        snprintf(vdir, sizeof(vdir), "%s/tree_vault", out_dir);
+        snprintf(rm_v, sizeof(rm_v), "rm -rf '%s'", vdir);
+        (void)system(rm_v);
+        pr_vault_create_new(&app->vault_cfg, vdir, true);
+        char a1[512], r1[256], a2[512], r2[256], fa[512], fr[256];
+        pr_vault_create_folder(vdir, "projects", fa, sizeof(fa), fr, sizeof(fr));
+        pr_vault_create_note(vdir, "projects/Roadmap", "# Roadmap\n\n- Organize vault folders\n", a1, sizeof(a1), r1, sizeof(r1));
+        pr_vault_create_note(vdir, "Draft", "# Draft\n\nReady to move into projects.\n", a2, sizeof(a2), r2, sizeof(r2));
+        strncpy(app->workspace_root, vdir, sizeof(app->workspace_root) - 1);
+        pr_ipc_set_workspace(&app->ipc, vdir);
+        pr_vault_index_rebuild(&app->vault_idx, vdir);
+        app->n_expanded_dirs = 0;
+        pr_app_refresh_dir(app);
+        pr_app_open_file(app, a2, r2);
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+
+        /* Row geometry inside Files list: top bar 40 + tab bar 30 + list_r offset 38 + 2 = y0 110, row_h = 25
+         * Initial sorted order: [0] projects/ (y=110..135), [1] Draft.md (y=135..160), [2] Home.md (y=160..185) */
+        /* 1. Drag Draft.md (row 1, y=147) up onto projects/ (row 0, y=122) to move it into projects/ */
+        pr_plat_inject_event(plat, (PrEvent){ .kind = PR_EV_MOUSE_DOWN, .pos = { 90.0f, 147.0f }, .button = 0, .clicks = 1 });
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+        pr_plat_inject_event(plat, (PrEvent){ .kind = PR_EV_MOUSE_MOVE, .pos = { 90.0f, 122.0f } });
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+        pr_plat_inject_event(plat, (PrEvent){ .kind = PR_EV_MOUSE_UP,   .pos = { 90.0f, 122.0f }, .button = 0 });
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+
+        /* projects/ auto-expanded on drop! New order: [0] projects, [1] projects/Draft.md (y=135..160), [2] projects/Roadmap.md */
+        /* 2. Right-click projects/Draft.md (button=1, MacBook two-finger tap) to show floating context menu */
+        pr_plat_inject_event(plat, (PrEvent){ .kind = PR_EV_MOUSE_DOWN, .pos = { 105.0f, 147.0f }, .button = 1, .clicks = 1 });
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+        pr_plat_inject_event(plat, (PrEvent){ .kind = PR_EV_MOUSE_UP,   .pos = { 105.0f, 147.0f }, .button = 1 });
     }
 
     /* Warmup frame so layout/animations settle, then capture PNG + JSON */
@@ -580,6 +614,19 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
             }
         }
     }
+    /* For files-context-menu, verify drag-move actually relocated Draft.md into projects/,
+     * updated the open Editor path, and opened the right-click context menu! */
+    if (ok && strcmp(name, "files-context-menu") == 0) {
+        if (strcmp(app->viewer_title, "projects/Draft.md") != 0) {
+            fprintf(stderr, "[inspect_ui] FAIL files-context-menu: expected viewer_title='projects/Draft.md' after drag-move, got '%s'\n",
+                    app->viewer_title);
+            ok = false;
+        } else if (app->file_menu_kind != PR_FMENU_FILE || strcmp(app->file_menu_target, "projects/Draft.md") != 0) {
+            fprintf(stderr, "[inspect_ui] FAIL files-context-menu: expected right-click menu on 'projects/Draft.md', got kind=%d target='%s'\n",
+                    (int)app->file_menu_kind, app->file_menu_target);
+            ok = false;
+        }
+    }
     if (ok) {
         printf("[inspect_ui] PASS %-24s (%dx%d @ %.0fx, %d widgets) -> %s\n",
                name, w, h, (double)scale, obs->count, png_path);
@@ -624,6 +671,7 @@ int main(int argc, char **argv) {
         "search-panel",
         "hex-viewer",
         "image-viewer",
+        "files-context-menu",
     };
     const int n_sc = (int)(sizeof(SCENARIOS) / sizeof(SCENARIOS[0]));
 

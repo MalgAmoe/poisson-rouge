@@ -75,9 +75,11 @@ PrImage *pr_plat_load_image(PrPlatform *plat, const char *abs_path, int pdf_page
 void     pr_plat_free_image(PrImage *img);
 void     pr_plat_push_image(PrPlatform *plat, PrImage *img, PrRect rect, PrRect clip, float radius);
 
-/* Clipboard & async native macOS folder picker sheet (safe outside updateLayer) */
+/* Clipboard, Finder/Trash & async native macOS folder picker sheet (safe outside updateLayer) */
 char *pr_plat_clipboard_get(void);
 void  pr_plat_clipboard_set(const char *utf8, size_t len);
+bool  pr_plat_trash_file(const char *abs_path);
+void  pr_plat_reveal_in_finder(const char *abs_path);
 void  pr_plat_pick_folder_async(PrPlatform *plat, const char *start_dir);
 bool  pr_plat_take_picked_folder(PrPlatform *plat, char *out_path, size_t out_cap);
 
