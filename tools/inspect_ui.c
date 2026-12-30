@@ -570,7 +570,7 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         app->editor.mode = PR_EDIT_SPLIT;
         pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
         PrVec2 wl_pt = {0, 0};
-        if (find_widget_center(obs, "pill", "[[Research Notes]]", &wl_pt)) {
+        if (find_widget_center(obs, "wikilink", "Research Notes", &wl_pt)) {
             pr_plat_inject_event(plat, (PrEvent){ .kind = PR_EV_MOUSE_MOVE, .pos = wl_pt });
             pr_plat_step_headless(plat, pr_app_frame, app, 0.12f, NULL);
             pr_plat_step_headless(plat, pr_app_frame, app, 0.25f, NULL);
