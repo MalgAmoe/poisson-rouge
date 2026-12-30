@@ -155,6 +155,7 @@ typedef struct {
     char             hover_url[512];
     PrRect           hover_url_rect;
     double           url_copied_until_t;
+    bool             chat_scroll_to_bottom;
 
     PrViewerMode viewer_mode;
     char         viewer_title[256];

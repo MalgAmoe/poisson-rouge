@@ -1654,7 +1654,17 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
     }
     pthread_mutex_unlock(&app->ipc.mu);
 
-    pr_ui_scroll_end(ui, &sc, (y + sc.scroll_y) - log_r.y0 + 18.0f);
+    float chat_total_h = (y + sc.scroll_y) - log_r.y0 + 18.0f;
+    if (app->chat_scroll_to_bottom) {
+        PrWidgetSlot *sl = pr_ui_slot(ui, sc.key);
+        float max_s = chat_total_h - pr_rect_h(sc.rect);
+        if (max_s < 0.0f) max_s = 0.0f;
+        sl->scroll_target_y = sl->scroll_y = max_s;
+        sl->stick_bottom = true;
+        app->chat_scroll_to_bottom = false;
+        pr_plat_request_anim(ui->plat);
+    }
+    pr_ui_scroll_end(ui, &sc, chat_total_h);
 
     if (jump_abs[0]) pr_app_open_file_at(app, jump_abs, jump_ttl, jump_line);
     if (click_link[0]) app_handle_md_link_click(app, click_link);
@@ -1758,6 +1768,7 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
         }
         pr_ipc_send_user_message_ex(&app->ipc, app->composer.buf,
                                      app->attached_image_path, app->attached_image_page);
+        app->chat_scroll_to_bottom = true;
         pr_text_edit_clear(&app->composer);
         app->attached_image_path[0] = '\0';
         app->attached_image_page = 0;
@@ -2895,6 +2906,7 @@ static void draw_view_sessions(PrApp *app, PrRect r, PrRect clip) {
         char ckpt[1024] = {0};
         if (pr_sessions_load(&app->sessions, load_id, &app->ipc, ckpt, sizeof(ckpt))) {
             if (ckpt[0]) pr_ipc_restore(&app->ipc, ckpt);
+            app->chat_scroll_to_bottom = true;
             app_focus_view(app, VIEW_CONVERSATION);
         }
     }
