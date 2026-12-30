@@ -425,7 +425,7 @@ void pr_app_open_file(PrApp *app, const char *abs_path, const char *display_titl
 
 static void app_set_workspace(PrApp *app, const char *new_path) {
     if (!app || !new_path || !new_path[0]) return;
-    if (app->editor.dirty) (void)pr_editor_save(&app->editor);
+    if (app->editor.dirty && !pr_editor_save(&app->editor)) return;
     strncpy(app->workspace_root, new_path, sizeof(app->workspace_root) - 1);
     app->workspace_root[sizeof(app->workspace_root) - 1] = '\0';
     app->n_expanded_dirs = 0;
@@ -504,7 +504,10 @@ static void app_after_path_moved(PrApp *app, const char *old_rel, const char *ne
 }
 
 static bool app_move_path_to_dir(PrApp *app, const char *src_rel, const char *dst_dir_rel, char *err_buf, size_t err_cap) {
-    if (app->editor.dirty) (void)pr_editor_save(&app->editor);
+    if (app->editor.dirty && !pr_editor_save(&app->editor)) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "Could not save unsaved edits before moving");
+        return false;
+    }
     char new_rel[512] = {0};
     if (!pr_vault_move_into_dir(app->workspace_root, src_rel, dst_dir_rel, new_rel, sizeof(new_rel), err_buf, err_cap)) {
         return false;

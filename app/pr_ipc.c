@@ -31,7 +31,7 @@
 #define TOK_MODEL_SETTINGS     36u
 #define TOK_MODEL_SETTINGS_END 37u
 
-#define PR_WARN_CTX_POS        22000u
+#define PR_WARN_CTX_PCT        70u
 #define PR_COMPACT_SOFT_PCT    80u
 #define PR_MAX_AGENT_STEPS     100
 
@@ -1969,6 +1969,7 @@ static void *agent_worker_main(void *arg) {
     uint32_t tool_trace_start = ipc->pos;
     uint32_t last_step_end = ipc->pos;
     int tool_steps = 0;
+    bool kv_warn_sent = false;
     PrBuf receipt = {0};
 
     for (int step = 0; step < PR_MAX_AGENT_STEPS; step++) {
@@ -1993,6 +1994,7 @@ static void *agent_worker_main(void *arg) {
                 if (perform_compaction(ipc, "soft limit during tool loop", false, 1)) {
                     tool_trace_start = ipc->pos;
                     last_step_end = ipc->pos;
+                    kv_warn_sent = false;
                 }
             }
         }
@@ -2132,20 +2134,38 @@ static void *agent_worker_main(void *arg) {
 
             /* Encode [TOOL_RESULTS] ... [/TOOL_RESULTS] into batched TokVec */
             PrBuf body = {0};
+            /* Once per compaction cycle, add a gentle context-pressure hint when KV >= 70%
+             * INSIDE the tool result content so [TOOL_RESULTS] JSON stays strictly valid. */
+            if (ci == n_calls - 1 && !kv_warn_sent) {
+                pthread_mutex_lock(&ipc->mu);
+                uint32_t wpos = ipc->pos;
+                uint32_t wmseq = ipc->max_seq ? ipc->max_seq : 32768u;
+                bool has_notes = (ipc->tools.n_mounted_notes > 0);
+                pthread_mutex_unlock(&ipc->mu);
+                if (wpos >= (wmseq * PR_WARN_CTX_PCT / 100u)) {
+                    uint32_t pct = (uint32_t)((wpos * 100u) / wmseq);
+                    if (has_notes) {
+                        pr_buf_printf(&tres.output,
+                                      "\n\n[Context notice: %u / %u tokens (%u%%). Before auto-compaction (~84%%), "
+                                      "save any key findings you'll need with save_note (append=true for running notes), "
+                                      "or call unload_note on finished notes to free KV.]",
+                                      wpos, wmseq, pct);
+                    } else {
+                        pr_buf_printf(&tres.output,
+                                      "\n\n[Context notice: %u / %u tokens (%u%%). Before auto-compaction (~84%%), "
+                                      "save any key findings you'll need with save_note (append=true for running notes).]",
+                                      wpos, wmseq, pct);
+                    }
+                    kv_warn_sent = true;
+                }
+            }
+
             if (calls[ci].call_id[0]) {
                 pr_buf_printf(&body, "{\"call_id\":\"%s\",\"content\":", calls[ci].call_id);
                 pr_buf_json_str(&body, tres.output.data ? tres.output.data : "", tres.output.len);
                 pr_buf_puts(&body, "}");
             } else {
                 pr_buf_append(&body, tres.output.data ? tres.output.data : "", tres.output.len);
-            }
-
-            /* Add gentle context budget notice on last call if context >= 20K */
-            if (ci == n_calls - 1 && ipc->pos >= PR_WARN_CTX_POS) {
-                pr_buf_printf(&body,
-                              "\n\n[Context budget notice: %u / %u tokens used. "
-                              "Wrap up your findings or call save_note soon.]",
-                              ipc->pos, ipc->max_seq);
             }
 
             tokvec_push(&res_ids, TOK_TOOL_RES);
@@ -2214,6 +2234,7 @@ static void *agent_worker_main(void *arg) {
                     tokvec_free(&res_ids);
                     tool_trace_start = ipc->pos;
                     last_step_end = ipc->pos;
+                    kv_warn_sent = false;
                     continue;
                 }
             }
