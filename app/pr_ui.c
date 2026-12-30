@@ -2082,6 +2082,36 @@ static bool md_parse_ordered_list(const char *s, size_t len, size_t *out_indent,
     return true;
 }
 
+static int md_advance_line(const char *text, size_t a, size_t b, int *io_line) {
+    int nl = 0;
+    for (size_t i = a; i < b; i++) {
+        if (text[i] == '\n') nl++;
+    }
+    int line0 = *io_line;
+    *io_line = line0 + nl;
+    if (nl == 0) return line0;
+    return (b > a && text[b - 1] == '\n') ? (line0 + nl - 1) : (line0 + nl);
+}
+
+static void md_record_block_highlight(
+    PrUi *ui, PrMdState *io_state, PrRect clip,
+    float pos_x, float pos_y, float max_w,
+    float y0, float y1, int blk_line0, int blk_line1
+) {
+    if (!io_state || io_state->highlight_line <= 0) return;
+    int hl = io_state->highlight_line;
+    bool hit = (hl >= blk_line0 && hl <= blk_line1) ||
+               (io_state->highlight_y < 0.0f && blk_line0 >= hl);
+    if (!hit) return;
+    if (io_state->highlight_y < 0.0f) io_state->highlight_y = y0 - pos_y;
+    if (y1 >= clip.y0 && y0 <= clip.y1) {
+        PrRect hr = pr_rect(pos_x - 8.0f, y0 - 2.0f, pos_x + max_w + 6.0f, y1 + 2.0f);
+        pr_plat_push_rect(ui->plat, hr, pr_rgba(0xEB5E43, 0.09f), clip, 4.0f, 0.0f, 0.5f);
+        pr_plat_push_rect(ui->plat, pr_rect(hr.x0, hr.y0 + 2.0f, hr.x0 + 3.0f, hr.y1 - 2.0f),
+                          ui->theme.accent, clip, 1.5f, 0.0f, 0.5f);
+    }
+}
+
 float pr_ui_draw_markdown(
     PrUi *ui, uint64_t key, PrVec2 pos, float max_w, PrRect clip,
     const char *text, size_t len, PrMdState *io_state
@@ -2089,6 +2119,7 @@ float pr_ui_draw_markdown(
     if (io_state) {
         io_state->toggled_check_off = -1;
         io_state->clicked_wikilink[0] = '\0';
+        io_state->highlight_y = -1.0f;
     }
     if (!text || len == 0 || max_w < 24.0f) return 0.0f;
 
@@ -2099,8 +2130,11 @@ float pr_ui_draw_markdown(
     float y = pos.y;
     size_t off = 0;
     int block_idx = 1;
+    int cur_line = 1;
 
     while (off < len) {
+        size_t blk_start = off;
+        int blk_line0 = cur_line;
         size_t le = md_line_end(text, len, off);
         size_t ll = le - off;
         const char *ls = text + off;
@@ -2181,6 +2215,9 @@ float pr_ui_draw_markdown(
             }
             y += card_h + 10.0f;
             off = next_off;
+            int blk_line1 = md_advance_line(text, blk_start, off, &cur_line);
+            md_record_block_highlight(ui, io_state, clip, pos.x, pos.y, max_w,
+                                      card.y0, card.y1, blk_line0, blk_line1);
             block_idx++;
             continue;
         }
@@ -2193,6 +2230,7 @@ float pr_ui_draw_markdown(
               strncmp(ls + lead, "<div", 4) == 0 || strncmp(ls + lead, "</div", 5) == 0))) {
             if (ll == 0) y += 7.0f;
             off = (le < len) ? (le + 1) : len;
+            (void)md_advance_line(text, blk_start, off, &cur_line);
             block_idx++;
             continue;
         }
@@ -2264,8 +2302,18 @@ float pr_ui_draw_markdown(
                                 }
                             }
                             PrRect rr = pr_rect(pos.x, ty, pos.x + max_w, ty + rh);
+                            int row_line = (r == 0) ? blk_line0 : (blk_line0 + 1 + r);
+                            bool row_hl = (io_state && io_state->highlight_line > 0 &&
+                                           (io_state->highlight_line == row_line ||
+                                            (r == 0 && io_state->highlight_line == blk_line0 + 1) ||
+                                            (io_state->highlight_y < 0.0f && row_line >= io_state->highlight_line)));
+                            if (row_hl && io_state->highlight_y < 0.0f) io_state->highlight_y = ty - pos.y;
                             if (rr.y1 >= clip.y0 && rr.y0 <= clip.y1) {
-                                if (r == 0) {
+                                if (row_hl) {
+                                    pr_plat_push_rect(ui->plat, rr, pr_rgba(0xEB5E43, 0.16f), clip, 0.0f, 0.0f, 0.5f);
+                                    pr_plat_push_rect(ui->plat, pr_rect(rr.x0, rr.y0 + 1.0f, rr.x0 + 3.0f, rr.y1 - 1.0f),
+                                                      ui->theme.accent, clip, 1.0f, 0.0f, 0.5f);
+                                } else if (r == 0) {
                                     pr_plat_push_rect(ui->plat, rr, ui->theme.bg_card, clip, 4.0f, 0.0f, 0.5f);
                                 } else if (r % 2 == 0) {
                                     pr_plat_push_rect(ui->plat, rr, pr_rgba(0x7EB0F5, 0.03f), clip, 0.0f, 0.0f, 0.5f);
@@ -2304,6 +2352,7 @@ float pr_ui_draw_markdown(
                         free(trows);
                         y = ty + 8.0f;
                         off = cur;
+                        (void)md_advance_line(text, blk_start, off, &cur_line);
                         block_idx++;
                         continue;
                     }
@@ -2313,12 +2362,16 @@ float pr_ui_draw_markdown(
 
         /* 4. Horizontal Rule */
         if (md_is_hr(ls, ll)) {
+            float hr_y0 = y;
             if (y + 10.0f >= clip.y0 && y <= clip.y1) {
                 pr_plat_push_rect(ui->plat, pr_rect(pos.x, y + 5.0f, pos.x + max_w, y + 6.0f),
                                   ui->theme.border, clip, 0.0f, 0.0f, 0.5f);
             }
             y += 13.0f;
             off = (le < len) ? (le + 1) : len;
+            int blk_line1 = md_advance_line(text, blk_start, off, &cur_line);
+            md_record_block_highlight(ui, io_state, clip, pos.x, pos.y, max_w,
+                                      hr_y0, y - 3.0f, blk_line0, blk_line1);
             block_idx++;
             continue;
         }
@@ -2333,8 +2386,10 @@ float pr_ui_draw_markdown(
                 float hpt = (lvl == 1) ? 19.0f : (lvl == 2 ? 15.5f : (lvl == 3 ? 13.5f : 13.0f));
                 PrColor hcol = (lvl <= 2) ? ui->theme.text : ui->theme.text_muted;
                 y += (lvl == 1) ? 8.0f : 6.0f;
+                float h_y0 = y;
                 uint64_t hk = key ^ ((uint64_t)block_idx * 0x517CC1B727220A95ULL);
                 float hh = md_draw_rich_text(ui, hk, PR_FONT_UI_BOLD, hpt, (PrVec2){pos.x, y}, max_w, hcol, clip, txt, tlen, io_state);
+                float h_y1 = y + hh;
                 y += hh + 4.0f;
                 if (lvl == 1 && y >= clip.y0 && y <= clip.y1) {
                     pr_plat_push_rect(ui->plat, pr_rect(pos.x, y, pos.x + max_w, y + 1.0f),
@@ -2342,6 +2397,9 @@ float pr_ui_draw_markdown(
                     y += 7.0f;
                 }
                 off = (le < len) ? (le + 1) : len;
+                int blk_line1 = md_advance_line(text, blk_start, off, &cur_line);
+                md_record_block_highlight(ui, io_state, clip, pos.x, pos.y, max_w,
+                                          h_y0, h_y1, blk_line0, blk_line1);
                 block_idx++;
                 continue;
             }
@@ -2397,9 +2455,17 @@ float pr_ui_draw_markdown(
                                       qw, ui->theme.text_muted, clip, qbuf, qlen, io_state);
                 }
                 y += pr_rect_h(qr) + 7.0f;
+                int blk_line1 = md_advance_line(text, blk_start, cur, &cur_line);
+                md_record_block_highlight(ui, io_state, clip, pos.x, pos.y, max_w,
+                                          qr.y0, qr.y1, blk_line0, blk_line1);
+                free(qbuf);
+                off = cur;
+                block_idx++;
+                continue;
             }
             free(qbuf);
             off = cur;
+            (void)md_advance_line(text, blk_start, off, &cur_line);
             block_idx++;
             continue;
         }
@@ -2432,12 +2498,16 @@ float pr_ui_draw_markdown(
                 }
             }
             uint64_t pk = key ^ ((uint64_t)block_idx * 0x517CC1B727220A95ULL);
+            float cb_y0 = y;
             float th = md_draw_rich_text(ui, pk, PR_FONT_UI, 13.0f, (PrVec2){x0 + 24.0f, y},
                                          max_w - (float)nest * 16.0f - 24.0f,
                                          checked ? ui->theme.text_dim : ui->theme.text,
                                          clip, ls + lead + 6, ll - lead - 6, io_state);
             y += th + 5.0f;
             off = (le < len) ? (le + 1) : len;
+            int blk_line1 = md_advance_line(text, blk_start, off, &cur_line);
+            md_record_block_highlight(ui, io_state, clip, pos.x, pos.y, max_w,
+                                      cb_y0, cb_y0 + th, blk_line0, blk_line1);
             block_idx++;
             continue;
         }
@@ -2476,11 +2546,15 @@ float pr_ui_draw_markdown(
         }
 
         uint64_t pk = key ^ ((uint64_t)block_idx * 0x517CC1B727220A95ULL);
+        float p_y0 = y;
         float th = md_draw_rich_text(ui, pk, PR_FONT_UI, 13.0f, (PrVec2){pos.x + indent, y},
                                      max_w - indent, ui->theme.text, clip, txt, tlen, io_state);
         y += th + 4.0f;
 
         off = (le < len) ? (le + 1) : len;
+        int blk_line1 = md_advance_line(text, blk_start, off, &cur_line);
+        md_record_block_highlight(ui, io_state, clip, pos.x, pos.y, max_w,
+                                  p_y0, p_y0 + th, blk_line0, blk_line1);
         block_idx++;
     }
 

@@ -58,8 +58,9 @@ typedef struct {
     PrUndoSnap undo[PR_EDITOR_UNDO_MAX];
     int        n_undo;
 
-    int        highlight_line;      /* 1-based line highlight (jump target) */
-    int        pending_scroll_line; /* >0 scrolls editor to this line once */
+    int        highlight_line;              /* 1-based line highlight (jump target) */
+    int        pending_scroll_line;         /* >0 scrolls source pane to this line once */
+    int        pending_preview_scroll_line; /* >0 scrolls preview pane to this line; -1 resets to top */
 } PrEditor;
 
 typedef struct {

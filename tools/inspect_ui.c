@@ -671,6 +671,35 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         pr_ipc_note_tool_mutation(&app->ipc, tc.name, &tres);
         pr_tool_call_free(&tc);
         pr_tool_result_free(&tres);
+    } else if (strcmp(name, "md-link-line-jump") == 0) {
+        /* Switch to Conversation with an assistant message linking to SPEC.md#L95 and SPEC.md:95 */
+        populate_telemetry(&app->ipc);
+        app->ipc.n_turns = 2;
+        app->ipc.turns[0].role = PR_TURN_USER;
+        pr_str_append(&app->ipc.turns[0].text, "Where is the Native macOS Workbench described in SPEC.md?", 55);
+        app->ipc.turns[1].role = PR_TURN_ASSISTANT;
+        const char *ans = "See [SPEC.md section 5](SPEC.md#L95) — also check `SPEC.md:95` for the RAD-style workbench details.";
+        pr_str_append(&app->ipc.turns[1].text, ans, strlen(ans));
+        app->ipc.turns[1].tok_s = 18.2f;
+        app->ipc.turns[1].generated = 42;
+        PrPanel *cp = pr_panel_find_view(app->root_panel, VIEW_CONVERSATION, NULL);
+        if (cp) {
+            for (int ti = 0; ti < cp->n_tabs; ti++) {
+                if (cp->tabs[ti] == VIEW_CONVERSATION) { cp->active_tab = ti; break; }
+            }
+        }
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+
+        /* Click the SPEC.md:95 citation pill -> jumps Editor (BOTH Source & Preview!) to line 95 */
+        PrVec2 cite_pt = {0, 0};
+        if (find_widget_center(obs, "pill", "SPEC.md:95", &cite_pt)) {
+            pr_plat_inject_event(plat, (PrEvent){ .kind = PR_EV_MOUSE_DOWN, .pos = cite_pt, .button = 0, .clicks = 1 });
+            pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+            pr_plat_inject_event(plat, (PrEvent){ .kind = PR_EV_MOUSE_UP, .pos = cite_pt, .button = 0 });
+            pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+            /* Settle one frame so Preview scroll snaps to highlighted block */
+            pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+        }
     }
 
     /* Warmup frame so layout/animations settle, then capture PNG + JSON */
@@ -801,6 +830,18 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
             ok = false;
         }
     }
+    if (ok && strcmp(name, "md-link-line-jump") == 0) {
+        PrWidgetSlot *prev_sl = pr_ui_slot(&app->ui, pr_ui_hash("md_editor") ^ 0x98371EULL);
+        if (strcmp(app->editor.rel_path, "SPEC.md") != 0 || app->editor.highlight_line != 95) {
+            fprintf(stderr, "[inspect_ui] FAIL md-link-line-jump: expected SPEC.md line 95, got '%s' line %d\n",
+                    app->editor.rel_path, app->editor.highlight_line);
+            ok = false;
+        } else if (prev_sl->scroll_y < 100.0f) {
+            fprintf(stderr, "[inspect_ui] FAIL md-link-line-jump: expected Preview pane scrolled to line 95 (scroll_y=%.1f)\n",
+                    (double)prev_sl->scroll_y);
+            ok = false;
+        }
+    }
     if (ok) {
         printf("[inspect_ui] PASS %-24s (%dx%d @ %.0fx, %d widgets) -> %s\n",
                name, w, h, (double)scale, obs->count, png_path);
@@ -850,6 +891,7 @@ int main(int argc, char **argv) {
         "unified-drag-drop",
         "move-folder-picker",
         "nano-created-file",
+        "md-link-line-jump",
     };
     const int n_sc = (int)(sizeof(SCENARIOS) / sizeof(SCENARIOS[0]));
 

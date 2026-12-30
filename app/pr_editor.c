@@ -101,6 +101,7 @@ bool pr_editor_load_file(PrEditor *ed, const char *abs_path, const char *rel_pat
     ed->len = nr;
     fclose(f);
 
+    bool same_file = (ed->abs_path[0] && strcmp(ed->abs_path, abs_path) == 0);
     undo_clear(ed);
     snprintf(ed->abs_path, sizeof(ed->abs_path), "%s", abs_path);
     snprintf(ed->rel_path, sizeof(ed->rel_path), "%s", rel_path ? rel_path : abs_path);
@@ -113,6 +114,7 @@ bool pr_editor_load_file(PrEditor *ed, const char *abs_path, const char *rel_pat
     ed->dirty = false;
     ed->highlight_line = jump_line;
     ed->pending_scroll_line = jump_line;
+    ed->pending_preview_scroll_line = (jump_line > 0) ? jump_line : (same_file ? 0 : -1);
 
     if (jump_line > 1) {
         int ln = 1;
@@ -585,6 +587,12 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
 static void draw_preview_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrRect clip, PrEditorEvent *ev_out) {
     pr_plat_push_rect(ui->plat, r, ui->theme.bg_panel, clip, 0.0f, 0.0f, 0.5f);
     PrScrollCtx sc = pr_ui_scroll_begin(ui, key ^ 0x98371EULL, r, clip, false);
+    if (ed->pending_preview_scroll_line < 0) {
+        PrWidgetSlot *sl = pr_ui_slot(ui, sc.key);
+        sl->scroll_target_y = sl->scroll_y = 0.0f;
+        sc.scroll_y = 0.0f;
+        ed->pending_preview_scroll_line = 0;
+    }
 
     float pad = 24.0f;
     float avail_w = pr_rect_w(r) - 2.0f * pad - 8.0f;
@@ -596,11 +604,23 @@ static void draw_preview_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, Pr
         .enable_checkboxes = true,
         .enable_wikilinks  = true,
         .enable_code_copy  = true,
+        .highlight_line    = ed->highlight_line,
     };
     float content_h = pr_ui_draw_markdown(
         ui, key ^ 0x4D445056ULL, (PrVec2){x0, r.y0 + 20.0f - sc.scroll_y},
         max_w, sc.clip, ed->buf, ed->len, &mds
     );
+
+    if (ed->pending_preview_scroll_line > 0) {
+        if (mds.highlight_y >= 0.0f) {
+            PrWidgetSlot *sl = pr_ui_slot(ui, sc.key);
+            float ty = mds.highlight_y - 48.0f;
+            if (ty < 0.0f) ty = 0.0f;
+            sl->scroll_target_y = sl->scroll_y = ty;
+            pr_plat_request_anim(ui->plat);
+        }
+        ed->pending_preview_scroll_line = 0;
+    }
 
     if (mds.toggled_check_off >= 0 && (size_t)mds.toggled_check_off < ed->len) {
         size_t co = (size_t)mds.toggled_check_off;

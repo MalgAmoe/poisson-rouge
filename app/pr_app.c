@@ -600,7 +600,7 @@ static bool app_copy_external_file_into_vault(PrApp *app, const char *src_abs, c
     return true;
 }
 
-static void app_report_hover_peek(PrApp *app, const char *target, bool is_wikilink, PrRect anchor) {
+static void app_report_hover_peek(PrApp *app, const char *target, int line, bool is_wikilink, PrRect anchor) {
     if (!target || !target[0] || app->file_drag_active) return;
     char rel[512] = {0};
     if (is_wikilink) {
@@ -609,8 +609,9 @@ static void app_report_hover_peek(PrApp *app, const char *target, bool is_wikili
         snprintf(rel, sizeof(rel), "%s", target);
     }
     app->peek_seen_this_frame = true;
-    if (strcmp(app->peek_cand_rel, rel) != 0) {
+    if (strcmp(app->peek_cand_rel, rel) != 0 || app->peek_cand_line != line) {
         snprintf(app->peek_cand_rel, sizeof(app->peek_cand_rel), "%s", rel);
+        app->peek_cand_line = line;
         app->peek_cand_rect = anchor;
         app->peek_hover_sec = 0.0f;
     } else {
@@ -618,25 +619,51 @@ static void app_report_hover_peek(PrApp *app, const char *target, bool is_wikili
     }
 }
 
-static bool app_load_peek_content(PrApp *app, const char *rel) {
+static bool app_load_peek_content(PrApp *app, const char *rel, int line) {
     if (!rel || !rel[0]) return false;
-    if (strcmp(app->peek_rel, rel) == 0 && app->peek_text.len > 0) return true;
+    if (strcmp(app->peek_rel, rel) == 0 && app->peek_line == line && app->peek_text.len > 0) return true;
     char abs_p[1280];
     snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, rel);
     FILE *f = fopen(abs_p, "rb");
     if (!f) return false;
-    char tmp[16384];
-    size_t got = fread(tmp, 1, sizeof(tmp) - 1, f);
+    fseek(f, 0, SEEK_END);
+    long fsz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fsz < 0) fsz = 0;
+
+    bool is_md = has_ext_ci(rel, ".md") || has_ext_ci(rel, ".markdown");
+    int start_line = 1;
+    size_t max_read = (is_md && line > 0) ? 131072u : 16384u;
+
+    /* For non-Markdown files with a line number, or very large Markdown files, seek cleanly to (line - 3) */
+    if (line > 4 && (!is_md || (size_t)fsz > max_read)) {
+        int want = line - 3;
+        int cur_ln = 1;
+        int ch;
+        while (cur_ln < want && (ch = fgetc(f)) != EOF) {
+            if (ch == '\n') cur_ln++;
+        }
+        start_line = cur_ln;
+        max_read = 16384u;
+    }
+
+    char *tmp = malloc(max_read + 1);
+    if (!tmp) { fclose(f); return false; }
+    size_t got = fread(tmp, 1, max_read, f);
     fclose(f);
     tmp[got] = '\0';
     /* Refuse binary files */
     size_t chk = got < 512 ? got : 512;
     for (size_t i = 0; i < chk; i++) {
-        if (tmp[i] == '\0') return false;
+        if (tmp[i] == '\0') { free(tmp); return false; }
     }
     pr_str_clear(&app->peek_text);
     pr_str_append(&app->peek_text, tmp, got);
+    free(tmp);
     snprintf(app->peek_rel, sizeof(app->peek_rel), "%s", rel);
+    app->peek_line = line;
+    app->peek_line_offset = start_line - 1;
+    app->peek_needs_scroll = true;
     return true;
 }
 
@@ -644,19 +671,36 @@ static bool is_http_url(const char *s) {
     return s && (strncmp(s, "http://", 7) == 0 || strncmp(s, "https://", 8) == 0);
 }
 
-static bool resolve_local_md_link(const PrApp *app, const char *href, char *out_rel, size_t rel_cap) {
+static bool resolve_local_md_link(const PrApp *app, const char *href,
+                                  char *out_rel, size_t rel_cap, int *out_line) {
+    if (out_line) *out_line = 0;
     if (!href || !href[0] || is_http_url(href)) return false;
     if (href[0] == '/' || href[0] == '#' || strstr(href, "..") != NULL) return false;
+    const char *p = href;
+    if (strncmp(p, "./", 2) == 0) p += 2;
     char clean[512];
-    snprintf(clean, sizeof(clean), "%s", href);
+    snprintf(clean, sizeof(clean), "%s", p);
+
+    int line = 0;
     char *hash = strchr(clean, '#');
-    if (hash) *hash = '\0';
+    if (hash) {
+        const char *lp = hash + 1;
+        if (*lp == 'L' || *lp == 'l') lp++;
+        if (isdigit((unsigned char)*lp)) line = atoi(lp);
+        *hash = '\0';
+    }
+    char *colon = strrchr(clean, ':');
+    if (colon && isdigit((unsigned char)colon[1])) {
+        if (line == 0) line = atoi(colon + 1);
+        *colon = '\0';
+    }
     if (!clean[0]) return false;
     char abs_p[1280];
     snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, clean);
     struct stat st;
     if (stat(abs_p, &st) == 0 && S_ISREG(st.st_mode)) {
         snprintf(out_rel, rel_cap, "%s", clean);
+        if (out_line) *out_line = line;
         return true;
     }
     return false;
@@ -669,10 +713,11 @@ static void app_handle_md_link_click(PrApp *app, const char *url) {
         return;
     }
     char rel[512];
-    if (resolve_local_md_link(app, url, rel, sizeof(rel))) {
+    int line = 0;
+    if (resolve_local_md_link(app, url, rel, sizeof(rel), &line)) {
         char abs_p[1280];
         snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, rel);
-        pr_app_open_file(app, abs_p, rel);
+        pr_app_open_file_at(app, abs_p, rel, line);
     }
 }
 
@@ -684,8 +729,9 @@ static void app_handle_md_link_hover(PrApp *app, const char *url, PrRect anchor)
         return;
     }
     char rel[512];
-    if (resolve_local_md_link(app, url, rel, sizeof(rel))) {
-        app_report_hover_peek(app, rel, false, anchor);
+    int line = 0;
+    if (resolve_local_md_link(app, url, rel, sizeof(rel), &line)) {
+        app_report_hover_peek(app, rel, line, false, anchor);
     }
 }
 
@@ -710,35 +756,99 @@ static void draw_hover_peek_card(PrApp *app) {
     pr_plat_push_rect(ui->plat, card, pr_rgba(0x7DAEE8, 0.24f), vp, 8.0f, 1.0f, 0.5f);
     pr_ui_obs_record(ui, "hover_peek", app->peek_rel, card, vp, true);
 
-    /* Header: relative path + Open button */
+    /* Header: relative path (+ :line if present) + Open button */
     PrRect hdr = pr_rect(card.x0, card.y0, card.x1, card.y0 + 30.0f);
     pr_plat_push_rect(ui->plat, pr_rect(hdr.x0, hdr.y1 - 1.0f, hdr.x1, hdr.y1), ui->theme.border, card, 0.0f, 0.0f, 0.5f);
     PrRect tclip = pr_rect_intersect(pr_rect(hdr.x0 + 10.0f, hdr.y0, hdr.x1 - 62.0f, hdr.y1), card);
+    char hdr_lbl[540];
+    if (app->peek_line > 0) snprintf(hdr_lbl, sizeof(hdr_lbl), "%s:%d", app->peek_rel, app->peek_line);
+    else                    snprintf(hdr_lbl, sizeof(hdr_lbl), "%s", app->peek_rel);
     pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 11.5f, (PrVec2){hdr.x0 + 12.0f, hdr.y0 + 7.0f},
-                      ui->theme.text, tclip, app->peek_rel, strlen(app->peek_rel));
+                      ui->theme.text, tclip, hdr_lbl, strlen(hdr_lbl));
     if (pr_ui_button(ui, pr_ui_hash("peek_open_btn"), pr_rect(hdr.x1 - 54.0f, hdr.y0 + 4.0f, hdr.x1 - 8.0f, hdr.y1 - 5.0f),
                      card, "Open", true)) {
         char abs_p[1280], rel_copy[512];
+        int target_ln = app->peek_line;
         snprintf(rel_copy, sizeof(rel_copy), "%s", app->peek_rel);
         snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, rel_copy);
         app->peek_open = false;
-        pr_app_open_file(app, abs_p, rel_copy);
+        pr_app_open_file_at(app, abs_p, rel_copy, target_ln);
         return;
     }
 
     /* Scrollable body: Markdown for .md/.markdown, crisp mono for code/text */
     PrRect body = pr_rect(card.x0, hdr.y1, card.x1, card.y1);
     PrScrollCtx sc = pr_ui_scroll_begin(ui, pr_ui_hash("scroll_peek"), body, card, false);
+    if (app->peek_needs_scroll && app->peek_line <= 0) {
+        PrWidgetSlot *sl = pr_ui_slot(ui, sc.key);
+        sl->scroll_target_y = sl->scroll_y = 0.0f;
+        sc.scroll_y = 0.0f;
+        app->peek_needs_scroll = false;
+    }
     float pad = 12.0f;
     float max_w = pr_rect_w(body) - 2.0f * pad - 6.0f;
     float h = 0.0f;
     if (has_ext_ci(app->peek_rel, ".md") || has_ext_ci(app->peek_rel, ".markdown")) {
-        PrMdState mds = {0};
+        PrMdState mds = {
+            .highlight_line = (app->peek_line > app->peek_line_offset)
+                                  ? (app->peek_line - app->peek_line_offset)
+                                  : 0,
+        };
         h = pr_ui_draw_markdown(ui, pr_ui_hash("peek_md"), (PrVec2){body.x0 + pad, body.y0 + 8.0f - sc.scroll_y},
                                 max_w, sc.clip, app->peek_text.data, app->peek_text.len, &mds);
+        if (app->peek_needs_scroll) {
+            PrWidgetSlot *sl = pr_ui_slot(ui, sc.key);
+            float ty = (mds.highlight_y >= 0.0f) ? (mds.highlight_y - 24.0f) : 0.0f;
+            if (ty < 0.0f) ty = 0.0f;
+            sl->scroll_target_y = sl->scroll_y = ty;
+            app->peek_needs_scroll = false;
+            pr_plat_request_anim(ui->plat);
+        }
+    } else if (app->peek_line > 0) {
+        /* Line-numbered code/text peek centered on app->peek_line */
+        PrFontMetrics fm = pr_plat_font_metrics(ui->plat, PR_FONT_MONO, 11.0f);
+        float lh = fm.line_height + 2.0f;
+        float ly = body.y0 + 8.0f - sc.scroll_y;
+        int lno = app->peek_line_offset + 1;
+        size_t off = 0;
+        while (off < app->peek_text.len) {
+            size_t le = off;
+            while (le < app->peek_text.len && app->peek_text.data[le] != '\n') le++;
+            size_t ll = le - off;
+            if (ll > 0 && app->peek_text.data[off + ll - 1] == '\r') ll--;
+            if (ly + lh >= sc.clip.y0 && ly <= sc.clip.y1) {
+                if (lno == app->peek_line) {
+                    PrRect hr = pr_rect(body.x0 + 4.0f, ly - 1.0f, body.x1 - 6.0f, ly + lh - 1.0f);
+                    pr_plat_push_rect(ui->plat, hr, pr_rgba(0xEB5E43, 0.16f), sc.clip, 3.0f, 0.0f, 0.5f);
+                    pr_plat_push_rect(ui->plat, pr_rect(hr.x0, hr.y0 + 1.0f, hr.x0 + 2.5f, hr.y1 - 1.0f),
+                                      ui->theme.accent, sc.clip, 1.0f, 0.0f, 0.5f);
+                }
+                char lnb[16];
+                snprintf(lnb, sizeof(lnb), "%4d", lno);
+                pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.0f, (PrVec2){body.x0 + 8.0f, ly + 1.0f},
+                                  (lno == app->peek_line) ? ui->theme.accent : ui->theme.text_dim,
+                                  sc.clip, lnb, strlen(lnb));
+                PrRect lclip = pr_rect_intersect(pr_rect(body.x0 + 44.0f, ly - 1.0f, body.x1 - 8.0f, ly + lh), sc.clip);
+                if (ll > 0) {
+                    pr_plat_draw_text(ui->plat, PR_FONT_MONO, 11.0f, (PrVec2){body.x0 + 46.0f, ly},
+                                      (lno == app->peek_line) ? ui->theme.text : ui->theme.text_muted,
+                                      lclip, app->peek_text.data + off, ll);
+                }
+            }
+            ly += lh;
+            lno++;
+            off = (le < app->peek_text.len) ? (le + 1) : app->peek_text.len;
+        }
+        h = (ly + sc.scroll_y) - (body.y0 + 8.0f);
+        if (app->peek_needs_scroll) {
+            PrWidgetSlot *sl = pr_ui_slot(ui, sc.key);
+            sl->scroll_target_y = sl->scroll_y = 0.0f;
+            app->peek_needs_scroll = false;
+        }
     } else {
         h = pr_ui_draw_wrapped(ui, PR_FONT_MONO, 11.0f, (PrVec2){body.x0 + pad, body.y0 + 8.0f - sc.scroll_y},
                                max_w, ui->theme.text_muted, sc.clip, app->peek_text.data, app->peek_text.len);
+        app->peek_needs_scroll = false;
     }
     pr_ui_scroll_end(ui, &sc, h + 18.0f);
 }
@@ -1099,9 +1209,16 @@ static int extract_verified_citations(const char *ws_root, const char *text, siz
         if (strstr(cand, "://") != NULL) continue; /* skip URLs */
 
         int line = 0;
+        char *hash = strchr(cand, '#');
+        if (hash) {
+            const char *lp = hash + 1;
+            if (*lp == 'L' || *lp == 'l') lp++;
+            if (isdigit((unsigned char)*lp)) line = atoi(lp);
+            *hash = '\0';
+        }
         char *colon = strrchr(cand, ':');
         if (colon && isdigit((unsigned char)colon[1])) {
-            line = atoi(colon + 1);
+            if (line == 0) line = atoi(colon + 1);
             *colon = '\0';
         }
         if (cand[0] == '/' || strstr(cand, "..") != NULL) continue;
@@ -1458,7 +1575,7 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
                     }
                     bool cbl = (pr_rect_w(ui->blacklist_rect) > 0.0f && pr_rect_contains(ui->blacklist_rect, ui->mouse));
                     if (!cbl && pr_rect_contains(cr, ui->mouse) && pr_rect_contains(sc.clip, ui->mouse)) {
-                        app_report_hover_peek(app, t->citations[ci].rel, false, cr);
+                        app_report_hover_peek(app, t->citations[ci].rel, t->citations[ci].line, false, cr);
                     }
                     cx += cw + 6.0f;
                     drew_row = true;
@@ -1696,7 +1813,7 @@ static void vrule_text_body(PrApp *app, PrRect body, PrRect clip) {
     PrEditorEvent eev = pr_editor_draw(&app->editor, ui, pr_ui_hash("md_editor"), body, clip, fq);
     if (eev.saved) app->vault_idx.dirty = true;
     if (eev.hovered_wikilink[0]) {
-        app_report_hover_peek(app, eev.hovered_wikilink, true, eev.hovered_wikilink_rect);
+        app_report_hover_peek(app, eev.hovered_wikilink, 0, true, eev.hovered_wikilink_rect);
     }
     if (eev.hovered_link[0]) {
         app_handle_md_link_hover(app, eev.hovered_link, eev.hovered_link_rect);
@@ -2023,6 +2140,7 @@ static void draw_view_file_viewer(PrApp *app, PrRect r, PrRect clip) {
             if (jump_to > 0) {
                 app->editor.highlight_line = jump_to;
                 app->editor.pending_scroll_line = jump_to;
+                app->editor.pending_preview_scroll_line = jump_to;
             }
         }
         char mb[48];
@@ -2576,7 +2694,7 @@ static void draw_view_backlinks(PrApp *app, PrRect r, PrRect clip) {
                 }
                 bool bbl = (pr_rect_w(ui->blacklist_rect) > 0.0f && pr_rect_contains(ui->blacklist_rect, ui->mouse));
                 if (!bbl && pr_rect_contains(pr, ui->mouse) && pr_rect_contains(sc.clip, ui->mouse)) {
-                    app_report_hover_peek(app, cur_note->links[j].target, true, pr);
+                    app_report_hover_peek(app, cur_note->links[j].target, 0, true, pr);
                 }
                 px += pw + 6.0f;
             }
@@ -3859,7 +3977,7 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
         if (app->peek_seen_this_frame) {
             app->peek_hover_sec += dt;
             if (app->peek_hover_sec >= 0.22f) {
-                if (app_load_peek_content(app, app->peek_cand_rel)) {
+                if (app_load_peek_content(app, app->peek_cand_rel, app->peek_cand_line)) {
                     app->peek_open = true;
                     app->peek_anchor_rect = app->peek_cand_rect;
                 }
@@ -3875,10 +3993,12 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
             if (!pr_rect_contains(safe_card, ui->mouse) && !pr_rect_contains(safe_anc, ui->mouse)) {
                 app->peek_open = false;
                 app->peek_cand_rel[0] = '\0';
+                app->peek_cand_line = 0;
                 app->peek_hover_sec = 0.0f;
             }
         } else {
             app->peek_cand_rel[0] = '\0';
+            app->peek_cand_line = 0;
             app->peek_hover_sec = 0.0f;
         }
         if (app->peek_open) {

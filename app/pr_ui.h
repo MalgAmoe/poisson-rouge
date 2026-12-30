@@ -188,6 +188,8 @@ typedef struct {
     bool   enable_checkboxes;       /* allow clicking [ ] / [x] to toggle */
     bool   enable_wikilinks;        /* render clickable [[Wiki Link]] inline */
     bool   enable_code_copy;        /* show Copy button on fenced code blocks */
+    int    highlight_line;          /* input: 1-based source line to highlight & measure (0 = none) */
+    float  highlight_y;             /* output: Y offset from pos.y of highlighted block, or -1 */
     int    toggled_check_off;       /* output: byte offset of toggled checkbox char (' '/'x'), or -1 */
     char   clicked_wikilink[160];   /* output: clicked [[target]] */
     char   hovered_wikilink[160];   /* output: hovered [[target]] (for Quick-Peek overlay) */
