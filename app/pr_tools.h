@@ -98,7 +98,6 @@ typedef struct {
     uint32_t tokens;
     uint32_t kv_start;
     uint32_t kv_end;
-    uint64_t last_used_seq;
     bool     mounted;
 } PrMountedMemory;
 
@@ -154,7 +153,6 @@ typedef struct PrTools {
     /* On-demand session-mounted workspace memories (backed by .prkv cartridges in kv_dir) */
     PrMountedMemory mounted_memories[PR_MAX_MOUNTED_MEMORIES];
     int             n_mounted_memories;
-    uint64_t        memory_use_seq;
 
     /* Deferred KV slot evictions when user/tool unpins a file or unloads a note */
     uint32_t     pending_unmount_start[PR_MAX_PENDING_UNMOUNTS];

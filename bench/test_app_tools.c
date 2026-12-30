@@ -139,7 +139,7 @@ int main(void) {
     assert(pr_tools_active_jobs(&tools) == 0);
     printf("[OK] bash foreground + background job lifecycle\n");
 
-    /* 9. Dynamic workspace memory: index-only prompt, append, load/unload, LRU, delete */
+    /* 9. Dynamic workspace memory: index-only prompt, append, no duplicate H1, load/unload, delete */
     exec_helper(&tools, "save_memory",
                 "{\"name\":\"overview\",\"title\":\"Test Overview\",\"content\":\"Key fact: BETA_DELTA\",\"load\":false}", &r);
     assert(r.ok && tools.memories_dirty);
@@ -151,20 +151,34 @@ int main(void) {
     assert(r.ok && tools.n_mounted_memories == 0);
     pr_tool_result_free(&r);
 
+    /* Content starting with '# ' must NOT get a duplicate '# slug' prepended */
+    exec_helper(&tools, "save_memory",
+                "{\"name\":\"dedup-hdr\",\"content\":\"# Custom Heading\\n\\nSubstantive body\",\"load\":false}", &r);
+    assert(r.ok);
+    pr_tool_result_free(&r);
+    {
+        char mp[640];
+        snprintf(mp, sizeof(mp), "%s/dedup-hdr.md", tools.memories_dir);
+        FILE *mf = fopen(mp, "rb");
+        assert(mf != NULL);
+        char mbuf[256] = {0};
+        size_t mr = fread(mbuf, 1, sizeof(mbuf) - 1, mf);
+        fclose(mf);
+        assert(mr > 0 && strncmp(mbuf, "# Custom Heading\n", 17) == 0);
+        assert(strstr(mbuf, "# dedup-hdr") == NULL);
+        assert(pr_tools_delete_memory(&tools, "dedup-hdr"));
+    }
+
     exec_helper(&tools, "list_memories", "{}", &r);
     assert(r.ok && strstr(r.output.data, "overview") != NULL && strstr(r.output.data, "[on disk]") != NULL);
     pr_tool_result_free(&r);
 
-    exec_helper(&tools, "read_memory", "{\"name\":\"overview.md\"}", &r);
-    assert(r.ok && strstr(r.output.data, "BETA_DELTA") != NULL && strstr(r.output.data, "GAMMA_OMEGA") != NULL);
-    pr_tool_result_free(&r);
-
-    /* Trying read_file / file_map on a saved memory redirects clearly to load_memory / read_memory */
+    /* Trying read_file / file_map on a saved memory redirects clearly to load_memory */
     exec_helper(&tools, "read_file", "{\"path\":\"overview.md\"}", &r);
     assert(!r.ok && strstr(r.output.data, "load_memory('overview')") != NULL);
     pr_tool_result_free(&r);
     exec_helper(&tools, "file_map", "{\"path\":\"notes/overview.md\"}", &r);
-    assert(!r.ok && strstr(r.output.data, "read_memory('overview')") != NULL);
+    assert(!r.ok && strstr(r.output.data, "load_memory('overview')") != NULL);
     pr_tool_result_free(&r);
 
     /* System prompt carries compact 1-line index with title + 1-line preview (no full body dump!) */
@@ -202,10 +216,15 @@ int main(void) {
         assert(strcmp(slug_out, "folder-rules") == 0);
         assert(strstr(ok_sum, "[MEMORY:") == NULL && strstr(ok_sum, "Goal: organize folder") != NULL);
 
-        exec_helper(&tools, "read_memory", "{\"name\":\"folder-rules\"}", &r);
-        assert(r.ok && strstr(r.output.data, "Folder Cleanup Rules") != NULL &&
-               strstr(r.output.data, "Keep originals in Archive/") != NULL);
-        pr_tool_result_free(&r);
+        char mp[640];
+        snprintf(mp, sizeof(mp), "%s/folder-rules.md", tools.memories_dir);
+        FILE *mf = fopen(mp, "rb");
+        assert(mf != NULL);
+        char mbuf[512] = {0};
+        size_t mr = fread(mbuf, 1, sizeof(mbuf) - 1, mf);
+        fclose(mf);
+        assert(mr > 0 && strstr(mbuf, "Folder Cleanup Rules") != NULL &&
+               strstr(mbuf, "Keep originals in Archive/") != NULL);
 
         /* Verify Summary: prefix is stripped cleanly in the 1-line index preview */
         pr_tools_build_system_prompt(&tools, &sysp);
@@ -214,16 +233,14 @@ int main(void) {
         assert(pr_tools_delete_memory(&tools, "folder-rules"));
     }
 
-    /* load_memory / unload_memory + default save_memory (auto-loads!) + LRU sequence + compaction vs reset clear */
+    /* load_memory / unload_memory + default save_memory (auto-loads!) + compaction vs reset clear */
     exec_helper(&tools, "load_memory", "{\"name\":\"overview.md\"}", &r);
     assert(r.ok && tools.n_mounted_memories == 1 && tools.memory_mounts_dirty);
-    uint64_t seq1 = tools.mounted_memories[0].last_used_seq;
     pr_tool_result_free(&r);
 
     exec_helper(&tools, "save_memory",
                 "{\"name\":\"scratch\",\"title\":\"Scratch\",\"content\":\"Temp map\"}", &r);
     assert(r.ok && tools.n_mounted_memories == 2); /* load defaults to true */
-    assert(tools.mounted_memories[1].last_used_seq > seq1);
     pr_tool_result_free(&r);
 
     /* Simulate KV mount ranges then unload_memory queues KV eviction */
@@ -245,10 +262,10 @@ int main(void) {
 
     /* UI-side delete_memory removes file cleanly */
     assert(pr_tools_delete_memory(&tools, "scratch"));
-    exec_helper(&tools, "read_memory", "{\"name\":\"scratch\"}", &r);
+    exec_helper(&tools, "load_memory", "{\"name\":\"scratch\"}", &r);
     assert(!r.ok);
     pr_tool_result_free(&r);
-    printf("[OK] dynamic workspace memory (index-only prompt, append, load/unload, LRU, delete)\n");
+    printf("[OK] dynamic workspace memory (index preview, no dup H1, load/unload, compaction extract, delete)\n");
 
     /* 11. run_python sandbox test (reads DATA_DIR, blocks writes to DATA_DIR) */
     exec_helper(&tools, "run_python",
@@ -382,6 +399,13 @@ int main(void) {
         pr_str_append(&mock_ipc.turns[2].text, "Follow-up after trailing backslash", 34);
 
         PrSessionStore ss;
+        /* Persist active mounted memory across session save/load */
+        assert(pr_tools_save_memory_direct(&mock_ipc.tools, "plan", "Plan", "Step 1 done", false, true, NULL, 0));
+        mock_ipc.tools.mounted_memories[0].mounted = true;
+        mock_ipc.tools.mounted_memories[0].kv_start = 500;
+        mock_ipc.tools.mounted_memories[0].kv_end = 680;
+        mock_ipc.tools.mounted_memories[0].tokens = 180;
+
         pr_sessions_init(&ss, vault_dir);
         pr_sessions_new_thread(&ss, NULL);
         char ckpt_p[512];
@@ -395,9 +419,11 @@ int main(void) {
         assert(ss.count == 2 && strcmp(fork_id, saved_id) != 0);
 
         pr_ipc_reset(&mock_ipc);
-        assert(mock_ipc.n_turns == 0);
+        assert(mock_ipc.n_turns == 0 && mock_ipc.tools.n_mounted_memories == 0);
         assert(pr_sessions_load(&ss, saved_id, &mock_ipc, ckpt_p, sizeof(ckpt_p)));
         assert(mock_ipc.kv_needs_sync && !mock_ipc.base_initialized);
+        assert(mock_ipc.tools.n_mounted_memories == 1 &&
+               strcmp(mock_ipc.tools.mounted_memories[0].slug, "plan") == 0);
         assert(mock_ipc.n_turns == 3 &&
                strstr(mock_ipc.turns[1].text.data, "Core Idea.md") != NULL &&
                strcmp(mock_ipc.turns[2].text.data, "Follow-up after trailing backslash") == 0);

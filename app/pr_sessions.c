@@ -202,7 +202,16 @@ bool pr_sessions_save_active(PrSessionStore *st, PrIpc *ipc, char *out_ckpt_path
         }
         pr_buf_printf(&sb, "]}%s\n", (i + 1 < ipc->n_turns) ? "," : "");
     }
-    pr_buf_puts(&sb, "  ]\n}\n");
+    pr_buf_puts(&sb, "  ],\n  \"mounted_memories\": [");
+    for (int i = 0; i < ipc->tools.n_mounted_memories; i++) {
+        const PrMountedMemory *mm = &ipc->tools.mounted_memories[i];
+        pr_buf_printf(&sb, "%s{\"slug\": ", i > 0 ? ", " : "");
+        pr_buf_json_str(&sb, mm->slug, strlen(mm->slug));
+        pr_buf_printf(&sb, ", \"kv_start\": %u, \"kv_end\": %u, \"tokens\": %u, \"mtime\": %lld, \"size\": %zu, \"mounted\": %s}",
+                      mm->kv_start, mm->kv_end, mm->tokens,
+                      (long long)mm->mtime_sec, mm->size, mm->mounted ? "true" : "false");
+    }
+    pr_buf_puts(&sb, "]\n}\n");
     st->last_saved_n_turns = ipc->n_turns;
     pthread_mutex_unlock(&ipc->mu);
 
@@ -379,12 +388,51 @@ bool pr_sessions_load(PrSessionStore *st, const char *id, PrIpc *ipc,
     ipc->kv_needs_sync = true;
     ipc->base_initialized = false;
     ipc->pending_restore_ckpt[0] = '\0';
+    bool has_ckpt = false;
     {
         char ckpt[1024];
         pr_sessions_ckpt_path(st, id, ckpt, sizeof(ckpt));
         if (access(ckpt, R_OK) == 0) {
+            has_ckpt = true;
             snprintf(ipc->pending_restore_ckpt, sizeof(ipc->pending_restore_ckpt), "%s", ckpt);
             if (out_ckpt_path && ckpt_cap > 0) snprintf(out_ckpt_path, ckpt_cap, "%s", ckpt);
+        }
+    }
+    /* Restore thread's active mounted memories (preserving exact KV slots when .prckpt exists) */
+    const char *mm_arr = pr_json_find_key(buf, "mounted_memories");
+    if (mm_arr && *mm_arr == '[') {
+        const char *mp = mm_arr + 1;
+        char *mobj = NULL;
+        while ((mp = next_json_obj(mp, &mobj)) != NULL &&
+               ipc->tools.n_mounted_memories < PR_MAX_MOUNTED_MEMORIES) {
+            PrBuf slug = {0};
+            if (pr_json_get_str(mobj, "slug", &slug) && slug.data && slug.data[0]) {
+                if (pr_tools_load_memory(&ipc->tools, slug.data, NULL, 0)) {
+                    int idx = pr_tools_find_mounted_memory(&ipc->tools, slug.data);
+                    if (idx >= 0 && has_ckpt) {
+                        bool was_m = false;
+                        int ks = 0, ke = 0, toks = 0, msz = 0;
+                        pr_json_get_bool(mobj, "mounted", &was_m);
+                        pr_json_get_int(mobj, "kv_start", &ks);
+                        pr_json_get_int(mobj, "kv_end", &ke);
+                        pr_json_get_int(mobj, "tokens", &toks);
+                        pr_json_get_int(mobj, "size", &msz);
+                        if (was_m && ke > ks && ks >= 0) {
+                            PrMountedMemory *mm = &ipc->tools.mounted_memories[idx];
+                            mm->kv_start = (uint32_t)ks;
+                            mm->kv_end   = (uint32_t)ke;
+                            mm->tokens   = (uint32_t)(toks > 0 ? toks : (ke - ks));
+                            mm->mounted  = true;
+                            /* Parse 64-bit mtime if present so stale-edit detection stays exact */
+                            const char *mtp = pr_json_find_key(mobj, "mtime");
+                            if (mtp) mm->mtime_sec = (int64_t)strtoll(mtp, NULL, 10);
+                            if (msz > 0) mm->size = (size_t)msz;
+                        }
+                    }
+                }
+            }
+            pr_buf_free(&slug);
+            free(mobj);
         }
     }
     pthread_mutex_unlock(&ipc->mu);

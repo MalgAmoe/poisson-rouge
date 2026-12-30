@@ -856,7 +856,7 @@ static void sync_mounted_memories_kv(PrIpc *ipc, bool update_sys_tokens) {
         mseq = ipc->max_seq ? ipc->max_seq : 65536u;
         pthread_mutex_unlock(&ipc->mu);
         if (!need_mount) continue;
-        if (cur_pos >= (mseq * 75u / 100u)) break;
+        if (cur_pos + 1024u >= mseq) break;
 
         if (!ensure_memory_prkv_encoded(ipc, i)) continue;
 
@@ -888,65 +888,6 @@ static void sync_mounted_memories_kv(PrIpc *ipc, bool update_sys_tokens) {
     if (update_sys_tokens) ipc->sys_tokens = ipc->pos;
     ipc->tools.memory_mounts_dirty = false;
     pthread_mutex_unlock(&ipc->mu);
-}
-
-/* Evict least-recently-used mounted memories (<1ms each) to reclaim KV before triggering compaction. */
-static uint32_t evict_lru_mounted_memories(PrIpc *ipc, uint32_t target_pos,
-                                           uint32_t *io_trace_start, uint32_t *io_step_end) {
-    uint32_t total_ev = 0;
-    for (;;) {
-        int victim = -1;
-        uint64_t best_seq = UINT64_MAX;
-        uint32_t ks = 0, ke = 0;
-        char slug[96] = {0};
-
-        pthread_mutex_lock(&ipc->mu);
-        uint32_t cur_pos = ipc->pos;
-        if (cur_pos < target_pos) {
-            pthread_mutex_unlock(&ipc->mu);
-            break;
-        }
-        for (int i = 0; i < ipc->tools.n_mounted_memories; i++) {
-            const PrMountedMemory *mm = &ipc->tools.mounted_memories[i];
-            if (mm->mounted && mm->kv_end > mm->kv_start && mm->kv_end <= cur_pos) {
-                if (mm->last_used_seq < best_seq) {
-                    best_seq = mm->last_used_seq;
-                    victim = i;
-                }
-            }
-        }
-        if (victim < 0) {
-            pthread_mutex_unlock(&ipc->mu);
-            break;
-        }
-        ks = ipc->tools.mounted_memories[victim].kv_start;
-        ke = ipc->tools.mounted_memories[victim].kv_end;
-        snprintf(slug, sizeof(slug), "%s", ipc->tools.mounted_memories[victim].slug);
-        for (int k = victim; k + 1 < ipc->tools.n_mounted_memories; k++) {
-            ipc->tools.mounted_memories[k] = ipc->tools.mounted_memories[k + 1];
-        }
-        ipc->tools.n_mounted_memories--;
-        pthread_mutex_unlock(&ipc->mu);
-
-        uint32_t ev = 0;
-        if (rpc_kv_evict(ipc, ks, ke, &ev) && ev > 0) {
-            total_ev += ev;
-            if (io_trace_start && *io_trace_start >= ke) *io_trace_start -= ev;
-            if (io_step_end && *io_step_end >= ke)       *io_step_end -= ev;
-            pthread_mutex_lock(&ipc->mu);
-            shift_kv_slots_after_evict(ipc, ks, ev);
-            if (ks < ipc->sys_tokens) {
-                ipc->sys_tokens = (ipc->sys_tokens >= ev) ? (ipc->sys_tokens - ev) : 0;
-            }
-            snprintf(ipc->status_msg, sizeof(ipc->status_msg),
-                     "Evicted LRU memory '%s' (-%u tok) to free KV", slug, ev);
-            pthread_mutex_unlock(&ipc->mu);
-            pr_plat_wakeup(ipc->plat);
-        } else {
-            break;
-        }
-    }
-    return total_ev;
 }
 
 static bool rpc_checkpoint(PrIpc *ipc, const char *path) {
@@ -1522,31 +1463,45 @@ static bool sync_session_kv(PrIpc *ipc, int replay_limit) {
  *   3. Stops summary generation on [TOOL_CALLS] and filters [THINK] tokens
  *   4. Rebuilds KV = base_state + 3-line-first summary + verbatim recent tail */
 static bool perform_compaction(PrIpc *ipc, const char *reason, bool is_manual, int skip_tail_turns) {
+    char root_goal[320] = {0};
     pthread_mutex_lock(&ipc->mu);
     bool allow_mem_capture = (!ipc->ephemeral_session && ipc->tools_enabled);
+    for (int i = 0; i < ipc->n_turns; i++) {
+        if (ipc->turns[i].role == PR_TURN_USER && ipc->turns[i].text.data && ipc->turns[i].text.len > 0) {
+            size_t n = ipc->turns[i].text.len;
+            if (n >= sizeof(root_goal)) n = sizeof(root_goal) - 1;
+            size_t w = 0;
+            for (size_t k = 0; k < n && w + 1 < sizeof(root_goal); k++) {
+                char c = ipc->turns[i].text.data[k];
+                root_goal[w++] = (c == '\r' || c == '\n' || c == '\t') ? ' ' : c;
+            }
+            root_goal[w] = '\0';
+            break;
+        }
+    }
     pthread_mutex_unlock(&ipc->mu);
 
-    const char *compact_prompt = allow_mem_capture
-        ? "Internal context compaction request (NOT a user request).\n"
-          "Write a concise handoff for continuing this session. Start with 3 short lines in this order:\n"
-          "1. Objective & binding user constraints\n"
-          "2. Latest verified evidence, file paths, or changes (and anything still unverified)\n"
-          "3. Exact next step or blocker\n\n"
-          "Then keep only earlier durable facts/decisions needed to continue without re-reading everything.\n"
-          "If you discovered durable, reusable facts about this workspace (structure, sorting/naming rules, architecture, or persistent decisions — NOT transient step state), optionally append ONE concise block at the very end:\n"
-          "[MEMORY: short-slug | Human Title]\n"
-          "Summary: <one short line of scope/keywords>\n"
-          "- <durable bullet facts>\n"
-          "[/MEMORY]\n"
-          "Omit the [MEMORY] block completely if nothing new is worth keeping across sessions.\n"
-          "Do NOT call tools, do NOT solve unfinished tasks, and stop right after the summary."
-        : "Internal context compaction request (NOT a user request).\n"
-          "Write a concise handoff for continuing this session. Start with 3 short lines in this order:\n"
-          "1. Objective & binding user constraints\n"
-          "2. Latest verified evidence, file paths, or changes (and anything still unverified)\n"
-          "3. Exact next step or blocker\n\n"
-          "Then keep only earlier durable facts/decisions needed to continue without re-reading everything.\n"
-          "Do NOT call tools, do NOT solve unfinished tasks, and stop right after the summary.";
+    PrBuf compact_prompt = {0};
+    pr_buf_puts(&compact_prompt, "Internal context compaction request (NOT a user request).\n");
+    if (root_goal[0]) {
+        pr_buf_printf(&compact_prompt, "[Original Turn-1 user request: %s]\n", root_goal);
+    }
+    pr_buf_puts(&compact_prompt,
+        "Write a concise handoff for continuing this session. Start with 3 short lines in this order:\n"
+        "1. Original overarching user goal (preserve intent from the Turn-1 request above — do NOT narrow it to only the latest sub-task) + current active sub-task & binding constraints\n"
+        "2. Latest verified evidence, file paths, or changes (and anything still unverified)\n"
+        "3. Exact next step or blocker\n\n"
+        "Then keep only earlier durable facts/decisions needed to continue without re-reading everything.\n");
+    if (allow_mem_capture) {
+        pr_buf_puts(&compact_prompt,
+            "If you discovered durable, reusable operational facts about this workspace (substantive structure, counts, rules, architecture, or persistent decisions — NOT bare file links or transient step state), optionally append ONE concise block at the very end:\n"
+            "[MEMORY: short-slug | Human Title]\n"
+            "Summary: <one short line of scope/keywords>\n"
+            "- <substantive durable bullet facts>\n"
+            "[/MEMORY]\n"
+            "Omit the [MEMORY] block completely if nothing new is worth keeping across sessions.\n");
+    }
+    pr_buf_puts(&compact_prompt, "Do NOT call tools, do NOT solve unfinished tasks, and stop right after the summary.");
 
     /* 1. Snapshot live KV for safe rollback if compaction is cancelled or fails */
     char rollback_ckpt[640] = {0};
@@ -1616,7 +1571,8 @@ static bool perform_compaction(PrIpc *ipc, const char *reason, bool is_manual, i
     TokVec ids = {0};
     tokvec_push(&ids, TOK_EOS);
     tokvec_push(&ids, TOK_INST);
-    (void)rpc_tokenize(ipc, compact_prompt, strlen(compact_prompt), &ids);
+    (void)rpc_tokenize(ipc, compact_prompt.data, compact_prompt.len, &ids);
+    pr_buf_free(&compact_prompt);
     tokvec_push(&ids, TOK_INST_END);
     bool ok = rpc_append_ids(ipc, ids.data, ids.len, false);
     tokvec_free(&ids);
@@ -1859,7 +1815,7 @@ static void *agent_worker_main(void *arg) {
         return NULL;
     }
 
-    /* Automatic LRU note eviction + compaction before appending new user turn when KV >= 80% */
+    /* Automatic compaction before appending new user turn when KV >= 80% (never silently evicts loaded memories) */
     {
         pthread_mutex_lock(&ipc->mu);
         uint32_t cpos = ipc->pos;
@@ -1867,13 +1823,6 @@ static void *agent_worker_main(void *arg) {
         uint32_t st = ipc->sys_tokens;
         pthread_mutex_unlock(&ipc->mu);
         uint32_t soft_lim = (mseq * PR_COMPACT_SOFT_PCT / 100u);
-        if (cpos >= soft_lim) {
-            (void)evict_lru_mounted_memories(ipc, soft_lim, NULL, NULL);
-            pthread_mutex_lock(&ipc->mu);
-            cpos = ipc->pos;
-            st = ipc->sys_tokens;
-            pthread_mutex_unlock(&ipc->mu);
-        }
         if (cpos >= soft_lim && cpos > st + 2048u) {
             (void)perform_compaction(ipc, "soft limit before user turn", false, 2);
         }
@@ -1890,8 +1839,8 @@ static void *agent_worker_main(void *arg) {
         if (strncmp(ipc->active_note_rel, "memory:", 7) == 0 && ipc->active_note_rel[7]) {
             const char *ms = ipc->active_note_rel + 7;
             pr_buf_printf(&full_user,
-                          "[Currently open in editor: saved memory '%s' (stored in app data, NOT a workspace file — use load_memory('%s') or read_memory('%s'), not read_file)]\n",
-                          ms, ms, ms);
+                          "[Currently open in editor: saved memory '%s' (stored in app data, NOT a workspace file — use load_memory('%s'), not read_file)]\n",
+                          ms, ms);
         } else {
             pr_buf_printf(&full_user, "[Currently open in editor: %s]\n", ipc->active_note_rel);
         }
@@ -2003,7 +1952,7 @@ static void *agent_worker_main(void *arg) {
     for (int step = 0; step < PR_MAX_AGENT_STEPS; step++) {
         if (ipc_is_cancelled_cb(ipc)) break;
 
-        /* Auto-evict LRU notes, then auto-compact mid-loop before next step if KV >= 84% */
+        /* Auto-compact mid-loop before next step if KV >= 84% (loaded memories stay mounted across compaction) */
         if (step > 0) {
             pthread_mutex_lock(&ipc->mu);
             uint32_t cpos = ipc->pos;
@@ -2011,13 +1960,6 @@ static void *agent_worker_main(void *arg) {
             uint32_t st = ipc->sys_tokens;
             pthread_mutex_unlock(&ipc->mu);
             uint32_t loop_lim = (mseq * 84u / 100u);
-            if (cpos >= loop_lim) {
-                (void)evict_lru_mounted_memories(ipc, loop_lim, &tool_trace_start, &last_step_end);
-                pthread_mutex_lock(&ipc->mu);
-                cpos = ipc->pos;
-                st = ipc->sys_tokens;
-                pthread_mutex_unlock(&ipc->mu);
-            }
             if (cpos >= loop_lim && cpos > st + 2048u) {
                 if (perform_compaction(ipc, "soft limit during tool loop", false, 1)) {
                     tool_trace_start = ipc->pos;
@@ -2245,15 +2187,6 @@ static void *agent_worker_main(void *arg) {
                     pthread_mutex_unlock(&ipc->mu);
                     last_step_end = tool_trace_start;
                 }
-            }
-
-            /* Try evicting LRU mounted memories (<1ms) before falling back to full compaction */
-            if (cur_pos + res_ids.len > safe_prefill) {
-                uint32_t want = (safe_prefill > res_ids.len) ? (uint32_t)(safe_prefill - res_ids.len) : 0u;
-                (void)evict_lru_mounted_memories(ipc, want, &tool_trace_start, &last_step_end);
-                pthread_mutex_lock(&ipc->mu);
-                cur_pos = ipc->pos;
-                pthread_mutex_unlock(&ipc->mu);
             }
 
             /* If still tight after mid-turn tool_gc, auto-compact and continue from fresh KV

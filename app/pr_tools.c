@@ -553,7 +553,6 @@ void pr_tools_set_workspace(PrTools *t, const char *workspace_root) {
     t->read_stamp_next = 0;
     t->n_pins = 0;
     t->n_mounted_memories = 0;
-    t->memory_use_seq = 0;
     t->n_pending_unmounts = 0;
     t->pins_dirty = false;
     t->memory_mounts_dirty = false;
@@ -694,30 +693,26 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
         "\"required\":[\"code\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"save_memory\","
-        "\"description\":\"Save, update, or append to a persistent memory entry for this workspace (stored in app data, separate from repo/vault files; persists across sessions; loaded into active memory by default, or set load=false to store on disk only).\","
+        "\"description\":\"Save, update, or append to your persistent operational memory for this workspace (stored in app data, separate from repo/vault files; persists across sessions; loaded into active KV memory by default, or set load=false to store on disk only). Put substantive facts, counts, decisions, and next steps directly in content — not just links to workspace files (linked files are not automatically in KV).\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
         "\"name\":{\"type\":\"string\",\"description\":\"Short slug name (e.g. overview, architecture, findings)\"},"
-        "\"title\":{\"type\":\"string\",\"description\":\"Human-readable title (optional when append=true)\"},"
-        "\"content\":{\"type\":\"string\",\"description\":\"Concise markdown content with file paths/evidence\"},"
+        "\"title\":{\"type\":\"string\",\"description\":\"Human-readable title (optional when append=true or content starts with # Heading)\"},"
+        "\"content\":{\"type\":\"string\",\"description\":\"Substantive operational markdown content (facts, counts, decisions, next steps — not bare file links)\"},"
         "\"append\":{\"type\":\"boolean\",\"description\":\"Append content to an existing memory instead of replacing it (default false)\"},"
-        "\"load\":{\"type\":\"boolean\",\"description\":\"Keep this memory loaded in active memory immediately (default true; set false to store on disk only)\"}},"
+        "\"load\":{\"type\":\"boolean\",\"description\":\"Keep this memory loaded in active KV memory immediately (default true; set false to store on disk only)\"}},"
         "\"required\":[\"name\",\"content\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"load_memory\","
-        "\"description\":\"Load a saved memory entry into active memory so you can reference it directly across turns and compaction. Call unload_memory when done to free context space.\","
+        "\"description\":\"Load a saved memory entry into active KV memory so you can read and reference it directly across turns and compaction. Stays loaded until you call unload_memory.\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Memory slug name\"}},\"required\":[\"name\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"unload_memory\","
-        "\"description\":\"Unload a memory entry from active memory to free context space (it stays saved on disk).\","
+        "\"description\":\"Unload a memory entry from active KV memory when finished with that topic (the memory stays saved on disk).\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Memory slug name\"}},\"required\":[\"name\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"list_memories\","
         "\"description\":\"List persistent memory entries saved for this workspace with sizes and whether each is loaded in active memory or on disk.\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{}}}},"
-
-        "{\"type\":\"function\",\"function\":{\"name\":\"read_memory\","
-        "\"description\":\"Read a saved memory entry's text once without keeping it loaded in active memory.\","
-        "\"parameters\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Memory slug name\"}},\"required\":[\"name\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"pin_file\","
         "\"description\":\"Pin a workspace text/Markdown/PDF file (<=96 KB) as a persistent reference document kept available across turns and sessions. For files >96 KB, use file_map and grep instead.\","
@@ -839,7 +834,7 @@ void pr_tools_build_system_prompt(const PrTools *t, PrBuf *out) {
             );
         }
         pr_buf_puts(out,
-            "- Memory (save_memory, load_memory, unload_memory, list_memories, read_memory) is your own persistent working memory stored in app data (separate from workspace/git files and always available, even in read-only mode): before re-exploring this workspace, check Saved memories below and call load_memory(name) if any entry covers the current topic; jot concise maps or rules as you go (append=true for running entries), use read_memory(name) for a one-off peek, and unload_memory(name) when switching topics. Use pin_file/unpin_file to keep key workspace files loaded.\n"
+            "- Memory (save_memory, load_memory, unload_memory, list_memories) is your operational context across runs (stored in app data, NOT workspace files, always available even in read-only mode): put substantive facts, counts, decisions, and next steps directly inside memories — not just links to workspace files (linked file contents are not automatically in KV). Before re-exploring this workspace, check Saved memories below and call load_memory(name) for any relevant entry (loaded memories stay in KV across turns and compaction until you call unload_memory). Use pin_file/unpin_file to keep key workspace files loaded.\n"
             "- When making parallel tool calls, prefer 2-4 focused calls per step so results stay untruncated.\n"
         );
     }
@@ -887,7 +882,7 @@ void pr_tools_build_system_prompt(const PrTools *t, PrBuf *out) {
 
     if (n_mems > 0) {
         qsort(names, (size_t)n_mems, sizeof(char *), cmp_str_ptr);
-        pr_buf_puts(out, "\nSaved memories for this workspace (stored in app data, NOT inside the workspace folder — use load_memory(name) or read_memory(name), never read_file/grep/bash):\n");
+        pr_buf_puts(out, "\nSaved memories for this workspace (stored in app data, NOT inside the workspace folder — call load_memory(name) to load into active KV, never read_file/grep/bash):\n");
         for (int i = 0; i < n_mems; i++) {
             char p[1024];
             snprintf(p, sizeof(p), "%s/%s", t->memories_dir, names[i]);
@@ -1284,8 +1279,8 @@ static void exec_file_map(PrTools *t, const char *args_json, PrToolResult *res) 
         if (match_saved_memory_hint(t, path_arg.data, mslug)) {
             snprintf(res->summary, sizeof(res->summary), "file_map(%s) -> saved memory", path_arg.data);
             pr_buf_printf(&res->output,
-                          "Error: '%s' is not a workspace file — it is a saved Memory in app data. Call load_memory('%s') or read_memory('%s') instead.",
-                          path_arg.data, mslug, mslug);
+                          "Error: '%s' is not a workspace file — it is a saved Memory in app data. Call load_memory('%s') instead.",
+                          path_arg.data, mslug);
         } else {
             snprintf(res->summary, sizeof(res->summary), "file_map(%s) -> not found", path_arg.data);
             pr_buf_printf(&res->output, "Error: file '%s' not found inside workspace.", path_arg.data);
@@ -1691,8 +1686,8 @@ static void exec_grep(PrTools *t, const char *args_json, PrToolResult *res) {
         if (match_saved_memory_hint(t, rel, mslug)) {
             snprintf(res->summary, sizeof(res->summary), "grep(%s) -> saved memory", pat.data);
             pr_buf_printf(&res->output,
-                          "Error: '%s' is not a workspace file — it is a saved Memory in app data. Call load_memory('%s') or read_memory('%s') instead.",
-                          rel, mslug, mslug);
+                          "Error: '%s' is not a workspace file — it is a saved Memory in app data. Call load_memory('%s') instead.",
+                          rel, mslug);
         } else {
             snprintf(res->summary, sizeof(res->summary), "grep(%s) -> bad path", pat.data);
             pr_buf_printf(&res->output, "Error: path '%s' not found inside workspace.", rel);
@@ -1828,8 +1823,8 @@ static void read_file_range(PrTools *t, const char *rel, int start_line, int end
         if (match_saved_memory_hint(t, rel, mslug)) {
             snprintf(res->summary, sizeof(res->summary), "read(%s) -> saved memory", rel);
             pr_buf_printf(&res->output,
-                          "Error: '%s' is not a workspace file — it is a saved Memory in app data. Call load_memory('%s') or read_memory('%s') instead.",
-                          rel, mslug, mslug);
+                          "Error: '%s' is not a workspace file — it is a saved Memory in app data. Call load_memory('%s') instead.",
+                          rel, mslug);
         } else {
             snprintf(res->summary, sizeof(res->summary), "read(%s) -> not found", rel);
             pr_buf_printf(&res->output, "Error: file '%s' not found inside workspace.", rel);
@@ -2591,7 +2586,6 @@ bool pr_tools_load_memory(PrTools *t, const char *name_or_slug, char *err, size_
     }
     int idx = pr_tools_find_mounted_memory(t, slug);
     if (idx >= 0) {
-        t->mounted_memories[idx].last_used_seq = ++t->memory_use_seq;
         t->memory_mounts_dirty = true;
         return true;
     }
@@ -2609,7 +2603,6 @@ bool pr_tools_load_memory(PrTools *t, const char *name_or_slug, char *err, size_
     mm->mtime_sec  = (int64_t)st.st_mtimespec.tv_sec;
     mm->mtime_nsec = (int64_t)st.st_mtimespec.tv_nsec;
     mm->size       = (size_t)st.st_size;
-    mm->last_used_seq = ++t->memory_use_seq;
     t->memory_mounts_dirty = true;
     return true;
 }
@@ -2678,6 +2671,12 @@ bool pr_tools_delete_memory(PrTools *t, const char *name_or_slug) {
     return true;
 }
 
+static bool content_starts_with_h1(const char *s) {
+    if (!s) return false;
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    return s[0] == '#' && s[1] == ' ';
+}
+
 bool pr_tools_save_memory_direct(PrTools *t, const char *name, const char *title,
                                  const char *content, bool append, bool load_now,
                                  char *out_slug, size_t slug_cap) {
@@ -2705,7 +2704,13 @@ bool pr_tools_save_memory_direct(PrTools *t, const char *name, const char *title
         free(existing);
     }
     if (!appended_existing) {
-        pr_buf_printf(&md, "# %s\n\n%s\n", (title && title[0]) ? title : slug, content);
+        if (content_starts_with_h1(content)) {
+            const char *cs = content;
+            while (*cs == '\r' || *cs == '\n') cs++;
+            pr_buf_printf(&md, "%s\n", cs);
+        } else {
+            pr_buf_printf(&md, "# %s\n\n%s\n", (title && title[0]) ? title : slug, content);
+        }
     }
     if (md.len > PR_MEMORY_MAX_BYTES) {
         pr_buf_free(&md);
@@ -2719,7 +2724,6 @@ bool pr_tools_save_memory_direct(PrTools *t, const char *name, const char *title
     t->memories_dirty = true;
     int midx = pr_tools_find_mounted_memory(t, slug);
     if (midx >= 0) {
-        t->mounted_memories[midx].last_used_seq = ++t->memory_use_seq;
         t->memory_mounts_dirty = true;
     } else if (load_now) {
         char lerr[128] = {0};
@@ -2839,9 +2843,15 @@ static void exec_save_memory(PrTools *t, const char *args_json, PrToolResult *re
         free(existing);
     }
     if (!appended_existing) {
-        pr_buf_printf(&md, "# %s\n\n%s\n",
-                      (title.data && title.data[0]) ? title.data : slug,
-                      content.data);
+        if (content_starts_with_h1(content.data)) {
+            const char *cs = content.data;
+            while (*cs == '\r' || *cs == '\n') cs++;
+            pr_buf_printf(&md, "%s\n", cs);
+        } else {
+            pr_buf_printf(&md, "# %s\n\n%s\n",
+                          (title.data && title.data[0]) ? title.data : slug,
+                          content.data);
+        }
     }
 
     if (md.len > PR_MEMORY_MAX_BYTES) {
@@ -2868,7 +2878,6 @@ static void exec_save_memory(PrTools *t, const char *args_json, PrToolResult *re
     int midx = pr_tools_find_mounted_memory(t, slug);
     bool will_mount = false;
     if (midx >= 0) {
-        t->mounted_memories[midx].last_used_seq = ++t->memory_use_seq;
         t->memory_mounts_dirty = true;
         will_mount = true;
     } else if (load_now) {
@@ -2983,36 +2992,6 @@ static void exec_list_memories(PrTools *t, PrToolResult *res) {
     if (n == 0) pr_buf_puts(&res->output, "  (none yet — use save_memory to persist working memories across turns/sessions)\n");
     res->ok = true;
     snprintf(res->summary, sizeof(res->summary), "list_memories (%d)", n);
-}
-
-static void exec_read_memory(PrTools *t, const char *args_json, PrToolResult *res) {
-    PrBuf name = {0};
-    pr_json_get_str(args_json, "name", &name);
-    if (!name.data || !name.data[0]) {
-        res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "read_memory -> missing name");
-        pr_buf_puts(&res->output, "Error: read_memory requires 'name'.");
-        pr_buf_free(&name);
-        return;
-    }
-    char slug[96];
-    sanitize_slug(name.data, slug);
-    char p[640];
-    snprintf(p, sizeof(p), "%s/%s.md", t->memories_dir, slug);
-    size_t flen = 0;
-    char *txt = read_entire_file(p, 65536, &flen);
-    if (!txt) {
-        res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "read_memory(%s) -> not found", slug);
-        pr_buf_printf(&res->output, "Error: memory '%s' not found. Call list_memories() to see available memories.", slug);
-        pr_buf_free(&name);
-        return;
-    }
-    res->ok = true;
-    snprintf(res->summary, sizeof(res->summary), "read memory '%s'", slug);
-    pr_buf_append(&res->output, txt, flen);
-    free(txt);
-    pr_buf_free(&name);
 }
 
 static bool is_supported_visual_ext(const char *path) {
@@ -3377,7 +3356,6 @@ void pr_tools_execute(PrTools *t, const PrToolCall *call, PrToolResult *out) {
     else if (strcmp(call->name, "load_memory") == 0)        exec_load_memory(t, args, out);
     else if (strcmp(call->name, "unload_memory") == 0)      exec_unload_memory(t, args, out);
     else if (strcmp(call->name, "list_memories") == 0)      exec_list_memories(t, out);
-    else if (strcmp(call->name, "read_memory") == 0)        exec_read_memory(t, args, out);
     else if (strcmp(call->name, "pin_file") == 0)           exec_pin_file(t, args, out);
     else if (strcmp(call->name, "unpin_file") == 0)         exec_unpin_file(t, args, out);
     else if (strcmp(call->name, "read_tool_output") == 0)   exec_read_tool_output(t, args, out);
