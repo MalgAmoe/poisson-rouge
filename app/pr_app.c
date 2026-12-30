@@ -1343,16 +1343,35 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
     for (int i = 0; i < app->ipc.n_turns; i++) {
         PrTurn *t = &app->ipc.turns[i];
         if (t->role == PR_TURN_USER) {
-            float th = pr_ui_measure_wrapped(ui, PR_FONT_UI, 13.5f, max_w - 28.0f, t->text.data, t->text.len);
-            PrRect card = pr_rect(col_x0, y, col_x1, y + th + 22.0f);
+            float max_bw = floorf(max_w * 0.82f);
+            if (max_bw < 180.0f) max_bw = max_w;
+            /* Measure longest raw line so short prompts get a snug right-aligned chat bubble */
+            float longest_line = 0.0f;
+            if (t->text.data && t->text.len > 0) {
+                size_t p = 0;
+                while (p < t->text.len) {
+                    size_t le = p;
+                    while (le < t->text.len && t->text.data[le] != '\n') le++;
+                    float lw = pr_plat_measure_text(ui->plat, PR_FONT_UI, 13.5f, t->text.data + p, le - p);
+                    if (lw > longest_line) longest_line = lw;
+                    p = (le < t->text.len) ? (le + 1) : t->text.len;
+                }
+            }
+            float bw = ceilf(longest_line) + 32.0f;
+            if (bw > max_bw) bw = max_bw;
+            if (bw < 84.0f) bw = 84.0f;
+            float text_w = bw - 28.0f;
+            float th = pr_ui_measure_wrapped(ui, PR_FONT_UI, 13.5f, text_w, t->text.data, t->text.len);
+            PrRect card = pr_rect(col_x1 - bw, y, col_x1, y + th + 20.0f);
             uint64_t uk = pr_ui_hash("sel_user") ^ ((uint64_t)(i + 1) * 0x9E3779B97F4A7C15ULL);
             if ((card.y1 >= sc.clip.y0 && card.y0 <= sc.clip.y1) || ui->text_sel.owner_key == uk) {
-                pr_plat_push_rect(ui->plat, card, ui->theme.bg_card, sc.clip, 7.0f, 0.0f, 0.5f);
-                pr_plat_push_rect(ui->plat, card, ui->theme.border, sc.clip, 7.0f, 1.0f, 0.5f);
-                pr_ui_draw_selectable_wrapped(ui, uk, PR_FONT_UI, 13.5f, (PrVec2){card.x0 + 14.0f, card.y0 + 10.0f},
-                                              max_w - 28.0f, ui->theme.text, sc.clip, t->text.data, t->text.len);
+                /* Distinct coral-kissed twilight bubble so user prompts stand out clearly from tool/code cards */
+                pr_plat_push_rect(ui->plat, card, pr_rgb(0x2E2332), sc.clip, 10.0f, 0.0f, 0.5f);
+                pr_plat_push_rect(ui->plat, card, pr_rgba(0xEB5E43, 0.45f), sc.clip, 10.0f, 1.0f, 0.5f);
+                pr_ui_draw_selectable_wrapped(ui, uk, PR_FONT_UI, 13.5f, (PrVec2){card.x0 + 14.0f, card.y0 + 9.0f},
+                                              text_w, pr_rgb(0xF5F8FC), sc.clip, t->text.data, t->text.len);
             }
-            y += pr_rect_h(card) + 12.0f;
+            y += pr_rect_h(card) + 14.0f;
         } else if (t->role == PR_TURN_SYSTEM_NOTE) {
             float th = pr_ui_measure_wrapped(ui, PR_FONT_MONO, 12.0f, max_w - 24.0f, t->text.data, t->text.len);
             PrRect card = pr_rect(col_x0, y, col_x1, y + th + 26.0f);
