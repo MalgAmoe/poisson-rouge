@@ -1813,7 +1813,8 @@ static void *agent_worker_main(void *arg) {
                 te->status = tres.ok ? PR_TOOL_DONE : PR_TOOL_ERROR;
                 te->is_diff = tres.is_diff;
                 te->elapsed_ms = tres.elapsed_ms;
-                te->expanded = tres.is_diff; /* Auto-expand diffs inline! */
+                te->chat_expanded = tres.is_diff; /* Auto-expand diffs in Chat only; Trace stays independent */
+                te->expanded = false;
                 if (tres.output.data && tres.output.len > 0) {
                     size_t plen = tres.output.len < 2400 ? tres.output.len : 2400;
                     pr_str_append(&te->preview, tres.output.data, plen);

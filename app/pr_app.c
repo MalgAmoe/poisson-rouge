@@ -1204,6 +1204,22 @@ static float measure_tool_preview_lines(PrUi *ui, float max_w, const char *text,
     return h;
 }
 
+/* Strip internal post-edit line-shift / context trailer appended for Nano so Chat diff cards stay clean */
+static size_t diff_display_len(const char *s, size_t len) {
+    if (!s || len == 0) return 0;
+    const char *cut1 = strstr(s, "\n[Line shift:");
+    const char *cut2 = strstr(s, "\n[Post-edit context ");
+    const char *cut = NULL;
+    if (cut1 && cut2) cut = (cut1 < cut2) ? cut1 : cut2;
+    else cut = cut1 ? cut1 : cut2;
+    if (cut && (size_t)(cut - s) < len) {
+        size_t n = (size_t)(cut - s);
+        while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r')) n--;
+        return n;
+    }
+    return len;
+}
+
 /* Extract up to 6 verified workspace-relative `path` or `path:line` citations (cached on PrTurn!) */
 static int extract_verified_citations(const char *ws_root, const char *text, size_t len,
                                       PrTurnCite out[6]) {
@@ -1515,8 +1531,9 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
             for (int ti = 0; ti < t->n_tool_execs; ti++) {
                 PrToolExec *te = &t->tool_execs[ti];
                 if (!te->is_diff) continue;
-                float prev_h = (te->expanded && te->preview.len > 0)
-                                   ? (measure_tool_preview_lines(ui, max_w - 24.0f, te->preview.data, te->preview.len) + 12.0f)
+                size_t dlen = diff_display_len(te->preview.data, te->preview.len);
+                float prev_h = (te->chat_expanded && dlen > 0)
+                                   ? (measure_tool_preview_lines(ui, max_w - 24.0f, te->preview.data, dlen) + 12.0f)
                                    : 0.0f;
                 float card_h = 26.0f + prev_h;
                 PrRect tc = pr_rect(col_x0, y, col_x1, y + card_h);
@@ -1530,10 +1547,10 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
                     uint64_t hk = pr_ui_hash("tcard") ^ ((uint64_t)(i * 100 + ti + 1) * 0x9E3779B97F4A7C15ULL);
                     PrUiSignal hsig = pr_ui_interact(ui, hk, hdr_hit, sc.clip);
                     if (hsig.hovered) pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
-                    if (hsig.clicked) te->expanded = !te->expanded;
+                    if (hsig.clicked) te->chat_expanded = !te->chat_expanded;
 
                     char badge[80];
-                    snprintf(badge, sizeof(badge), "%s %s", te->expanded ? "v" : ">", te->name);
+                    snprintf(badge, sizeof(badge), "%s %s", te->chat_expanded ? "v" : ">", te->name);
                     pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 11.0f, (PrVec2){tc.x0 + 9.0f, tc.y0 + 6.0f},
                                       stripe, sc.clip, badge, strlen(badge));
                     float bw = pr_plat_measure_text(ui->plat, PR_FONT_MONO_BOLD, 11.0f, badge, strlen(badge));
@@ -1559,11 +1576,12 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
                         }
                     }
 
-                    if (te->expanded && te->preview.len > 0) {
+                    if (te->chat_expanded && dlen > 0) {
                         pr_plat_push_rect(ui->plat, pr_rect(tc.x0 + 4.0f, tc.y0 + 26.0f, tc.x1 - 4.0f, tc.y0 + 27.0f),
                                           ui->theme.border, sc.clip, 0.0f, 0.0f, 0.5f);
+                        PrRect dclip = pr_rect_intersect(pr_rect(tc.x0 + 4.0f, tc.y0 + 27.0f, tc.x1 - 4.0f, tc.y1 - 2.0f), sc.clip);
                         draw_tool_preview_lines(ui, (PrVec2){tc.x0 + 10.0f, tc.y0 + 31.0f},
-                                                max_w - 24.0f, sc.clip, te->preview.data, te->preview.len, true);
+                                                max_w - 24.0f, dclip, te->preview.data, dlen, true);
                     }
                 }
                 y += card_h + 6.0f;
@@ -2540,9 +2558,12 @@ static void draw_view_trace(PrApp *app, PrRect r, PrRect clip) {
                 float args_h = (te->expanded && te->args_preview.len > 0)
                                    ? (pr_ui_measure_wrapped(ui, PR_FONT_MONO, 10.0f, max_w - 18.0f, te->args_preview.data, te->args_preview.len) + 4.0f)
                                    : 0.0f;
-                float prev_h = (te->expanded && te->preview.len > 0)
-                                   ? (measure_tool_preview_lines(ui, max_w - 18.0f, te->preview.data, te->preview.len) + 8.0f)
-                                   : 0.0f;
+                float prev_h = 0.0f;
+                if (te->expanded && te->preview.len > 0) {
+                    prev_h = te->is_diff
+                        ? (measure_tool_preview_lines(ui, max_w - 18.0f, te->preview.data, te->preview.len) + 10.0f)
+                        : (pr_ui_measure_wrapped(ui, PR_FONT_MONO, 11.0f, max_w - 18.0f, te->preview.data, te->preview.len) + 10.0f);
+                }
                 float ch = 24.0f + args_h + prev_h;
                 PrRect tc = pr_rect(body.x0 + pad, y, body.x1 - pad - 6.0f, y + ch);
                 if (tc.y1 >= sc.clip.y0 && tc.y0 <= sc.clip.y1) {
@@ -2597,13 +2618,14 @@ static void draw_view_trace(PrApp *app, PrRect r, PrRect clip) {
                         if (te->preview.len > 0) {
                             pr_plat_push_rect(ui->plat, pr_rect(tc.x0 + 4.0f, cy, tc.x1 - 4.0f, cy + 1.0f),
                                               ui->theme.border, sc.clip, 0.0f, 0.0f, 0.5f);
+                            PrRect pclip = pr_rect_intersect(pr_rect(tc.x0 + 4.0f, cy + 1.0f, tc.x1 - 4.0f, tc.y1 - 2.0f), sc.clip);
                             if (te->is_diff) {
                                 draw_tool_preview_lines(ui, (PrVec2){tc.x0 + 8.0f, cy + 4.0f},
-                                                        max_w - 18.0f, sc.clip, te->preview.data, te->preview.len, true);
+                                                        max_w - 18.0f, pclip, te->preview.data, te->preview.len, true);
                             } else {
                                 pr_ui_draw_selectable_wrapped(ui, hk ^ 0xB770ULL, PR_FONT_MONO, 11.0f,
                                                               (PrVec2){tc.x0 + 8.0f, cy + 4.0f},
-                                                              max_w - 18.0f, ui->theme.text_muted, sc.clip,
+                                                              max_w - 18.0f, ui->theme.text_muted, pclip,
                                                               te->preview.data, te->preview.len);
                             }
                         }

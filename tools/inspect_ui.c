@@ -170,6 +170,7 @@ static void populate_rich_conversation(PrIpc *ipc) {
     t1->status = PR_TOOL_DONE;
     t1->is_diff = true;
     t1->expanded = true;
+    t1->chat_expanded = true;
     t1->elapsed_ms = 4.1;
     pr_str_append(&t1->args_preview, "{\"path\":\"src/server.c\",\"old\":\"...\",\"new\":\"...\"}", 47);
 
