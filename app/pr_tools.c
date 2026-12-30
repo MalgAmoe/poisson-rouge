@@ -838,6 +838,7 @@ void pr_tools_build_system_prompt(const PrTools *t, PrBuf *out) {
         );
     }
     pr_buf_puts(out,
+        "- Vault Markdown notes support Obsidian-style [[Note Name]] and [[Note Name|alias]] wiki-links (automatically indexed for backlinks and clickable in both Editor Preview and Chat). When writing or organizing vault notes, use [[Note Name]] to link related notes; when citing specific lines in replies, use path:line.\n"
         "- You have persistent notes (save_note, list_notes, read_note) and pin_file/unpin_file for keeping key reference docs loaded across turns and sessions.\n"
         "- When making parallel tool calls, prefer 2-4 focused calls per step so results stay untruncated.\n"
     );

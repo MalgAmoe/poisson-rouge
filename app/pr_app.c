@@ -706,6 +706,20 @@ static bool resolve_local_md_link(const PrApp *app, const char *href,
     return false;
 }
 
+static void app_handle_wikilink_click(PrApp *app, const char *target) {
+    if (!target || !target[0]) return;
+    char rel[256], abs_p[1280];
+    if (pr_vault_resolve_wikilink(&app->vault_idx, target, rel, sizeof(rel))) {
+        snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, rel);
+        pr_app_open_file(app, abs_p, rel);
+    } else if (pr_vault_create_note(app->workspace_root, rel, NULL, abs_p, sizeof(abs_p), rel, sizeof(rel))) {
+        app->vault_idx.dirty = true;
+        app->proj_index_dirty = true;
+        pr_app_refresh_dir(app);
+        pr_app_open_file(app, abs_p, rel);
+    }
+}
+
 static void app_handle_md_link_click(PrApp *app, const char *url) {
     if (!url || !url[0]) return;
     if (is_http_url(url)) {
@@ -1287,6 +1301,7 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
     /* Pending file jump / trace inspect / clipboard copy / link click (deferred until mutex released) */
     char jump_abs[1280] = {0}, jump_ttl[512] = {0};
     char click_link[512] = {0};
+    char click_wikilink[160] = {0};
     int  jump_line = 0;
     int  inspect_turn = -1;
     char *copy_buf = NULL;
@@ -1538,14 +1553,16 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
                 y += card_h + 6.0f;
             }
 
-            /* 3. Assistant answer (shared native Markdown renderer with drag-select + Cmd+C + code Copy + clickable links) */
+            /* 3. Assistant answer (shared native Markdown renderer with drag-select + Cmd+C + code Copy + clickable links & [[Wiki Links]]) */
             if (t->text.len > 0) {
                 uint64_t ak = pr_ui_hash("sel_asst") ^ ((uint64_t)(i + 1) * 0x517CC1B727220A95ULL);
-                PrMdState mds = { .enable_code_copy = true };
+                PrMdState mds = { .enable_code_copy = true, .enable_wikilinks = true };
                 float ah = pr_ui_draw_markdown(ui, ak, (PrVec2){col_x0 + 4.0f, y},
                                                max_w - 8.0f, sc.clip, t->text.data, t->text.len, &mds);
                 if (mds.clicked_link[0]) snprintf(click_link, sizeof(click_link), "%s", mds.clicked_link);
                 if (mds.hovered_link[0]) app_handle_md_link_hover(app, mds.hovered_link, mds.hovered_link_rect);
+                if (mds.clicked_wikilink[0]) snprintf(click_wikilink, sizeof(click_wikilink), "%s", mds.clicked_wikilink);
+                if (mds.hovered_wikilink[0]) app_report_hover_peek(app, mds.hovered_wikilink, 0, true, mds.hovered_wikilink_rect);
                 y += ah + 8.0f;
             }
 
@@ -1622,6 +1639,7 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
 
     if (jump_abs[0]) pr_app_open_file_at(app, jump_abs, jump_ttl, jump_line);
     if (click_link[0]) app_handle_md_link_click(app, click_link);
+    if (click_wikilink[0]) app_handle_wikilink_click(app, click_wikilink);
     if (inspect_turn >= 0) {
         app->trace_live = false;
         app->trace_turn_idx = inspect_turn;
@@ -1822,16 +1840,7 @@ static void vrule_text_body(PrApp *app, PrRect body, PrRect clip) {
         app_handle_md_link_click(app, eev.clicked_link);
     }
     if (eev.clicked_wikilink[0]) {
-        char rel[256], abs_p[1280];
-        if (pr_vault_resolve_wikilink(&app->vault_idx, eev.clicked_wikilink, rel, sizeof(rel))) {
-            snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, rel);
-            pr_app_open_file(app, abs_p, rel);
-        } else if (pr_vault_create_note(app->workspace_root, rel, NULL, abs_p, sizeof(abs_p), rel, sizeof(rel))) {
-            app->vault_idx.dirty = true;
-            app->proj_index_dirty = true;
-            pr_app_refresh_dir(app);
-            pr_app_open_file(app, abs_p, rel);
-        }
+        app_handle_wikilink_click(app, eev.clicked_wikilink);
     }
 }
 
