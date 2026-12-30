@@ -85,8 +85,8 @@ void pr_editor_free(PrEditor *ed) {
 
 bool pr_editor_load_file(PrEditor *ed, const char *abs_path, const char *rel_path, int jump_line) {
     if (!ed || !abs_path || !abs_path[0]) return false;
-    /* Save dirty buffer before switching files */
-    if (ed->dirty && ed->abs_path[0]) (void)pr_editor_save(ed);
+    /* Save dirty buffer before switching files; abort switch if save fails so edits aren't silently lost */
+    if (ed->dirty && ed->abs_path[0] && !pr_editor_save(ed)) return false;
 
     FILE *f = fopen(abs_path, "rb");
     if (!f) return false;

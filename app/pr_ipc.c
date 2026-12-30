@@ -901,7 +901,14 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
             } else if (cls.data && strcmp(cls.data, "tool") == 0) {
                 if (s.data) pr_str_append(&t->streaming_tools, s.data, s.len);
             } else {
-                if (!is_special && s.data) pr_str_append(&t->text, s.data, s.len);
+                if (!is_special && s.data && s.len > 0) {
+                    if (t->need_step_sep && t->text.len > 0) {
+                        if (t->text.data[t->text.len - 1] != '\n') pr_str_append(&t->text, "\n\n", 2);
+                        else if (t->text.len < 2 || t->text.data[t->text.len - 2] != '\n') pr_str_append(&t->text, "\n", 1);
+                        t->need_step_sep = false;
+                    }
+                    pr_str_append(&t->text, s.data, s.len);
+                }
             }
         }
     } else if (strcmp(ev.data, "done") == 0) {
@@ -1701,6 +1708,7 @@ static void *agent_worker_main(void *arg) {
             pr_str_clear(&at->streaming_tools);
             at->cur_step = step + 1;
             at->active_think_idx = -1;
+            if (step > 0 && at->text.len > 0) at->need_step_sep = true;
         }
         pthread_mutex_unlock(&ipc->mu);
 
@@ -2095,13 +2103,17 @@ void pr_ipc_init(PrIpc *ipc, PrPlatform *plat, const char *sock_path, const char
 
 void pr_ipc_destroy(PrIpc *ipc) {
     pr_ipc_disconnect(ipc, true);
-    /* Wait briefly for any cancelled agent worker to release ipc->mu before tearing down */
-    for (int i = 0; i < 60; i++) {
-        pthread_mutex_lock(&ipc->mu);
-        bool busy = ipc->agent_busy;
-        pthread_mutex_unlock(&ipc->mu);
-        if (!busy) break;
-        usleep(25000);
+    pthread_t join_agent;
+    bool do_join_agent = false;
+    pthread_mutex_lock(&ipc->mu);
+    if (ipc->agent_joinable) {
+        join_agent = ipc->agent_th;
+        ipc->agent_joinable = false;
+        do_join_agent = true;
+    }
+    pthread_mutex_unlock(&ipc->mu);
+    if (do_join_agent && !pthread_equal(pthread_self(), join_agent)) {
+        pthread_join(join_agent, NULL);
     }
     pr_tools_destroy(&ipc->tools);
     pr_web_destroy(ipc->web);
@@ -2429,16 +2441,41 @@ void pr_ipc_send_user_message_ex(PrIpc *ipc, const char *text, const char *image
     pr_plat_wakeup(ipc->plat);
 
     AgentJob *job = calloc(1, sizeof(*job));
-    if (!job) return;
+    if (!job) {
+        pthread_mutex_lock(&ipc->mu);
+        ipc->agent_busy = false;
+        pthread_mutex_unlock(&ipc->mu);
+        return;
+    }
     job->ipc = ipc;
     job->user_msg = strdup(text);
     job->image_path = (image_path && image_path[0]) ? strdup(image_path) : NULL;
     job->image_page = image_page;
     job->is_compact = false;
 
-    pthread_t th;
-    pthread_create(&th, NULL, agent_worker_main, job);
-    pthread_detach(th);
+    pthread_t old_agent;
+    bool join_old = false;
+    pthread_mutex_lock(&ipc->mu);
+    if (ipc->agent_joinable) {
+        old_agent = ipc->agent_th;
+        ipc->agent_joinable = false;
+        join_old = true;
+    }
+    pthread_mutex_unlock(&ipc->mu);
+    if (join_old && !pthread_equal(pthread_self(), old_agent)) {
+        pthread_join(old_agent, NULL);
+    }
+
+    pthread_mutex_lock(&ipc->mu);
+    if (pthread_create(&ipc->agent_th, NULL, agent_worker_main, job) == 0) {
+        ipc->agent_joinable = true;
+    } else {
+        ipc->agent_busy = false;
+        free(job->user_msg);
+        free(job->image_path);
+        free(job);
+    }
+    pthread_mutex_unlock(&ipc->mu);
 }
 
 void pr_ipc_send_user_message(PrIpc *ipc, const char *text) {
@@ -2458,13 +2495,36 @@ void pr_ipc_compact(PrIpc *ipc) {
     pr_plat_wakeup(ipc->plat);
 
     AgentJob *job = calloc(1, sizeof(*job));
-    if (!job) return;
+    if (!job) {
+        pthread_mutex_lock(&ipc->mu);
+        ipc->agent_busy = false;
+        pthread_mutex_unlock(&ipc->mu);
+        return;
+    }
     job->ipc = ipc;
     job->is_compact = true;
 
-    pthread_t th;
-    pthread_create(&th, NULL, agent_worker_main, job);
-    pthread_detach(th);
+    pthread_t old_agent;
+    bool join_old = false;
+    pthread_mutex_lock(&ipc->mu);
+    if (ipc->agent_joinable) {
+        old_agent = ipc->agent_th;
+        ipc->agent_joinable = false;
+        join_old = true;
+    }
+    pthread_mutex_unlock(&ipc->mu);
+    if (join_old && !pthread_equal(pthread_self(), old_agent)) {
+        pthread_join(old_agent, NULL);
+    }
+
+    pthread_mutex_lock(&ipc->mu);
+    if (pthread_create(&ipc->agent_th, NULL, agent_worker_main, job) == 0) {
+        ipc->agent_joinable = true;
+    } else {
+        ipc->agent_busy = false;
+        free(job);
+    }
+    pthread_mutex_unlock(&ipc->mu);
 }
 
 void pr_ipc_cancel(PrIpc *ipc) {

@@ -388,8 +388,12 @@ void pr_app_open_file_at(PrApp *app, const char *abs_path, const char *display_t
     } else {
         free(raw);
         app->viewer_mode = PR_VIEWER_TEXT;
-        (void)pr_editor_load_file(&app->editor, abs_path, app->viewer_title, target_line);
-        pr_ipc_set_active_note(&app->ipc, app->viewer_title);
+        if (pr_editor_load_file(&app->editor, abs_path, app->viewer_title, target_line)) {
+            pr_ipc_set_active_note(&app->ipc, app->viewer_title);
+        } else if (app->editor.abs_path[0]) {
+            snprintf(app->viewer_abs_path, sizeof(app->viewer_abs_path), "%s", app->editor.abs_path);
+            snprintf(app->viewer_title, sizeof(app->viewer_title), "%s", app->editor.rel_path);
+        }
     }
     app_focus_view(app, VIEW_FILE_VIEWER);
 }

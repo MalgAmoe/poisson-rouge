@@ -2251,6 +2251,13 @@ static void exec_bash(PrTools *t, const char *args_json, PrToolResult *res) {
         snprintf(j->cmd, sizeof(j->cmd), "%s", cmd.data);
         snprintf(j->log_path, sizeof(j->log_path), "%s/bg_job_%d.log", t->scratch_dir, j->id);
 
+        if (t->read_only_mode && access("/usr/bin/sandbox-exec", X_OK) != 0) {
+            res->ok = false;
+            snprintf(res->summary, sizeof(res->summary), "bash -> blocked (sandbox unavailable)");
+            pr_buf_puts(&res->output, "Error: /usr/bin/sandbox-exec unavailable; bash blocked in READ-ONLY mode.");
+            pr_buf_free(&cmd);
+            return;
+        }
         PrBuf prof = {0};
         if (t->read_only_mode) build_seatbelt_profile(t, &prof);
 
@@ -2266,7 +2273,8 @@ static void exec_bash(PrTools *t, const char *args_json, PrToolResult *res) {
             int dn = open("/dev/null", O_RDONLY);
             if (dn >= 0) { dup2(dn, STDIN_FILENO); close(dn); }
             (void)chdir(t->workspace_real);
-            if (t->read_only_mode && access("/usr/bin/sandbox-exec", X_OK) == 0) {
+            if (t->read_only_mode) {
+                if (access("/usr/bin/sandbox-exec", X_OK) != 0) _exit(126);
                 execl("/usr/bin/sandbox-exec", "sandbox-exec", "-p", prof.data, "/bin/sh", "-c", cmd.data, (char *)NULL);
             } else {
                 execl("/bin/sh", "sh", "-c", cmd.data, (char *)NULL);
@@ -2293,7 +2301,14 @@ static void exec_bash(PrTools *t, const char *args_json, PrToolResult *res) {
 
     PrBuf prof = {0};
     int ec = 0;
-    if (t->read_only_mode && access("/usr/bin/sandbox-exec", X_OK) == 0) {
+    if (t->read_only_mode) {
+        if (access("/usr/bin/sandbox-exec", X_OK) != 0) {
+            res->ok = false;
+            snprintf(res->summary, sizeof(res->summary), "bash -> blocked (sandbox unavailable)");
+            pr_buf_puts(&res->output, "Error: /usr/bin/sandbox-exec unavailable; bash blocked in READ-ONLY mode.");
+            pr_buf_free(&cmd);
+            return;
+        }
         build_seatbelt_profile(t, &prof);
         const char *argv[] = { "/usr/bin/sandbox-exec", "-p", prof.data, "/bin/sh", "-c", cmd.data, NULL };
         run_capture_argv(argv, t->workspace_real, timeout_s, t->is_cancelled, t->cancel_ud, &res->output, &ec);
@@ -2415,23 +2430,23 @@ static void exec_run_python(PrTools *t, const char *args_json, PrToolResult *res
     snprintf(env_notes, sizeof(env_notes), "NOTES_DIR=%s", t->notes_dir);
     snprintf(env_tmp, sizeof(env_tmp), "TMPDIR=%s", t->scratch_dir);
 
-    int ec = 0;
-    if (access("/usr/bin/sandbox-exec", X_OK) == 0) {
-        const char *argv[] = {
-            "/usr/bin/env", env_data, env_scratch, env_notes, env_tmp,
-            "PYTHONDONTWRITEBYTECODE=1",
-            "/usr/bin/sandbox-exec", "-p", prof.data,
-            "/usr/bin/python3", "-c", code.data, NULL
-        };
-        run_capture_argv(argv, t->workspace_real, timeout_s, t->is_cancelled, t->cancel_ud, &res->output, &ec);
-    } else {
-        const char *argv[] = {
-            "/usr/bin/env", env_data, env_scratch, env_notes, env_tmp,
-            "PYTHONDONTWRITEBYTECODE=1",
-            "/usr/bin/python3", "-c", code.data, NULL
-        };
-        run_capture_argv(argv, t->workspace_real, timeout_s, t->is_cancelled, t->cancel_ud, &res->output, &ec);
+    if (access("/usr/bin/sandbox-exec", X_OK) != 0) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "run_python -> blocked (sandbox unavailable)");
+        pr_buf_puts(&res->output, "Error: /usr/bin/sandbox-exec unavailable; run_python requires kernel sandbox.");
+        pr_buf_free(&prof);
+        pr_buf_free(&code);
+        return;
     }
+
+    int ec = 0;
+    const char *argv[] = {
+        "/usr/bin/env", env_data, env_scratch, env_notes, env_tmp,
+        "PYTHONDONTWRITEBYTECODE=1",
+        "/usr/bin/sandbox-exec", "-p", prof.data,
+        "/usr/bin/python3", "-c", code.data, NULL
+    };
+    run_capture_argv(argv, t->workspace_real, timeout_s, t->is_cancelled, t->cancel_ud, &res->output, &ec);
     pr_buf_free(&prof);
 
     res->ok = (ec == 0);

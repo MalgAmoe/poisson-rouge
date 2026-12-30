@@ -81,6 +81,7 @@ typedef struct {
     int          cap_trace;
     int          cur_step;          /* active 1-based step during generation */
     int          active_think_idx;  /* index into trace[] for live THINK, or -1 */
+    bool         need_step_sep;     /* insert \n\n before next step's streamed text */
     PrTurnCite   citations[6];
     int          n_citations;
     size_t       citations_text_len; /* cached length so stat() never runs every frame */
@@ -125,6 +126,8 @@ typedef struct {
     pthread_t       spawn_th;
     bool            spawn_joinable;
     bool            spawn_cancel;
+    pthread_t       agent_th;
+    bool            agent_joinable;
     bool            agent_busy;
     bool            cancel_requested;
     int             sock_fd;
