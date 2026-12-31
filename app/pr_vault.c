@@ -1,6 +1,7 @@
 // Poisson Rouge — Vault Registry & Fast [[Wiki-Link]] / Backlinks Index
 
 #include "pr_vault.h"
+#include "pr_fs.h"
 #include "pr_tools.h"
 
 #include <ctype.h>
@@ -168,20 +169,15 @@ bool pr_vault_config_save(const PrVaultConfig *cfg) {
     }
     pr_buf_puts(&sb, "  ]\n}\n");
 
-    char cpath[640], tmp[660];
+    char cpath[640];
     snprintf(cpath, sizeof(cpath), "%s/config.json", cfg->app_data_dir);
-    snprintf(tmp,   sizeof(tmp),   "%s/config.json.tmp", cfg->app_data_dir);
-    FILE *f = fopen(tmp, "wb");
-    if (!f) { pr_buf_free(&sb); return false; }
-    bool ok = (fwrite(sb.data, 1, sb.len, f) == sb.len);
-    fclose(f);
+    bool ok = (pr_fs_write_atomic(cpath, sb.data, sb.len, true, NULL, NULL) == PR_WRITE_OK);
     pr_buf_free(&sb);
-    if (!ok) { unlink(tmp); return false; }
-    return rename(tmp, cpath) == 0;
+    return ok;
 }
 
-void pr_vault_register(PrVaultConfig *cfg, const char *abs_path) {
-    if (!cfg || !abs_path || !abs_path[0]) return;
+bool pr_vault_register(PrVaultConfig *cfg, const char *abs_path) {
+    if (!cfg || !abs_path || !abs_path[0]) return false;
     char real_buf[1024];
     const char *canon = realpath(abs_path, real_buf) ? real_buf : abs_path;
 
@@ -209,7 +205,11 @@ void pr_vault_register(PrVaultConfig *cfg, const char *abs_path) {
         snprintf(e->path, sizeof(e->path), "%s", canon);
         e->last_opened = now_s;
     }
-    (void)pr_vault_config_save(cfg);
+    if (!pr_vault_config_save(cfg)) {
+        fprintf(stderr, "[pr_vault] failed to save vault config: %s\n", strerror(errno));
+        return false;
+    }
+    return true;
 }
 
 bool pr_vault_create_new(PrVaultConfig *cfg, const char *dir_path, bool write_starter_note) {
@@ -222,22 +222,23 @@ bool pr_vault_create_new(PrVaultConfig *cfg, const char *dir_path, bool write_st
         char wp[1200];
         snprintf(wp, sizeof(wp), "%s/Home.md", dir_path);
         if (access(wp, F_OK) != 0) {
-            FILE *f = fopen(wp, "wb");
-            if (f) {
-                const char *bn = strrchr(dir_path, '/');
-                const char *vname = (bn && bn[1]) ? (bn + 1) : "Vault";
-                fprintf(f,
-                        "# %s\n\n"
-                        "Welcome to your local Markdown vault.\n\n"
-                        "- Link notes with `[[Wiki Links]]` or `[[Note#L10-L20|label]]` (hover to Quick-Peek, click to jump).\n"
-                        "- Press `Cmd+P` to jump between notes, `Cmd+S` to save, `Cmd+E` to toggle Edit/Split/Preview.\n"
-                        "- Click **Wake Nano** in the top bar whenever you want local 95B AI help organizing or researching.\n",
-                        vname);
-                fclose(f);
+            const char *bn = strrchr(dir_path, '/');
+            const char *vname = (bn && bn[1]) ? (bn + 1) : "Vault";
+            char starter[1024];
+            int sl = snprintf(starter, sizeof(starter),
+                              "# %s\n\n"
+                              "Welcome to your local Markdown vault.\n\n"
+                              "- Link notes with `[[Wiki Links]]` or `[[Note#L10-L20|label]]` (hover to Quick-Peek, click to jump).\n"
+                              "- Press `Cmd+P` to jump between notes, `Cmd+S` to save, `Cmd+E` to toggle Edit/Split/Preview.\n"
+                              "- Click **Wake Nano** in the top bar whenever you want local 95B AI help organizing or researching.\n",
+                              vname);
+            if (sl <= 0 || (size_t)sl >= sizeof(starter) ||
+                pr_fs_write_atomic(wp, starter, (size_t)sl, false, NULL, NULL) != PR_WRITE_OK) {
+                return false;
             }
         }
     }
-    if (cfg) pr_vault_register(cfg, dir_path);
+    if (cfg && !pr_vault_register(cfg, dir_path)) return false;
     return true;
 }
 
@@ -509,16 +510,19 @@ bool pr_vault_create_note(const char *vault_root, const char *rel_or_name,
     }
 
     if (access(abs_p, F_OK) != 0) {
-        FILE *f = fopen(abs_p, "wb");
-        if (!f) return false;
         if (initial_body && initial_body[0]) {
-            fwrite(initial_body, 1, strlen(initial_body), f);
+            if (pr_fs_write_atomic(abs_p, initial_body, strlen(initial_body), false, NULL, NULL) != PR_WRITE_OK) {
+                return false;
+            }
         } else {
-            char stem[128];
+            char stem[128], hdr[160];
             extract_stem(rel, stem, sizeof(stem));
-            fprintf(f, "# %s\n\n", stem);
+            int hl = snprintf(hdr, sizeof(hdr), "# %s\n\n", stem);
+            if (hl <= 0 || (size_t)hl >= sizeof(hdr) ||
+                pr_fs_write_atomic(abs_p, hdr, (size_t)hl, false, NULL, NULL) != PR_WRITE_OK) {
+                return false;
+            }
         }
-        fclose(f);
     }
 
     if (out_abs && abs_cap > 0) snprintf(out_abs, abs_cap, "%s", abs_p);

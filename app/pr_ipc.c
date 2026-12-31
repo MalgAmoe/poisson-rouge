@@ -1044,6 +1044,8 @@ static bool ensure_base_context(PrIpc *ipc, bool force_reset) {
 
     if (rpc_checkpoint(ipc, ckpt_path)) {
         prune_old_prkvs(ipc->tools.kv_dir, "base_state.", ckpt_path);
+    } else {
+        fprintf(stderr, "[pr_ipc] warning: failed to save base_state cache checkpoint %s\n", ckpt_path);
     }
 
     pthread_mutex_lock(&ipc->mu);
@@ -1308,14 +1310,20 @@ static void *ipc_reader_main(void *arg) {
     size_t len = 0;
     if (!buf) return NULL;
 
+    int fd = -1;
     for (;;) {
+        pthread_mutex_lock(&ipc->mu);
+        fd = ipc->sock_fd;
+        pthread_mutex_unlock(&ipc->mu);
+        if (fd < 0) break;
+
         if (len + 4096 > cap) {
             cap *= 2;
             char *nb = realloc(buf, cap);
             if (!nb) break;
             buf = nb;
         }
-        ssize_t n = read(ipc->sock_fd, buf + len, cap - len - 1);
+        ssize_t n = read(fd, buf + len, cap - len - 1);
         if (n <= 0) {
             if (n < 0 && errno == EINTR) continue;
             break;
@@ -1337,8 +1345,8 @@ static void *ipc_reader_main(void *arg) {
 
     free(buf);
     pthread_mutex_lock(&ipc->mu);
-    if (ipc->sock_fd >= 0) {
-        close(ipc->sock_fd);
+    if (fd >= 0 && ipc->sock_fd == fd) {
+        close(fd);
         ipc->sock_fd = -1;
     }
     ipc->reader_running = false;
@@ -1362,6 +1370,41 @@ typedef struct {
     int    image_page;
     bool   is_compact;
 } AgentJob;
+
+static uint32_t ipc_get_pos(PrIpc *ipc) {
+    pthread_mutex_lock(&ipc->mu);
+    uint32_t p = ipc->pos;
+    pthread_mutex_unlock(&ipc->mu);
+    return p;
+}
+
+static bool is_mount_tool_name(const char *name) {
+    if (!name || !name[0]) return false;
+    return strcmp(name, "pin_file") == 0 ||
+           strcmp(name, "unpin_file") == 0 ||
+           strcmp(name, "load_memory") == 0 ||
+           strcmp(name, "unload_memory") == 0 ||
+           strcmp(name, "save_memory") == 0;
+}
+
+static void rollback_compaction_kv(PrIpc *ipc, const char *rollback_ckpt, const char *ok_msg) {
+    bool restored = rpc_restore(ipc, rollback_ckpt);
+    unlink(rollback_ckpt);
+    pthread_mutex_lock(&ipc->mu);
+    if (!restored) {
+        ipc->base_initialized = false;
+        ipc->kv_needs_sync = true;
+        ipc->pending_restore_ckpt[0] = '\0';
+        pr_tools_clear_pin_mounts(&ipc->tools);
+        pr_tools_clear_memory_mounts(&ipc->tools, false);
+        snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+                 "Warning: compaction aborted and KV rollback failed — will resync context");
+    } else if (ok_msg) {
+        snprintf(ipc->status_msg, sizeof(ipc->status_msg), "%s", ok_msg);
+    }
+    pthread_mutex_unlock(&ipc->mu);
+    pr_plat_wakeup(ipc->plat);
+}
 
 static bool rpc_append_image(PrIpc *ipc, const char *path, int page, uint32_t max_dim) {
     if (!path || !path[0]) return false;
@@ -1672,17 +1715,24 @@ static bool perform_compaction(PrIpc *ipc, const char *reason, bool is_manual, i
     pthread_mutex_unlock(&ipc->mu);
 
     if (summary.len == 0) {
+        pthread_mutex_lock(&ipc->mu);
+        bool cancelled = ipc->cancel_requested;
+        pthread_mutex_unlock(&ipc->mu);
+        const char *msg = cancelled ? "Compaction cancelled — kept previous KV"
+                                    : "Compaction skipped (empty summary)";
         if (has_rollback) {
-            (void)rpc_restore(ipc, rollback_ckpt);
-            unlink(rollback_ckpt);
+            rollback_compaction_kv(ipc, rollback_ckpt, msg);
+        } else {
+            pthread_mutex_lock(&ipc->mu);
+            ipc->base_initialized = false;
+            ipc->kv_needs_sync = true;
+            snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+                     "Warning: compaction aborted without rollback checkpoint — will resync context");
+            pthread_mutex_unlock(&ipc->mu);
+            pr_plat_wakeup(ipc->plat);
         }
         free_tail_snaps(tail, n_tail);
         pr_str_free(&summary);
-        pthread_mutex_lock(&ipc->mu);
-        snprintf(ipc->status_msg, sizeof(ipc->status_msg),
-                 ipc->cancel_requested ? "Compaction cancelled — kept previous KV" : "Compaction skipped (empty summary)");
-        pthread_mutex_unlock(&ipc->mu);
-        pr_plat_wakeup(ipc->plat);
         return false;
     }
 
@@ -1733,7 +1783,9 @@ static bool perform_compaction(PrIpc *ipc, const char *reason, bool is_manual, i
 
     bool rebuilt = ensure_base_context(ipc, true);
     if (rebuilt) {
+        pthread_mutex_lock(&ipc->mu);
         int active_bg = pr_tools_active_jobs(&ipc->tools);
+        pthread_mutex_unlock(&ipc->mu);
         PrBuf handoff = {0};
         pr_buf_printf(&handoff,
                       "[Compacted earlier conversation (%u -> fresh KV). Durable task-state summary:]\n%s\n",
@@ -1792,8 +1844,15 @@ static bool perform_compaction(PrIpc *ipc, const char *reason, bool is_manual, i
 
     if (!rebuilt) {
         if (has_rollback) {
-            (void)rpc_restore(ipc, rollback_ckpt);
-            unlink(rollback_ckpt);
+            rollback_compaction_kv(ipc, rollback_ckpt, "Compaction rebuild failed — kept previous KV");
+        } else {
+            pthread_mutex_lock(&ipc->mu);
+            ipc->base_initialized = false;
+            ipc->kv_needs_sync = true;
+            snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+                     "Warning: compaction rebuild failed — will resync context");
+            pthread_mutex_unlock(&ipc->mu);
+            pr_plat_wakeup(ipc->plat);
         }
         free_tail_snaps(tail, n_tail);
         pr_str_free(&summary);
@@ -2038,8 +2097,8 @@ static void *agent_worker_main(void *arg) {
     }
     if (!ok) goto finish;
 
-    uint32_t tool_trace_start = ipc->pos;
-    uint32_t last_step_end = ipc->pos;
+    uint32_t tool_trace_start = ipc_get_pos(ipc);
+    uint32_t last_step_end = tool_trace_start;
     int tool_steps = 0;
     bool kv_warn_sent = false;
     bool saved_mem_this_turn = false;
@@ -2058,8 +2117,8 @@ static void *agent_worker_main(void *arg) {
             uint32_t loop_lim = (mseq * 84u / 100u);
             if (cpos >= loop_lim && cpos > st + 2048u) {
                 if (perform_compaction(ipc, "soft limit during tool loop", false, 1)) {
-                    tool_trace_start = ipc->pos;
-                    last_step_end = ipc->pos;
+                    tool_trace_start = ipc_get_pos(ipc);
+                    last_step_end = tool_trace_start;
                     kv_warn_sent = false;
                 }
             }
@@ -2140,7 +2199,13 @@ static void *agent_worker_main(void *arg) {
             pr_plat_wakeup(ipc->plat);
 
             PrToolResult tres;
-            pr_tools_execute(&ipc->tools, &calls[ci], &tres);
+            if (is_mount_tool_name(calls[ci].name)) {
+                pthread_mutex_lock(&ipc->mu);
+                pr_tools_execute(&ipc->tools, &calls[ci], &tres);
+                pthread_mutex_unlock(&ipc->mu);
+            } else {
+                pr_tools_execute(&ipc->tools, &calls[ci], &tres);
+            }
             if (strcmp(calls[ci].name, "save_memory") == 0 && tres.ok) saved_mem_this_turn = true;
             pr_ipc_note_tool_mutation(ipc, calls[ci].name, &tres);
 
@@ -2290,8 +2355,8 @@ static void *agent_worker_main(void *arg) {
             if (cur_pos + res_ids.len > safe_prefill) {
                 if (perform_compaction(ipc, "tool result would exceed context", false, 1)) {
                     tokvec_free(&res_ids);
-                    tool_trace_start = ipc->pos;
-                    last_step_end = ipc->pos;
+                    tool_trace_start = ipc_get_pos(ipc);
+                    last_step_end = tool_trace_start;
                     kv_warn_sent = false;
                     continue;
                 }
@@ -2331,16 +2396,21 @@ static void *agent_worker_main(void *arg) {
         }
         /* If Nano called pin_file/unpin_file or load_memory/unload_memory/save_memory in this step,
          * sync .prkv immediately and protect mounted slices from tool_gc */
-        if (ipc->tools.pins_dirty || ipc->tools.memory_mounts_dirty) {
-            if (ipc->tools.pins_dirty)          sync_pinned_files_kv(ipc, false);
-            if (ipc->tools.memory_mounts_dirty) sync_mounted_memories_kv(ipc, false);
+        pthread_mutex_lock(&ipc->mu);
+        bool do_pins_sync = ipc->tools.pins_dirty;
+        bool do_mems_sync = ipc->tools.memory_mounts_dirty;
+        pthread_mutex_unlock(&ipc->mu);
+        if (do_pins_sync || do_mems_sync) {
+            if (do_pins_sync) sync_pinned_files_kv(ipc, false);
+            if (do_mems_sync) sync_mounted_memories_kv(ipc, false);
             pthread_mutex_lock(&ipc->mu);
             bool lost_mid = ipc->kv_needs_sync;
+            uint32_t post_sync_pos = ipc->pos;
             pthread_mutex_unlock(&ipc->mu);
             if (lost_mid) break;
-            tool_trace_start = ipc->pos;
+            tool_trace_start = post_sync_pos;
         }
-        last_step_end = ipc->pos;
+        last_step_end = ipc_get_pos(ipc);
     }
 
     /* 1-Turn-Lag sub-5ms tool_gc:
@@ -2411,7 +2481,7 @@ static void *agent_worker_main(void *arg) {
 
         if (tool_steps > 0 && last_step_end > tool_trace_start) {
             bool heavy_unrecorded = (tool_steps >= 4 && !saved_mem_this_turn && !kv_warn_sent);
-            if (ipc->pos >= 14000u) {
+            if (ipc_get_pos(ipc) >= 14000u) {
                 /* High KV pressure: evict current turn immediately to preserve headroom */
                 uint32_t evicted = 0;
                 if (rpc_kv_evict(ipc, tool_trace_start, last_step_end, &evicted) && evicted > 0) {
@@ -2540,11 +2610,20 @@ void pr_ipc_destroy(PrIpc *ipc) {
     pthread_mutex_destroy(&ipc->mu);
 }
 
-void pr_ipc_set_workspace(PrIpc *ipc, const char *workspace_root) {
+bool pr_ipc_set_workspace(PrIpc *ipc, const char *workspace_root) {
+    if (!ipc) return false;
     pthread_mutex_lock(&ipc->mu);
+    if (ipc->agent_busy || ipc->turn_finished_flag) {
+        snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+                 "Wait for Nano to finish before switching workspace");
+        pthread_mutex_unlock(&ipc->mu);
+        pr_plat_wakeup(ipc->plat);
+        return false;
+    }
     pr_tools_set_workspace(&ipc->tools, workspace_root);
     ipc->base_initialized = false;
     pthread_mutex_unlock(&ipc->mu);
+    return true;
 }
 
 void pr_ipc_set_read_only(PrIpc *ipc, bool read_only) {
@@ -2567,7 +2646,10 @@ void pr_ipc_set_tools_enabled(PrIpc *ipc, bool enabled) {
 }
 
 bool pr_ipc_connect(PrIpc *ipc) {
-    if (ipc->sock_fd >= 0) return true;
+    pthread_mutex_lock(&ipc->mu);
+    bool already = (ipc->sock_fd >= 0);
+    pthread_mutex_unlock(&ipc->mu);
+    if (already) return true;
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return false;
 
@@ -2724,7 +2806,10 @@ static void *spawn_wait_thread(void *arg) {
 
 bool pr_ipc_spawn_and_connect(PrIpc *ipc, const char *binary, const char *model_dir,
                               const char *metallib, const char *tekken, const char *profile) {
-    if (ipc->sock_fd >= 0) return true;
+    pthread_mutex_lock(&ipc->mu);
+    bool already = (ipc->sock_fd >= 0);
+    pthread_mutex_unlock(&ipc->mu);
+    if (already) return true;
     if (pr_ipc_connect(ipc)) return true;
 
     SpawnArgs *sa = calloc(1, sizeof(*sa));
@@ -2776,18 +2861,6 @@ void pr_ipc_disconnect(PrIpc *ipc, bool kill_spawned) {
     pthread_mutex_lock(&ipc->mu);
     ipc->cancel_requested = true;
     ipc->spawn_cancel = true;
-    if (ipc->sock_fd >= 0) {
-        if (kill_spawned && ipc->spawned_pid > 0) {
-            const char *q = "{\"op\":\"shutdown\"}\n";
-            (void)write(ipc->sock_fd, q, strlen(q));
-        }
-        shutdown(ipc->sock_fd, SHUT_RDWR);
-        close(ipc->sock_fd);
-        ipc->sock_fd = -1;
-    }
-    pid_t sp = ipc->spawned_pid;
-    if (kill_spawned) ipc->spawned_pid = -1;
-    ipc->state = PR_CONN_OFFLINE;
     if (ipc->spawn_joinable) {
         join_spawn = ipc->spawn_th;
         ipc->spawn_joinable = false;
@@ -2798,6 +2871,21 @@ void pr_ipc_disconnect(PrIpc *ipc, bool kill_spawned) {
         ipc->reader_joinable = false;
         do_join_reader = true;
     }
+    if (ipc->sock_fd >= 0) {
+        if (kill_spawned && ipc->spawned_pid > 0) {
+            const char *q = "{\"op\":\"shutdown\"}\n";
+            (void)write(ipc->sock_fd, q, strlen(q));
+        }
+        /* Wake reader_th with SHUT_RDWR before closing so read(fd) never races close(fd) */
+        shutdown(ipc->sock_fd, SHUT_RDWR);
+        if (!do_join_reader) {
+            close(ipc->sock_fd);
+            ipc->sock_fd = -1;
+        }
+    }
+    pid_t sp = ipc->spawned_pid;
+    if (kill_spawned) ipc->spawned_pid = -1;
+    ipc->state = PR_CONN_OFFLINE;
     pthread_cond_broadcast(&ipc->rpc_cv);
     pthread_mutex_unlock(&ipc->mu);
 
@@ -2807,6 +2895,13 @@ void pr_ipc_disconnect(PrIpc *ipc, bool kill_spawned) {
     if (do_join_reader && !pthread_equal(pthread_self(), join_reader)) {
         pthread_join(join_reader, NULL);
     }
+
+    pthread_mutex_lock(&ipc->mu);
+    if (ipc->sock_fd >= 0) {
+        close(ipc->sock_fd);
+        ipc->sock_fd = -1;
+    }
+    pthread_mutex_unlock(&ipc->mu);
 
     if (kill_spawned && sp > 0) {
         bool reaped = false;
@@ -2840,13 +2935,7 @@ bool pr_ipc_send_user_message_ex(PrIpc *ipc, const char *text, const char *image
         return true;
     }
     if (strcmp(text, "/reset") == 0) {
-        pthread_mutex_lock(&ipc->mu);
-        bool busy = ipc->agent_busy;
-        if (busy) snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Stop Nano before resetting");
-        pthread_mutex_unlock(&ipc->mu);
-        if (busy) { pr_plat_wakeup(ipc->plat); return false; }
-        pr_ipc_reset(ipc);
-        return true;
+        return pr_ipc_reset(ipc);
     }
 
     pthread_mutex_lock(&ipc->mu);
@@ -2998,11 +3087,15 @@ void pr_ipc_cancel(PrIpc *ipc) {
     pr_plat_wakeup(ipc->plat);
 }
 
-void pr_ipc_reset(PrIpc *ipc) {
+bool pr_ipc_reset(PrIpc *ipc) {
+    if (!ipc) return false;
     pthread_mutex_lock(&ipc->mu);
-    if (ipc->agent_busy) {
+    if (ipc->agent_busy || ipc->turn_finished_flag) {
+        snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+                 "Wait for Nano to finish before resetting");
         pthread_mutex_unlock(&ipc->mu);
-        return;
+        pr_plat_wakeup(ipc->plat);
+        return false;
     }
     if (ipc->sock_fd >= 0) {
         const char *c = "{\"op\":\"reset\"}\n";
@@ -3027,6 +3120,7 @@ void pr_ipc_reset(PrIpc *ipc) {
     pr_str_clear(&ipc->kv_history_dump);
     pthread_mutex_unlock(&ipc->mu);
     pr_plat_wakeup(ipc->plat);
+    return true;
 }
 
 void pr_ipc_request_status(PrIpc *ipc) {
@@ -3047,36 +3141,52 @@ void pr_ipc_request_history(PrIpc *ipc) {
     pthread_mutex_unlock(&ipc->mu);
 }
 
-void pr_ipc_checkpoint(PrIpc *ipc, const char *path) {
+bool pr_ipc_checkpoint(PrIpc *ipc, const char *path) {
+    if (!ipc || !path || !path[0]) return false;
+    bool sent = false;
     pthread_mutex_lock(&ipc->mu);
-    if (ipc->sock_fd >= 0 && path && path[0]) {
+    if (ipc->sock_fd >= 0) {
         PrStr cmd = {0};
         pr_str_append(&cmd, "{\"op\":\"checkpoint\",\"path\":", 26);
         json_append_escaped(&cmd, path, strlen(path));
         pr_str_append(&cmd, "}\n", 2);
-        send_raw_line(ipc, cmd.data, cmd.len);
+        sent = send_raw_line(ipc, cmd.data, cmd.len);
         pr_str_free(&cmd);
+        if (!sent) {
+            snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+                     "Warning: failed to send checkpoint request to engine");
+        }
     }
     pthread_mutex_unlock(&ipc->mu);
+    if (!sent) pr_plat_wakeup(ipc->plat);
+    return sent;
 }
 
-void pr_ipc_restore(PrIpc *ipc, const char *path) {
+bool pr_ipc_restore(PrIpc *ipc, const char *path) {
+    if (!ipc || !path || !path[0]) return false;
+    bool sent = false;
     pthread_mutex_lock(&ipc->mu);
-    if (ipc->sock_fd >= 0 && !ipc->agent_busy && path && path[0]) {
+    if (ipc->sock_fd >= 0 && !ipc->agent_busy && !ipc->turn_finished_flag) {
         PrStr cmd = {0};
         pr_str_append(&cmd, "{\"op\":\"restore\",\"path\":", 23);
         json_append_escaped(&cmd, path, strlen(path));
         pr_str_append(&cmd, "}\n", 2);
-        bool sent = send_raw_line(ipc, cmd.data, cmd.len);
+        sent = send_raw_line(ipc, cmd.data, cmd.len);
         pr_str_free(&cmd);
         if (sent) {
             /* Do NOT clear kv_needs_sync optimistically — wait for engine ok/err */
             ipc->restore_in_flight = true;
             ipc->pending_restore_ckpt[0] = '\0';
             snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Restoring session KV...");
+        } else {
+            ipc->kv_needs_sync = true;
+            snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+                     "Warning: failed to send restore request — will resync context");
         }
     }
     pthread_mutex_unlock(&ipc->mu);
+    pr_plat_wakeup(ipc->plat);
+    return sent;
 }
 
 void pr_ipc_set_session_ckpt(PrIpc *ipc, const char *path) {
@@ -3090,8 +3200,16 @@ void pr_ipc_set_session_ckpt(PrIpc *ipc, const char *path) {
     pthread_mutex_unlock(&ipc->mu);
 }
 
-void pr_ipc_sleep_engine(PrIpc *ipc) {
+bool pr_ipc_sleep_engine(PrIpc *ipc) {
+    if (!ipc) return false;
     pthread_mutex_lock(&ipc->mu);
+    if (ipc->agent_busy || ipc->turn_finished_flag) {
+        snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+                 "Stop Nano before sleeping engine");
+        pthread_mutex_unlock(&ipc->mu);
+        pr_plat_wakeup(ipc->plat);
+        return false;
+    }
     if (ipc->sock_fd >= 0) {
         const char *c = "{\"op\":\"shutdown\"}\n";
         send_raw_line(ipc, c, strlen(c));
@@ -3103,17 +3221,34 @@ void pr_ipc_sleep_engine(PrIpc *ipc) {
     if (ipc->n_turns > 0) ipc->kv_needs_sync = true;
     pthread_mutex_unlock(&ipc->mu);
     pr_ipc_disconnect(ipc, true);
+    return true;
+}
+
+bool pr_ipc_is_pinned(PrIpc *ipc, const char *rel_path) {
+    if (!ipc || !rel_path || !rel_path[0]) return false;
+    pthread_mutex_lock(&ipc->mu);
+    bool pinned = (pr_tools_find_pin(&ipc->tools, rel_path) >= 0);
+    pthread_mutex_unlock(&ipc->mu);
+    return pinned;
 }
 
 bool pr_ipc_toggle_pin(PrIpc *ipc, const char *rel_path, char *err, size_t err_cap) {
     if (err && err_cap) err[0] = '\0';
     if (!ipc || !rel_path || !rel_path[0]) return false;
     pthread_mutex_lock(&ipc->mu);
+    if (ipc->agent_busy) {
+        if (err && err_cap) snprintf(err, err_cap, "Wait for Nano to finish before changing pins");
+        snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Wait for Nano to finish before changing pins");
+        pthread_mutex_unlock(&ipc->mu);
+        pr_plat_wakeup(ipc->plat);
+        return false;
+    }
     bool was_pinned = (pr_tools_find_pin(&ipc->tools, rel_path) >= 0);
     bool ok = false;
     if (was_pinned) {
         ok = pr_tools_unpin_file(&ipc->tools, rel_path);
         if (ok) snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Unpinned %s", rel_path);
+        else snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Failed to unpin %s", rel_path);
     } else {
         ok = pr_tools_pin_file(&ipc->tools, rel_path, err, err_cap);
         if (ok) {
@@ -3123,6 +3258,49 @@ bool pr_ipc_toggle_pin(PrIpc *ipc, const char *rel_path, char *err, size_t err_c
         }
     }
     if (ok && ipc->pos <= ipc->sys_tokens) ipc->base_initialized = false;
+    pthread_mutex_unlock(&ipc->mu);
+    pr_plat_wakeup(ipc->plat);
+    return ok;
+}
+
+bool pr_ipc_toggle_memory_load(PrIpc *ipc, const char *name_or_slug) {
+    if (!ipc || !name_or_slug || !name_or_slug[0]) return false;
+    pthread_mutex_lock(&ipc->mu);
+    if (ipc->agent_busy) {
+        snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+                 "Wait for Nano to finish before changing loaded memories");
+        pthread_mutex_unlock(&ipc->mu);
+        pr_plat_wakeup(ipc->plat);
+        return false;
+    }
+    bool is_loaded = (pr_tools_find_mounted_memory(&ipc->tools, name_or_slug) >= 0);
+    bool ok = false;
+    if (is_loaded) {
+        ok = pr_tools_unload_memory(&ipc->tools, name_or_slug);
+    } else {
+        char err[128] = {0};
+        ok = pr_tools_load_memory(&ipc->tools, name_or_slug, err, sizeof(err));
+        if (!ok && err[0]) snprintf(ipc->status_msg, sizeof(ipc->status_msg), "%s", err);
+    }
+    pthread_mutex_unlock(&ipc->mu);
+    pr_plat_wakeup(ipc->plat);
+    return ok;
+}
+
+bool pr_ipc_delete_memory(PrIpc *ipc, const char *name_or_slug) {
+    if (!ipc || !name_or_slug || !name_or_slug[0]) return false;
+    pthread_mutex_lock(&ipc->mu);
+    if (ipc->agent_busy) {
+        snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+                 "Wait for Nano to finish before deleting memories");
+        pthread_mutex_unlock(&ipc->mu);
+        pr_plat_wakeup(ipc->plat);
+        return false;
+    }
+    bool ok = pr_tools_delete_memory(&ipc->tools, name_or_slug);
+    if (!ok) {
+        snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Failed to delete memory");
+    }
     pthread_mutex_unlock(&ipc->mu);
     pr_plat_wakeup(ipc->plat);
     return ok;

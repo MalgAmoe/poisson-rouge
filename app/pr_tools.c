@@ -2137,10 +2137,6 @@ static int inspect_read_stamp(const PrTools *t, const char *abs_p) {
     return 0;
 }
 
-static bool check_read_stamp_fresh(const PrTools *t, const char *abs_p) {
-    return inspect_read_stamp(t, abs_p) >= 0;
-}
-
 static void read_file_range(PrTools *t, const char *rel, int start_line, int end_line,
                             bool explicit_end, size_t byte_offset, bool mid_line, PrToolResult *res) {
     char abs_p[1024], norm_rel[512];
@@ -2314,10 +2310,6 @@ static void exec_more(PrTools *t, PrToolResult *res) {
                     false, t->last_read_byte_offset, t->last_read_mid_line, res);
 }
 
-static bool write_atomic_file(const char *abs_path, const char *data, size_t len) {
-    return pr_fs_write_atomic(abs_path, data, len, true, NULL, NULL) == PR_WRITE_OK;
-}
-
 static void build_simple_diff(const char *rel, int start_line, const char *old_s, const char *new_s, PrBuf *out) {
     pr_buf_printf(out, "--- a/%s\n+++ b/%s\n@@ line %d @@\n", rel, rel, start_line);
     const char *p = old_s;
@@ -2372,17 +2364,6 @@ static void exec_edit_file(PrTools *t, const char *args_json, PrToolResult *res)
         goto done;
     }
 
-    /* Optimistic concurrent-edit guard: refuse to clobber edits made by user in Editor */
-    if (!check_read_stamp_fresh(t, abs_p)) {
-        res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "edit(%s) -> changed on disk", norm_rel);
-        pr_buf_printf(&res->output,
-                      "Error: '%s' was modified on disk since you last read it. "
-                      "Call read_file(\"%s\") to inspect the latest contents before editing.",
-                      norm_rel, norm_rel);
-        goto done;
-    }
-
     /* Refuse to edit files > 8 MiB so read_entire_file never truncates and overwrites them */
     struct stat est;
     if (stat(abs_p, &est) != 0 || !S_ISREG(est.st_mode)) {
@@ -2398,6 +2379,27 @@ static void exec_edit_file(PrTools *t, const char *args_json, PrToolResult *res)
                       "Error: '%s' is %.1f MiB (max 8.0 MiB for edit_file to prevent truncation). "
                       "Use bash/python for large files.",
                       norm_rel, (double)est.st_size / (1024.0 * 1024.0));
+        goto done;
+    }
+
+    /* Rule 1: require Nano to have read the file in this session, and refuse if it changed since */
+    int rs = inspect_read_stamp(t, abs_p);
+    if (rs == 0) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "edit(%s) -> unread file", norm_rel);
+        pr_buf_printf(&res->output,
+                      "Error: '%s' has not been read yet. "
+                      "Call read_file(\"%s\") first before editing.",
+                      norm_rel, norm_rel);
+        goto done;
+    }
+    if (rs < 0) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "edit(%s) -> changed on disk", norm_rel);
+        pr_buf_printf(&res->output,
+                      "Error: '%s' was modified on disk since you last read it. "
+                      "Call read_file(\"%s\") to inspect the latest contents before editing.",
+                      norm_rel, norm_rel);
         goto done;
     }
 
@@ -2982,6 +2984,7 @@ bool pr_tools_load_memory(PrTools *t, const char *name_or_slug, char *err, size_
         return false;
     }
     int idx = pr_tools_find_mounted_memory(t, slug);
+    record_read_stamp(t, md_path);
     if (idx >= 0) {
         t->memory_mounts_dirty = true;
         return true;
@@ -3074,27 +3077,71 @@ static bool content_starts_with_h1(const char *s) {
     return s[0] == '#' && s[1] == ' ';
 }
 
-bool pr_tools_save_memory_direct(PrTools *t, const char *name, const char *title,
-                                 const char *content, bool append, bool load_now,
-                                 char *out_slug, size_t slug_cap) {
-    if (out_slug && slug_cap > 0) out_slug[0] = '\0';
-    if (!t || !name || !name[0] || !content || !content[0]) return false;
+/* Shared memory-file writer enforcing Rules 1-3 (size check, read-stamp & atomic conflict check). */
+static bool save_memory_file_checked(PrTools *t, const char *slug, const char *title,
+                                     const char *content, size_t content_len,
+                                     bool append, bool require_fresh,
+                                     bool *out_appended, size_t *out_len,
+                                     char *err, size_t err_cap) {
+    if (out_appended) *out_appended = false;
+    if (out_len) *out_len = 0;
+    if (err && err_cap > 0) err[0] = '\0';
 
-    char slug[96];
-    sanitize_slug(name, slug);
     char md_path[640];
     snprintf(md_path, sizeof(md_path), "%s/%s.md", t->memories_dir, slug);
 
+    PrFileStamp exp_stamp = {0};
+    struct stat mst;
+    bool exists = (stat(md_path, &mst) == 0 && S_ISREG(mst.st_mode));
+    if (exists) {
+        if (append && (size_t)mst.st_size > PR_MEMORY_MAX_BYTES) {
+            if (err && err_cap > 0) {
+                snprintf(err, err_cap, "memory '%s' already exceeds %u KB limit; split or condense it.",
+                         slug, (unsigned)(PR_MEMORY_MAX_BYTES / 1024));
+            }
+            return false;
+        }
+        if (require_fresh && !append) {
+            int rs = inspect_read_stamp(t, md_path);
+            if (rs == 0) {
+                if (err && err_cap > 0) {
+                    snprintf(err, err_cap,
+                             "memory '%s' already exists on disk and has not been loaded yet. "
+                             "Call load_memory('%s') first or pass append=true.",
+                             slug, slug);
+                }
+                return false;
+            }
+            if (rs < 0) {
+                if (err && err_cap > 0) {
+                    snprintf(err, err_cap,
+                             "memory '%s' was modified on disk since you last loaded or saved it. "
+                             "Call load_memory('%s') to inspect the latest version before overwriting.",
+                             slug, slug);
+                }
+                return false;
+            }
+        }
+        exp_stamp.valid = true;
+        exp_stamp.mtime_sec = mst.st_mtime;
+        exp_stamp.mtime_nsec = (int64_t)mst.st_mtimespec.tv_nsec;
+        exp_stamp.size = (size_t)mst.st_size;
+    }
+
     PrBuf md = {0};
     bool appended_existing = false;
-    if (append) {
+    if (append && exists) {
         size_t elen = 0;
         char *existing = read_entire_file(md_path, PR_MEMORY_MAX_BYTES, &elen);
-        if (existing && elen > 0) {
+        if (!existing) {
+            if (err && err_cap > 0) snprintf(err, err_cap, "could not read existing memory '%s'.", slug);
+            return false;
+        }
+        if (elen > 0) {
             while (elen > 0 && (existing[elen - 1] == '\n' || existing[elen - 1] == '\r')) elen--;
             pr_buf_append(&md, existing, elen);
             pr_buf_puts(&md, "\n\n");
-            pr_buf_puts(&md, content);
+            pr_buf_append(&md, content, content_len);
             pr_buf_puts(&md, "\n");
             appended_existing = true;
         }
@@ -3106,17 +3153,56 @@ bool pr_tools_save_memory_direct(PrTools *t, const char *name, const char *title
             while (*cs == '\r' || *cs == '\n') cs++;
             pr_buf_printf(&md, "%s\n", cs);
         } else {
-            pr_buf_printf(&md, "# %s\n\n%s\n", (title && title[0]) ? title : slug, content);
+            pr_buf_printf(&md, "# %s\n\n%.*s\n",
+                          (title && title[0]) ? title : slug,
+                          (int)content_len, content);
         }
     }
+
     if (md.len > PR_MEMORY_MAX_BYTES) {
         pr_buf_free(&md);
+        if (err && err_cap > 0) {
+            snprintf(err, err_cap, "memory '%s' would exceed %u KB limit; split into separate memories or condense.",
+                     slug, (unsigned)(PR_MEMORY_MAX_BYTES / 1024));
+        }
         return false;
     }
 
-    bool wrote = write_atomic_file(md_path, md.data, md.len);
+    size_t final_len = md.len;
+    PrWriteStatus wst = pr_fs_write_atomic(md_path, md.data, md.len, true,
+                                           exp_stamp.valid ? &exp_stamp : NULL, NULL);
     pr_buf_free(&md);
-    if (!wrote) return false;
+    if (wst == PR_WRITE_CONFLICT) {
+        if (err && err_cap > 0) {
+            snprintf(err, err_cap,
+                     "memory '%s' was modified on disk concurrently. Call load_memory('%s') to inspect it first.",
+                     slug, slug);
+        }
+        return false;
+    }
+    if (wst != PR_WRITE_OK) {
+        if (err && err_cap > 0) snprintf(err, err_cap, "could not write memory '%s': %s", slug, strerror(errno));
+        return false;
+    }
+
+    record_read_stamp(t, md_path);
+    if (out_appended) *out_appended = appended_existing;
+    if (out_len) *out_len = final_len;
+    return true;
+}
+
+bool pr_tools_save_memory_direct(PrTools *t, const char *name, const char *title,
+                                 const char *content, bool append, bool load_now,
+                                 char *out_slug, size_t slug_cap) {
+    if (out_slug && slug_cap > 0) out_slug[0] = '\0';
+    if (!t || !name || !name[0] || !content || !content[0]) return false;
+
+    char slug[96];
+    sanitize_slug(name, slug);
+    if (!save_memory_file_checked(t, slug, title, content, strlen(content),
+                                  append, false, NULL, NULL, NULL, 0)) {
+        return false;
+    }
 
     t->memories_dirty = true;
     int midx = pr_tools_find_mounted_memory(t, slug);
@@ -3221,53 +3307,16 @@ static void exec_save_memory(PrTools *t, const char *args_json, PrToolResult *re
 
     char slug[96];
     sanitize_slug(name.data, slug);
-    char md_path[640];
-    snprintf(md_path, sizeof(md_path), "%s/%s.md", t->memories_dir, slug);
 
-    PrBuf md = {0};
     bool appended_existing = false;
-    if (append) {
-        size_t elen = 0;
-        char *existing = read_entire_file(md_path, PR_MEMORY_MAX_BYTES, &elen);
-        if (existing && elen > 0) {
-            while (elen > 0 && (existing[elen - 1] == '\n' || existing[elen - 1] == '\r')) elen--;
-            pr_buf_append(&md, existing, elen);
-            pr_buf_puts(&md, "\n\n");
-            pr_buf_append(&md, content.data, content.len);
-            pr_buf_puts(&md, "\n");
-            appended_existing = true;
-        }
-        free(existing);
-    }
-    if (!appended_existing) {
-        if (content_starts_with_h1(content.data)) {
-            const char *cs = content.data;
-            while (*cs == '\r' || *cs == '\n') cs++;
-            pr_buf_printf(&md, "%s\n", cs);
-        } else {
-            pr_buf_printf(&md, "# %s\n\n%s\n",
-                          (title.data && title.data[0]) ? title.data : slug,
-                          content.data);
-        }
-    }
-
-    if (md.len > PR_MEMORY_MAX_BYTES) {
-        pr_buf_free(&md);
+    size_t final_len = 0;
+    char merr[256] = {0};
+    if (!save_memory_file_checked(t, slug, (title.data && title.data[0]) ? title.data : NULL,
+                                  content.data, content.len, append, true,
+                                  &appended_existing, &final_len, merr, sizeof(merr))) {
         res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "save_memory(%s) -> too large", slug);
-        pr_buf_printf(&res->output, "Error: memory '%s' would exceed %u KB limit; split into separate memories or condense.",
-                      slug, (unsigned)(PR_MEMORY_MAX_BYTES / 1024));
-        goto done;
-    }
-
-    size_t final_len = md.len;
-    bool wrote = write_atomic_file(md_path, md.data, md.len);
-    pr_buf_free(&md);
-
-    if (!wrote) {
-        res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "save_memory(%s) -> write error", slug);
-        pr_buf_printf(&res->output, "Error: could not write memory '%s'.", slug);
+        snprintf(res->summary, sizeof(res->summary), "save_memory(%s) -> failed", slug);
+        pr_buf_printf(&res->output, "Error: %s", merr[0] ? merr : "could not write memory.");
         goto done;
     }
 
@@ -3551,11 +3600,10 @@ void pr_tools_clear_pin_mounts(PrTools *t) {
     t->n_pending_unmounts = 0;
 }
 
-void pr_tools_save_pins(const PrTools *t) {
-    if (!t || !t->research_dir[0]) return;
-    char ppath[640], tmp[660];
+bool pr_tools_save_pins(const PrTools *t) {
+    if (!t || !t->research_dir[0]) return false;
+    char ppath[640];
     snprintf(ppath, sizeof(ppath), "%s/pins.json", t->research_dir);
-    snprintf(tmp,   sizeof(tmp),   "%s/pins.json.tmp", t->research_dir);
     PrBuf sb = {0};
     pr_buf_puts(&sb, "{\n  \"pins\": [\n");
     for (int i = 0; i < t->n_pins; i++) {
@@ -3564,14 +3612,9 @@ void pr_tools_save_pins(const PrTools *t) {
         pr_buf_puts(&sb, (i + 1 < t->n_pins) ? ",\n" : "\n");
     }
     pr_buf_puts(&sb, "  ]\n}\n");
-    FILE *f = fopen(tmp, "wb");
-    if (f) {
-        bool ok = (fwrite(sb.data, 1, sb.len, f) == sb.len);
-        fclose(f);
-        if (ok) (void)rename(tmp, ppath);
-        else unlink(tmp);
-    }
+    bool ok = (pr_fs_write_atomic(ppath, sb.data, sb.len, true, NULL, NULL) == PR_WRITE_OK);
     pr_buf_free(&sb);
+    return ok;
 }
 
 bool pr_tools_pin_file(PrTools *t, const char *path_arg, char *err, size_t err_cap) {
@@ -3615,7 +3658,11 @@ bool pr_tools_pin_file(PrTools *t, const char *path_arg, char *err, size_t err_c
     pf->mtime_nsec = (int64_t)st.st_mtimespec.tv_nsec;
     pf->size       = (size_t)st.st_size;
     t->pins_dirty = true;
-    pr_tools_save_pins(t);
+    if (!pr_tools_save_pins(t)) {
+        t->n_pins--;
+        if (err && err_cap > 0) snprintf(err, err_cap, "Could not save pins.json: %s", strerror(errno));
+        return false;
+    }
     return true;
 }
 
@@ -3626,16 +3673,22 @@ bool pr_tools_unpin_file(PrTools *t, const char *path_arg) {
     if (resolve_scoped_path(t, path_arg, false, abs_p, norm_rel)) key = norm_rel;
     int idx = pr_tools_find_pin(t, key);
     if (idx < 0) return false;
-    if (t->pins[idx].mounted && t->pins[idx].kv_end > t->pins[idx].kv_start &&
-        t->n_pending_unmounts < PR_MAX_PENDING_UNMOUNTS) {
-        t->pending_unmount_start[t->n_pending_unmounts] = t->pins[idx].kv_start;
-        t->pending_unmount_end[t->n_pending_unmounts]   = t->pins[idx].kv_end;
-        t->n_pending_unmounts++;
-    }
+    PrPinnedFile saved = t->pins[idx];
     for (int i = idx; i + 1 < t->n_pins; i++) t->pins[i] = t->pins[i + 1];
     t->n_pins--;
+    if (!pr_tools_save_pins(t)) {
+        for (int i = t->n_pins; i > idx; i--) t->pins[i] = t->pins[i - 1];
+        t->pins[idx] = saved;
+        t->n_pins++;
+        return false;
+    }
+    if (saved.mounted && saved.kv_end > saved.kv_start &&
+        t->n_pending_unmounts < PR_MAX_PENDING_UNMOUNTS) {
+        t->pending_unmount_start[t->n_pending_unmounts] = saved.kv_start;
+        t->pending_unmount_end[t->n_pending_unmounts]   = saved.kv_end;
+        t->n_pending_unmounts++;
+    }
     t->pins_dirty = true;
-    pr_tools_save_pins(t);
     return true;
 }
 
@@ -3723,11 +3776,10 @@ int pr_tools_save_spill(PrTools *t, const char *data, size_t len) {
     int oid = ++t->next_output_id;
     char spath[640];
     snprintf(spath, sizeof(spath), "%s/tool_%04d.txt", t->scratch_dir, oid);
-    FILE *sf = fopen(spath, "wb");
-    if (!sf) return 0;
-    size_t nw = fwrite(data, 1, len, sf);
-    fclose(sf);
-    return (nw == len) ? oid : 0;
+    if (pr_fs_write_atomic(spath, data, len, false, NULL, NULL) != PR_WRITE_OK) {
+        return 0;
+    }
+    return oid;
 }
 
 /* ---------- Main Dispatch ---------- */

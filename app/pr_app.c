@@ -1,6 +1,7 @@
 // Poisson Rouge — Native RAD-Style Workbench Core (importable by both GUI & headless inspect_ui)
 
 #include "pr_app.h"
+#include "pr_fs.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -493,15 +494,31 @@ static void app_sync_session_ckpt(PrApp *app, bool ensure_id) {
 static void app_set_workspace(PrApp *app, const char *new_path) {
     if (!app || !new_path || !new_path[0]) return;
     if (app_block_if_busy(app, "switching workspace")) return;
-    if (app->editor.dirty && !pr_editor_save(&app->editor)) return;
-    /* Persist and clear the outgoing vault's thread before switching so chats never cross vaults */
-    if (!app->sessions.is_quick_ask && app->ipc.n_turns > 0) {
-        char old_ckpt[1024] = {0};
-        if (pr_sessions_save_active(&app->sessions, &app->ipc, old_ckpt, sizeof(old_ckpt)) && old_ckpt[0]) {
-            pr_ipc_checkpoint(&app->ipc, old_ckpt);
-        }
+    if (app->editor.dirty && !pr_editor_save(&app->editor)) {
+        pthread_mutex_lock(&app->ipc.mu);
+        snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg), "%s",
+                 app->editor.conflict_on_disk
+                     ? "File changed on disk — resolve Reload/Force before switching workspace"
+                     : "Failed to save editor file — workspace switch cancelled");
+        pthread_mutex_unlock(&app->ipc.mu);
+        return;
     }
-    pr_ipc_reset(&app->ipc);
+    /* Persist and clear the outgoing vault's thread before switching so chats never cross vaults */
+    pthread_mutex_lock(&app->ipc.mu);
+    int cur_turns = app->ipc.n_turns;
+    pthread_mutex_unlock(&app->ipc.mu);
+    if (!app->sessions.is_quick_ask && cur_turns > 0) {
+        char old_ckpt[1024] = {0};
+        if (!pr_sessions_save_active(&app->sessions, &app->ipc, old_ckpt, sizeof(old_ckpt))) {
+            pthread_mutex_lock(&app->ipc.mu);
+            snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg),
+                     "Error: failed to save current thread — workspace switch cancelled");
+            pthread_mutex_unlock(&app->ipc.mu);
+            return;
+        }
+        if (old_ckpt[0]) (void)pr_ipc_checkpoint(&app->ipc, old_ckpt);
+    }
+    if (!pr_ipc_reset(&app->ipc)) return;
     strncpy(app->workspace_root, new_path, sizeof(app->workspace_root) - 1);
     app->workspace_root[sizeof(app->workspace_root) - 1] = '\0';
     app->n_expanded_dirs = 0;
@@ -512,9 +529,14 @@ static void app_set_workspace(PrApp *app, const char *new_path) {
     app->proj_index_dirty = true;
     app->n_search_hits = 0;
     app->search_ran = false;
-    pr_vault_register(&app->vault_cfg, app->workspace_root);
+    if (!pr_vault_register(&app->vault_cfg, app->workspace_root)) {
+        pthread_mutex_lock(&app->ipc.mu);
+        snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg),
+                 "Warning: switched workspace, but failed to save vault config");
+        pthread_mutex_unlock(&app->ipc.mu);
+    }
     pr_vault_index_rebuild(&app->vault_idx, app->workspace_root);
-    pr_ipc_set_workspace(&app->ipc, app->workspace_root);
+    (void)pr_ipc_set_workspace(&app->ipc, app->workspace_root);
     pr_sessions_init(&app->sessions, app->ipc.tools.workspace_real[0] ? app->ipc.tools.workspace_real : app->workspace_root);
     app_sync_session_ckpt(app, false);
     pr_plat_watch_dir(app->plat, app->ipc.tools.workspace_real[0] ? app->ipc.tools.workspace_real : app->workspace_root);
@@ -666,17 +688,7 @@ static bool app_copy_external_file_into_vault(PrApp *app, const char *src_abs, c
         if (access(dst_abs, F_OK) != 0) break;
     }
 
-    FILE *in = fopen(src_abs, "rb");
-    if (!in) return false;
-    FILE *out = fopen(dst_abs, "wb");
-    if (!out) { fclose(in); return false; }
-    char buf[16384];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
-        if (fwrite(buf, 1, n, out) != n) { fclose(in); fclose(out); unlink(dst_abs); return false; }
-    }
-    fclose(in);
-    fclose(out);
+    if (!pr_fs_copy_file_atomic(src_abs, dst_abs, false)) return false;
     if (out_abs && abs_cap > 0) snprintf(out_abs, abs_cap, "%s", dst_abs);
     if (out_rel && rel_cap > 0) snprintf(out_rel, rel_cap, "%s", rel);
     return true;
@@ -1202,7 +1214,7 @@ static void draw_view_files(PrApp *app, PrRect r, PrRect clip) {
 
             float right_pad = 8.0f;
             if (!e->is_dir) {
-                bool is_pinned = (pr_tools_find_pin(&app->ipc.tools, e->rel) >= 0);
+                bool is_pinned = pr_ipc_is_pinned(&app->ipc, e->rel);
                 char sz[32];
                 if (e->size >= 1048576) snprintf(sz, sizeof(sz), "%.1fM", (double)e->size / 1048576.0);
                 else if (e->size >= 1024) snprintf(sz, sizeof(sz), "%.1fK", (double)e->size / 1024.0);
@@ -1329,14 +1341,7 @@ static void draw_view_memory(PrApp *app, PrRect r, PrRect clip) {
                 PrUiSignal psig = pr_ui_interact(ui, k ^ 0xA11CEULL, pill_r, sc.clip);
                 if (psig.hovered) pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
                 if (psig.clicked) {
-                    pthread_mutex_lock(&app->ipc.mu);
-                    if (is_loaded) {
-                        pr_tools_unload_memory(&app->ipc.tools, e->name);
-                    } else {
-                        char err[128] = {0};
-                        pr_tools_load_memory(&app->ipc.tools, e->name, err, sizeof(err));
-                    }
-                    pthread_mutex_unlock(&app->ipc.mu);
+                    (void)pr_ipc_toggle_memory_load(&app->ipc, e->name);
                 }
                 char plbl[24];
                 if (is_mounted) {
@@ -1371,10 +1376,9 @@ static void draw_view_memory(PrApp *app, PrRect r, PrRect clip) {
     pr_ui_scroll_end(ui, &sc, (y + sc.scroll_y) - list_r.y0 + 12.0f);
 
     if (del_mem[0]) {
-        pthread_mutex_lock(&app->ipc.mu);
-        bool ok = pr_tools_delete_memory(&app->ipc.tools, del_mem);
-        pthread_mutex_unlock(&app->ipc.mu);
-        if (ok) pr_app_refresh_memories(app);
+        if (pr_ipc_delete_memory(&app->ipc, del_mem)) {
+            pr_app_refresh_memories(app);
+        }
     }
 }
 
@@ -1950,7 +1954,16 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
         pr_ipc_cancel(&app->ipc);
     } else if ((submitted || send_clicked) && !is_busy && app->composer.len > 0) {
         /* Flush unsaved Editor edits immediately so Nano always reads the latest file on disk */
-        if (app->editor.dirty && pr_editor_save(&app->editor)) {
+        if (app->editor.dirty) {
+            if (!pr_editor_save(&app->editor)) {
+                pthread_mutex_lock(&app->ipc.mu);
+                snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg), "%s",
+                         app->editor.conflict_on_disk
+                             ? "File changed on disk — click Reload or Force before sending"
+                             : "Failed to save open note — fix save error before sending");
+                pthread_mutex_unlock(&app->ipc.mu);
+                return;
+            }
             app->vault_idx.dirty = true;
         }
         if (strcmp(app->composer.buf, "/reset") != 0) {
@@ -2011,7 +2024,7 @@ static void vrule_text_toolbar(PrApp *app, PrRect hdr, PrRect clip, float *io_rx
         if (app->viewer_find_open) ui->focus_key = pr_ui_hash("fv_find_edit");
     }
     rx -= 48.0f;
-    bool is_pin = (pr_tools_find_pin(&app->ipc.tools, app->viewer_title) >= 0);
+    bool is_pin = pr_ipc_is_pinned(&app->ipc, app->viewer_title);
     float pin_w = is_pin ? 58.0f : 38.0f;
     if (pr_ui_button(ui, pr_ui_hash("fv_pin"), pr_rect(rx - pin_w, by0, rx, by1), clip,
                      is_pin ? "Pinned" : "Pin", is_pin)) {
@@ -2054,7 +2067,8 @@ static void vrule_text_title(const PrApp *app, char *out, size_t cap) {
     if (app->viewer_title[0]) {
         const char *tag = app->editor.truncated_on_load ? " [read-only >2 MiB]"
                         : (app->editor.conflict_on_disk ? " [disk changed!]"
-                        : (app->editor.dirty ? " *" : ""));
+                        : (app->editor.save_failed ? " [save failed!]"
+                        : (app->editor.dirty ? " *" : "")));
         snprintf(out, cap, "%s%s", app->viewer_title, tag);
     }
     else snprintf(out, cap, "Editor — Cmd+N new note, Cmd+P quick open, or pick a file");
@@ -2479,14 +2493,21 @@ static void draw_view_telemetry(PrApp *app, PrRect r, PrRect clip) {
 static void app_set_context_size(PrApp *app, uint32_t new_ctx) {
     if (!app || new_ctx < 4096u || new_ctx > 131072u) return;
     app->vault_cfg.context_size = new_ctx;
-    (void)pr_vault_config_save(&app->vault_cfg);
+    if (!pr_vault_config_save(&app->vault_cfg)) {
+        pthread_mutex_lock(&app->ipc.mu);
+        snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg),
+                 "Error: failed to save context size to config");
+        pthread_mutex_unlock(&app->ipc.mu);
+        return;
+    }
     pr_ipc_set_spawn_max_seq(&app->ipc, new_ctx);
 
     pthread_mutex_lock(&app->ipc.mu);
     PrConnState st = app->ipc.state;
-    bool busy = app->ipc.agent_busy;
+    bool busy = (app->ipc.agent_busy || app->ipc.turn_finished_flag);
     bool owned = (app->ipc.spawned_pid > 0);
     uint32_t running_ctx = app->ipc.max_seq;
+    int cur_turns = app->ipc.n_turns;
     if (st == PR_CONN_OFFLINE) {
         snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg),
                  "Context set to %uK — click Wake Nano to launch", new_ctx / 1024u);
@@ -2501,13 +2522,20 @@ static void app_set_context_size(PrApp *app, uint32_t new_ctx) {
 
     /* If we own the running daemon and it is idle, restart seamlessly with the new context size */
     if (st == PR_CONN_READY && !busy && owned && running_ctx != new_ctx) {
-        if (!app->sessions.is_quick_ask && app->ipc.n_turns > 0) {
-            (void)pr_sessions_save_active(&app->sessions, &app->ipc, NULL, 0);
+        if (!app->sessions.is_quick_ask && cur_turns > 0) {
+            if (!pr_sessions_save_active(&app->sessions, &app->ipc, NULL, 0)) {
+                pthread_mutex_lock(&app->ipc.mu);
+                snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg),
+                         "Error: failed to save thread — cancelled daemon restart");
+                pthread_mutex_unlock(&app->ipc.mu);
+                return;
+            }
         }
-        pr_ipc_sleep_engine(&app->ipc);
-        usleep(120000);
-        pr_ipc_spawn_and_connect(&app->ipc, app->engine_bin, app->model_dir,
-                                 app->kernels_metallib, app->tekken_path, app->profile_path);
+        if (pr_ipc_sleep_engine(&app->ipc)) {
+            usleep(120000);
+            pr_ipc_spawn_and_connect(&app->ipc, app->engine_bin, app->model_dir,
+                                     app->kernels_metallib, app->tekken_path, app->profile_path);
+        }
     }
 }
 
@@ -2939,7 +2967,12 @@ static void draw_view_sessions(PrApp *app, PrRect r, PrRect clip) {
                 char ckpt[1024];
                 pr_sessions_ckpt_path(&app->sessions, nid, ckpt, sizeof(ckpt));
                 app_sync_session_ckpt(app, false);
-                pr_ipc_checkpoint(&app->ipc, ckpt);
+                (void)pr_ipc_checkpoint(&app->ipc, ckpt);
+            } else {
+                pthread_mutex_lock(&app->ipc.mu);
+                snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg),
+                         "Error: failed to fork thread");
+                pthread_mutex_unlock(&app->ipc.mu);
             }
         }
     }
@@ -3564,7 +3597,7 @@ static void draw_file_menu(PrApp *app) {
     MenuItem items[8];
     int n_items = 0;
     bool is_pinned = (app->file_menu_kind == PR_FMENU_FILE &&
-                      pr_tools_find_pin(&app->ipc.tools, app->file_menu_target) >= 0);
+                      pr_ipc_is_pinned(&app->ipc, app->file_menu_target));
 
     if (app->file_menu_kind == PR_FMENU_PLUS) {
         items[n_items++] = (MenuItem){ "New Note    Cmd+N", ACT_NEW_NOTE,   false, false };
@@ -3809,6 +3842,7 @@ static void draw_file_modal(PrApp *app) {
                 snprintf(app->file_modal_err, sizeof(app->file_modal_err), "Could not create folder (check path)");
             }
         } else if (app->file_modal_kind == PR_FMODAL_RENAME && val[0]) {
+            bool can_rename = true;
             if (app->editor.dirty && !pr_editor_save(&app->editor)) {
                 char cpath[1120] = {0};
                 if (pr_editor_save_conflict_copy(&app->editor, cpath, sizeof(cpath))) {
@@ -3821,20 +3855,26 @@ static void draw_file_modal(PrApp *app) {
                     app->proj_index_dirty = true;
                     pr_app_refresh_dir(app);
                     fprintf(stderr, "[pr_app] saved conflicted editor buffer to %s\n", cpath);
+                } else {
+                    snprintf(app->file_modal_err, sizeof(app->file_modal_err),
+                             "Could not save edits or conflict copy — rename cancelled");
+                    can_rename = false;
                 }
             }
-            const char *sl = strrchr(app->file_modal_target, '/');
-            char dst_rel[768];
-            if (sl) {
-                size_t pl = (size_t)(sl - app->file_modal_target);
-                snprintf(dst_rel, sizeof(dst_rel), "%.*s/%s", (int)pl, app->file_modal_target, val);
-            } else {
-                snprintf(dst_rel, sizeof(dst_rel), "%s", val);
-            }
-            if (pr_vault_move_path(app->workspace_root, app->file_modal_target, dst_rel,
-                                   app->file_modal_err, sizeof(app->file_modal_err))) {
-                app_after_path_moved(app, app->file_modal_target, dst_rel);
-                app->file_modal_kind = PR_FMODAL_NONE;
+            if (can_rename) {
+                const char *sl = strrchr(app->file_modal_target, '/');
+                char dst_rel[768];
+                if (sl) {
+                    size_t pl = (size_t)(sl - app->file_modal_target);
+                    snprintf(dst_rel, sizeof(dst_rel), "%.*s/%s", (int)pl, app->file_modal_target, val);
+                } else {
+                    snprintf(dst_rel, sizeof(dst_rel), "%s", val);
+                }
+                if (pr_vault_move_path(app->workspace_root, app->file_modal_target, dst_rel,
+                                       app->file_modal_err, sizeof(app->file_modal_err))) {
+                    app_after_path_moved(app, app->file_modal_target, dst_rel);
+                    app->file_modal_kind = PR_FMODAL_NONE;
+                }
             }
         }
     } else {
@@ -3862,8 +3902,18 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
     }
 
     /* Auto-save dirty Markdown notes & live-reload external edits (e.g. Nano edit_file) */
-    if (app->viewer_mode == PR_VIEWER_TEXT && pr_editor_tick(&app->editor, pr_plat_time_sec())) {
-        app->vault_idx.dirty = true;
+    if (app->viewer_mode == PR_VIEWER_TEXT) {
+        bool was_save_failed = app->editor.save_failed;
+        if (pr_editor_tick(&app->editor, pr_plat_time_sec())) {
+            app->vault_idx.dirty = true;
+        } else if (!was_save_failed && app->editor.save_failed) {
+            pthread_mutex_lock(&app->ipc.mu);
+            snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg),
+                     "Error: auto-save failed for %s (%s)",
+                     app->viewer_title[0] ? app->viewer_title : "note",
+                     app->editor.save_err[0] ? app->editor.save_err : "I/O error");
+            pthread_mutex_unlock(&app->ipc.mu);
+        }
     }
     if (app->vault_idx.dirty) {
         pr_vault_index_rebuild(&app->vault_idx, app->workspace_root);
@@ -3923,9 +3973,13 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
             need_fallback_ckpt = (!app->ipc.last_ckpt_ok && !app->ipc.kv_needs_sync);
             app->ipc.last_ckpt_ok = false;
             pthread_mutex_unlock(&app->ipc.mu);
-            if (pr_sessions_save_active(&app->sessions, &app->ipc, ckpt, sizeof(ckpt)) &&
-                ckpt[0] && need_fallback_ckpt) {
-                pr_ipc_checkpoint(&app->ipc, ckpt);
+            if (!pr_sessions_save_active(&app->sessions, &app->ipc, ckpt, sizeof(ckpt))) {
+                pthread_mutex_lock(&app->ipc.mu);
+                snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg),
+                         "Warning: failed to save thread to disk");
+                pthread_mutex_unlock(&app->ipc.mu);
+            } else if (ckpt[0] && need_fallback_ckpt) {
+                (void)pr_ipc_checkpoint(&app->ipc, ckpt);
             }
         }
     }
@@ -4069,7 +4123,7 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
                     snprintf(app->attached_image_path, sizeof(app->attached_image_path),
                              "%s/%s", app->workspace_root, app->file_drag_src);
                     app->attached_image_page = 0;
-                } else if (pr_tools_find_pin(&app->ipc.tools, app->file_drag_src) < 0) {
+                } else if (!pr_ipc_is_pinned(&app->ipc, app->file_drag_src)) {
                     char perr[256] = {0};
                     (void)pr_ipc_toggle_pin(&app->ipc, app->file_drag_src, perr, sizeof(perr));
                 }
@@ -4366,12 +4420,17 @@ void pr_app_destroy(PrApp *app) {
     if (flush_sess) app->ipc.turn_finished_flag = false;
     pthread_mutex_unlock(&app->ipc.mu);
     if (flush_sess && !app->sessions.is_quick_ask) {
-        (void)pr_sessions_save_active(&app->sessions, &app->ipc, NULL, 0);
+        if (!pr_sessions_save_active(&app->sessions, &app->ipc, NULL, 0)) {
+            fprintf(stderr, "[pr_app] error: failed to save active thread on quit\n");
+        }
     }
     if (app->editor.dirty && !pr_editor_save(&app->editor)) {
         char cpath[1120] = {0};
         if (pr_editor_save_conflict_copy(&app->editor, cpath, sizeof(cpath))) {
             fprintf(stderr, "[pr_app] saved conflicted editor buffer to %s\n", cpath);
+        } else {
+            fprintf(stderr, "[pr_app] error: failed to save unsaved editor buffer or conflict copy for %s\n",
+                    app->editor.abs_path);
         }
     }
     pr_editor_free(&app->editor);

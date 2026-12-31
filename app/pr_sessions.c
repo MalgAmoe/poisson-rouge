@@ -488,25 +488,13 @@ bool pr_sessions_load(PrSessionStore *st, const char *id, PrIpc *ipc,
     return true;
 }
 
-static bool copy_binary_file(const char *src, const char *dst) {
-    FILE *fi = fopen(src, "rb");
-    if (!fi) return false;
-    FILE *fo = fopen(dst, "wb");
-    if (!fo) { fclose(fi); return false; }
-    char buf[65536];
-    size_t n;
-    bool ok = true;
-    while ((n = fread(buf, 1, sizeof(buf), fi)) > 0) {
-        if (fwrite(buf, 1, n, fo) != n) { ok = false; break; }
-    }
-    fclose(fi);
-    fclose(fo);
-    if (!ok) unlink(dst);
-    return ok;
-}
-
 bool pr_sessions_fork_active(PrSessionStore *st, PrIpc *ipc, char *out_new_id, size_t id_cap) {
     if (!st || !ipc) return false;
+    char prev_id[48], prev_title[96];
+    bool prev_quick = st->is_quick_ask;
+    snprintf(prev_id, sizeof(prev_id), "%s", st->active_id);
+    snprintf(prev_title, sizeof(prev_title), "%s", st->active_title);
+
     char old_ckpt[1024] = {0};
     if (!st->is_quick_ask && st->active_id[0]) {
         pr_sessions_ckpt_path(st, st->active_id, old_ckpt, sizeof(old_ckpt));
@@ -516,9 +504,23 @@ bool pr_sessions_fork_active(PrSessionStore *st, PrIpc *ipc, char *out_new_id, s
     pr_sessions_new_thread(st, fork_title);
 
     char new_ckpt[1024] = {0};
-    if (!pr_sessions_save_active(st, ipc, new_ckpt, sizeof(new_ckpt))) return false;
+    if (!pr_sessions_save_active(st, ipc, new_ckpt, sizeof(new_ckpt))) {
+        st->is_quick_ask = prev_quick;
+        snprintf(st->active_id, sizeof(st->active_id), "%s", prev_id);
+        snprintf(st->active_title, sizeof(st->active_title), "%s", prev_title);
+        return false;
+    }
     if (old_ckpt[0] && access(old_ckpt, R_OK) == 0 && new_ckpt[0]) {
-        (void)copy_binary_file(old_ckpt, new_ckpt);
+        if (!pr_fs_copy_file_atomic(old_ckpt, new_ckpt, true)) {
+            char new_jpath[1024];
+            sess_json_path(st, st->active_id, new_jpath, sizeof(new_jpath));
+            unlink(new_jpath);
+            st->is_quick_ask = prev_quick;
+            snprintf(st->active_id, sizeof(st->active_id), "%s", prev_id);
+            snprintf(st->active_title, sizeof(st->active_title), "%s", prev_title);
+            pr_sessions_refresh(st);
+            return false;
+        }
     }
     if (out_new_id && id_cap > 0) snprintf(out_new_id, id_cap, "%s", st->active_id);
     pr_sessions_refresh(st);

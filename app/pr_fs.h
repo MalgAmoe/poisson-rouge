@@ -52,6 +52,12 @@ PrWriteStatus pr_fs_write_atomic(const char *abs_path,
                                  const PrFileStamp *expected,
                                  PrFileStamp *out_new_stamp);
 
+/* Atomically copy regular file `src_path` to `dst_path` via sibling temp file + rename:
+ *   - Creates missing parent directories when `create_parents` is true.
+ *   - Checks every read (ferror), fwrite(), fclose(), chmod(), and rename().
+ *   - Preserves source file permissions (st_mode & 0777) and never leaves a partial file. */
+bool pr_fs_copy_file_atomic(const char *src_path, const char *dst_path, bool create_parents);
+
 #ifdef __cplusplus
 }
 #endif

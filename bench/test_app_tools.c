@@ -33,6 +33,7 @@ typedef struct {
     int  saw_kv_evict;
     int  saw_session_ckpt;
     int  saw_restore_fail;
+    bool mode_compact_rollback_fail;
 } MockRestoreFailCtx;
 
 static void mock_write_all(int fd, const char *s) {
@@ -67,14 +68,24 @@ static void *mock_restore_fail_server(void *arg) {
             snprintf(resp, sizeof(resp), "{\"ev\":\"ok\",\"op\":\"append\",\"added\":30,\"pos\":%u,\"ms\":1.0}\n", pos);
             mock_write_all(cfd, resp);
         } else if (strstr(line, "\"op\":\"generate\"")) {
-            mock_write_all(cfd,
-                "{\"ev\":\"tok\",\"id\":9,\"cls\":\"tool\",\"s\":\"[TOOL_CALLS]save_memory[ARGS]{\\\"name\\\":\\\"fail-mem\\\",\\\"content\\\":\\\"durable body\\\",\\\"load\\\":true}\"}\n");
-            pos += 20;
-            char resp[256];
-            snprintf(resp, sizeof(resp),
-                     "{\"ev\":\"done\",\"reason\":\"eos\",\"pos\":%u,\"generated\":20,\"think_toks\":0,\"think_gc_evicted\":0,\"tok_s\":20.0,\"hits\":10,\"misses\":0,\"spec_proposed\":0,\"spec_accepted\":0,\"phys_mib\":100.0,\"pressure\":1}\n",
-                     pos);
-            mock_write_all(cfd, resp);
+            if (ctx->mode_compact_rollback_fail) {
+                /* Return empty content so perform_compaction aborts and tries to rollback via restore */
+                pos += 5;
+                char resp[256];
+                snprintf(resp, sizeof(resp),
+                         "{\"ev\":\"done\",\"reason\":\"eos\",\"pos\":%u,\"generated\":5,\"think_toks\":0,\"think_gc_evicted\":0,\"tok_s\":20.0,\"hits\":10,\"misses\":0,\"spec_proposed\":0,\"spec_accepted\":0,\"phys_mib\":100.0,\"pressure\":1}\n",
+                         pos);
+                mock_write_all(cfd, resp);
+            } else {
+                mock_write_all(cfd,
+                    "{\"ev\":\"tok\",\"id\":9,\"cls\":\"tool\",\"s\":\"[TOOL_CALLS]save_memory[ARGS]{\\\"name\\\":\\\"fail-mem\\\",\\\"content\\\":\\\"durable body\\\",\\\"load\\\":true}\"}\n");
+                pos += 20;
+                char resp[256];
+                snprintf(resp, sizeof(resp),
+                         "{\"ev\":\"done\",\"reason\":\"eos\",\"pos\":%u,\"generated\":20,\"think_toks\":0,\"think_gc_evicted\":0,\"tok_s\":20.0,\"hits\":10,\"misses\":0,\"spec_proposed\":0,\"spec_accepted\":0,\"phys_mib\":100.0,\"pressure\":1}\n",
+                         pos);
+                mock_write_all(cfd, resp);
+            }
         } else if (strstr(line, "\"op\":\"checkpoint\"")) {
             if (ctx->sess_ckpt_path[0] && strstr(line, ctx->sess_ckpt_path)) {
                 ctx->saw_session_ckpt++;
@@ -1001,7 +1012,7 @@ int main(void) {
         assert(strcmp(st2.list[0].title, "Huge 5MB Thread") == 0);
         unlink(huge_sess);
 
-        /* #12a Preserve executable mode bit (0755) on edit_file */
+        /* #12a edit_file refuses unread files (Rule 1), then preserves executable mode bit (0755) after read */
         char sh_p[512];
         snprintf(sh_p, sizeof(sh_p), "%s/run.sh", tmp_dir);
         FILE *sf = fopen(sh_p, "wb");
@@ -1009,6 +1020,12 @@ int main(void) {
         fprintf(sf, "#!/bin/sh\necho OLD\n");
         fclose(sf);
         assert(chmod(sh_p, 0755) == 0);
+        exec_helper(&tools, "edit_file", "{\"path\":\"run.sh\",\"old\":\"OLD\",\"new\":\"NEW\"}", &r);
+        assert(!r.ok && strstr(r.output.data, "has not been read yet") != NULL);
+        pr_tool_result_free(&r);
+        exec_helper(&tools, "read_file", "{\"path\":\"run.sh\"}", &r);
+        assert(r.ok);
+        pr_tool_result_free(&r);
         exec_helper(&tools, "edit_file", "{\"path\":\"run.sh\",\"old\":\"OLD\",\"new\":\"NEW\"}", &r);
         assert(r.ok);
         pr_tool_result_free(&r);
@@ -1136,6 +1153,191 @@ int main(void) {
         assert(mctx.saw_kv_evict == 0);
         assert(mctx.saw_session_ckpt == 0);
         printf("[OK] mid-turn .prkv restore failure skips stale tool_gc and session ckpt overwrite\n");
+    }
+
+    /* 25. Shared pr_fs_copy_file_atomic + atomic pins/spill failure handling (Rules 2-3) */
+    {
+        char src_p[512], dst_p[512];
+        snprintf(src_p, sizeof(src_p), "%s/copy_src.bin", tmp_dir);
+        snprintf(dst_p, sizeof(dst_p), "%s/copy_nested/copy_dst.bin", tmp_dir);
+        assert(pr_fs_write_atomic(src_p, "BINARY_PAYLOAD_12345", 20, false, NULL, NULL) == PR_WRITE_OK);
+        assert(chmod(src_p, 0750) == 0);
+        assert(pr_fs_copy_file_atomic(src_p, dst_p, true));
+
+        struct stat cst;
+        assert(stat(dst_p, &cst) == 0 && cst.st_size == 20 && (cst.st_mode & 0777) == 0750);
+
+        char bad_src[512], bad_dst[512];
+        snprintf(bad_src, sizeof(bad_src), "%s/does_not_exist.bin", tmp_dir);
+        snprintf(bad_dst, sizeof(bad_dst), "%s/should_not_exist.bin", tmp_dir);
+        assert(!pr_fs_copy_file_atomic(bad_src, bad_dst, false));
+        assert(access(bad_dst, F_OK) != 0);
+
+        /* pr_tools_save_pins returns false & pr_tools_pin_file rolls back if research_dir is unwritable */
+        PrTools ro_pins;
+        pr_tools_init(&ro_pins, tmp_dir, false);
+        snprintf(ro_pins.research_dir, sizeof(ro_pins.research_dir), "%s/copy_src.bin/impossible", tmp_dir);
+        char perr[128] = {0};
+        assert(!pr_tools_pin_file(&ro_pins, "sub/demo.txt", perr, sizeof(perr)));
+        assert(ro_pins.n_pins == 0);
+
+        /* pr_tools_save_spill returns 0 cleanly when scratch_dir is unwritable */
+        snprintf(ro_pins.scratch_dir, sizeof(ro_pins.scratch_dir), "%s/copy_src.bin/impossible", tmp_dir);
+        assert(pr_tools_save_spill(&ro_pins, "hello", 5) == 0);
+        pr_tools_destroy(&ro_pins);
+        printf("[OK] pr_fs_copy_file_atomic + atomic pins/spill rollback on I/O failure\n");
+    }
+
+    /* 26. save_memory Rule 1 (unread / concurrent edit) & Rule 2 (>64 KiB append) guards */
+    {
+        /* Pre-existing memory on disk not yet loaded in a fresh PrTools refuses overwrite (append=false) */
+        char ext_mem[640];
+        snprintf(ext_mem, sizeof(ext_mem), "%s/preexisting.md", tools.memories_dir);
+        assert(pr_fs_write_atomic(ext_mem, "# Preexisting\n\nUser note\n", 25, true, NULL, NULL) == PR_WRITE_OK);
+
+        exec_helper(&tools, "save_memory",
+                    "{\"name\":\"preexisting\",\"content\":\"Wiped!\",\"load\":false}", &r);
+        assert(!r.ok && strstr(r.output.data, "has not been loaded yet") != NULL);
+        pr_tool_result_free(&r);
+
+        /* After load_memory, concurrent external edit on disk MUST block overwrite */
+        exec_helper(&tools, "load_memory", "{\"name\":\"preexisting\"}", &r);
+        assert(r.ok);
+        pr_tool_result_free(&r);
+        assert(pr_fs_write_atomic(ext_mem, "# Preexisting\n\nUser edited concurrently!\n", 41, false, NULL, NULL) == PR_WRITE_OK);
+        exec_helper(&tools, "save_memory",
+                    "{\"name\":\"preexisting\",\"content\":\"Clobber!\",\"load\":false}", &r);
+        assert(!r.ok && strstr(r.output.data, "modified on disk") != NULL);
+        pr_tool_result_free(&r);
+
+        /* Oversized existing memory (>64 KiB) refuses append=true without silently clamping/truncating */
+        char big_mem[640];
+        snprintf(big_mem, sizeof(big_mem), "%s/oversized.md", tools.memories_dir);
+        size_t over_sz = PR_MEMORY_MAX_BYTES + 2048;
+        char *over_buf = malloc(over_sz);
+        assert(over_buf != NULL);
+        memset(over_buf, 'X', over_sz - 1);
+        over_buf[over_sz - 1] = '\n';
+        assert(pr_fs_write_atomic(big_mem, over_buf, over_sz, true, NULL, NULL) == PR_WRITE_OK);
+        free(over_buf);
+
+        exec_helper(&tools, "save_memory",
+                    "{\"name\":\"oversized\",\"content\":\"tiny\",\"append\":true,\"load\":false}", &r);
+        assert(!r.ok && strstr(r.output.data, "exceeds") != NULL);
+        pr_tool_result_free(&r);
+        struct stat bst;
+        assert(stat(big_mem, &bst) == 0 && (size_t)bst.st_size == over_sz);
+
+        assert(pr_tools_delete_memory(&tools, "preexisting"));
+        assert(pr_tools_delete_memory(&tools, "oversized"));
+        printf("[OK] save_memory Rule 1 (unread/concurrent edit) & Rule 2 (>64 KiB append) guards\n");
+    }
+
+    /* 27. Compaction rollback restore failure sets kv_needs_sync=true & honest warning (Rule 3) */
+    {
+        char sock_p[104];
+        snprintf(sock_p, sizeof(sock_p), "/tmp/pr_mock_cmp_%d.sock", (int)getpid());
+        unlink(sock_p);
+        int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        assert(lfd >= 0);
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_p);
+        assert(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+        assert(listen(lfd, 1) == 0);
+
+        MockRestoreFailCtx mctx = {0};
+        mctx.listen_fd = lfd;
+        mctx.mode_compact_rollback_fail = true;
+
+        pthread_t sth;
+        assert(pthread_create(&sth, NULL, mock_restore_fail_server, &mctx) == 0);
+
+        PrIpc *ipc4 = calloc(1, sizeof(PrIpc));
+        assert(ipc4 != NULL);
+        pr_ipc_init(ipc4, NULL, sock_p, tmp_dir);
+        assert(pr_ipc_connect(ipc4));
+
+        pthread_mutex_lock(&ipc4->mu);
+        ipc4->base_initialized = true;
+        ipc4->kv_needs_sync = false;
+        ipc4->sys_tokens = 2500;
+        ipc4->pos = 15000;
+        ipc4->n_turns = 2;
+        ipc4->turns[0].role = PR_TURN_USER;
+        pr_str_append(&ipc4->turns[0].text, "user question", 13);
+        ipc4->turns[1].role = PR_TURN_ASSISTANT;
+        pr_str_append(&ipc4->turns[1].text, "assistant answer", 16);
+        pthread_mutex_unlock(&ipc4->mu);
+
+        pr_ipc_compact(ipc4);
+        for (int wait_i = 0; wait_i < 200; wait_i++) {
+            pthread_mutex_lock(&ipc4->mu);
+            bool busy = ipc4->agent_busy;
+            pthread_mutex_unlock(&ipc4->mu);
+            if (!busy) break;
+            usleep(10000);
+        }
+
+        pthread_mutex_lock(&ipc4->mu);
+        assert(!ipc4->agent_busy);
+        assert(ipc4->kv_needs_sync);
+        assert(!ipc4->base_initialized);
+        assert(strstr(ipc4->status_msg, "rollback failed") != NULL);
+        pthread_mutex_unlock(&ipc4->mu);
+
+        pr_ipc_destroy(ipc4);
+        free(ipc4);
+        pthread_join(sth, NULL);
+        close(lfd);
+        unlink(sock_p);
+        assert(mctx.saw_restore_fail == 1);
+        printf("[OK] compaction rollback restore failure marks kv_needs_sync=true with honest warning\n");
+    }
+
+    /* 28. Rule 4 PrIpc ownership guards: busy & turn_finished_flag block reset/workspace/sleep/mounts */
+    {
+        PrIpc *ipc5 = calloc(1, sizeof(PrIpc));
+        assert(ipc5 != NULL);
+        pr_ipc_init(ipc5, NULL, "/tmp/pr_test_unused5.sock", tmp_dir);
+        ipc5->n_turns = 1;
+        ipc5->turns[0].role = PR_TURN_USER;
+        pr_str_append(&ipc5->turns[0].text, "keep me", 7);
+
+        /* While agent_busy == true, all UI mutations are refused */
+        pthread_mutex_lock(&ipc5->mu);
+        ipc5->agent_busy = true;
+        pthread_mutex_unlock(&ipc5->mu);
+        char perr[128] = {0};
+        assert(!pr_ipc_reset(ipc5));
+        assert(!pr_ipc_set_workspace(ipc5, tmp_dir));
+        assert(!pr_ipc_sleep_engine(ipc5));
+        assert(!pr_ipc_toggle_pin(ipc5, "sub/demo.txt", perr, sizeof(perr)));
+        assert(!pr_ipc_toggle_memory_load(ipc5, "overview"));
+        assert(!pr_ipc_delete_memory(ipc5, "overview"));
+        assert(ipc5->n_turns == 1);
+
+        /* While turn_finished_flag == true (1-frame window before UI saves), reset/workspace/sleep still refused */
+        pthread_mutex_lock(&ipc5->mu);
+        ipc5->agent_busy = false;
+        ipc5->turn_finished_flag = true;
+        pthread_mutex_unlock(&ipc5->mu);
+        assert(!pr_ipc_reset(ipc5));
+        assert(!pr_ipc_set_workspace(ipc5, tmp_dir));
+        assert(!pr_ipc_sleep_engine(ipc5));
+        assert(ipc5->n_turns == 1);
+
+        /* Once idle and saved, reset succeeds */
+        pthread_mutex_lock(&ipc5->mu);
+        ipc5->turn_finished_flag = false;
+        pthread_mutex_unlock(&ipc5->mu);
+        assert(pr_ipc_reset(ipc5));
+        assert(ipc5->n_turns == 0);
+
+        pr_ipc_destroy(ipc5);
+        free(ipc5);
+        printf("[OK] Rule 4 PrIpc busy & turn_finished_flag guards block unsafe UI mutations\n");
     }
 
     pr_tools_destroy(&tools);

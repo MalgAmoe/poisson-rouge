@@ -4,6 +4,7 @@
 #include "pr_fs.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,6 +52,13 @@ static void ed_delete_selection(PrEditor *ed) {
     ed->sel_anchor = a;
 }
 
+static void ed_mark_dirty(PrEditor *ed, double now_sec) {
+    ed->dirty = true;
+    ed->save_failed = false;
+    ed->save_err[0] = '\0';
+    ed->last_edit_t = now_sec;
+}
+
 static void ed_insert(PrEditor *ed, const char *s, size_t n, double now_sec) {
     if (!ed || ed->read_only || !s || n == 0) return;
     if (ed->sel_anchor != ed->cursor) ed_delete_selection(ed);
@@ -60,8 +68,7 @@ static void ed_insert(PrEditor *ed, const char *s, size_t n, double now_sec) {
     ed->len += n;
     ed->cursor += n;
     ed->sel_anchor = ed->cursor;
-    ed->dirty = true;
-    ed->last_edit_t = now_sec;
+    ed_mark_dirty(ed, now_sec);
 }
 
 static bool has_md_ext(const char *p) {
@@ -119,6 +126,8 @@ bool pr_editor_load_file(PrEditor *ed, const char *abs_path, const char *rel_pat
     ed->read_only = oversized;
     ed->truncated_on_load = oversized;
     ed->conflict_on_disk = false;
+    ed->save_failed = false;
+    ed->save_err[0] = '\0';
     ed->highlight_line = jump_line;
     ed->highlight_end_line = jump_line;
     ed->pending_scroll_line = jump_line;
@@ -147,6 +156,8 @@ bool pr_editor_load_file(PrEditor *ed, const char *abs_path, const char *rel_pat
 
 static bool pr_editor_save_impl(PrEditor *ed, bool force) {
     if (!ed || !ed->abs_path[0] || !ed->buf || ed->read_only) return false;
+    ed->save_failed = false;
+    ed->save_err[0] = '\0';
     PrFileStamp exp = {
         .valid = (!force && ed->disk_mtime != 0),
         .mtime_sec = ed->disk_mtime,
@@ -160,9 +171,15 @@ static bool pr_editor_save_impl(PrEditor *ed, bool force) {
         ed->conflict_on_disk = true;
         return false;
     }
-    if (wst != PR_WRITE_OK) return false;
+    if (wst != PR_WRITE_OK) {
+        ed->save_failed = true;
+        snprintf(ed->save_err, sizeof(ed->save_err), "%s", strerror(errno));
+        return false;
+    }
     ed->dirty = false;
     ed->conflict_on_disk = false;
+    ed->save_failed = false;
+    ed->save_err[0] = '\0';
     if (new_st.valid) {
         ed->disk_mtime = new_st.mtime_sec;
         ed->disk_mtime_nsec = new_st.mtime_nsec;
@@ -216,13 +233,15 @@ bool pr_editor_reload_from_disk(PrEditor *ed) {
     snprintf(rel_copy, sizeof(rel_copy), "%s", ed->rel_path);
     ed->dirty = false;
     ed->conflict_on_disk = false;
+    ed->save_failed = false;
+    ed->save_err[0] = '\0';
     return pr_editor_load_file(ed, abs_copy, rel_copy, 0);
 }
 
 bool pr_editor_tick(PrEditor *ed, double now_sec) {
     if (!ed || !ed->abs_path[0]) return false;
-    /* Auto-save after 1.5s idle when user modified the note (refuses if disk changed concurrently) */
-    if (ed->dirty && !ed->read_only && !ed->conflict_on_disk &&
+    /* Auto-save after 1.5s idle when user modified the note (refuses if disk changed or last save failed) */
+    if (ed->dirty && !ed->read_only && !ed->conflict_on_disk && !ed->save_failed &&
         ed->last_edit_t > 0.0 && (now_sec - ed->last_edit_t) >= 1.5) {
         return pr_editor_save(ed);
     }
@@ -383,8 +402,7 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
                             memcpy(ed->buf, snap.text, snap.len + 1);
                             ed->len = snap.len;
                             ed->cursor = ed->sel_anchor = (snap.cursor <= ed->len) ? snap.cursor : ed->len;
-                            ed->dirty = true;
-                            ed->last_edit_t = now_sec;
+                            ed_mark_dirty(ed, now_sec);
                             ev_out->modified = true;
                         }
                         free(snap.text);
@@ -402,8 +420,7 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
                         if (e->key == PR_KEY_X && !ed->read_only) {
                             undo_push(ed);
                             ed_delete_selection(ed);
-                            ed->dirty = true;
-                            ed->last_edit_t = now_sec;
+                            ed_mark_dirty(ed, now_sec);
                             ev_out->modified = true;
                         }
                     }
@@ -438,8 +455,7 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
                         if (ed->sel_anchor != ed->cursor) {
                             undo_push(ed);
                             ed_delete_selection(ed);
-                            ed->dirty = true;
-                            ed->last_edit_t = now_sec;
+                            ed_mark_dirty(ed, now_sec);
                             ev_out->modified = true;
                         } else if (ed->cursor > 0) {
                             undo_push(ed);
@@ -455,8 +471,7 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
                             memmove(ed->buf + prev, ed->buf + ed->cursor, ed->len - ed->cursor + 1);
                             ed->len -= (ed->cursor - prev);
                             ed->cursor = ed->sel_anchor = prev;
-                            ed->dirty = true;
-                            ed->last_edit_t = now_sec;
+                            ed_mark_dirty(ed, now_sec);
                             ev_out->modified = true;
                         }
                     }
@@ -466,8 +481,7 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
                         if (ed->sel_anchor != ed->cursor) {
                             undo_push(ed);
                             ed_delete_selection(ed);
-                            ed->dirty = true;
-                            ed->last_edit_t = now_sec;
+                            ed_mark_dirty(ed, now_sec);
                             ev_out->modified = true;
                         } else if (ed->cursor < ed->len) {
                             undo_push(ed);
@@ -482,8 +496,7 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
                             }
                             memmove(ed->buf + ed->cursor, ed->buf + nxt, ed->len - nxt + 1);
                             ed->len -= (nxt - ed->cursor);
-                            ed->dirty = true;
-                            ed->last_edit_t = now_sec;
+                            ed_mark_dirty(ed, now_sec);
                             ev_out->modified = true;
                         }
                     }
@@ -725,8 +738,7 @@ static void draw_preview_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, Pr
         if (ed->buf[co] == ' ' || ed->buf[co] == 'x' || ed->buf[co] == 'X') {
             undo_push(ed);
             ed->buf[co] = (ed->buf[co] == ' ') ? 'x' : ' ';
-            ed->dirty = true;
-            ed->last_edit_t = pr_plat_time_sec();
+            ed_mark_dirty(ed, pr_plat_time_sec());
             ev_out->modified = true;
         }
     }

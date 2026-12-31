@@ -80,7 +80,7 @@ void pr_vault_workspace_dirs(const char *workspace_real, char *out_base, size_t 
 /* Vault registry persistence (config.json in app_data_dir) */
 void pr_vault_config_load(PrVaultConfig *cfg);
 bool pr_vault_config_save(const PrVaultConfig *cfg);
-void pr_vault_register(PrVaultConfig *cfg, const char *abs_path);
+bool pr_vault_register(PrVaultConfig *cfg, const char *abs_path);
 bool pr_vault_create_new(PrVaultConfig *cfg, const char *dir_path, bool write_starter_note);
 
 /* Fast vault markdown scanner & [[wiki-link]] / backlinks index */

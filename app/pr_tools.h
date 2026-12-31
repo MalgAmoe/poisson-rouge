@@ -197,7 +197,7 @@ int   pr_tools_find_pin(const PrTools *t, const char *rel_path);
 bool  pr_tools_pin_file(PrTools *t, const char *path_arg, char *err, size_t err_cap);
 bool  pr_tools_unpin_file(PrTools *t, const char *path_arg);
 void  pr_tools_load_pins(PrTools *t);
-void  pr_tools_save_pins(const PrTools *t);
+bool  pr_tools_save_pins(const PrTools *t);
 void  pr_tools_clear_pin_mounts(PrTools *t);
 
 /* Dynamic workspace memories (persisted as .md in memories_dir; mounted on demand per session via .prkv) */

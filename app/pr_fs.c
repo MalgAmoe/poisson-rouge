@@ -3,10 +3,19 @@
 #include "pr_fs.h"
 
 #include <errno.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+static atomic_uint g_pr_tmp_seq = 0;
+
+static bool fs_make_tmp_path(const char *abs_path, char *out, size_t cap) {
+    unsigned seq = atomic_fetch_add(&g_pr_tmp_seq, 1u) + 1u;
+    int tn = snprintf(out, cap, "%s.prtmp.%d.%u", abs_path, (int)getpid(), seq);
+    return tn > 0 && (size_t)tn < cap;
+}
 
 static bool fs_mkdir_p(const char *path) {
     if (!path || !path[0]) return false;
@@ -77,10 +86,8 @@ PrWriteStatus pr_fs_write_atomic(const char *abs_path,
         }
     }
 
-    static unsigned tmp_seq = 0;
     char tmp[1160];
-    int tn = snprintf(tmp, sizeof(tmp), "%s.prtmp.%d.%u", abs_path, (int)getpid(), ++tmp_seq);
-    if (tn <= 0 || (size_t)tn >= sizeof(tmp)) return PR_WRITE_IO_ERR;
+    if (!fs_make_tmp_path(abs_path, tmp, sizeof(tmp))) return PR_WRITE_IO_ERR;
 
     FILE *fp = fopen(tmp, "wb");
     if (!fp) return PR_WRITE_IO_ERR;
@@ -123,4 +130,59 @@ PrWriteStatus pr_fs_write_atomic(const char *abs_path,
         (void)pr_fs_stat_stamp(abs_path, out_new_stamp);
     }
     return PR_WRITE_OK;
+}
+
+bool pr_fs_copy_file_atomic(const char *src_path, const char *dst_path, bool create_parents) {
+    if (!src_path || !src_path[0] || !dst_path || !dst_path[0]) return false;
+
+    struct stat st;
+    if (stat(src_path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+
+    if (create_parents) {
+        char parent[1024];
+        int pn = snprintf(parent, sizeof(parent), "%s", dst_path);
+        if (pn <= 0 || (size_t)pn >= sizeof(parent)) return false;
+        char *sl = strrchr(parent, '/');
+        if (sl && sl != parent) {
+            *sl = '\0';
+            if (!fs_mkdir_p(parent)) return false;
+        }
+    }
+
+    char tmp[1160];
+    if (!fs_make_tmp_path(dst_path, tmp, sizeof(tmp))) return false;
+
+    FILE *fi = fopen(src_path, "rb");
+    if (!fi) return false;
+    FILE *fo = fopen(tmp, "wb");
+    if (!fo) {
+        int saved_err = errno;
+        fclose(fi);
+        errno = saved_err;
+        return false;
+    }
+
+    char buf[65536];
+    size_t n;
+    bool ok = true;
+    while ((n = fread(buf, 1, sizeof(buf), fi)) > 0) {
+        if (fwrite(buf, 1, n, fo) != n) { ok = false; break; }
+    }
+    if (ferror(fi)) ok = false;
+    fclose(fi);
+    if (fclose(fo) != 0) ok = false;
+    if (!ok) {
+        int saved_err = errno;
+        unlink(tmp);
+        errno = saved_err;
+        return false;
+    }
+
+    if (chmod(tmp, st.st_mode & 0777) != 0 || rename(tmp, dst_path) != 0) {
+        int saved_err = errno;
+        unlink(tmp);
+        errno = saved_err;
+        return false;
+    }
+    return true;
 }
