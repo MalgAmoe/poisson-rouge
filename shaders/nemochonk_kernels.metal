@@ -527,7 +527,7 @@ kernel void layernorm_bias(
 /* ============================================================================
  * 14. Exact GPU Top-K Selection (DSA Lightning Indexer top-2048, single-token decode)
  *     4-pass 8-bit radix histogram + single-pass disjoint compaction (1.06 KiB TG RAM,
- *     5 DRAM passes vs 34 for 32-bit binary search). Preserves exact N <= top_k
+ *     6 DRAM passes vs 34 for 32-bit binary search). Preserves exact N <= top_k
  *     identity early exit and exact threshold/tie semantics up to 1M context.
  *     Grid: (1, 1, 1), TG: (256, 1, 1)
  * ============================================================================ */
@@ -555,8 +555,8 @@ kernel void dsa_topk_select(
     threadgroup uint        sg_tot[8];
     threadgroup uint        chosen_bin;
     threadgroup uint        chosen_above;
-    threadgroup atomic_uint gt_pos;
-    threadgroup atomic_uint eq_pos;
+    threadgroup uint        sg_gt[8];
+    threadgroup uint        sg_eq[8];
 
     uint prefix = 0u;
     uint mask = 0u;
@@ -601,21 +601,36 @@ kernel void dsa_topk_select(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (tid == 0u) {
-        atomic_store_explicit(&gt_pos, 0u, memory_order_relaxed);
-        atomic_store_explicit(&eq_pos, strict_above, memory_order_relaxed);
+    /* Each thread counts its matches first, so every index has a fixed place in the output.
+     * Handing out places in arrival order made the attention sum round differently every run. */
+    const uint thresh = prefix;
+    uint n_gt = 0u, n_eq = 0u;
+    for (uint i = tid; i < N; i += 256u) {
+        uint u = float_to_sortable_u32(scores[i]);
+        n_gt += uint(u > thresh);
+        n_eq += uint(u == thresh);
+    }
+    uint gt_pos = simd_prefix_exclusive_sum(n_gt);
+    uint eq_pos = simd_prefix_exclusive_sum(n_eq) + strict_above;
+    uint gt_sum = simd_sum(n_gt);
+    uint eq_sum = simd_sum(n_eq);
+    if (lane == 0u) {
+        sg_gt[simd_id] = gt_sum;
+        sg_eq[simd_id] = eq_sum;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 0u; s < simd_id; s++) {
+        gt_pos += sg_gt[s];
+        eq_pos += sg_eq[s];
+    }
 
-    const uint thresh = prefix;
     for (uint i = tid; i < N; i += 256u) {
         uint u = float_to_sortable_u32(scores[i]);
         if (u > thresh) {
-            uint pos = atomic_fetch_add_explicit(&gt_pos, 1u, memory_order_relaxed);
-            if (pos < strict_above) sel_idx[pos] = i;
+            sel_idx[gt_pos++] = i;
         } else if (u == thresh) {
-            uint pos = atomic_fetch_add_explicit(&eq_pos, 1u, memory_order_relaxed);
-            if (pos < K) sel_idx[pos] = i;
+            if (eq_pos < K) sel_idx[eq_pos] = i;
+            eq_pos++;
         }
     }
 }
@@ -2086,7 +2101,7 @@ kernel void dsa_indexer_score_batch_mpp(
     }
 }
 
-/* 34. 4-Pass 8-Bit Radix-Histogram GPU Top-K + Single-Pass Disjoint Compaction (1.06 KiB TG RAM):
+/* 34. 4-Pass 8-Bit Radix-Histogram GPU Top-K + Fixed-Order Compaction (~1.1 KiB TG RAM):
  *     Grid (B, 1, 1), TG (256, 1, 1). Preserves exact N <= top_k identity early exit & tie semantics. */
 kernel void dsa_topk_select_batch_radix(
     const device float          *scores  [[buffer(0)]], /* [B, max_seq] */
@@ -2112,8 +2127,8 @@ kernel void dsa_topk_select_batch_radix(
     threadgroup uint        sg_tot[8];
     threadgroup uint        chosen_bin;
     threadgroup uint        chosen_above;
-    threadgroup atomic_uint gt_pos;
-    threadgroup atomic_uint eq_pos;
+    threadgroup uint        sg_gt[8];
+    threadgroup uint        sg_eq[8];
 
     uint prefix = 0u;
     uint mask = 0u;
@@ -2158,21 +2173,36 @@ kernel void dsa_topk_select_batch_radix(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (tid == 0u) {
-        atomic_store_explicit(&gt_pos, 0u, memory_order_relaxed);
-        atomic_store_explicit(&eq_pos, strict_above, memory_order_relaxed);
+    /* Each thread counts its matches first, so every index has a fixed place in the output.
+     * Handing out places in arrival order made the attention sum round differently every run. */
+    const uint thresh = prefix;
+    uint n_gt = 0u, n_eq = 0u;
+    for (uint i = tid; i < N; i += 256u) {
+        uint u = float_to_sortable_u32(sc[i]);
+        n_gt += uint(u > thresh);
+        n_eq += uint(u == thresh);
+    }
+    uint gt_pos = simd_prefix_exclusive_sum(n_gt);
+    uint eq_pos = simd_prefix_exclusive_sum(n_eq) + strict_above;
+    uint gt_sum = simd_sum(n_gt);
+    uint eq_sum = simd_sum(n_eq);
+    if (lane == 0u) {
+        sg_gt[simd_id] = gt_sum;
+        sg_eq[simd_id] = eq_sum;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 0u; s < simd_id; s++) {
+        gt_pos += sg_gt[s];
+        eq_pos += sg_eq[s];
+    }
 
-    const uint thresh = prefix;
     for (uint i = tid; i < N; i += 256u) {
         uint u = float_to_sortable_u32(sc[i]);
         if (u > thresh) {
-            uint pos = atomic_fetch_add_explicit(&gt_pos, 1u, memory_order_relaxed);
-            if (pos < strict_above) si[pos] = i;
+            si[gt_pos++] = i;
         } else if (u == thresh) {
-            uint pos = atomic_fetch_add_explicit(&eq_pos, 1u, memory_order_relaxed);
-            if (pos < K) si[pos] = i;
+            if (eq_pos < K) si[eq_pos] = i;
+            eq_pos++;
         }
     }
 }

@@ -58,7 +58,7 @@ Verified from upstream [docs/params.json](docs/params.json) (`60,861` tensors; o
 
 ### Single-Token Decode (`B = 1`)
 - **29-CB Fused Pipeline**: Keeps one `MTLCommandBuffer` open across `CB2(L) + standalone blocks + CB1(L+1)`. Each paired MoE block runs pre-mixer router + latent down-proj → CPU reads top-10 IDs & launches async `MTLIO` misses → GPU runs GDP/SparseMQA mixer + shared expert concurrently → `MTLSharedEvent` wait only on misses → native MXFP4 `w1`/`w2` → `up_proj` + WideResidual write.
-- **128K Decode Top-K**: Single-token 4-pass 8-bit radix histogram (`dsa_topk_select`, `1.05 KiB` TG RAM, `N ≤ 2048` identity early exit) runs in `0.336 ms` at `128K` (`4.84×` faster than binary search).
+- **128K Decode Top-K**: Single-token 4-pass 8-bit radix histogram (`dsa_topk_select`, `1.05 KiB` TG RAM, `N ≤ 2048` identity early exit) runs in `~0.35 ms` at `128K` and writes positions in a fixed order, so long prompts repeat bit for bit.
 
 ### Hybrid Speculative Decoding (`--spec-draft 4 --mtp-depth 1`, `B <= 5`)
 - Tries free `4–5`-gram prompt-lookup drafting first (up to 4 tokens), and falls back to NemoChonk-Nano's native 1-layer MTP drafter (`mtp_trunk.bin` `80 MiB` MXFP8 + `mtp_experts.bin` `1.6 GiB` native MXFP4 with a 2-chunk `510 MiB` pressure-aware `PrExpertCache`, default `--mtp-depth 1` to minimize 512-expert verify fan-out) on novel tokens. Verifies all `B` tokens in a fused single-CB pass using exact-FP32 register-tiled micro-batch kernels (`bf16_microbatch`, `fp8_e4m3_microbatch`, `fp4_e2m1_microbatch`, `mxfp4_expert_w1/w2_microbatch`), small-batch `B < 16` indexer/SparseMQA/GDP kernels, direct Tier-2 miss admission (`pr_cache_admit_and_load_batch`), and O(1) GDP/conv rollback (`pr_model_rollback_verify`).

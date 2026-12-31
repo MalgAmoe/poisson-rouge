@@ -816,6 +816,54 @@ static void test_dsa_topk(PrKernelCtx *kctx, bool *all_ok) {
     pr_kbuf_free(sel_new); pr_kbuf_free(scores);
 }
 
+/* Both Top-K shaders must write the same positions in the same order every run: thread by
+ * thread (each reads every 256th score), first the scores above the threshold, then ties. */
+static void test_dsa_topk_order(PrKernelCtx *kctx, bool *all_ok) {
+    const uint32_t K = PR_DSA_TOPK, N = 6000u, B = 3u;
+    PrMetalBuf *scores = pr_kbuf_alloc(kctx, (uint64_t)B * N * sizeof(float), false);
+    PrMetalBuf *sel    = pr_kbuf_alloc(kctx, (uint64_t)B * K * sizeof(uint32_t), false);
+    float *sp = (float *)pr_kbuf_ptr(scores);
+    const uint32_t *si = (const uint32_t *)pr_kbuf_ptr(sel);
+    uint64_t rng = 0x1234123412341234ULL;
+    /* Coarse steps give many exact ties, also at the threshold */
+    for (uint32_t i = 0; i < N; i++) sp[i] = floorf(rand_f(&rng, -10.0f, 10.0f));
+    for (uint32_t t = 1; t < B; t++) memcpy(sp + (size_t)t * N, sp, N * sizeof(float));
+
+    uint32_t bad = 0;
+    for (int batch = 0; batch < 2; batch++) {
+        PrCmdBatch *cb = pr_batch_begin(kctx);
+        if (batch) {
+            PrDsaBatchArgs args = { .start_pos = N - B, .B = B, .max_seq = N, .top_k = K };
+            pr_enc_dsa_topk_batch(cb, scores, &args, sel);
+        } else {
+            PrTopkArgs args = { .seq_len = N, .top_k = K };
+            pr_enc_dsa_topk(cb, scores, &args, sel);
+        }
+        pr_batch_commit(cb, true, NULL);
+
+        for (uint32_t t = 0; t < (batch ? B : 1u); t++) {
+            uint32_t n = batch ? N - B + t + 1u : N;
+            float sorted[6000];
+            memcpy(sorted, sp, n * sizeof(float));
+            qsort(sorted, n, sizeof(float), cmp_f32_desc);
+            float kth = sorted[K - 1u];
+            uint32_t pos = 0;
+            for (int tie = 0; tie < 2; tie++) {
+                for (uint32_t tid = 0; tid < 256u; tid++) {
+                    for (uint32_t i = tid; i < n; i += 256u) {
+                        bool take = tie ? sp[i] == kth : sp[i] > kth;
+                        if (take && pos < K && si[(size_t)t * K + pos++] != i) bad++;
+                    }
+                }
+            }
+        }
+    }
+    if (bad > 0) *all_ok = false;
+    printf("  [%-4s] Top-K fixed output order (single + batch, with ties) | bad=%u\n",
+           bad == 0 ? "PASS" : "FAIL", bad);
+    pr_kbuf_free(sel); pr_kbuf_free(scores);
+}
+
 /* ---------- 15. Official MXFP8 (OCP FP8 E4M3FN + UE8M0 block-32) Matvec ---------- */
 
 static double fp8_e4m3_f64(uint8_t b) {
@@ -1317,8 +1365,8 @@ static void test_dsa_topk_radix(PrKernelCtx *kctx, bool *all_ok) {
         pr_enc_dsa_topk_batch(cb, scb, &ba, slb);
         pr_batch_commit(cb, true, &ms_new);
     }
-    double scan_gb = (double)B_bench * MAX_S * sizeof(float) * 5.0 / 1e9;
-    printf("  [BENCH] DSA Top-K B=256 N=32768: radix=%.2f ms (%.1f GB/s 5-pass)\n",
+    double scan_gb = (double)B_bench * MAX_S * sizeof(float) * 6.0 / 1e9;
+    printf("  [BENCH] DSA Top-K B=256 N=32768: radix=%.2f ms (%.1f GB/s 6-pass)\n",
            ms_new, scan_gb / (ms_new / 1000.0));
 
     pr_kbuf_free(slb); pr_kbuf_free(scb);
@@ -1453,6 +1501,7 @@ int main(void) {
     test_gdp_prep(kctx, &all_ok);
     test_norms(kctx, &all_ok);
     test_dsa_topk(kctx, &all_ok);
+    test_dsa_topk_order(kctx, &all_ok);
     bench_real_lm_head(kctx);
 
     pr_kernels_destroy(kctx);
