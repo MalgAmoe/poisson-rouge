@@ -256,7 +256,7 @@ def run_fresh_gen(
         for ev in client.generate_stream(
             ids=ids, max_tokens=max_tokens, temp=0.0, min_p=0.005, eos_id=eos_id
         ):
-            if ev["ev"] == "tok":
+            if ev["ev"] == "tok" and "id" in ev:
                 if t_first is None:
                     t_first = time.perf_counter()
                 out_toks.append(int(ev["id"]))

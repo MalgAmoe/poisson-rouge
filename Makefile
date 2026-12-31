@@ -36,6 +36,10 @@ M3_LDFLAGS := $(LDFLAGS) -framework ImageIO -framework CoreGraphics
 TOK_OBJS  := $(BUILD)/src/tokenizer.o $(BUILD)/src/metal_backend.o $(BUILD)/bench/test_tokenizer.o
 TOK_BIN   := $(BUILD)/test_tokenizer
 
+# Expert cache under memory pressure
+STRESS_OBJS := $(BUILD)/src/vm_slab.o $(BUILD)/src/cache.o $(BUILD)/src/metal_backend.o $(BUILD)/bench/test_cache_stress.o
+STRESS_BIN  := $(BUILD)/test_cache_stress
+
 # Native macOS RAD-style Desktop App (C11 + ObjC ARC + Metal + CoreText)
 APP_CORE_C_SRCS := app/pr_fs.c app/pr_ui.c app/pr_tools.c app/pr_ipc.c app/pr_vault.c app/pr_editor.c app/pr_sessions.c app/pr_app.c
 APP_C_SRCS := $(APP_CORE_C_SRCS) app/pr_app_main.c
@@ -53,7 +57,7 @@ HEADERS   := include/shared_types.h include/model_format.h include/metal_backend
              app/pr_fs.h app/pr_ui_types.h app/pr_platform.h app/pr_ui.h app/pr_tools.h \
              app/pr_ipc.h app/pr_vault.h app/pr_editor.h app/pr_sessions.h app/pr_app.h
 
-.PHONY: all app inspect-ui clean asan tsan check test-kernels test-tokenizer test-python test-server test-vision test-app-tools test-app-e2e smoke-44 smoke-44-mxfp8 fetch-weights repack repack-mxfp8 repack-fp4-trunk repack-mtp repack-vision
+.PHONY: all app inspect-ui clean asan tsan check test-kernels test-tokenizer test-python test-server test-vision test-app-tools test-app-tools-asan test-app-tools-tsan test-app-e2e test-cache-stress smoke-44 smoke-44-mxfp8 fetch-weights repack repack-mxfp8 repack-fp4-trunk repack-mtp repack-vision
 
 all: $(M1_BIN) $(M1_SHADER) $(M2_BIN) $(M2_SHADER) $(M3_BIN) $(TOK_BIN)
 
@@ -112,6 +116,14 @@ $(BUILD)/%.metallib: $(BUILD)/%.air
 test-kernels: $(M2_BIN) $(M2_SHADER)
 	PR_KERNELS_METALLIB=$(M2_SHADER) $(call RUN_BIN,$(M2_BIN))
 
+$(STRESS_BIN): $(STRESS_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(STRESS_OBJS) $(LDFLAGS) -lpthread -o $@
+
+# Writes a 1.3 GB temporary experts file and deletes it afterwards
+test-cache-stress: $(STRESS_BIN) $(M1_SHADER)
+	$(call RUN_BIN,$(STRESS_BIN)) $(M1_SHADER) $(BUILD)/stress_experts.bin 15
+
 test-tokenizer: $(TOK_BIN)
 	$(call RUN_BIN,$(TOK_BIN)) weights/hf/tekken.json
 
@@ -123,6 +135,13 @@ $(BUILD)/test_app_tools: $(BUILD)/app/pr_fs.o $(BUILD)/app/pr_tools.o $(BUILD)/a
 
 test-app-tools: $(BUILD)/test_app_tools
 	$(call RUN_BIN,$(BUILD)/test_app_tools)
+
+# Same tests under sanitizers, in their own build folders. Any report fails the run.
+test-app-tools-asan:
+	$(MAKE) BUILD=$(BUILD)/asan CC="$(CC) -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer" test-app-tools
+
+test-app-tools-tsan:
+	$(MAKE) BUILD=$(BUILD)/tsan CC="$(CC) -fsanitize=thread -fno-omit-frame-pointer" test-app-tools
 
 $(BUILD)/test_app_e2e: $(BUILD)/app/pr_fs.o $(BUILD)/app/pr_ipc.o $(BUILD)/app/pr_tools.o $(BUILD)/bench/test_app_e2e.o
 	$(CC) $(BUILD)/app/pr_fs.o $(BUILD)/app/pr_ipc.o $(BUILD)/app/pr_tools.o $(BUILD)/bench/test_app_e2e.o -lpthread -o $(BUILD)/test_app_e2e
@@ -169,7 +188,7 @@ repack-mtp:
 repack-vision:
 	python3 tools/repack.py --src weights/hf --out weights/repacked-fp4-trunk --vision-only
 
-check: all test-kernels smoke-44 smoke-44-mxfp8 test-server test-python test-tokenizer
+check: all test-kernels test-cache-stress smoke-44 smoke-44-mxfp8 test-server test-python test-tokenizer
 	@echo "ALL CHECKS PASSED"
 
 asan:

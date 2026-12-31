@@ -176,6 +176,8 @@ static void *mock_restore_fail_server(void *arg) {
                     "{\"ev\":\"done\",\"reason\":\"error\",\"pos\":0,\"generated\":1,\"think_toks\":0,\"think_gc_evicted\":0,\"tok_s\":10.0,\"hits\":1,\"misses\":0,\"spec_proposed\":0,\"spec_accepted\":0,\"phys_mib\":100.0,\"pressure\":1}\n");
             } else if (ctx->mode_replay_skip_oversized || ctx->mode_replay_newest_first) {
                 mock_write_all(cfd, "{\"ev\":\"tok\",\"id\":9,\"cls\":\"content\",\"s\":\"ok\"}\n");
+                /* Leftover bytes of a cut-off character: no id, so not a token */
+                mock_write_all(cfd, "{\"ev\":\"tok\",\"cls\":\"content\",\"s\":\"\xEF\xBF\xBD\"}\n");
                 pos += 2;
                 mock_write_all(cfd,
                     "{\"ev\":\"done\",\"reason\":\"eos\",\"pos\":200,\"generated\":2,\"think_toks\":0,\"think_gc_evicted\":0,\"tok_s\":20.0,\"hits\":10,\"misses\":0,\"spec_proposed\":0,\"spec_accepted\":0,\"phys_mib\":100.0,\"pressure\":1}\n");
@@ -1965,6 +1967,12 @@ int main(void) {
             if (!busy) break;
             usleep(10000);
         }
+
+        pthread_mutex_lock(&ipc14->mu);
+        const PrTurn *reply = &ipc14->turns[ipc14->n_turns - 1];
+        assert(reply->generated == 1);
+        assert(reply->text.data && strcmp(reply->text.data, "ok\xEF\xBF\xBD") == 0);
+        pthread_mutex_unlock(&ipc14->mu);
 
         pr_ipc_destroy(ipc14);
         free(ipc14);

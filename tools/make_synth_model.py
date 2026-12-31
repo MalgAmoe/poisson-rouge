@@ -30,13 +30,19 @@ def f32_bytes(val: float, count: int) -> bytes:
 
 
 def make_bf16_pattern(n: int, scale: float, seed: int) -> bytes:
-    """Fast deterministic small-magnitude BF16 pattern (no overflow across 44 blocks)."""
+    """Fast deterministic small-magnitude BF16 pattern (no overflow across 44 blocks).
+
+    The tile length is prime so matrix rows differ. A length that divides the row width
+    makes every token embedding and every logit the same.
+    """
     rng = random.Random(seed)
-    tile = 256
-    vals = [rng.uniform(-scale, scale) for _ in range(tile)]
-    tile_b = b"".join(struct.pack("<H", (struct.unpack("<I", struct.pack("<f", v))[0] >> 16) & 0xFFFF) for v in vals)
+    tile = 65537
+    f32 = struct.pack(f"<{tile}f", *(rng.uniform(-scale, scale) for _ in range(tile)))
+    tile_b = bytearray(tile * 2)
+    tile_b[0::2] = f32[2::4]
+    tile_b[1::2] = f32[3::4]
     reps = (n + tile - 1) // tile
-    return (tile_b * reps)[: n * 2]
+    return bytes(tile_b * reps)[: n * 2]
 
 
 def main() -> int:
@@ -194,17 +200,17 @@ def main() -> int:
         f.seek(rp.PR_PAGE_16K)
         f.write(make_bf16_pattern(vocab_size * D, 0.05, 77))
 
-    # experts.bin (64 valid MXFP4 experts with realistic small scales 2^-10)
+    # experts.bin: valid MXFP4 experts with small 2^-10 scales. Every expert has different
+    # codes, so loading the wrong one changes the output.
     experts_path = out_dir / "experts.bin"
-    w1_b = bytes((j * 37) & 0xFF for j in range(rp.PR_EXPERT_W1_BYTES))
-    s1_b = bytes([117]) * rp.PR_EXPERT_W1_SCALE_BYTES  # 2^-10
-    w2_b = bytes((j * 73) & 0xFF for j in range(rp.PR_EXPERT_W2_BYTES))
+    s1_b = bytes([117]) * rp.PR_EXPERT_W1_SCALE_BYTES
     s2_b = bytes([117]) * rp.PR_EXPERT_W2_SCALE_BYTES
-    one_expert = w1_b + s1_b + w2_b + s2_b
-    assert len(one_expert) == rp.PR_EXPERT_BYTES
     with experts_path.open("wb") as f:
-        for _ in range(num_disk_experts):
-            f.write(one_expert)
+        for e in range(num_disk_experts):
+            rng = random.Random(e)
+            expert = rng.randbytes(rp.PR_EXPERT_W1_BYTES) + s1_b + rng.randbytes(rp.PR_EXPERT_W2_BYTES) + s2_b
+            assert len(expert) == rp.PR_EXPERT_BYTES
+            f.write(expert)
 
     print(
         f"Created synthetic 44-block NemoChonk model in {out_dir}:\n"

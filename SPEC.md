@@ -129,7 +129,7 @@ poisson-rouge/
 │   └── pr_tools.c                  # Workspace tools, Seatbelt sandbox, dynamic KV memory
 ├── include/ & src/         # 95.2B Metal 4 engine (vm_slab, cache, tokenizer, model, vision, server)
 ├── shaders/                # nemochonk_kernels.metal, vision_kernels.metal, ui_rect.metal, bench_kernels.metal
-├── bench/                  # Engine kernel/IO/tokenizer/vision tests + test_app_tools.c + test_app_e2e.c
+├── bench/                  # Engine kernel/IO/cache/tokenizer/vision tests + test_app_tools.c + test_app_e2e.c
 ├── tools/                  # repack.py, eval_precision.py, inspect_ui.c, test_vision_parity.py, pr_client.py
 └── docs/
     ├── DECISIONS.md        # Architecture decisions, tradeoffs & empirical harness laws

@@ -1141,11 +1141,36 @@ static const char *chan_name(TokenChan ch) {
     }
 }
 
+/* Send the bytes of a character that was cut off. They belong to tokens already sent, so the
+ * event has no "id" and clients must not count it as a token. */
+static void emit_leftover_bytes(PrServer *s, Client *c, const char *req_id_raw,
+                                TokenChan chan, Utf8Stream *u8) {
+    char piece[16];
+    size_t len = utf8_stream_flush(u8, piece, sizeof(piece));
+    if (len == 0) return;
+    StrBuf sb;
+    sb_init(&sb, 128);
+    sb_puts(&sb, "{\"ev\":\"tok\"");
+    sb_append_req_id(&sb, req_id_raw);
+    sb_puts(&sb, ",\"cls\":");
+    sb_json_str(&sb, chan_name(chan), strlen(chan_name(chan)));
+    sb_puts(&sb, ",\"s\":");
+    sb_json_str(&sb, piece, len);
+    sb_puts(&sb, "}\n");
+    server_broadcast(s, c, sb.data, sb.len);
+    sb_free(&sb);
+}
+
 static void emit_token_event(PrServer *s, Client *c, const char *req_id_raw,
                              uint32_t tid, TokenChan *chan, Utf8Stream *u8) {
     bool is_special = false;
     const char *special_str = NULL;
 
+    if ((int32_t)tid == s->think_open_id || (int32_t)tid == s->think_close_id ||
+        (int32_t)tid == s->tool_calls_id) {
+        /* Leftover bytes belong to the section before the marker */
+        emit_leftover_bytes(s, c, req_id_raw, *chan, u8);
+    }
     if ((int32_t)tid == s->think_open_id) {
         *chan = CHAN_THINK;
         is_special = true;
@@ -1164,22 +1189,6 @@ static void emit_token_event(PrServer *s, Client *c, const char *req_id_raw,
     size_t piece_len = 0;
 
     if (is_special) {
-        /* Flush any pending incomplete UTF-8 before a special control token */
-        if (u8->len > 0) {
-            piece_len = utf8_stream_flush(u8, piece, sizeof(piece));
-            if (piece_len > 0) {
-                StrBuf fsb; sb_init(&fsb, 128);
-                sb_puts(&fsb, "{\"ev\":\"tok\"");
-                sb_append_req_id(&fsb, req_id_raw);
-                sb_printf(&fsb, ",\"id\":%u,\"cls\":", tid);
-                sb_json_str(&fsb, chan_name(*chan), strlen(chan_name(*chan)));
-                sb_puts(&fsb, ",\"s\":");
-                sb_json_str(&fsb, piece, piece_len);
-                sb_puts(&fsb, "}\n");
-                server_broadcast(s, c, fsb.data, fsb.len);
-                sb_free(&fsb);
-            }
-        }
         piece_len = strlen(special_str);
         memcpy(piece, special_str, piece_len + 1u);
     } else if (s->tok) {
@@ -1829,22 +1838,7 @@ static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
     }
 
     /* Flush any trailing partial UTF-8 bytes */
-    if (s->tok && u8.len > 0) {
-        char rem_utf8[16];
-        size_t rlen = utf8_stream_flush(&u8, rem_utf8, sizeof(rem_utf8));
-        if (rlen > 0) {
-            StrBuf fsb; sb_init(&fsb, 128);
-            sb_puts(&fsb, "{\"ev\":\"tok\"");
-            sb_append_req_id(&fsb, cmd->req_id_raw);
-            sb_puts(&fsb, ",\"id\":0,\"cls\":");
-            sb_json_str(&fsb, chan_name(chan), strlen(chan_name(chan)));
-            sb_puts(&fsb, ",\"s\":");
-            sb_json_str(&fsb, rem_utf8, rlen);
-            sb_puts(&fsb, "}\n");
-            server_broadcast(s, c, fsb.data, fsb.len);
-            sb_free(&fsb);
-        }
-    }
+    emit_leftover_bytes(s, c, cmd->req_id_raw, chan, &u8);
 
     PrProcMemStats mem = {0};
     pr_proc_mem_stats(&mem);

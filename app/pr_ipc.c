@@ -1139,8 +1139,8 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
 
     if (strcmp(ev.data, "tok") == 0) {
         ipc->state = PR_CONN_STREAMING;
-        uint32_t tid = 0;
-        json_get_u32(line, "id", &tid);
+        /* No "id": leftover bytes of a cut-off character, not a token */
+        int n_tok = json_find_key(line, "id") ? 1 : 0;
         json_get_str(line, "cls", &cls);
         json_get_str(line, "s", &s);
         bool is_special = (json_find_key(line, "special") != NULL);
@@ -1151,7 +1151,7 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
             ipc->stream_win_t0 = now;
             ipc->stream_win_toks = 0;
         }
-        ipc->stream_win_toks++;
+        ipc->stream_win_toks += n_tok;
         double dt_win = now - ipc->stream_win_t0;
         if (dt_win >= 0.35 && ipc->stream_win_toks >= 2) {
             float live_ts = (float)((double)ipc->stream_win_toks / dt_win);
@@ -1171,24 +1171,24 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
 
         if (ipc->compact_capturing) {
             /* Internal compaction capture: keep ONLY visible content tokens, ignore [THINK]/[TOOL_CALLS] */
-            ipc->pos++;
+            ipc->pos += (uint32_t)n_tok;
             if (!is_special && s.data && (!cls.data || strcmp(cls.data, "content") == 0)) {
                 pr_str_append(&ipc->compact_buf, s.data, s.len);
             }
         } else if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
             PrTurn *t = &ipc->turns[ipc->n_turns - 1];
-            t->generated++;
-            ipc->pos++;
+            t->generated += (uint32_t)n_tok;
+            ipc->pos += (uint32_t)n_tok;
             if (cls.data && strcmp(cls.data, "think") == 0) {
-                ipc->active_think_tokens++;
-                t->think_toks++;
+                ipc->active_think_tokens += (uint32_t)n_tok;
+                t->think_toks += (uint32_t)n_tok;
                 if (t->active_think_idx < 0 || t->active_think_idx >= t->n_trace) {
                     PrTraceItem *ti = turn_add_trace_item(t, PR_TRACE_THINK, t->cur_step > 0 ? t->cur_step : 1);
                     if (ti) t->active_think_idx = t->n_trace - 1;
                     if (t->think.len > 0) pr_str_append(&t->think, "\n", 1);
                 }
                 if (t->active_think_idx >= 0 && t->active_think_idx < t->n_trace) {
-                    t->trace[t->active_think_idx].tokens++;
+                    t->trace[t->active_think_idx].tokens += (uint32_t)n_tok;
                     if (!is_special && s.data) {
                         pr_str_append(&t->trace[t->active_think_idx].text, s.data, s.len);
                     }

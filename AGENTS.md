@@ -24,7 +24,8 @@ If a change renames or removes something mentioned here, update this file in the
 ## Verification
 
 - Build: `make app build/inspect_ui build/test_app_tools build/test_app_e2e` (must compile with 0 warnings)
-- App unit & concurrency tests: `make test-app-tools` (plus ASan/UBSan and TSan when touching `app/` or threading)
+- App unit & concurrency tests: `make test-app-tools` (plus `make test-app-tools-asan test-app-tools-tsan` when touching `app/` or threading)
+- Expert cache under memory pressure: `make test-cache-stress` when touching `src/cache.c` or `src/vm_slab.c` (writes a 1.3 GB temporary file)
 - UI scenarios: `make inspect-ui`
 - Engine suites: `make test-kernels test-tokenizer test-python test-server test-app-e2e test-vision smoke-44` (`test-vision` requires `numpy` in the Python environment if testing real vision weights; synthetic parity runs in pure Python)
 - Always add a regression test for every bug fix, and report what was run vs. only read.

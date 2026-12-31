@@ -22,7 +22,10 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, Iterable
+
+
+EXPERT_BYTES = 3342336  # PR_EXPERT_BYTES in include/shared_types.h
 
 
 class PoissonRougeError(RuntimeError):
@@ -303,6 +306,12 @@ class PoissonRougeClient:
                     self._proc.wait(timeout=5)
 
 
+def token_ids(events: Iterable[dict[str, Any]]) -> list[int]:
+    """Ids of generated tokens. A tok event without an id carries the leftover bytes of a
+    character that was cut off, not a token."""
+    return [ev["id"] for ev in events if ev["ev"] == "tok" and "id" in ev]
+
+
 def run_server_test(
     binary: Path,
     model_dir: Path,
@@ -372,26 +381,14 @@ def run_server_test(
             assert ck["pos"] == len(prompt)
 
             # Reference: generate 4 greedy tokens in one go
-            ref_toks = [
-                ev["id"]
-                for ev in c1.generate_stream(max_tokens=4, temp=0.0, spec_draft=0)
-                if ev["ev"] == "tok"
-            ]
+            ref_toks = token_ids(c1.generate_stream(max_tokens=4, temp=0.0, spec_draft=0))
             assert len(ref_toks) == 4, ref_toks
 
             # Restore "base" and verify split generate(2) + generate(2) == ref_toks bit-for-bit!
             rs = c1.restore(name="base")
             assert rs["pos"] == len(prompt)
-            part1 = [
-                ev["id"]
-                for ev in c1.generate_stream(max_tokens=2, temp=0.0, spec_draft=0)
-                if ev["ev"] == "tok"
-            ]
-            part2 = [
-                ev["id"]
-                for ev in c1.generate_stream(max_tokens=2, temp=0.0, spec_draft=0)
-                if ev["ev"] == "tok"
-            ]
+            part1 = token_ids(c1.generate_stream(max_tokens=2, temp=0.0, spec_draft=0))
+            part2 = token_ids(c1.generate_stream(max_tokens=2, temp=0.0, spec_draft=0))
             assert part1 + part2 == ref_toks, f"Split parity mismatch: {part1 + part2} != {ref_toks}"
 
             # 3. Hot client reconnect (simulates restarting harness/UI without reloading model)
@@ -427,9 +424,7 @@ def run_server_test(
                 obs_events.append(oe)
                 if oe["ev"] == "done":
                     break
-            assert [e["id"] for e in obs_events if e["ev"] == "tok"] == [
-                e["id"] for e in gen_events if e["ev"] == "tok"
-            ]
+            assert token_ids(obs_events) == token_ids(gen_events)
             assert obs_events[-1]["reason"] == "cancelled"
 
             # 5. Top-K + Score parity check on socket
@@ -469,6 +464,17 @@ def run_server_test(
             # Restoring good checkpoint still works cleanly afterwards
             c2.restore(name="base")
             assert c2.status()["pos"] == len(prompt)
+            assert c2.top(k=5) == top_items, "Output changed after a failed restore"
+
+            # 5d. A reply cut off inside a character: the leftover bytes must not look like a token
+            if tekken and tekken.exists():
+                cut_off = 0
+                for _ in range(300):
+                    c2.restore(name="base")
+                    evs = list(c2.generate_stream(max_tokens=1, temp=1.0, min_p=0.0))
+                    cut_off += sum(1 for ev in evs if ev["ev"] == "tok" and "id" not in ev)
+                    assert len(token_ids(evs)) == evs[-1]["generated"], evs
+                assert cut_off > 0, "No reply ended inside a character, so this check tested nothing"
 
             # 6. Native C11 tokenizer append (only when tekken vocab fits synthetic/real model)
             if tekken and tekken.exists() and vocab >= 262144:
@@ -487,13 +493,31 @@ def run_server_test(
                 allow_missing_experts=True,
                 stderr=subprocess.DEVNULL,
             )
-            io_toks = [
-                ev["id"]
-                for ev in c_io.generate_stream(ids=prompt, max_tokens=4, temp=0.0, spec_draft=0)
-                if ev["ev"] == "tok"
-            ]
+            io_toks = token_ids(c_io.generate_stream(ids=prompt, max_tokens=4, temp=0.0, spec_draft=0))
             assert io_toks == ref_toks, f"stdio vs sock mismatch: {io_toks} != {ref_toks}"
             c_io.close()
+
+            # 8. Same model with every expert moved one place: the output must change, otherwise
+            # none of these checks would notice the engine loading the wrong expert.
+            moved_dir = tdir / "moved_experts"
+            moved_dir.mkdir()
+            for src in model_dir.iterdir():
+                if src.name != "experts.bin":
+                    (moved_dir / src.name).symlink_to(src.resolve())
+            raw_experts = (model_dir / "experts.bin").read_bytes()
+            (moved_dir / "experts.bin").write_bytes(raw_experts[EXPERT_BYTES:] + raw_experts[:EXPERT_BYTES])
+            long_prompt = [(i * 37 + 11) % vocab for i in range(100)]
+            tops = []
+            for mdir in (model_dir, model_dir, moved_dir):
+                c_io = PoissonRougeClient.spawn(
+                    binary, mdir, metallib=metallib, chunks=1, max_seq=256,
+                    allow_missing_experts=True, stderr=subprocess.DEVNULL,
+                )
+                c_io.append(ids=long_prompt, reset=True)
+                tops.append(c_io.top(k=5))
+                c_io.close()
+            assert tops[0] == tops[1], f"Same model gave different output: {tops[0]} != {tops[1]}"
+            assert tops[0] != tops[2], f"Wrong experts did not change the output: {tops[0]}"
 
             print(
                 f"[PASS] native NDJSON server (AF_UNIX + stdio): "
