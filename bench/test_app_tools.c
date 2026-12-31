@@ -42,6 +42,8 @@ typedef struct {
     int  saw_oversized_replayed;
     int  saw_oldest_tok_appended;
     int  saw_newest_tok_appended;
+    int  saw_old_pair_appended;
+    int  saw_big_tok_appended;
     bool mode_compact_rollback_fail;
     bool mode_utf8_and_tok_fail;
     bool mode_midturn_compact_lost;
@@ -85,6 +87,8 @@ static void *mock_restore_fail_server(void *arg) {
                 else if (strstr(line, "OLD_TURN_ASST")) { tid = 1002; cnt = 20; }
                 else if (strstr(line, "NEW_TURN_USER")) { tid = 2001; cnt = 20; }
                 else if (strstr(line, "NEW_TURN_ASST")) { tid = 2002; cnt = 20; }
+                else if (strstr(line, "BIG_TURN_USER")) { tid = 4001; cnt = 60; }
+                else if (strstr(line, "BIG_TURN_ASST")) { tid = 4002; cnt = 20; }
                 char resp[512];
                 size_t off = (size_t)snprintf(resp, sizeof(resp), "{\"ev\":\"ok\",\"op\":\"tokenize\",\"ids\":[");
                 for (int k = 0; k < cnt; k++) {
@@ -126,6 +130,8 @@ static void *mock_restore_fail_server(void *arg) {
             if (ctx->mode_replay_newest_first) {
                 if (strstr(line, "1001") || strstr(line, "1002")) ctx->saw_oldest_tok_appended++;
                 if (strstr(line, "2001") && strstr(line, "2002")) ctx->saw_newest_tok_appended++;
+                if (strstr(line, "1001") && strstr(line, "1002")) ctx->saw_old_pair_appended++;
+                if (strstr(line, "4001") || strstr(line, "4002")) ctx->saw_big_tok_appended++;
             }
             if (strstr(line, "\"reset\":true")) pos = 120;
             else pos += 30;
@@ -1905,8 +1911,9 @@ int main(void) {
         printf("[OK] flush_pending_failed marks kv_needs_sync=true & invalidates damaged KV\n");
     }
 
-    /* 35. sync_session_kv token-budget overflow keeps NEWEST turns and drops OLDEST turns */
-    {
+    /* 35. sync_session_kv token-budget overflow keeps NEWEST turns and drops OLDEST turns;
+     *     an oversized user turn is dropped together with its reply (never an answer without its question) */
+    for (int big_case = 0; big_case < 2; big_case++) {
         char sock_p[104];
         snprintf(sock_p, sizeof(sock_p), "/tmp/pr_mock_new_%d.sock", (int)getpid());
         unlink(sock_p);
@@ -1932,7 +1939,9 @@ int main(void) {
 
         /* max_seq=1200, base pos=120 => max_replay_toks = 56.
          * Each turn tokenizes to 21-22 tokens; 2 turns fit (43 <= 56), 3 turns don't (64 > 56).
-         * Must keep NEW_TURN_USER + NEW_TURN_ASST and drop OLD_TURN_USER + OLD_TURN_ASST. */
+         * big_case=0: must keep NEW_TURN_USER + NEW_TURN_ASST and drop OLD_TURN_USER + OLD_TURN_ASST.
+         * big_case=1: BIG_TURN_USER (60 toks) can never fit, so BIG_TURN_ASST goes too, and the
+         *             budget it used is given back so both OLD turns fit again. */
         pthread_mutex_lock(&ipc14->mu);
         ipc14->max_seq = 1200;
         ipc14->kv_needs_sync = true;
@@ -1943,9 +1952,9 @@ int main(void) {
         ipc14->turns[1].role = PR_TURN_ASSISTANT;
         pr_str_append(&ipc14->turns[1].text, "OLD_TURN_ASST", 13);
         ipc14->turns[2].role = PR_TURN_USER;
-        pr_str_append(&ipc14->turns[2].text, "NEW_TURN_USER", 13);
+        pr_str_append(&ipc14->turns[2].text, big_case ? "BIG_TURN_USER" : "NEW_TURN_USER", 13);
         ipc14->turns[3].role = PR_TURN_ASSISTANT;
-        pr_str_append(&ipc14->turns[3].text, "NEW_TURN_ASST", 13);
+        pr_str_append(&ipc14->turns[3].text, big_case ? "BIG_TURN_ASST" : "NEW_TURN_ASST", 13);
         pthread_mutex_unlock(&ipc14->mu);
 
         assert(pr_ipc_send_user_message(ipc14, "follow-up"));
@@ -1963,9 +1972,15 @@ int main(void) {
         close(lfd);
         unlink(sock_p);
 
-        assert(mctx.saw_newest_tok_appended >= 1);
-        assert(mctx.saw_oldest_tok_appended == 0);
-        printf("[OK] sync_session_kv token-budget overflow keeps newest turns & drops oldest\n");
+        if (big_case) {
+            assert(mctx.saw_big_tok_appended == 0);
+            assert(mctx.saw_old_pair_appended >= 1);
+            printf("[OK] sync_session_kv drops the reply together with an oversized user turn\n");
+        } else {
+            assert(mctx.saw_newest_tok_appended >= 1);
+            assert(mctx.saw_oldest_tok_appended == 0);
+            printf("[OK] sync_session_kv token-budget overflow keeps newest turns & drops oldest\n");
+        }
     }
 
     pr_tools_destroy(&tools);

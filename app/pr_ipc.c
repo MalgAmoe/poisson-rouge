@@ -1693,6 +1693,13 @@ static bool sync_session_kv(PrIpc *ipc, int replay_limit) {
                 if (tl == 0) continue;
                 if (tl > max_replay_toks) {
                     skipped_oversized++;
+                    /* Drop the reply to a skipped user turn too: never replay an answer without its question */
+                    if (snaps[i].role == PR_TURN_USER && i + 1 < n_snaps &&
+                        keep_tok[i + 1] && snaps[i + 1].role == PR_TURN_ASSISTANT) {
+                        keep_tok[i + 1] = false;
+                        tok_used -= per_turn[i + 1].len;
+                        skipped_oversized++;
+                    }
                     continue;
                 }
                 if (tok_used + tl > max_replay_toks) {
