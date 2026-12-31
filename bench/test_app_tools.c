@@ -1991,6 +1991,86 @@ int main(void) {
         }
     }
 
+    /* 36. Whenever the base prompt has to be rebuilt, the chat is replayed after it:
+     *     the engine died and came back, or read-only / tools was switched mid-chat */
+    for (int cause = 0; cause < 3; cause++) {
+        char sock_p[104];
+        snprintf(sock_p, sizeof(sock_p), "/tmp/pr_mock_forget_%d.sock", (int)getpid());
+        unlink(sock_p);
+        int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        assert(lfd >= 0);
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_p);
+        assert(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+        assert(listen(lfd, 1) == 0);
+
+        MockRestoreFailCtx mctx = {0};
+        mctx.listen_fd = lfd;
+        mctx.mode_replay_skip_oversized = true;
+        pthread_t sth;
+        assert(pthread_create(&sth, NULL, mock_restore_fail_server, &mctx) == 0);
+
+        PrIpc *ipc15 = calloc(1, sizeof(PrIpc));
+        assert(ipc15 != NULL);
+        pr_ipc_init(ipc15, NULL, sock_p, tmp_dir);
+        assert(pr_ipc_connect(ipc15));
+        usleep(100000);
+
+        pthread_mutex_lock(&ipc15->mu);
+        ipc15->pos = 500;
+        ipc15->base_initialized = true;
+        ipc15->n_turns = 2;
+        ipc15->turns[0].role = PR_TURN_USER;
+        pr_str_append(&ipc15->turns[0].text, "KEEP_TURN_ONE_MARKER", 20);
+        ipc15->turns[1].role = PR_TURN_ASSISTANT;
+        pr_str_append(&ipc15->turns[1].text, "first reply", 11);
+        pthread_mutex_unlock(&ipc15->mu);
+
+        if (cause == 0) {
+            pthread_mutex_lock(&ipc15->mu);
+            shutdown(ipc15->sock_fd, SHUT_RDWR);
+            pthread_mutex_unlock(&ipc15->mu);
+            pthread_join(sth, NULL);
+            bool offline = false;
+            for (int wait_i = 0; wait_i < 200 && !offline; wait_i++) {
+                usleep(10000);
+                pthread_mutex_lock(&ipc15->mu);
+                offline = (ipc15->sock_fd < 0);
+                pthread_mutex_unlock(&ipc15->mu);
+            }
+            assert(offline);
+            /* The saved state on disk is still good: nothing may overwrite it with the new engine's */
+            assert(ipc15->kv_needs_sync);
+            assert(pthread_create(&sth, NULL, mock_restore_fail_server, &mctx) == 0);
+            assert(pr_ipc_connect(ipc15));
+        } else if (cause == 1) {
+            pr_ipc_set_read_only(ipc15, true);
+        } else {
+            pr_ipc_set_tools_enabled(ipc15, false);
+        }
+
+        assert(pr_ipc_send_user_message(ipc15, "follow-up"));
+        for (int wait_i = 0; wait_i < 200; wait_i++) {
+            pthread_mutex_lock(&ipc15->mu);
+            bool busy = ipc15->agent_busy;
+            pthread_mutex_unlock(&ipc15->mu);
+            if (!busy) break;
+            usleep(10000);
+        }
+        pr_ipc_destroy(ipc15);
+        free(ipc15);
+        pthread_join(sth, NULL);
+        close(lfd);
+        unlink(sock_p);
+        if (mctx.saw_turn1_replayed < 1) {
+            fprintf(stderr, "[FAIL] chat not replayed after base rebuild (cause %d)\n", cause);
+            return 1;
+        }
+    }
+    printf("[OK] chat is replayed after an engine crash, a read-only switch and a tools switch\n");
+
     pr_tools_destroy(&tools);
 
     /* Cleanup temp dirs */

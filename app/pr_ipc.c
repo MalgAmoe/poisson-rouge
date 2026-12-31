@@ -1025,15 +1025,12 @@ static bool rpc_restore(PrIpc *ipc, const char *path) {
 
 /* ---------- Base Context Init with Full GDN+MQA `.prckpt` Caching ---------- */
 
-static bool ensure_base_context(PrIpc *ipc, bool force_reset) {
+static bool rebuild_base_context(PrIpc *ipc) {
     pthread_mutex_lock(&ipc->mu);
-    bool need = force_reset || !ipc->base_initialized || ipc->pos == 0;
     char eff[16];
     snprintf(eff, sizeof(eff), "%s", ipc->effort);
     bool use_tools = ipc->tools_enabled;
     pthread_mutex_unlock(&ipc->mu);
-
-    if (!need) return true;
 
     PrBuf sys_p = {0}, tools_j = {0};
     pr_tools_build_system_prompt(&ipc->tools, &sys_p);
@@ -1433,6 +1430,10 @@ static void *ipc_reader_main(void *arg) {
     }
     ipc->restore_in_flight = false;
     ipc->state = PR_CONN_OFFLINE;
+    /* The engine may be gone together with the chat's context. Until it is replayed, nothing may
+     * save the new engine's empty state over the chat's checkpoint. */
+    ipc->base_initialized = false;
+    if (ipc->n_turns > 0) ipc->kv_needs_sync = true;
     ipc->rpc_done = true;
     ipc->rpc_ok = false;
     pthread_cond_broadcast(&ipc->rpc_cv);
@@ -1570,14 +1571,15 @@ static bool sync_session_kv(PrIpc *ipc, int replay_limit) {
     while (ipc->restore_in_flight && ipc->sock_fd >= 0) {
         pthread_cond_wait(&ipc->rpc_cv, &ipc->mu);
     }
-    bool needs = ipc->kv_needs_sync;
+    /* Rebuilding the base prompt wipes the engine's context, so the chat must be replayed too */
+    bool needs = ipc->kv_needs_sync || !ipc->base_initialized || ipc->pos == 0;
     char ckpt[1024] = {0};
     if (ipc->pending_restore_ckpt[0]) {
         snprintf(ckpt, sizeof(ckpt), "%s", ipc->pending_restore_ckpt);
     }
     pthread_mutex_unlock(&ipc->mu);
 
-    if (!needs) return ensure_base_context(ipc, false);
+    if (!needs) return true;
 
     /* Fast path: hot restore exact 40-GDN + 8-SparseMQA .prckpt in ~25ms */
     if (ckpt[0] && access(ckpt, R_OK) == 0 && rpc_restore(ipc, ckpt)) {
@@ -1593,7 +1595,7 @@ static bool sync_session_kv(PrIpc *ipc, int replay_limit) {
     }
 
     /* Fallback path: .prckpt missing -> restore base_state and replay recent JSON turns into KV */
-    if (!ensure_base_context(ipc, true)) return false;
+    if (!rebuild_base_context(ipc)) return false;
 
     TailTurnSnap *snaps = NULL;
     int n_snaps = 0;
@@ -1969,7 +1971,7 @@ static bool perform_compaction(PrIpc *ipc, const char *reason, bool is_manual, i
         pr_buf_free(&xscript);
     }
 
-    bool rebuilt = ensure_base_context(ipc, true);
+    bool rebuilt = rebuild_base_context(ipc);
     if (rebuilt) {
         pthread_mutex_lock(&ipc->mu);
         int active_bg = pr_tools_active_jobs(&ipc->tools);
