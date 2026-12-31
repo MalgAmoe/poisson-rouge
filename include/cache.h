@@ -164,6 +164,7 @@ uint32_t pr_cache_resident_experts(const PrExpertCache *cache);
 PrMetalBuf   *pr_cache_sparse_buffer(const PrExpertCache *cache);
 PrMetalEvent *pr_cache_io_event(const PrExpertCache *cache);
 PrMetalEvent *pr_cache_prefill_io_event(const PrExpertCache *cache, uint32_t ring_half);
+bool          pr_cache_consume_io_error(PrExpertCache *cache);
 void          pr_cache_get_stats(const PrExpertCache *cache, PrCacheStats *out);
 void          pr_cache_reset_stats(PrExpertCache *cache);
 

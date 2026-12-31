@@ -33,7 +33,11 @@ typedef struct {
     int  saw_kv_evict;
     int  saw_session_ckpt;
     int  saw_restore_fail;
+    int  saw_utf8_repl;
+    int  saw_raw_latin1;
+    int  saw_empty_tool_append;
     bool mode_compact_rollback_fail;
+    bool mode_utf8_and_tok_fail;
 } MockRestoreFailCtx;
 
 static void mock_write_all(int fd, const char *s) {
@@ -60,8 +64,22 @@ static void *mock_restore_fail_server(void *arg) {
             snprintf(resp, sizeof(resp), "{\"ev\":\"status\",\"pos\":%u,\"max_seq\":65536,\"phys_mib\":100.0,\"pressure\":1}\n", pos);
             mock_write_all(cfd, resp);
         } else if (strstr(line, "\"op\":\"tokenize\"")) {
-            mock_write_all(cfd, "{\"ev\":\"ok\",\"op\":\"tokenize\",\"ids\":[10,11,12]}\n");
+            if (ctx->mode_utf8_and_tok_fail) {
+                if (strstr(line, "\xEF\xBF\xBD")) ctx->saw_utf8_repl++;
+                if (strchr(line, (char)0xE9) != NULL) ctx->saw_raw_latin1++;
+                if (strstr(line, "Caf")) {
+                    /* Simulate tokenize_failed on tool result to ensure app stops instead of sending empty [TOOL_RESULTS] */
+                    mock_write_all(cfd, "{\"ev\":\"err\",\"msg\":\"tokenize_failed\"}\n");
+                } else {
+                    mock_write_all(cfd, "{\"ev\":\"ok\",\"op\":\"tokenize\",\"ids\":[10,11,12]}\n");
+                }
+            } else {
+                mock_write_all(cfd, "{\"ev\":\"ok\",\"op\":\"tokenize\",\"ids\":[10,11,12]}\n");
+            }
         } else if (strstr(line, "\"op\":\"append\"")) {
+            if (ctx->mode_utf8_and_tok_fail && strstr(line, "[11,12]")) {
+                ctx->saw_empty_tool_append++;
+            }
             if (strstr(line, "\"reset\":true")) pos = 120;
             else pos += 30;
             char resp[160];
@@ -74,6 +92,15 @@ static void *mock_restore_fail_server(void *arg) {
                 char resp[256];
                 snprintf(resp, sizeof(resp),
                          "{\"ev\":\"done\",\"reason\":\"eos\",\"pos\":%u,\"generated\":5,\"think_toks\":0,\"think_gc_evicted\":0,\"tok_s\":20.0,\"hits\":10,\"misses\":0,\"spec_proposed\":0,\"spec_accepted\":0,\"phys_mib\":100.0,\"pressure\":1}\n",
+                         pos);
+                mock_write_all(cfd, resp);
+            } else if (ctx->mode_utf8_and_tok_fail) {
+                mock_write_all(cfd,
+                    "{\"ev\":\"tok\",\"id\":9,\"cls\":\"tool\",\"s\":\"[TOOL_CALLS]read_file[ARGS]{\\\"path\\\":\\\"latin1.txt\\\"}\"}\n");
+                pos += 10;
+                char resp[256];
+                snprintf(resp, sizeof(resp),
+                         "{\"ev\":\"done\",\"reason\":\"eos\",\"pos\":%u,\"generated\":10,\"think_toks\":0,\"think_gc_evicted\":0,\"tok_s\":20.0,\"hits\":10,\"misses\":0,\"spec_proposed\":0,\"spec_accepted\":0,\"phys_mib\":100.0,\"pressure\":1}\n",
                          pos);
                 mock_write_all(cfd, resp);
             } else {
@@ -1338,6 +1365,70 @@ int main(void) {
         pr_ipc_destroy(ipc5);
         free(ipc5);
         printf("[OK] Rule 4 PrIpc busy & turn_finished_flag guards block unsafe UI mutations\n");
+    }
+
+    /* 29. UTF-8 sanitization in NDJSON + rpc_tokenize failure stops turn (never sends empty tool result) */
+    {
+        char l1_p[512];
+        snprintf(l1_p, sizeof(l1_p), "%s/latin1.txt", tmp_dir);
+        FILE *lf = fopen(l1_p, "wb");
+        assert(lf != NULL);
+        fwrite("Caf\xe9 au lait\n", 1, 13, lf);
+        fclose(lf);
+
+        char sock_p[104];
+        snprintf(sock_p, sizeof(sock_p), "/tmp/pr_mock_u8_%d.sock", (int)getpid());
+        unlink(sock_p);
+        int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        assert(lfd >= 0);
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_p);
+        assert(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+        assert(listen(lfd, 1) == 0);
+
+        MockRestoreFailCtx mctx = {0};
+        mctx.listen_fd = lfd;
+        mctx.mode_utf8_and_tok_fail = true;
+
+        pthread_t sth;
+        assert(pthread_create(&sth, NULL, mock_restore_fail_server, &mctx) == 0);
+
+        PrIpc *ipc6 = calloc(1, sizeof(PrIpc));
+        assert(ipc6 != NULL);
+        pr_ipc_init(ipc6, NULL, sock_p, tmp_dir);
+        assert(pr_ipc_connect(ipc6));
+        pthread_mutex_lock(&ipc6->mu);
+        ipc6->base_initialized = true;
+        ipc6->sys_tokens = 120;
+        ipc6->pos = 120;
+        pthread_mutex_unlock(&ipc6->mu);
+
+        assert(pr_ipc_send_user_message(ipc6, "read latin1 file"));
+        for (int wait_i = 0; wait_i < 200; wait_i++) {
+            pthread_mutex_lock(&ipc6->mu);
+            bool busy = ipc6->agent_busy;
+            pthread_mutex_unlock(&ipc6->mu);
+            if (!busy) break;
+            usleep(10000);
+        }
+
+        pthread_mutex_lock(&ipc6->mu);
+        assert(!ipc6->agent_busy);
+        assert(strstr(ipc6->status_msg, "failed to tokenize") != NULL);
+        pthread_mutex_unlock(&ipc6->mu);
+
+        pr_ipc_destroy(ipc6);
+        free(ipc6);
+        pthread_join(sth, NULL);
+        close(lfd);
+        unlink(sock_p);
+
+        assert(mctx.saw_utf8_repl >= 1);
+        assert(mctx.saw_raw_latin1 == 0);
+        assert(mctx.saw_empty_tool_append == 0);
+        printf("[OK] Latin-1 sanitized to U+FFFD in NDJSON & rpc_tokenize failure halts cleanly\n");
     }
 
     pr_tools_destroy(&tools);

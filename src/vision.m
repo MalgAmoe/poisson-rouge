@@ -225,9 +225,12 @@ static uint8_t *decode_and_resize_to_rgb(
         if (pno > total_pages) pno = total_pages;
         CGPDFPageRef page = CGPDFDocumentGetPage(pdf, pno);
         CGRect media = CGPDFPageGetBoxRect(page, kCGPDFMediaBox);
+        int rot = ((CGPDFPageGetRotationAngle(page) % 360) + 360) % 360;
+        double eff_w = (rot == 90 || rot == 270) ? media.size.height : media.size.width;
+        double eff_h = (rot == 90 || rot == 270) ? media.size.width  : media.size.height;
         /* Render PDFs at high readability (~2x points up to max_dim) */
-        uint32_t src_w = (uint32_t)fmax(1.0, round(media.size.width * 2.0));
-        uint32_t src_h = (uint32_t)fmax(1.0, round(media.size.height * 2.0));
+        uint32_t src_w = (uint32_t)fmax(1.0, round(eff_w * 2.0));
+        uint32_t src_h = (uint32_t)fmax(1.0, round(eff_h * 2.0));
         compute_target_dims(src_w, src_h, unit, max_dim, &tw, &th);
 
         rgba = calloc((size_t)tw * th * 4u, 1);
@@ -238,8 +241,9 @@ static uint8_t *decode_and_resize_to_rgb(
                 CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
                 CGContextFillRect(ctx, CGRectMake(0, 0, tw, th));
                 CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
-                CGContextScaleCTM(ctx, (CGFloat)tw / media.size.width, (CGFloat)th / media.size.height);
-                CGContextTranslateCTM(ctx, -media.origin.x, -media.origin.y);
+                CGAffineTransform xform = CGPDFPageGetDrawingTransform(
+                    page, kCGPDFMediaBox, CGRectMake(0, 0, tw, th), 0, true);
+                CGContextConcatCTM(ctx, xform);
                 CGContextDrawPDFPage(ctx, page);
                 CGContextRelease(ctx);
             } else {
@@ -255,6 +259,15 @@ static uint8_t *decode_and_resize_to_rgb(
             set_err(err_buf, err_cap, "failed to open image '%s'", path);
             return NULL;
         }
+        int orient = 1;
+        CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+        if (props) {
+            CFNumberRef onum = (CFNumberRef)CFDictionaryGetValue(props, kCGImagePropertyOrientation);
+            if (onum) CFNumberGetValue(onum, kCFNumberIntType, &orient);
+            CFRelease(props);
+        }
+        if (orient < 1 || orient > 8) orient = 1;
+
         CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
         CFRelease(src);
         if (!img) {
@@ -262,14 +275,17 @@ static uint8_t *decode_and_resize_to_rgb(
             set_err(err_buf, err_cap, "failed to decode image '%s'", path);
             return NULL;
         }
-        uint32_t src_w = (uint32_t)CGImageGetWidth(img);
-        uint32_t src_h = (uint32_t)CGImageGetHeight(img);
-        if (src_w == 0 || src_h == 0) {
+        uint32_t raw_w = (uint32_t)CGImageGetWidth(img);
+        uint32_t raw_h = (uint32_t)CGImageGetHeight(img);
+        if (raw_w == 0 || raw_h == 0) {
             CGImageRelease(img);
             CGColorSpaceRelease(cs);
             set_err(err_buf, err_cap, "image '%s' has empty dimensions", path);
             return NULL;
         }
+        bool swapped = (orient >= 5 && orient <= 8);
+        uint32_t src_w = swapped ? raw_h : raw_w;
+        uint32_t src_h = swapped ? raw_w : raw_h;
         compute_target_dims(src_w, src_h, unit, max_dim, &tw, &th);
         rgba = calloc((size_t)tw * th * 4u, 1);
         if (rgba) {
@@ -280,7 +296,42 @@ static uint8_t *decode_and_resize_to_rgb(
                 CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
                 CGContextFillRect(ctx, CGRectMake(0, 0, tw, th));
                 CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
-                CGContextDrawImage(ctx, CGRectMake(0, 0, tw, th), img);
+                CGFloat W = (CGFloat)tw, H = (CGFloat)th;
+                CGRect draw_rect = swapped ? CGRectMake(0, 0, H, W) : CGRectMake(0, 0, W, H);
+                switch (orient) {
+                    case 2: /* Flip H */
+                        CGContextTranslateCTM(ctx, W, 0);
+                        CGContextScaleCTM(ctx, -1.0, 1.0);
+                        break;
+                    case 3: /* 180 deg */
+                        CGContextTranslateCTM(ctx, W, H);
+                        CGContextRotateCTM(ctx, M_PI);
+                        break;
+                    case 4: /* Flip V */
+                        CGContextTranslateCTM(ctx, 0, H);
+                        CGContextScaleCTM(ctx, 1.0, -1.0);
+                        break;
+                    case 5: /* Transpose (LeftTop) */
+                        CGContextTranslateCTM(ctx, W, H);
+                        CGContextScaleCTM(ctx, 1.0, -1.0);
+                        CGContextRotateCTM(ctx, M_PI_2);
+                        break;
+                    case 6: /* 90 deg CW (RightTop — standard phone portrait) */
+                        CGContextTranslateCTM(ctx, 0, H);
+                        CGContextRotateCTM(ctx, -M_PI_2);
+                        break;
+                    case 7: /* Transverse (RightBottom) */
+                        CGContextScaleCTM(ctx, 1.0, -1.0);
+                        CGContextRotateCTM(ctx, -M_PI_2);
+                        break;
+                    case 8: /* 90 deg CCW (LeftBottom) */
+                        CGContextTranslateCTM(ctx, W, 0);
+                        CGContextRotateCTM(ctx, M_PI_2);
+                        break;
+                    default:
+                        break;
+                }
+                CGContextDrawImage(ctx, draw_rect, img);
                 CGContextRelease(ctx);
             } else {
                 free(rgba);

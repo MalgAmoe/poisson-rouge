@@ -268,7 +268,9 @@ struct PrModel {
     PrMetalBuf    *kv_v[8];         /* [max_seq, 256] FP32 */
     uint32_t       n_mqa_layers;
     uint32_t       n_gdp_layers;
-    uint32_t       available_experts_cap; /* For tiny synthetic tests */
+    uint32_t       n_moe_layers;
+    uint32_t       available_experts_cap; /* For explicit --allow-missing-experts synthetic tests */
+    bool           allow_missing_experts;
 
     /* Multi-turn prefix snapshot (~30.2 MiB GDP + conv1d states; SparseMQA KV is append-only) */
     uint32_t          snap_pos;
@@ -685,6 +687,11 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
         pr_model_destroy(m);
         return NULL;
     }
+    m->n_moe_layers = 0;
+    for (uint32_t bi = 0; bi < m->n_blocks; bi++) {
+        if (m->blocks[bi].desc.moe_idx >= 0) m->n_moe_layers++;
+    }
+    m->allow_missing_experts = cfg->allow_missing_experts;
     /* Compute 64-bit FNV-1a fingerprint over trunk header + tensor directory so any repack
      * or precision-policy change automatically invalidates & prunes stale .prstate caches! */
     {
@@ -733,11 +740,19 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
             close(efd);
         }
     }
-    m->available_experts_cap = (exp_size > 0) ? (uint32_t)((uint64_t)exp_size / PR_EXPERT_BYTES) : 0;
-    if (m->available_experts_cap == 0 && !cfg->allow_missing_experts) {
-        fprintf(stderr, "[model] missing or empty experts.bin at '%s'\n", experts_path);
-        pr_model_destroy(m);
-        return NULL;
+    uint64_t expected_experts = (uint64_t)m->n_moe_layers * PR_EXPERTS_PER_LAYER;
+    uint64_t expected_bytes   = expected_experts * PR_EXPERT_BYTES;
+    m->available_experts_cap  = (exp_size > 0) ? (uint32_t)((uint64_t)exp_size / PR_EXPERT_BYTES) : 0;
+    if (!cfg->allow_missing_experts) {
+        if (exp_size <= 0 || (uint64_t)exp_size != expected_bytes) {
+            fprintf(stderr,
+                    "[model] invalid or incomplete experts.bin at '%s': got %lld bytes (%u experts), "
+                    "expected %llu bytes (%llu experts) — pass --allow-missing-experts only for synthetic test models\n",
+                    experts_path, (long long)exp_size, m->available_experts_cap,
+                    (unsigned long long)expected_bytes, (unsigned long long)expected_experts);
+            pr_model_destroy(m);
+            return NULL;
+        }
     }
 
     PrCacheConfig ccfg = {
@@ -1414,7 +1429,7 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
         } else {
             tel.router_ms += (now_ms() - t_stage0);
         }
-        if (!cb_ok) return false;
+        if (!cb_ok || pr_cache_consume_io_error(m->cache)) return false;
 
         /* Convert layer-local expert IDs [0..511] to global IDs [0..14335] and kick off ASYNC NVMe reads! */
         const uint32_t *local_ids = (const uint32_t *)pr_metal_buf_contents(m->router_ids);
@@ -1423,8 +1438,8 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
         uint32_t moe_base = (uint32_t)bw->desc.moe_idx * PR_EXPERTS_PER_LAYER;
         for (uint32_t k = 0; k < PR_ACTIVE_EXPERTS_PER_TOK; k++) {
             uint32_t g = moe_base + local_ids[k];
-            if (m->available_experts_cap > 0 && g >= m->available_experts_cap) {
-                g = g % m->available_experts_cap; /* Synthetic mini-file wrap */
+            if (m->allow_missing_experts && m->available_experts_cap > 0 && g >= m->available_experts_cap) {
+                g = g % m->available_experts_cap; /* Synthetic mini-file wrap (explicitly opted in) */
             }
             global_ids[k] = g;
         }
@@ -1516,7 +1531,7 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
         has_prev_acq = false;
     }
     tel.lm_head_ms = now_ms() - t_stage0;
-    if (!final_ok) return false;
+    if (!final_ok || pr_cache_consume_io_error(m->cache)) return false;
 
     m->pos++;
     m->has_logits = compute_logits;
@@ -2142,7 +2157,7 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
         for (uint32_t e = 0; e < PR_EXPERTS_PER_LAYER; e++) {
             if (exp_cnt[e] == 0) continue;
             uint32_t gid = moe_base + e;
-            if (m->available_experts_cap > 0 && gid >= m->available_experts_cap) {
+            if (m->allow_missing_experts && m->available_experts_cap > 0 && gid >= m->available_experts_cap) {
                 gid = gid % m->available_experts_cap;
             }
             uint64_t gaddr = 0;
@@ -2572,7 +2587,7 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
         bool ok_lm = pr_batch_commit(b, true, NULL);
         for (uint32_t p = 0; p < prev_pins_n; p++) pr_cache_unpin_packed(m->cache, prev_pins[p]);
         prev_pins_n = 0;
-        if (!ok_lm) return false;
+        if (!ok_lm || pr_cache_consume_io_error(m->cache)) return false;
     }
     tel.lm_head_ms = now_ms() - t_lm0;
 
@@ -2764,7 +2779,7 @@ static bool save_prefix_to_disk(PrModel *m, const uint32_t *token_ids, uint32_t 
              write_exact_file(f, pr_metal_buf_contents(m->kv_k[i]),     (size_t)n_tokens * PR_MQA_HEAD_DIM * sizeof(uint16_t)) &&
              write_exact_file(f, pr_metal_buf_contents(m->kv_v[i]),     (size_t)n_tokens * PR_MQA_HEAD_DIM * sizeof(uint16_t));
     }
-    fclose(f);
+    if (fclose(f) != 0) ok = false;
     if (!ok) { remove(tmp_path); return false; }
     if (rename(tmp_path, fpath) != 0) { remove(tmp_path); return false; }
 
@@ -2993,7 +3008,7 @@ bool pr_model_checkpoint_save(PrModel *m, const char *path,
         ok = write_exact_file(f, pr_metal_buf_contents(m->logits_buf), (size_t)m->hdr.vocab_size * sizeof(float));
     }
 
-    fclose(f);
+    if (fclose(f) != 0) ok = false;
     if (!ok) { remove(tmp_path); return false; }
     if (rename(tmp_path, path) != 0) { remove(tmp_path); return false; }
     return true;
@@ -3045,7 +3060,12 @@ bool pr_model_checkpoint_load(PrModel *m, const char *path,
         ok = read_exact_file(f, pr_metal_buf_contents(m->logits_buf), (size_t)m->hdr.vocab_size * sizeof(float));
     }
     fclose(f);
-    if (!ok) return false;
+    if (!ok) {
+        /* Partial read may have overwritten GDP/KV/history buffers — reset cleanly instead of mixed state */
+        pr_model_reset_state(m);
+        if (out_n_tokens) *out_n_tokens = 0;
+        return false;
+    }
 
     m->pos        = fh.n_tokens;
     m->has_logits = (fh.has_logits != 0u);
@@ -3120,7 +3140,7 @@ bool pr_model_kv_save_slice(const PrModel *m, uint32_t start, uint32_t end, cons
              write_exact_file(f, kk + (size_t)start * PR_MQA_HEAD_DIM, (size_t)n_tokens * PR_MQA_HEAD_DIM * sizeof(uint16_t)) &&
              write_exact_file(f, kv + (size_t)start * PR_MQA_HEAD_DIM, (size_t)n_tokens * PR_MQA_HEAD_DIM * sizeof(uint16_t));
     }
-    fclose(f);
+    if (fclose(f) != 0) ok = false;
     if (!ok) { remove(tmp_path); return false; }
     if (rename(tmp_path, path) != 0) { remove(tmp_path); return false; }
     return true;

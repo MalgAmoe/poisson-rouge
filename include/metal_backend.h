@@ -153,6 +153,10 @@ bool pr_metal_io_load_batch(
     bool               wait_cpu
 );
 
+/* Check and consume any errors reported by completed async MTLIOCommandBuffers.
+ * Returns true if one or more async I/O batches failed since the last check. */
+bool pr_metal_io_consume_errors(PrMetalIO *io);
+
 /* GPU Verification & Overlap Benchmarks */
 bool pr_metal_dispatch_verify_path_a(
     PrMetalCtx                 *ctx,

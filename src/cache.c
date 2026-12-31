@@ -547,16 +547,17 @@ bool pr_cache_acquire_layer(
                 unmap_n++;
             }
         }
+        bool map_ok = true;
         if (unmap_n > 0) {
-            pr_metal_sparse_update(c->mctx, c->sparse_buf, NULL, unmap_ops, unmap_n,
-                                   NULL, 0, NULL, 0, false);
+            map_ok = pr_metal_sparse_update(c->mctx, c->sparse_buf, NULL, unmap_ops, unmap_n,
+                                            NULL, 0, NULL, 0, false);
         }
 
         /* Group map ops by backing heap (each MTL4 updateBufferMappings takes one heap) */
         map_sig_val = pr_metal_event_next_value(c->map_event);
         bool done_miss[PR_ACTIVE_EXPERTS_PER_TOK] = {false};
         uint32_t remaining = miss_n;
-        for (uint32_t m = 0; m < miss_n; m++) {
+        for (uint32_t m = 0; map_ok && m < miss_n; m++) {
             if (done_miss[m]) continue;
             uint32_t cid = misses[m].cid;
             PrSparseMapOp map_ops[PR_ACTIVE_EXPERTS_PER_TOK];
@@ -573,14 +574,33 @@ bool pr_cache_acquire_layer(
                 }
             }
             bool is_last = (remaining == 0);
-            pr_metal_sparse_update(c->mctx, c->sparse_buf, c->chunks[cid].heap,
-                                   map_ops, map_n,
-                                   NULL, 0,
-                                   is_last ? c->map_event : NULL,
-                                   is_last ? map_sig_val : 0,
-                                   false);
+            if (!pr_metal_sparse_update(c->mctx, c->sparse_buf, c->chunks[cid].heap,
+                                        map_ops, map_n,
+                                        NULL, 0,
+                                        is_last ? c->map_event : NULL,
+                                        is_last ? map_sig_val : 0,
+                                        false)) {
+                map_ok = false;
+            }
         }
         c->stats.sparse_remap_ms_total += (now_ms() - t_map0);
+        if (!map_ok) {
+            os_unfair_lock_lock(&c->lock);
+            for (uint32_t m = 0; m < miss_n; m++) {
+                SlabChunk *ch = &c->chunks[misses[m].cid];
+                SlotMeta *sm = &ch->slots[misses[m].sid];
+                if (c->expert_to_slot[misses[m].expert_id] == pack_slot(misses[m].cid, misses[m].sid)) {
+                    c->expert_to_slot[misses[m].expert_id] = -1;
+                }
+                sm->expert_id = -1;
+                sm->state = SLOT_EMPTY;
+                sm->pin_count = 0;
+                if (ch->live_slots > 0) ch->live_slots--;
+                if (ch->pinned_refs > 0) ch->pinned_refs--;
+            }
+            os_unfair_lock_unlock(&c->lock);
+            return false;
+        }
     }
 
     /* Perform NVMe reads if an experts file is attached */
@@ -1098,16 +1118,21 @@ static int cmp_freq_desc(const void *a, const void *b) {
 }
 
 bool pr_cache_save_profile(const PrExpertCache *c, const char *path) {
-    if (!c || !path) return false;
-    FILE *f = fopen(path, "wb");
+    if (!c || !path || !path[0]) return false;
+    char tmp_path[1040];
+    int n_wr = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    if (n_wr <= 0 || (size_t)n_wr >= sizeof(tmp_path)) return false;
+    FILE *f = fopen(tmp_path, "wb");
     if (!f) return false;
     PrProfileHeader hdr = {
         .magic = PR_PROFILE_MAGIC, .version = 1, .total_experts = PR_TOTAL_EXPERTS
     };
     bool ok = (fwrite(&hdr, sizeof(hdr), 1, f) == 1) &&
               (fwrite(c->lifetime_hits, sizeof(uint32_t), PR_TOTAL_EXPERTS, f) == PR_TOTAL_EXPERTS);
-    fclose(f);
-    return ok;
+    if (fclose(f) != 0) ok = false;
+    if (!ok) { remove(tmp_path); return false; }
+    if (rename(tmp_path, path) != 0) { remove(tmp_path); return false; }
+    return true;
 }
 
 uint32_t pr_cache_load_and_preload(PrExpertCache *c, const char *path, uint32_t max_preload) {
@@ -1184,11 +1209,19 @@ static void salvage_hot_slots_path_a(PrExpertCache *c, uint32_t drain_cid) {
             continue; /* Surviving chunk is already hotter */
         }
 
-        /* Pin both, unlock, memcpy 3.1875 MiB (~20 us on M5) */
+        /* Unmap old destination expert and mark SLOT_LOADING BEFORE unlocking for memcpy
+         * so concurrent lookups can NEVER read half-overwritten weights! */
         int32_t eid = sm->expert_id;
         uint8_t freq = sm->freq;
         uint64_t last_tick = sm->last_tick;
         int32_t old_dst_eid = dm->expert_id;
+        if (old_dst_eid >= 0 && c->expert_to_slot[old_dst_eid] == pack_slot(dst_cid, dst_sid)) {
+            c->expert_to_slot[old_dst_eid] = -1;
+        } else if (old_dst_eid < 0) {
+            dst_ch->live_slots++;
+        }
+        dm->expert_id = -1;
+        dm->state = SLOT_LOADING;
         sm->pin_count++;
         src_ch->pinned_refs++;
         dm->pin_count++;
@@ -1200,11 +1233,6 @@ static void salvage_hot_slots_path_a(PrExpertCache *c, uint32_t drain_cid) {
         memcpy(dst_ptr, src_ptr, PR_EXPERT_BYTES);
 
         os_unfair_lock_lock(&c->lock);
-        if (old_dst_eid >= 0 && c->expert_to_slot[old_dst_eid] == pack_slot(dst_cid, dst_sid)) {
-            c->expert_to_slot[old_dst_eid] = -1;
-        } else if (old_dst_eid < 0) {
-            dst_ch->live_slots++;
-        }
         dm->expert_id = eid;
         dm->state = SLOT_RESIDENT;
         dm->freq = freq;
@@ -1351,6 +1379,33 @@ PrMetalEvent *pr_cache_io_event(const PrExpertCache *c) {
 
 PrMetalEvent *pr_cache_prefill_io_event(const PrExpertCache *c, uint32_t ring_half) {
     return c ? c->prefill_io_event[ring_half & 1u] : NULL;
+}
+
+bool pr_cache_consume_io_error(PrExpertCache *c) {
+    if (!c || !c->metal_io) return false;
+    if (!pr_metal_io_consume_errors(c->metal_io)) return false;
+
+    /* An async disk read failed: unmap all cached experts and clear unpinned slots
+     * so corrupted/zeroed weights can never stay resident as valid. */
+    os_unfair_lock_lock(&c->lock);
+    for (uint32_t e = 0; e < PR_TOTAL_EXPERTS; e++) {
+        c->expert_to_slot[e] = -1;
+    }
+    for (uint32_t cid = 0; cid < PR_MAX_CHUNKS; cid++) {
+        SlabChunk *ch = &c->chunks[cid];
+        if (!ch->allocated) continue;
+        for (uint32_t s = 0; s < PR_SLOTS_PER_CHUNK; s++) {
+            SlotMeta *sm = &ch->slots[s];
+            if (sm->state != SLOT_EMPTY && sm->pin_count == 0) {
+                sm->expert_id = -1;
+                sm->state = SLOT_EMPTY;
+                sm->freq = 0;
+                if (ch->live_slots > 0) ch->live_slots--;
+            }
+        }
+    }
+    os_unfair_lock_unlock(&c->lock);
+    return true;
 }
 
 void pr_cache_get_stats(const PrExpertCache *c, PrCacheStats *out) {

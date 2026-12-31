@@ -14,6 +14,7 @@
 #include <mach/mach.h>
 #include <mach/task_info.h>
 #include <os/lock.h>
+#include <os/lock.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -141,10 +142,16 @@ struct PrMetalEvent {
     _Atomic uint64_t   counter;
 };
 
+#define PR_IO_INFLIGHT_RING 8u
+
 struct PrMetalIO {
-    id<MTLIOCommandQueue> queue;
-    id<MTLIOFileHandle>   handle;
-    PrScratchAllocator   *scratch_alloc;
+    id<MTLIOCommandQueue>  queue;
+    id<MTLIOFileHandle>    handle;
+    PrScratchAllocator    *scratch_alloc;
+    os_unfair_lock         lock;
+    _Atomic uint64_t       async_errors;
+    id<MTLIOCommandBuffer> inflight[PR_IO_INFLIGHT_RING];
+    uint32_t               inflight_head;
 };
 
 static MTLSparsePageSize to_mtl_sparse_page(PrSparsePageSize ps) {
@@ -580,6 +587,8 @@ PrMetalIO *pr_metal_io_open(
         io->queue = q;
         io->handle = fh;
         io->scratch_alloc = alloc;
+        io->lock = OS_UNFAIR_LOCK_INIT;
+        atomic_init(&io->async_errors, 0);
         return io;
     }
 }
@@ -587,6 +596,19 @@ PrMetalIO *pr_metal_io_open(
 void pr_metal_io_close(PrMetalIO *io) {
     if (!io) return;
     @autoreleasepool {
+        id<MTLIOCommandBuffer> pending[PR_IO_INFLIGHT_RING];
+        os_unfair_lock_lock(&io->lock);
+        for (uint32_t i = 0; i < PR_IO_INFLIGHT_RING; i++) {
+            pending[i] = io->inflight[i];
+            io->inflight[i] = nil;
+        }
+        os_unfair_lock_unlock(&io->lock);
+        for (uint32_t i = 0; i < PR_IO_INFLIGHT_RING; i++) {
+            if (pending[i]) {
+                [pending[i] waitUntilCompleted];
+                pending[i] = nil;
+            }
+        }
         io->queue = nil;
         io->handle = nil;
         io->scratch_alloc = nil;
@@ -631,8 +653,8 @@ bool pr_metal_io_load_batch(
         if (signal_event && signal_event->ev) {
             [cb signalEvent:signal_event->ev value:signal_val];
         }
-        [cb commit];
         if (wait_cpu) {
+            [cb commit];
             [cb waitUntilCompleted];
             if (cb.status != MTLIOStatusComplete) {
                 fprintf(stderr, "[metal_backend] MTLIOCommandBuffer failed status=%ld err=%s\n",
@@ -640,9 +662,59 @@ bool pr_metal_io_load_batch(
                         cb.error ? cb.error.localizedDescription.UTF8String : "none");
                 return false;
             }
+            return true;
         }
+
+        /* Track async MTLIOCommandBuffer so disk errors are always detected and reported */
+        id<MTLIOCommandBuffer> evicted = nil;
+        os_unfair_lock_lock(&io->lock);
+        uint32_t slot = io->inflight_head++ % PR_IO_INFLIGHT_RING;
+        evicted = io->inflight[slot];
+        io->inflight[slot] = cb;
+        os_unfair_lock_unlock(&io->lock);
+
+        if (evicted) {
+            if (evicted.status == MTLIOStatusPending) {
+                [evicted waitUntilCompleted];
+            }
+            if (evicted.status != MTLIOStatusComplete) {
+                fprintf(stderr, "[metal_backend] async MTLIOCommandBuffer failed status=%ld err=%s\n",
+                        (long)evicted.status,
+                        evicted.error ? evicted.error.localizedDescription.UTF8String : "none");
+                atomic_fetch_add_explicit(&io->async_errors, 1, memory_order_relaxed);
+            }
+            evicted = nil;
+        }
+
+        [cb commit];
         return true;
     }
+}
+
+bool pr_metal_io_consume_errors(PrMetalIO *io) {
+    if (!io) return false;
+    bool had_err = false;
+    @autoreleasepool {
+        os_unfair_lock_lock(&io->lock);
+        for (uint32_t i = 0; i < PR_IO_INFLIGHT_RING; i++) {
+            id<MTLIOCommandBuffer> cb = io->inflight[i];
+            if (!cb) continue;
+            MTLIOStatus st = cb.status;
+            if (st == MTLIOStatusPending) continue;
+            if (st != MTLIOStatusComplete) {
+                fprintf(stderr, "[metal_backend] async MTLIOCommandBuffer failed status=%ld err=%s\n",
+                        (long)st,
+                        cb.error ? cb.error.localizedDescription.UTF8String : "none");
+                had_err = true;
+            }
+            io->inflight[i] = nil;
+        }
+        os_unfair_lock_unlock(&io->lock);
+    }
+    if (atomic_exchange_explicit(&io->async_errors, 0, memory_order_acq_rel) > 0) {
+        had_err = true;
+    }
+    return had_err;
 }
 
 /* ---------- GPU Verification & Overlap Kernels ---------- */

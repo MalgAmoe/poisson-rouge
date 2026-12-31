@@ -492,6 +492,148 @@ typedef struct {
     uint32_t rank;
 } BpePart;
 
+typedef struct {
+    uint32_t rank;
+    uint32_t left;
+    uint32_t left_len;
+    uint32_t right_len;
+} BpeCand;
+
+static inline bool bpe_cand_better(BpeCand a, BpeCand b) {
+    return a.rank < b.rank || (a.rank == b.rank && a.left < b.left);
+}
+
+static bool bpe_heap_push(BpeCand **heap, size_t *sz, size_t *cap, BpeCand c) {
+    if (*sz >= *cap) {
+        size_t ncap = (*cap > 0) ? (*cap * 2u) : 256u;
+        BpeCand *nh = realloc(*heap, ncap * sizeof(BpeCand));
+        if (!nh) return false;
+        *heap = nh;
+        *cap = ncap;
+    }
+    size_t i = (*sz)++;
+    (*heap)[i] = c;
+    while (i > 0) {
+        size_t p = (i - 1u) >> 1;
+        if (!bpe_cand_better((*heap)[i], (*heap)[p])) break;
+        BpeCand tmp = (*heap)[p];
+        (*heap)[p] = (*heap)[i];
+        (*heap)[i] = tmp;
+        i = p;
+    }
+    return true;
+}
+
+static BpeCand bpe_heap_pop(BpeCand *heap, size_t *sz) {
+    BpeCand top = heap[0];
+    size_t n = --(*sz);
+    if (n > 0) {
+        heap[0] = heap[n];
+        size_t i = 0;
+        for (;;) {
+            size_t l = (i << 1) + 1u;
+            size_t r = l + 1u;
+            size_t best = i;
+            if (l < n && bpe_cand_better(heap[l], heap[best])) best = l;
+            if (r < n && bpe_cand_better(heap[r], heap[best])) best = r;
+            if (best == i) break;
+            BpeCand tmp = heap[best];
+            heap[best] = heap[i];
+            heap[i] = tmp;
+            i = best;
+        }
+    }
+    return top;
+}
+
+/* O(n log n) min-heap + doubly-linked list BPE merge for long unbroken pieces (exact same tie-break) */
+static size_t bpe_encode_piece_fast(
+    const PrTokenizer *tok,
+    const uint8_t     *piece,
+    size_t             plen,
+    uint32_t          *out_ids,
+    size_t             max_out
+) {
+    const uint32_t NONE = UINT32_MAX;
+    uint32_t *prev  = malloc(plen * sizeof(uint32_t));
+    uint32_t *next  = malloc(plen * sizeof(uint32_t));
+    uint32_t *len   = malloc(plen * sizeof(uint32_t));
+    uint32_t *rank  = malloc(plen * sizeof(uint32_t));
+    uint8_t  *alive = malloc(plen);
+    BpeCand  *heap  = NULL;
+    size_t    hsz = 0, hcap = 0;
+    if (!prev || !next || !len || !rank || !alive) {
+        free(prev); free(next); free(len); free(rank); free(alive);
+        return 0;
+    }
+
+    for (size_t i = 0; i < plen; i++) {
+        prev[i]  = (i > 0) ? (uint32_t)(i - 1u) : NONE;
+        next[i]  = (i + 1u < plen) ? (uint32_t)(i + 1u) : NONE;
+        len[i]   = 1u;
+        rank[i]  = (uint32_t)piece[i];
+        alive[i] = 1u;
+    }
+
+    bool oom = false;
+    for (size_t i = 0; i + 1u < plen; i++) {
+        uint32_t r = ht_lookup(tok, piece + i, 2u);
+        if (r != UINT32_MAX) {
+            if (!bpe_heap_push(&heap, &hsz, &hcap, (BpeCand){ r, (uint32_t)i, 1u, 1u })) {
+                oom = true; break;
+            }
+        }
+    }
+
+    while (!oom && hsz > 0) {
+        BpeCand c = bpe_heap_pop(heap, &hsz);
+        uint32_t i = c.left;
+        if (!alive[i] || len[i] != c.left_len) continue;
+        uint32_t j = next[i];
+        if (j == NONE || !alive[j] || len[j] != c.right_len) continue;
+
+        len[i]  += len[j];
+        rank[i]  = c.rank;
+        alive[j] = 0u;
+        uint32_t k = next[j];
+        next[i] = k;
+        if (k != NONE) prev[k] = i;
+
+        uint32_t p = prev[i];
+        if (p != NONE) {
+            uint32_t mr = ht_lookup(tok, piece + p, (size_t)len[p] + (size_t)len[i]);
+            if (mr != UINT32_MAX) {
+                if (!bpe_heap_push(&heap, &hsz, &hcap, (BpeCand){ mr, p, len[p], len[i] })) {
+                    oom = true; break;
+                }
+            }
+        }
+        if (k != NONE) {
+            uint32_t mr = ht_lookup(tok, piece + i, (size_t)len[i] + (size_t)len[k]);
+            if (mr != UINT32_MAX) {
+                if (!bpe_heap_push(&heap, &hsz, &hcap, (BpeCand){ mr, i, len[i], len[k] })) {
+                    oom = true; break;
+                }
+            }
+        }
+    }
+
+    size_t written = 0;
+    if (!oom) {
+        for (uint32_t cur = 0; cur != NONE && written < max_out; cur = next[cur]) {
+            out_ids[written++] = rank[cur] + tok->num_special;
+        }
+    }
+
+    free(heap);
+    free(prev);
+    free(next);
+    free(len);
+    free(rank);
+    free(alive);
+    return written;
+}
+
 static size_t bpe_encode_piece(
     const PrTokenizer *tok,
     const uint8_t     *piece,
@@ -508,9 +650,11 @@ static size_t bpe_encode_piece(
         return 1;
     }
 
-    BpePart stack_parts[256];
-    BpePart *parts = (plen <= 256) ? stack_parts : malloc(plen * sizeof(BpePart));
-    if (!parts) return 0;
+    if (plen > 64u) {
+        return bpe_encode_piece_fast(tok, piece, plen, out_ids, max_out);
+    }
+
+    BpePart parts[64];
     for (size_t i = 0; i < plen; i++) {
         parts[i].start = i;
         parts[i].len   = 1;
@@ -541,8 +685,75 @@ static size_t bpe_encode_piece(
     for (size_t i = 0; i < n && written < max_out; i++) {
         out_ids[written++] = parts[i].rank + tok->num_special;
     }
-    if (parts != stack_parts) free(parts);
     return written;
+}
+
+static size_t utf8_valid_seq_len(const uint8_t *s, size_t rem) {
+    uint8_t c0 = s[0];
+    if (c0 < 0x80u) return 1u;
+    if (c0 >= 0xC2u && c0 <= 0xDFu) {
+        return (rem >= 2u && (s[1] & 0xC0u) == 0x80u) ? 2u : 0u;
+    }
+    if (c0 == 0xE0u) {
+        return (rem >= 3u && s[1] >= 0xA0u && s[1] <= 0xBFu && (s[2] & 0xC0u) == 0x80u) ? 3u : 0u;
+    }
+    if ((c0 >= 0xE1u && c0 <= 0xECu) || (c0 >= 0xEEu && c0 <= 0xEFu)) {
+        return (rem >= 3u && (s[1] & 0xC0u) == 0x80u && (s[2] & 0xC0u) == 0x80u) ? 3u : 0u;
+    }
+    if (c0 == 0xEDu) {
+        return (rem >= 3u && s[1] >= 0x80u && s[1] <= 0x9Fu && (s[2] & 0xC0u) == 0x80u) ? 3u : 0u;
+    }
+    if (c0 == 0xF0u) {
+        return (rem >= 4u && s[1] >= 0x90u && s[1] <= 0xBFu &&
+                (s[2] & 0xC0u) == 0x80u && (s[3] & 0xC0u) == 0x80u) ? 4u : 0u;
+    }
+    if (c0 >= 0xF1u && c0 <= 0xF3u) {
+        return (rem >= 4u && (s[1] & 0xC0u) == 0x80u &&
+                (s[2] & 0xC0u) == 0x80u && (s[3] & 0xC0u) == 0x80u) ? 4u : 0u;
+    }
+    if (c0 == 0xF4u) {
+        return (rem >= 4u && s[1] >= 0x80u && s[1] <= 0x8Fu &&
+                (s[2] & 0xC0u) == 0x80u && (s[3] & 0xC0u) == 0x80u) ? 4u : 0u;
+    }
+    return 0u;
+}
+
+/* Return NULL if `text` is already valid UTF-8 (0 allocations); otherwise return a newly
+ * allocated copy with every invalid byte replaced by U+FFFD ("\xEF\xBF\xBD"). */
+static char *sanitize_utf8_if_needed(const char *text, size_t text_len, size_t *out_len) {
+    const uint8_t *u = (const uint8_t *)text;
+    size_t i = 0;
+    while (i < text_len) {
+        size_t sl = utf8_valid_seq_len(u + i, text_len - i);
+        if (sl == 0u) break;
+        i += sl;
+    }
+    if (i == text_len) {
+        *out_len = text_len;
+        return NULL;
+    }
+
+    size_t cap = text_len + (text_len - i) * 3u + 1u;
+    char *clean = malloc(cap);
+    if (!clean) return NULL;
+    memcpy(clean, text, i);
+    size_t w = i;
+    while (i < text_len) {
+        size_t sl = utf8_valid_seq_len(u + i, text_len - i);
+        if (sl > 0u) {
+            memcpy(clean + w, text + i, sl);
+            w += sl;
+            i += sl;
+        } else {
+            clean[w++] = (char)0xEF;
+            clean[w++] = (char)0xBF;
+            clean[w++] = (char)0xBD;
+            i++;
+        }
+    }
+    clean[w] = '\0';
+    *out_len = w;
+    return clean;
 }
 
 int64_t pr_tok_encode(
@@ -559,17 +770,23 @@ int64_t pr_tok_encode(
     if (add_bos && n < max_ids) out_ids[n++] = pr_tok_bos_id(tok);
 
     if (text && text_len > 0) {
+        size_t clean_len = text_len;
+        char *clean = sanitize_utf8_if_needed(text, text_len, &clean_len);
+        const char *enc_text = clean ? clean : text;
+
         PrByteRange *ranges = NULL;
         size_t rcount = 0;
-        if (!pr_regex_find_ranges(tok->pattern, text, text_len, &ranges, &rcount)) {
+        if (!pr_regex_find_ranges(tok->pattern, enc_text, clean_len, &ranges, &rcount)) {
+            free(clean);
             return -1;
         }
         for (size_t i = 0; i < rcount && n < max_ids; i++) {
-            size_t got = bpe_encode_piece(tok, (const uint8_t *)text + ranges[i].start,
+            size_t got = bpe_encode_piece(tok, (const uint8_t *)enc_text + ranges[i].start,
                                           ranges[i].len, out_ids + n, max_ids - n);
             n += got;
         }
         free(ranges);
+        free(clean);
     }
 
     if (add_eos && n < max_ids) out_ids[n++] = pr_tok_eos_id(tok);

@@ -129,21 +129,68 @@ static void format_compact_args(const char *raw, size_t len, PrStr *out) {
 
 /* ---------- Minimal JSON Helpers for NDJSON ---------- */
 
+static size_t ipc_utf8_seq_len(const unsigned char *s, size_t rem) {
+    unsigned char c0 = s[0];
+    if (c0 < 0x80u) return 1u;
+    if (c0 >= 0xC2u && c0 <= 0xDFu) {
+        return (rem >= 2u && (s[1] & 0xC0u) == 0x80u) ? 2u : 0u;
+    }
+    if (c0 == 0xE0u) {
+        return (rem >= 3u && s[1] >= 0xA0u && s[1] <= 0xBFu && (s[2] & 0xC0u) == 0x80u) ? 3u : 0u;
+    }
+    if ((c0 >= 0xE1u && c0 <= 0xECu) || (c0 >= 0xEEu && c0 <= 0xEFu)) {
+        return (rem >= 3u && (s[1] & 0xC0u) == 0x80u && (s[2] & 0xC0u) == 0x80u) ? 3u : 0u;
+    }
+    if (c0 == 0xEDu) {
+        return (rem >= 3u && s[1] >= 0x80u && s[1] <= 0x9Fu && (s[2] & 0xC0u) == 0x80u) ? 3u : 0u;
+    }
+    if (c0 == 0xF0u) {
+        return (rem >= 4u && s[1] >= 0x90u && s[1] <= 0xBFu &&
+                (s[2] & 0xC0u) == 0x80u && (s[3] & 0xC0u) == 0x80u) ? 4u : 0u;
+    }
+    if (c0 >= 0xF1u && c0 <= 0xF3u) {
+        return (rem >= 4u && (s[1] & 0xC0u) == 0x80u &&
+                (s[2] & 0xC0u) == 0x80u && (s[3] & 0xC0u) == 0x80u) ? 4u : 0u;
+    }
+    if (c0 == 0xF4u) {
+        return (rem >= 4u && s[1] >= 0x80u && s[1] <= 0x8Fu &&
+                (s[2] & 0xC0u) == 0x80u && (s[3] & 0xC0u) == 0x80u) ? 4u : 0u;
+    }
+    return 0u;
+}
+
+/* JSON string escaper that also replaces invalid UTF-8 bytes with U+FFFD so the engine
+ * tokenizer never rejects Latin-1/binary bytes from files or tool outputs. */
 static void json_append_escaped(PrStr *out, const char *s, size_t len) {
+    static const char UTF8_REPL[3] = { (char)0xEF, (char)0xBF, (char)0xBD };
+    const unsigned char *u = (const unsigned char *)s;
     pr_str_append(out, "\"", 1);
-    for (size_t i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)s[i];
-        char esc[8];
-        if (c == '"')       pr_str_append(out, "\\\"", 2);
-        else if (c == '\\') pr_str_append(out, "\\\\", 2);
-        else if (c == '\n') pr_str_append(out, "\\n", 2);
-        else if (c == '\r') pr_str_append(out, "\\r", 2);
-        else if (c == '\t') pr_str_append(out, "\\t", 2);
-        else if (c < 0x20u) {
-            snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
-            pr_str_append(out, esc, 6);
+    size_t i = 0;
+    while (i < len) {
+        unsigned char c = u[i];
+        if (c < 0x80u) {
+            char esc[8];
+            if (c == '"')       pr_str_append(out, "\\\"", 2);
+            else if (c == '\\') pr_str_append(out, "\\\\", 2);
+            else if (c == '\n') pr_str_append(out, "\\n", 2);
+            else if (c == '\r') pr_str_append(out, "\\r", 2);
+            else if (c == '\t') pr_str_append(out, "\\t", 2);
+            else if (c < 0x20u) {
+                snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
+                pr_str_append(out, esc, 6);
+            } else {
+                pr_str_append(out, (const char *)&c, 1);
+            }
+            i++;
         } else {
-            pr_str_append(out, (const char *)&c, 1);
+            size_t sl = ipc_utf8_seq_len(u + i, len - i);
+            if (sl > 0u) {
+                pr_str_append(out, s + i, sl);
+                i += sl;
+            } else {
+                pr_str_append(out, UTF8_REPL, 3);
+                i++;
+            }
         }
     }
     pr_str_append(out, "\"", 1);
@@ -1025,13 +1072,19 @@ static bool ensure_base_context(PrIpc *ipc, bool force_reset) {
         char ms[64];
         int ml = snprintf(ms, sizeof(ms), "{\"reasoning_effort\": \"%s\"}", eff);
         tokvec_push(&ids, TOK_MODEL_SETTINGS);
-        (void)rpc_tokenize(ipc, ms, (size_t)ml, &ids);
+        if (!rpc_tokenize(ipc, ms, (size_t)ml, &ids)) {
+            tokvec_free(&ids); pr_buf_free(&sys_p); pr_buf_free(&tools_j);
+            return false;
+        }
         tokvec_push(&ids, TOK_MODEL_SETTINGS_END);
     }
 
     if (use_tools && tools_j.len > 0) {
         tokvec_push(&ids, TOK_TOOLS);
-        (void)rpc_tokenize(ipc, tools_j.data, tools_j.len, &ids);
+        if (!rpc_tokenize(ipc, tools_j.data, tools_j.len, &ids)) {
+            tokvec_free(&ids); pr_buf_free(&sys_p); pr_buf_free(&tools_j);
+            return false;
+        }
         tokvec_push(&ids, TOK_TOOLS_END);
     }
 
@@ -1541,22 +1594,27 @@ static bool sync_session_kv(PrIpc *ipc, int replay_limit) {
 
     if (n_snaps > 0) {
         TokVec rids = {0};
-        for (int i = 0; i < n_snaps; i++) {
+        bool tok_ok = true;
+        for (int i = 0; i < n_snaps && tok_ok; i++) {
             if (snaps[i].role == PR_TURN_USER || snaps[i].role == PR_TURN_SYSTEM_NOTE) {
                 tokvec_push(&rids, TOK_INST);
-                (void)rpc_tokenize(ipc, snaps[i].text, snaps[i].len, &rids);
+                tok_ok = rpc_tokenize(ipc, snaps[i].text, snaps[i].len, &rids);
                 tokvec_push(&rids, TOK_INST_END);
-                if (snaps[i].role == PR_TURN_SYSTEM_NOTE) {
-                    (void)rpc_tokenize(ipc, "Understood.", 11, &rids);
+                if (tok_ok && snaps[i].role == PR_TURN_SYSTEM_NOTE) {
+                    tok_ok = rpc_tokenize(ipc, "Understood.", 11, &rids);
                     tokvec_push(&rids, TOK_EOS);
                 }
             } else if (snaps[i].role == PR_TURN_ASSISTANT) {
-                (void)rpc_tokenize(ipc, snaps[i].text, snaps[i].len, &rids);
+                tok_ok = rpc_tokenize(ipc, snaps[i].text, snaps[i].len, &rids);
                 tokvec_push(&rids, TOK_EOS);
             }
         }
-        if (rids.len > 0) (void)rpc_append_ids(ipc, rids.data, rids.len, false);
+        bool app_ok = tok_ok && (rids.len == 0 || rpc_append_ids(ipc, rids.data, rids.len, false));
         tokvec_free(&rids);
+        if (!app_ok) {
+            free_tail_snaps(snaps, n_snaps);
+            return false;
+        }
     }
     free_tail_snaps(snaps, n_snaps);
 
@@ -1683,10 +1741,10 @@ static bool perform_compaction(PrIpc *ipc, const char *reason, bool is_manual, i
     TokVec ids = {0};
     tokvec_push(&ids, TOK_EOS);
     tokvec_push(&ids, TOK_INST);
-    (void)rpc_tokenize(ipc, compact_prompt.data, compact_prompt.len, &ids);
+    bool ok = rpc_tokenize(ipc, compact_prompt.data, compact_prompt.len, &ids);
     pr_buf_free(&compact_prompt);
     tokvec_push(&ids, TOK_INST_END);
-    bool ok = rpc_append_ids(ipc, ids.data, ids.len, false);
+    if (ok) ok = rpc_append_ids(ipc, ids.data, ids.len, false);
     tokvec_free(&ids);
 
     if (ok && !ipc_is_cancelled_cb(ipc)) {
@@ -1822,23 +1880,23 @@ static bool perform_compaction(PrIpc *ipc, const char *reason, bool is_manual, i
 
         TokVec hids = {0};
         tokvec_push(&hids, TOK_INST);
-        (void)rpc_tokenize(ipc, handoff.data, handoff.len, &hids);
+        bool tok_ok = rpc_tokenize(ipc, handoff.data, handoff.len, &hids);
         tokvec_push(&hids, TOK_INST_END);
-        (void)rpc_tokenize(ipc, "Understood. Continuing from the compacted handoff.", 49, &hids);
+        if (tok_ok) tok_ok = rpc_tokenize(ipc, "Understood. Continuing from the compacted handoff.", 49, &hids);
         tokvec_push(&hids, TOK_EOS);
         pr_buf_free(&handoff);
 
-        for (int i = 0; i < n_tail; i++) {
+        for (int i = 0; i < n_tail && tok_ok; i++) {
             if (tail[i].role == PR_TURN_USER) {
                 tokvec_push(&hids, TOK_INST);
-                (void)rpc_tokenize(ipc, tail[i].text, tail[i].len, &hids);
+                tok_ok = rpc_tokenize(ipc, tail[i].text, tail[i].len, &hids);
                 tokvec_push(&hids, TOK_INST_END);
             } else if (tail[i].role == PR_TURN_ASSISTANT) {
-                (void)rpc_tokenize(ipc, tail[i].text, tail[i].len, &hids);
+                tok_ok = rpc_tokenize(ipc, tail[i].text, tail[i].len, &hids);
                 tokvec_push(&hids, TOK_EOS);
             }
         }
-        rebuilt = rpc_append_ids(ipc, hids.data, hids.len, false);
+        rebuilt = tok_ok && rpc_append_ids(ipc, hids.data, hids.len, false);
         tokvec_free(&hids);
     }
 
@@ -2040,18 +2098,19 @@ static void *agent_worker_main(void *arg) {
     if (image_path && image_path[0]) {
         /* Multimodal turn: [prefix + INST] -> append_image([IMG]..[IMG_END]) -> [\n + text + /INST] */
         TokVec pre_ids = {0};
+        bool pre_ok = true;
         if (!first_after_base) {
             tokvec_push(&pre_ids, TOK_EOS);
             if (eff[0]) {
                 char ms[64];
                 int ml = snprintf(ms, sizeof(ms), "{\"reasoning_effort\": \"%s\"}", eff);
                 tokvec_push(&pre_ids, TOK_MODEL_SETTINGS);
-                (void)rpc_tokenize(ipc, ms, (size_t)ml, &pre_ids);
+                pre_ok = rpc_tokenize(ipc, ms, (size_t)ml, &pre_ids);
                 tokvec_push(&pre_ids, TOK_MODEL_SETTINGS_END);
             }
         }
         tokvec_push(&pre_ids, TOK_INST);
-        ok = rpc_append_ids(ipc, pre_ids.data, pre_ids.len, false);
+        ok = pre_ok && rpc_append_ids(ipc, pre_ids.data, pre_ids.len, false);
         tokvec_free(&pre_ids);
 
         if (ok) {
@@ -2066,10 +2125,10 @@ static void *agent_worker_main(void *arg) {
 
         if (ok) {
             TokVec post_ids = {0};
-            (void)rpc_tokenize(ipc, "\n", 1, &post_ids);
-            (void)rpc_tokenize(ipc, full_user.data, full_user.len, &post_ids);
+            bool tok_ok = rpc_tokenize(ipc, "\n", 1, &post_ids) &&
+                          rpc_tokenize(ipc, full_user.data, full_user.len, &post_ids);
             tokvec_push(&post_ids, TOK_INST_END);
-            ok = rpc_append_ids(ipc, post_ids.data, post_ids.len, false);
+            ok = tok_ok && rpc_append_ids(ipc, post_ids.data, post_ids.len, false);
             tokvec_free(&post_ids);
         }
         pr_buf_free(&full_user);
@@ -2077,22 +2136,23 @@ static void *agent_worker_main(void *arg) {
         free(image_path);
         image_path = NULL;
         TokVec uids = {0};
+        bool tok_ok = true;
         if (!first_after_base) {
             tokvec_push(&uids, TOK_EOS);
             if (eff[0]) {
                 char ms[64];
                 int ml = snprintf(ms, sizeof(ms), "{\"reasoning_effort\": \"%s\"}", eff);
                 tokvec_push(&uids, TOK_MODEL_SETTINGS);
-                (void)rpc_tokenize(ipc, ms, (size_t)ml, &uids);
+                tok_ok = rpc_tokenize(ipc, ms, (size_t)ml, &uids);
                 tokvec_push(&uids, TOK_MODEL_SETTINGS_END);
             }
         }
         tokvec_push(&uids, TOK_INST);
-        (void)rpc_tokenize(ipc, full_user.data, full_user.len, &uids);
+        if (tok_ok) tok_ok = rpc_tokenize(ipc, full_user.data, full_user.len, &uids);
         tokvec_push(&uids, TOK_INST_END);
         pr_buf_free(&full_user);
 
-        ok = rpc_append_ids(ipc, uids.data, uids.len, false);
+        ok = tok_ok && rpc_append_ids(ipc, uids.data, uids.len, false);
         tokvec_free(&uids);
     }
     if (!ok) goto finish;
@@ -2174,6 +2234,7 @@ static void *agent_worker_main(void *arg) {
         /* Execute each tool call and batch all [TOOL_RESULTS] into ONE prefill */
         TokVec res_ids = {0};
         size_t batch_chars = 0;
+        bool tool_tok_failed = false;
 
         for (int ci = 0; ci < n_calls; ci++) {
             if (ipc_is_cancelled_cb(ipc)) break;
@@ -2301,16 +2362,31 @@ static void *agent_worker_main(void *arg) {
             }
 
             tokvec_push(&res_ids, TOK_TOOL_RES);
-            (void)rpc_tokenize(ipc, body.data, body.len, &res_ids);
+            if (!rpc_tokenize(ipc, body.data, body.len, &res_ids)) {
+                tool_tok_failed = true;
+                pr_buf_free(&body);
+                pr_tool_result_free(&tres);
+                break;
+            }
             if (tres.attach_image_path[0]) {
                 /* Flush accumulated tokens, inject native Pixtral visual tokens, then close [/TOOL_RESULTS] */
                 if (res_ids.len > 0) {
-                    (void)rpc_append_ids(ipc, res_ids.data, res_ids.len, false);
+                    if (!rpc_append_ids(ipc, res_ids.data, res_ids.len, false)) {
+                        tool_tok_failed = true;
+                        pr_buf_free(&body);
+                        pr_tool_result_free(&tres);
+                        break;
+                    }
                     res_ids.len = 0;
                 }
                 if (!rpc_append_image(ipc, tres.attach_image_path, tres.attach_image_page, 896u)) {
                     const char *vfail = "\n[Error: vision encoder unavailable on engine (run make repack-vision)]";
-                    (void)rpc_tokenize(ipc, vfail, strlen(vfail), &res_ids);
+                    if (!rpc_tokenize(ipc, vfail, strlen(vfail), &res_ids)) {
+                        tool_tok_failed = true;
+                        pr_buf_free(&body);
+                        pr_tool_result_free(&tres);
+                        break;
+                    }
                 }
             }
             tokvec_push(&res_ids, TOK_TOOL_RES_END);
@@ -2319,6 +2395,16 @@ static void *agent_worker_main(void *arg) {
         }
 
         for (int ci = 0; ci < n_calls; ci++) pr_tool_call_free(&calls[ci]);
+
+        if (tool_tok_failed) {
+            tokvec_free(&res_ids);
+            pthread_mutex_lock(&ipc->mu);
+            snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+                     "Error: failed to tokenize tool result — turn stopped");
+            pthread_mutex_unlock(&ipc->mu);
+            pr_plat_wakeup(ipc->plat);
+            break;
+        }
 
         if (ipc_is_cancelled_cb(ipc)) {
             tokvec_free(&res_ids);

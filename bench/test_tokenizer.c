@@ -63,6 +63,45 @@ int main(int argc, char **argv) {
         for (int64_t k = 0; k < n; k++) printf("%u%s", ids[k], (k + 1 < n) ? "," : "\n");
     }
 
+    /* Regression: invalid UTF-8 (Latin-1 'Café' + stray bytes) must NOT fail — replaces with U+FFFD */
+    {
+        const char bad_utf8[] = "Caf\xe9 \xff\xfe ok";
+        const char expected[] = "Caf\xef\xbf\xbd \xef\xbf\xbd\xef\xbf\xbd ok";
+        uint32_t ids[128];
+        char dec[256];
+        int64_t n = pr_tok_encode(tok, bad_utf8, sizeof(bad_utf8) - 1, false, false, ids, 128);
+        bool u_ok = (n > 0);
+        if (u_ok) {
+            pr_tok_decode(tok, ids, (size_t)n, true, dec, sizeof(dec));
+            u_ok = (strcmp(dec, expected) == 0);
+        }
+        if (!u_ok) ok = false;
+        printf("  [%s] invalid UTF-8 sanitization (%lld toks)\n", u_ok ? "PASS" : "FAIL", (long long)n);
+    }
+
+    /* Regression: 32,000 unbroken letters must tokenize in O(n log n) (< 250 ms) with exact round-trip */
+    {
+        const size_t N = 32000;
+        char *big = malloc(N + 1);
+        uint32_t *ids = malloc((N + 4) * sizeof(uint32_t));
+        char *dec = malloc(N + 64);
+        memset(big, 'a', N);
+        big[N] = '\0';
+        double t1 = now_ms();
+        int64_t n = pr_tok_encode(tok, big, N, false, false, ids, N + 4);
+        double dt = now_ms() - t1;
+        bool b_ok = (n > 0 && dt < 250.0);
+        if (b_ok) {
+            pr_tok_decode(tok, ids, (size_t)n, true, dec, N + 64);
+            b_ok = (strcmp(dec, big) == 0);
+        }
+        if (!b_ok) ok = false;
+        printf("  [%s] 32,000 unbroken letters (%lld toks in %.1f ms)\n", b_ok ? "PASS" : "FAIL", (long long)n, dt);
+        free(dec);
+        free(ids);
+        free(big);
+    }
+
     pr_tok_destroy(tok);
     return ok ? 0 : 1;
 }

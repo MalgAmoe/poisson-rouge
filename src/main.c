@@ -39,6 +39,7 @@ static void usage(const char *prog) {
             "  --verify-features    Run prefill-isolation + prefix-cache + spec-decode + warm-start self-test\n"
             "  --serve-sock PATH    Run persistent native NDJSON daemon on a Unix domain socket\n"
             "  --serve-stdio        Run native NDJSON server on stdin/stdout\n"
+            "  --allow-missing-experts  Allow partial synthetic experts.bin (tests only)\n"
             "  --metallib PATH      Path to nemochonk_kernels.metallib\n",
             prog);
 }
@@ -247,6 +248,7 @@ int main(int argc, char **argv) {
     uint64_t    seed      = 42;
     bool        serve_stdio = false;
     bool        verify_features = false;
+    bool        allow_missing_experts = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model-dir") == 0 && i + 1 < argc) model_dir = argv[++i];
@@ -271,6 +273,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--serve-sock") == 0 && i + 1 < argc) serve_sock = argv[++i];
         else if (strcmp(argv[i], "--verify-features") == 0) verify_features = true;
         else if (strcmp(argv[i], "--serve-stdio") == 0) serve_stdio = true;
+        else if (strcmp(argv[i], "--allow-missing-experts") == 0) allow_missing_experts = true;
         else { usage(argv[0]); return 1; }
     }
 
@@ -291,7 +294,7 @@ int main(int argc, char **argv) {
         .cache_backend         = PR_BACKEND_PATH_A,
         .shrink_mode           = PR_SHRINK_HARD_RELEASE,
         .enable_pressure_hook  = true,
-        .allow_missing_experts = false,
+        .allow_missing_experts = allow_missing_experts,
         .disable_mtp           = (mtp_depth == 0),
         .profile_path          = profile_p,
         .prefix_cache_dir      = prefix_dir,

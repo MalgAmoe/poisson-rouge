@@ -1894,6 +1894,10 @@ static void handle_restore(PrServer *s, Client *c, const JsonCmd *cmd) {
     double t0 = now_ms();
     uint32_t loaded_n = 0;
     if (!pr_model_checkpoint_load(s->m, path, s->hist, max_seq, &loaded_n)) {
+        if (pr_model_pos(s->m) == 0) {
+            s->hist_len = 0;
+            s->has_pending_tok = false;
+        }
         send_err(s, c, cmd->req_id_raw, "checkpoint_load_failed");
         return;
     }

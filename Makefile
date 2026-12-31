@@ -129,7 +129,7 @@ $(BUILD)/test_app_e2e: $(BUILD)/app/pr_fs.o $(BUILD)/app/pr_ipc.o $(BUILD)/app/p
 
 test-app-e2e: $(BUILD)/test_app_e2e $(M3_BIN) $(M2_SHADER)
 	python3 tools/make_synth_model.py $(BUILD)/synth_e2e 262144 96
-	python3 -c 'import subprocess,time,os; s="/tmp/pr_make_e2e.sock"; (os.unlink(s) if os.path.exists(s) else None); p=subprocess.Popen(["./build/poisson_rouge","--model-dir","build/synth_e2e","--metallib","build/nemochonk_kernels.metallib","--tekken","weights/hf/tekken.json","--max-seq","8192","--chunks","1","--serve-sock",s]); [time.sleep(0.05) for _ in range(200) if not os.path.exists(s)]; rc=subprocess.call(["./build/test_app_e2e",s,"."]); p.terminate(); p.wait(); (os.unlink(s) if os.path.exists(s) else None); raise SystemExit(rc)'
+	python3 -c 'import subprocess,time,os; s="/tmp/pr_make_e2e.sock"; (os.unlink(s) if os.path.exists(s) else None); p=subprocess.Popen(["./build/poisson_rouge","--model-dir","build/synth_e2e","--metallib","build/nemochonk_kernels.metallib","--tekken","weights/hf/tekken.json","--max-seq","8192","--chunks","1","--allow-missing-experts","--serve-sock",s]); [time.sleep(0.05) for _ in range(200) if not os.path.exists(s)]; rc=subprocess.call(["./build/test_app_e2e",s,"."]); p.terminate(); p.wait(); (os.unlink(s) if os.path.exists(s) else None); raise SystemExit(rc)'
 	rm -rf $(BUILD)/synth_e2e
 
 test-server: $(M3_BIN) $(M2_SHADER)
@@ -139,14 +139,14 @@ test-server: $(M3_BIN) $(M2_SHADER)
 
 smoke-44: $(M3_BIN) $(M2_SHADER)
 	python3 tools/make_synth_model.py $(BUILD)/synth_model 8192 96
-	$(call RUN_BIN,$(M3_BIN)) --model-dir $(BUILD)/synth_model --metallib $(M2_SHADER) --tokens 4 --chunks 1 --max-seq 256 --prompt-ids 1,2,3
-	$(call RUN_BIN,$(M3_BIN)) --model-dir $(BUILD)/synth_model --metallib $(M2_SHADER) --chunks 1 --max-seq 256 --verify-features
+	$(call RUN_BIN,$(M3_BIN)) --model-dir $(BUILD)/synth_model --metallib $(M2_SHADER) --tokens 4 --chunks 1 --max-seq 256 --prompt-ids 1,2,3 --allow-missing-experts
+	$(call RUN_BIN,$(M3_BIN)) --model-dir $(BUILD)/synth_model --metallib $(M2_SHADER) --chunks 1 --max-seq 256 --verify-features --allow-missing-experts
 	rm -rf $(BUILD)/synth_model
 
 smoke-44-mxfp8: $(M3_BIN) $(M2_SHADER)
 	uv run --no-project --with numpy python3 tools/make_synth_model.py $(BUILD)/synth_mxfp8 8192 96 --mxfp8
-	$(call RUN_BIN,$(M3_BIN)) --model-dir $(BUILD)/synth_mxfp8 --metallib $(M2_SHADER) --tokens 4 --chunks 1 --max-seq 256 --prompt-ids 1,2,3
-	$(call RUN_BIN,$(M3_BIN)) --model-dir $(BUILD)/synth_mxfp8 --metallib $(M2_SHADER) --chunks 1 --max-seq 256 --verify-features
+	$(call RUN_BIN,$(M3_BIN)) --model-dir $(BUILD)/synth_mxfp8 --metallib $(M2_SHADER) --tokens 4 --chunks 1 --max-seq 256 --prompt-ids 1,2,3 --allow-missing-experts
+	$(call RUN_BIN,$(M3_BIN)) --model-dir $(BUILD)/synth_mxfp8 --metallib $(M2_SHADER) --chunks 1 --max-seq 256 --verify-features --allow-missing-experts
 	rm -rf $(BUILD)/synth_mxfp8
 
 fetch-weights:

@@ -362,7 +362,7 @@ def main() -> int:
 
             proc = subprocess.Popen(
                 [str(engine_bin), "--model-dir", tmp_m, "--metallib", str(metallib),
-                 "--max-seq", "512", "--chunks", "1", "--serve-stdio"],
+                 "--max-seq", "512", "--chunks", "1", "--allow-missing-experts", "--serve-stdio"],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
             assert proc.stdin is not None and proc.stdout is not None
@@ -386,13 +386,83 @@ def main() -> int:
             img_ev = send_recv({"op": "append_image", "path": str(test_png), "page": 1, "max_dim": 112}, "ok")
             send_recv({"op": "append", "ids": [4]}, "ok")
             done_ev = send_recv({"op": "generate", "max_tokens": 4, "temp": 0.0}, "done")
+
+            # Verify EXIF Orientation=6 (stored 112x56 landscape -> upright 56x112 portrait)
+            tiff_path = Path(tmp_m) / "orient6.tif"
+            rw, rh = 112, 56
+            pix = bytearray(rw * rh * 3)
+            # Mark top-left of stored landscape (which becomes top-right of upright portrait) red
+            for y in range(rh):
+                for x in range(rw):
+                    o = (y * rw + x) * 3
+                    pix[o] = 255 if x < rw // 2 else 0
+                    pix[o + 1] = 255 if y < rh // 2 else 0
+                    pix[o + 2] = 64
+            # Minimal valid little-endian baseline RGB TIFF with Orientation tag (274) = 6
+            ifd_off = 8
+            n_entries = 10
+            bps_off = ifd_off + 2 + n_entries * 12 + 4
+            strip_off = bps_off + 6
+            entries = [
+                (256, 4, 1, rw),         # ImageWidth
+                (257, 4, 1, rh),         # ImageLength
+                (258, 3, 3, bps_off),    # BitsPerSample = [8,8,8]
+                (259, 3, 1, 1),          # Compression = None
+                (262, 3, 1, 2),          # PhotometricInterpretation = RGB
+                (273, 4, 1, strip_off),  # StripOffsets
+                (274, 3, 1, 6),          # Orientation = 6 (90 CW -> portrait)
+                (277, 3, 1, 3),          # SamplesPerPixel = 3
+                (278, 4, 1, rh),         # RowsPerStrip
+                (279, 4, 1, len(pix)),   # StripByteCounts
+            ]
+            tif = bytearray(struct.pack("<2sHI", b"II", 42, ifd_off))
+            tif += struct.pack("<H", n_entries)
+            for tag, typ, cnt, val in entries:
+                tif += struct.pack("<HHII", tag, typ, cnt, val)
+            tif += struct.pack("<I", 0)
+            tif += struct.pack("<HHH", 8, 8, 8)
+            tif += pix
+            tiff_path.write_bytes(tif)
+
+            send_recv({"op": "append", "ids": [1, 3], "reset": True}, "ok")
+            rot_img_ev = send_recv({"op": "append_image", "path": str(tiff_path), "page": 1, "max_dim": 112}, "ok")
+            assert rot_img_ev["img_w"] == 56 and rot_img_ev["img_h"] == 112, (
+                f"Expected portrait 56x112 for EXIF orient=6, got {rot_img_ev}"
+            )
+
+            # Verify rotated PDF (/MediaBox [0 0 200 100] + /Rotate 90 -> portrait img_w < img_h)
+            pdf_path = Path(tmp_m) / "rot90.pdf"
+            objs = [
+                b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+                b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+                b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Rotate 90 >>\nendobj\n",
+            ]
+            pdf_b = bytearray(b"%PDF-1.4\n")
+            offs = [0]
+            for ob in objs:
+                offs.append(len(pdf_b))
+                pdf_b += ob
+            xref_pos = len(pdf_b)
+            pdf_b += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode()
+            for of in offs[1:]:
+                pdf_b += f"{of:010d} 00000 n \n".encode()
+            pdf_b += f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode()
+            pdf_path.write_bytes(pdf_b)
+
+            send_recv({"op": "append", "ids": [1, 3], "reset": True}, "ok")
+            rot_pdf_ev = send_recv({"op": "append_image", "path": str(pdf_path), "page": 1, "max_dim": 112}, "ok")
+            assert rot_pdf_ev["img_w"] < rot_pdf_ev["img_h"], (
+                f"Expected portrait (w < h) for PDF /Rotate 90, got {rot_pdf_ev}"
+            )
+
             send_recv({"op": "quit"}, "ok")
             proc.wait(timeout=10)
             assert img_ev["op"] == "append_image" and img_ev["added"] > 0 and img_ev["n_merged"] > 0, img_ev
             assert img_ev["pos"] == 2 + img_ev["added"], img_ev
             assert done_ev["generated"] == 4, done_ev
             print(f"[PASS] Engine + Server append_image E2E: has_vision=True, added={img_ev['added']} img toks "
-                  f"({img_ev['img_w']}x{img_ev['img_h']}), generated={done_ev['generated']} toks OK")
+                  f"({img_ev['img_w']}x{img_ev['img_h']}), EXIF orient=6 ({rot_img_ev['img_w']}x{rot_img_ev['img_h']}), "
+                  f"PDF /Rotate 90 ({rot_pdf_ev['img_w']}x{rot_pdf_ev['img_h']}), generated={done_ev['generated']} toks OK")
     return 0
 
 

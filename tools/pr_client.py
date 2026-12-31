@@ -83,6 +83,7 @@ class PoissonRougeClient:
         profile: str | Path | None = None,
         prefix_cache_dir: str | Path | None = None,
         checkpoint_dir: str | Path | None = None,
+        allow_missing_experts: bool = False,
         stderr: Any = None,
     ) -> PoissonRougeClient:
         cmd = [
@@ -93,6 +94,8 @@ class PoissonRougeClient:
             "--spec-draft", str(spec_draft),
             "--serve-stdio",
         ]
+        if allow_missing_experts:
+            cmd.append("--allow-missing-experts")
         if mtp_depth is not None:
             cmd.extend(["--mtp-depth", str(mtp_depth)])
         if metallib is not None:
@@ -315,12 +318,31 @@ def run_server_test(
         ckpt_dir = tdir / "ckpts"
         err_log = tdir / "server.log"
 
+        # 0. Verify incomplete synthetic experts.bin is REJECTED without --allow-missing-experts
+        chk_proc = subprocess.run(
+            [
+                str(binary),
+                "--model-dir", str(model_dir),
+                "--metallib", str(metallib),
+                "--chunks", "1",
+                "--max-seq", "256",
+                "--tokens", "1",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        assert chk_proc.returncode != 0 and "incomplete experts.bin" in chk_proc.stderr, (
+            f"Expected startup rejection of partial experts.bin, got rc={chk_proc.returncode} stderr={chk_proc.stderr!r}"
+        )
+
         cmd = [
             str(binary),
             "--model-dir", str(model_dir),
             "--metallib", str(metallib),
             "--chunks", "1",
             "--max-seq", "256",
+            "--allow-missing-experts",
             "--checkpoint-dir", str(ckpt_dir),
             "--serve-sock", str(sock_path),
         ]
@@ -433,6 +455,23 @@ def run_server_test(
             hist = c2.history()
             assert hist["ev"] == "history" and hist["pos"] == len(prompt) and hist["tokens"] == len(prompt)
 
+            # 5c. Truncated checkpoint restore fails cleanly and resets engine state (no mixed state)
+            base_ckpt = ckpt_dir / "base.prckpt"
+            bad_ckpt = ckpt_dir / "truncated.prckpt"
+            raw_ckpt = base_ckpt.read_bytes()
+            # Keep valid header + partial GDP payload so pr_model_checkpoint_load fails mid-read
+            bad_ckpt.write_bytes(raw_ckpt[: min(len(raw_ckpt) // 2, 1024 * 1024)])
+            try:
+                c2.restore(name="truncated")
+                raise AssertionError("Expected truncated checkpoint restore to fail")
+            except PoissonRougeError:
+                pass
+            st_after_bad = c2.status()
+            assert st_after_bad["pos"] == 0, f"Expected clean reset pos=0 after failed restore, got {st_after_bad}"
+            # Restoring good checkpoint still works cleanly afterwards
+            c2.restore(name="base")
+            assert c2.status()["pos"] == len(prompt)
+
             # 6. Native C11 tokenizer append (only when tekken vocab fits synthetic/real model)
             if tekken and tekken.exists() and vocab >= 262144:
                 c2.append(user="Hello!", reset=True)
@@ -447,6 +486,7 @@ def run_server_test(
             # 7. Quick --serve-stdio smoke test using the exact same client
             c_io = PoissonRougeClient.spawn(
                 binary, model_dir, metallib=metallib, chunks=1, max_seq=256,
+                allow_missing_experts=True,
                 stderr=subprocess.DEVNULL,
             )
             io_toks = [
