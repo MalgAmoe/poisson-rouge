@@ -1664,33 +1664,68 @@ static bool sync_session_kv(PrIpc *ipc, int replay_limit) {
     pthread_mutex_unlock(&ipc->mu);
     pr_plat_wakeup(ipc->plat);
 
+    int replayed_turns = 0;
     if (n_snaps > 0) {
         uint32_t max_replay_toks = (mseq > cur_pos + 1024u) ? (mseq - cur_pos - 1024u) : 0u;
-        TokVec rids = {0};
-        bool tok_ok = true;
+        TokVec *per_turn = calloc((size_t)n_snaps, sizeof(TokVec));
+        bool *keep_tok = calloc((size_t)n_snaps, sizeof(bool));
+        bool tok_ok = (per_turn != NULL && keep_tok != NULL);
         for (int i = 0; i < n_snaps && tok_ok; i++) {
-            TokVec tid = {0};
+            TokVec *tid = &per_turn[i];
             if (snaps[i].role == PR_TURN_USER || snaps[i].role == PR_TURN_SYSTEM_NOTE) {
-                tokvec_push(&tid, TOK_INST);
-                tok_ok = rpc_tokenize(ipc, snaps[i].text, snaps[i].len, &tid);
-                tokvec_push(&tid, TOK_INST_END);
+                tokvec_push(tid, TOK_INST);
+                tok_ok = rpc_tokenize(ipc, snaps[i].text, snaps[i].len, tid);
+                tokvec_push(tid, TOK_INST_END);
                 if (tok_ok && snaps[i].role == PR_TURN_SYSTEM_NOTE) {
-                    tok_ok = rpc_tokenize(ipc, "Understood.", 11, &tid);
-                    tokvec_push(&tid, TOK_EOS);
+                    tok_ok = rpc_tokenize(ipc, "Understood.", 11, tid);
+                    tokvec_push(tid, TOK_EOS);
                 }
             } else if (snaps[i].role == PR_TURN_ASSISTANT) {
-                tok_ok = rpc_tokenize(ipc, snaps[i].text, snaps[i].len, &tid);
-                tokvec_push(&tid, TOK_EOS);
+                tok_ok = rpc_tokenize(ipc, snaps[i].text, snaps[i].len, tid);
+                tokvec_push(tid, TOK_EOS);
             }
-            if (tok_ok && tid.len > 0) {
-                if (rids.len + tid.len <= max_replay_toks) {
-                    for (size_t k = 0; k < tid.len; k++) tokvec_push(&rids, tid.data[k]);
-                } else {
+        }
+        /* Keep the NEWEST turns that fit within max_replay_toks (skipping oversized ones) */
+        TokVec rids = {0};
+        if (tok_ok) {
+            size_t tok_used = 0;
+            for (int i = n_snaps - 1; i >= 0; i--) {
+                size_t tl = per_turn[i].len;
+                if (tl == 0) continue;
+                if (tl > max_replay_toks) {
                     skipped_oversized++;
+                    continue;
+                }
+                if (tok_used + tl > max_replay_toks) {
+                    for (int j = i; j >= 0; j--) {
+                        if (per_turn[j].len > 0) skipped_oversized++;
+                    }
+                    break;
+                }
+                tok_used += tl;
+                keep_tok[i] = true;
+            }
+            for (int i = 0; i < n_snaps; i++) {
+                if (!keep_tok[i]) continue;
+                if (snaps[i].role == PR_TURN_ASSISTANT) {
+                    keep_tok[i] = false;
+                    skipped_oversized++;
+                } else {
+                    break;
                 }
             }
-            tokvec_free(&tid);
+            for (int i = 0; i < n_snaps; i++) {
+                if (!keep_tok[i]) continue;
+                replayed_turns++;
+                for (size_t k = 0; k < per_turn[i].len; k++) tokvec_push(&rids, per_turn[i].data[k]);
+            }
         }
+        if (per_turn) {
+            for (int i = 0; i < n_snaps; i++) tokvec_free(&per_turn[i]);
+            free(per_turn);
+        }
+        free(keep_tok);
+
         bool app_ok = tok_ok && (rids.len == 0 || rpc_append_ids(ipc, rids.data, rids.len, false));
         tokvec_free(&rids);
         if (!app_ok) {
@@ -1707,8 +1742,9 @@ static bool sync_session_kv(PrIpc *ipc, int replay_limit) {
     ipc->pending_restore_ckpt[0] = '\0';
     if (skipped_oversized > 0) {
         snprintf(ipc->status_msg, sizeof(ipc->status_msg),
-                 "Replayed %d turns (skipped %d oversized message%s)",
-                 n_snaps, skipped_oversized, skipped_oversized == 1 ? "" : "s");
+                 "Replayed %d turn%s (skipped %d message%s that didn't fit)",
+                 replayed_turns, replayed_turns == 1 ? "" : "s",
+                 skipped_oversized, skipped_oversized == 1 ? "" : "s");
     }
     pthread_mutex_unlock(&ipc->mu);
     if (skipped_oversized > 0) pr_plat_wakeup(ipc->plat);

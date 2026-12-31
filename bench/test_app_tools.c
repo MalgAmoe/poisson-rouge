@@ -40,12 +40,15 @@ typedef struct {
     int  saw_append_calls;
     int  saw_turn1_replayed;
     int  saw_oversized_replayed;
+    int  saw_oldest_tok_appended;
+    int  saw_newest_tok_appended;
     bool mode_compact_rollback_fail;
     bool mode_utf8_and_tok_fail;
     bool mode_midturn_compact_lost;
     bool mode_gen_reason_error;
     bool mode_overflow_and_img_fail;
     bool mode_replay_skip_oversized;
+    bool mode_replay_newest_first;
     bool mode_flush_pending_fail;
 } MockRestoreFailCtx;
 
@@ -69,12 +72,27 @@ static void *mock_restore_fail_server(void *arg) {
     uint32_t pos = 15000;
     while (fgets(line, sizeof(line), rf)) {
         if (strstr(line, "\"op\":\"status\"")) {
-            uint32_t mseq = ctx->mode_replay_skip_oversized ? 8192u : 65536u;
+            uint32_t mseq = ctx->mode_replay_newest_first ? 1200u
+                          : (ctx->mode_replay_skip_oversized ? 8192u : 65536u);
             char resp[256];
             snprintf(resp, sizeof(resp), "{\"ev\":\"status\",\"pos\":%u,\"max_seq\":%u,\"phys_mib\":100.0,\"pressure\":1}\n", pos, mseq);
             mock_write_all(cfd, resp);
         } else if (strstr(line, "\"op\":\"tokenize\"")) {
-            if (ctx->mode_replay_skip_oversized) {
+            if (ctx->mode_replay_newest_first) {
+                int tid = 3001;
+                int cnt = 3;
+                if (strstr(line, "OLD_TURN_USER")) { tid = 1001; cnt = 20; }
+                else if (strstr(line, "OLD_TURN_ASST")) { tid = 1002; cnt = 20; }
+                else if (strstr(line, "NEW_TURN_USER")) { tid = 2001; cnt = 20; }
+                else if (strstr(line, "NEW_TURN_ASST")) { tid = 2002; cnt = 20; }
+                char resp[512];
+                size_t off = (size_t)snprintf(resp, sizeof(resp), "{\"ev\":\"ok\",\"op\":\"tokenize\",\"ids\":[");
+                for (int k = 0; k < cnt; k++) {
+                    off += (size_t)snprintf(resp + off, sizeof(resp) - off, "%s%d", k ? "," : "", tid);
+                }
+                snprintf(resp + off, sizeof(resp) - off, "]}\n");
+                mock_write_all(cfd, resp);
+            } else if (ctx->mode_replay_skip_oversized) {
                 if (strstr(line, "KEEP_TURN_ONE_MARKER")) ctx->saw_turn1_replayed++;
                 if (strstr(line, "OVERSIZED_PAYLOAD_MARKER")) ctx->saw_oversized_replayed++;
                 mock_write_all(cfd, "{\"ev\":\"ok\",\"op\":\"tokenize\",\"ids\":[10,11,12]}\n");
@@ -104,6 +122,10 @@ static void *mock_restore_fail_server(void *arg) {
             }
             if (ctx->mode_utf8_and_tok_fail && strstr(line, "[11,12]")) {
                 ctx->saw_empty_tool_append++;
+            }
+            if (ctx->mode_replay_newest_first) {
+                if (strstr(line, "1001") || strstr(line, "1002")) ctx->saw_oldest_tok_appended++;
+                if (strstr(line, "2001") && strstr(line, "2002")) ctx->saw_newest_tok_appended++;
             }
             if (strstr(line, "\"reset\":true")) pos = 120;
             else pos += 30;
@@ -146,7 +168,7 @@ static void *mock_restore_fail_server(void *arg) {
                 pos = 0;
                 mock_write_all(cfd,
                     "{\"ev\":\"done\",\"reason\":\"error\",\"pos\":0,\"generated\":1,\"think_toks\":0,\"think_gc_evicted\":0,\"tok_s\":10.0,\"hits\":1,\"misses\":0,\"spec_proposed\":0,\"spec_accepted\":0,\"phys_mib\":100.0,\"pressure\":1}\n");
-            } else if (ctx->mode_replay_skip_oversized) {
+            } else if (ctx->mode_replay_skip_oversized || ctx->mode_replay_newest_first) {
                 mock_write_all(cfd, "{\"ev\":\"tok\",\"id\":9,\"cls\":\"content\",\"s\":\"ok\"}\n");
                 pos += 2;
                 mock_write_all(cfd,
@@ -1885,6 +1907,69 @@ int main(void) {
         close(lfd);
         unlink(sock_p);
         printf("[OK] flush_pending_failed marks kv_needs_sync=true & invalidates damaged KV\n");
+    }
+
+    /* 35. sync_session_kv token-budget overflow keeps NEWEST turns and drops OLDEST turns */
+    {
+        char sock_p[104];
+        snprintf(sock_p, sizeof(sock_p), "/tmp/pr_mock_new_%d.sock", (int)getpid());
+        unlink(sock_p);
+        int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        assert(lfd >= 0);
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_p);
+        assert(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+        assert(listen(lfd, 1) == 0);
+
+        MockRestoreFailCtx mctx = {0};
+        mctx.listen_fd = lfd;
+        mctx.mode_replay_newest_first = true;
+        pthread_t sth;
+        assert(pthread_create(&sth, NULL, mock_restore_fail_server, &mctx) == 0);
+
+        PrIpc *ipc14 = calloc(1, sizeof(PrIpc));
+        assert(ipc14 != NULL);
+        pr_ipc_init(ipc14, NULL, sock_p, tmp_dir);
+        assert(pr_ipc_connect(ipc14));
+
+        /* max_seq=1200, base pos=120 => max_replay_toks = 56.
+         * Each turn tokenizes to 21-22 tokens; 2 turns fit (43 <= 56), 3 turns don't (64 > 56).
+         * Must keep NEW_TURN_USER + NEW_TURN_ASST and drop OLD_TURN_USER + OLD_TURN_ASST. */
+        pthread_mutex_lock(&ipc14->mu);
+        ipc14->max_seq = 1200;
+        ipc14->kv_needs_sync = true;
+        ipc14->base_initialized = false;
+        ipc14->n_turns = 4;
+        ipc14->turns[0].role = PR_TURN_USER;
+        pr_str_append(&ipc14->turns[0].text, "OLD_TURN_USER", 13);
+        ipc14->turns[1].role = PR_TURN_ASSISTANT;
+        pr_str_append(&ipc14->turns[1].text, "OLD_TURN_ASST", 13);
+        ipc14->turns[2].role = PR_TURN_USER;
+        pr_str_append(&ipc14->turns[2].text, "NEW_TURN_USER", 13);
+        ipc14->turns[3].role = PR_TURN_ASSISTANT;
+        pr_str_append(&ipc14->turns[3].text, "NEW_TURN_ASST", 13);
+        pthread_mutex_unlock(&ipc14->mu);
+
+        assert(pr_ipc_send_user_message(ipc14, "follow-up"));
+        for (int wait_i = 0; wait_i < 200; wait_i++) {
+            pthread_mutex_lock(&ipc14->mu);
+            bool busy = ipc14->agent_busy;
+            pthread_mutex_unlock(&ipc14->mu);
+            if (!busy) break;
+            usleep(10000);
+        }
+
+        pr_ipc_destroy(ipc14);
+        free(ipc14);
+        pthread_join(sth, NULL);
+        close(lfd);
+        unlink(sock_p);
+
+        assert(mctx.saw_newest_tok_appended >= 1);
+        assert(mctx.saw_oldest_tok_appended == 0);
+        printf("[OK] sync_session_kv token-budget overflow keeps newest turns & drops oldest\n");
     }
 
     pr_tools_destroy(&tools);
