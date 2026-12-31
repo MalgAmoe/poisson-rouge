@@ -1,7 +1,7 @@
 /*
  * Single Objective-C (-fobjc-arc) hardware driver for Poisson Rouge.
  * Exposes a flat C11 ABI (include/metal_backend.h) for:
- *   - Zero-copy Mach VM buffer wrapping (Path A)
+ *   - Zero-copy Mach VM buffer wrapping
  *   - MTLIOCommandQueue + custom bounded MTLIOScratchBufferAllocator
  *   - Cross-queue MTLSharedEvent synchronization
  *   - DISPATCH_SOURCE_TYPE_MEMORYPRESSURE + kern.memorystatus_vm_pressure_level
@@ -115,7 +115,7 @@ struct PrMetalCtx {
     id<MTLDevice>               device;
     id<MTLCommandQueue>         compute_queue;
     id<MTLLibrary>              library;
-    id<MTLComputePipelineState> pso_verify_a;
+    id<MTLComputePipelineState> pso_verify;
     id<MTLComputePipelineState> pso_mixer;
     id<MTLBuffer>               result_buf; /* tiny shared buffer for PrVerifyResult[10] */
     dispatch_queue_t            pressure_q;
@@ -143,23 +143,6 @@ struct PrMetalIO {
     id<MTLIOCommandBuffer> inflight[PR_IO_INFLIGHT_RING];
     uint32_t               inflight_head;
 };
-
-static MTLPurgeableState to_mtl_purge(PrPurgeState s) {
-    switch (s) {
-        case PR_PURGE_NONVOLATILE: return MTLPurgeableStateNonVolatile;
-        case PR_PURGE_VOLATILE:    return MTLPurgeableStateVolatile;
-        case PR_PURGE_EMPTY:       return MTLPurgeableStateEmpty;
-    }
-    return MTLPurgeableStateNonVolatile;
-}
-
-static PrPurgeState from_mtl_purge(MTLPurgeableState s) {
-    switch (s) {
-        case MTLPurgeableStateVolatile: return PR_PURGE_VOLATILE;
-        case MTLPurgeableStateEmpty:    return PR_PURGE_EMPTY;
-        default:                        return PR_PURGE_NONVOLATILE;
-    }
-}
 
 /* ---------- Context Init / Teardown ---------- */
 
@@ -192,11 +175,11 @@ PrMetalCtx *pr_metal_init(const char *metallib_path) {
                 fprintf(stderr, "[metal_backend] failed to load metallib '%s': %s\n",
                         metallib_path, err ? err.localizedDescription.UTF8String : "unknown");
             } else {
-                id<MTLFunction> fn_a = [ctx->library newFunctionWithName:@"bench_read_experts_path_a"];
+                id<MTLFunction> fn_verify = [ctx->library newFunctionWithName:@"bench_read_experts"];
                 id<MTLFunction> fn_m = [ctx->library newFunctionWithName:@"bench_synthetic_mixer"];
-                if (fn_a) ctx->pso_verify_a = [dev newComputePipelineStateWithFunction:fn_a error:&err];
-                if (fn_m) ctx->pso_mixer    = [dev newComputePipelineStateWithFunction:fn_m error:&err];
-                if (!ctx->pso_verify_a || !ctx->pso_mixer) {
+                if (fn_verify) ctx->pso_verify = [dev newComputePipelineStateWithFunction:fn_verify error:&err];
+                if (fn_m)      ctx->pso_mixer  = [dev newComputePipelineStateWithFunction:fn_m error:&err];
+                if (!ctx->pso_verify || !ctx->pso_mixer) {
                     fprintf(stderr, "[metal_backend] pipeline compile error: %s\n",
                             err ? err.localizedDescription.UTF8String : "missing kernel");
                 }
@@ -211,7 +194,7 @@ void pr_metal_destroy(PrMetalCtx *ctx) {
     pr_metal_pressure_stop(ctx);
     @autoreleasepool {
         ctx->result_buf       = nil;
-        ctx->pso_verify_a     = nil;
+        ctx->pso_verify       = nil;
         ctx->pso_mixer        = nil;
         ctx->library          = nil;
         ctx->compute_queue    = nil;
@@ -307,7 +290,7 @@ void pr_metal_pressure_stop(PrMetalCtx *ctx) {
     ctx->pressure_q = nil;
 }
 
-/* ---------- Buffers (Path A + Standard) ---------- */
+/* ---------- Buffers ---------- */
 
 PrMetalBuf *pr_metal_wrap_nocopy_buffer(PrMetalCtx *ctx, void *ptr, uint64_t length) {
     if (!ctx || !ptr || length == 0) return NULL;
@@ -349,9 +332,8 @@ uint64_t pr_metal_buf_allocated_size(const PrMetalBuf *buf) {
     return (buf && buf->buf) ? (uint64_t)buf->buf.allocatedSize : 0ULL;
 }
 
-PrPurgeState pr_metal_buf_set_purgeable(PrMetalBuf *buf, PrPurgeState state) {
-    if (!buf || !buf->buf) return PR_PURGE_EMPTY;
-    return from_mtl_purge([buf->buf setPurgeableState:to_mtl_purge(state)]);
+void pr_metal_buf_discard(PrMetalBuf *buf) {
+    if (buf && buf->buf) [buf->buf setPurgeableState:MTLPurgeableStateEmpty];
 }
 
 void pr_metal_buf_destroy(PrMetalBuf *buf) {
@@ -571,9 +553,9 @@ bool pr_metal_io_consume_errors(PrMetalIO *io) {
 
 /* ---------- GPU Verification & Overlap Kernels ---------- */
 
-bool pr_metal_dispatch_verify_path_a(
+bool pr_metal_dispatch_verify(
     PrMetalCtx                 *ctx,
-    const PrPathADispatchArgs  *args,
+    const PrVerifyDispatchArgs *args,
     PrMetalBuf *const          *resident_chunks,
     size_t                      chunk_count,
     PrMetalEvent               *wait_event,
@@ -581,7 +563,7 @@ bool pr_metal_dispatch_verify_path_a(
     PrVerifyResult             *out_results,
     double                     *out_gpu_ms
 ) {
-    if (!ctx || !ctx->pso_verify_a || !args || args->num_experts == 0) return false;
+    if (!ctx || !ctx->pso_verify || !args || args->num_experts == 0) return false;
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [ctx->compute_queue commandBuffer];
         if (!cb) return false;
@@ -589,7 +571,7 @@ bool pr_metal_dispatch_verify_path_a(
             [cb encodeWaitForEvent:wait_event->ev value:wait_val];
         }
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:ctx->pso_verify_a];
+        [enc setComputePipelineState:ctx->pso_verify];
         [enc setBytes:args length:sizeof(*args) atIndex:0];
         [enc setBuffer:ctx->result_buf offset:0 atIndex:1];
         for (size_t i = 0; i < chunk_count; i++) {
@@ -604,7 +586,7 @@ bool pr_metal_dispatch_verify_path_a(
         [cb commit];
         [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) {
-            fprintf(stderr, "[metal_backend] Path A verify GPU error: %s\n",
+            fprintf(stderr, "[metal_backend] expert verify GPU error: %s\n",
                     cb.error ? cb.error.localizedDescription.UTF8String : "unknown");
             return false;
         }

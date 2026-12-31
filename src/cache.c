@@ -46,7 +46,7 @@ typedef struct {
     uint32_t     live_slots;
     uint32_t     pinned_refs;
 
-    /* Path A backing */
+    /* Mach VM backing */
     PrVmSlab     vm_slab;
     PrMetalBuf  *metal_buf;
     uint64_t     gpu_base;
@@ -145,7 +145,7 @@ static void finalize_chunk_release(PrExpertCache *c, uint32_t cid) {
     os_unfair_lock_unlock(&c->lock);
 
     if (victim_buf) {
-        pr_metal_buf_set_purgeable(victim_buf, PR_PURGE_EMPTY);
+        pr_metal_buf_discard(victim_buf);
         pr_metal_buf_destroy(victim_buf);
     }
     if (victim_vm.ptr) {
@@ -890,7 +890,7 @@ uint32_t pr_cache_load_and_preload(PrExpertCache *c, const char *path, uint32_t 
 }
 
 /* Hot-slot salvage: copy top hot slots out of draining chunk before hard release */
-static void salvage_hot_slots_path_a(PrExpertCache *c, uint32_t drain_cid) {
+static void salvage_hot_slots(PrExpertCache *c, uint32_t drain_cid) {
     SlabChunk *src_ch = &c->chunks[drain_cid];
     if (!src_ch->vm_slab.ptr) return;
 
@@ -999,7 +999,7 @@ void pr_cache_handle_pressure(PrExpertCache *c, PrPressureLevel level) {
 
     for (uint32_t i = 0; i < victim_n; i++) {
         if (level == PR_PRESSURE_WARN) {
-            salvage_hot_slots_path_a(c, victims[i]);
+            salvage_hot_slots(c, victims[i]);
         }
         finalize_chunk_release(c, victims[i]);
     }

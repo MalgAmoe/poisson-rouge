@@ -247,7 +247,7 @@ static void run_e2(PrMetalCtx *mctx, const char *path) {
 
         PrVerifyResult res[PR_ACTIVE_EXPERTS_PER_TOK];
         double gpu_ms = 0.0;
-        PrPathADispatchArgs args = {0};
+        PrVerifyDispatchArgs args = {0};
         args.num_experts = acq.count;
         args.expert_bytes = PR_EXPERT_BYTES;
         args.stride_words = 1; /* Full bandwidth sweep of all 31.875 MiB! */
@@ -255,8 +255,8 @@ static void run_e2(PrMetalCtx *mctx, const char *path) {
             args.gpu_addrs[i] = acq.gpu_addrs[i];
             args.expert_ids[i] = acq.expert_ids[i];
         }
-        bool ok = pr_metal_dispatch_verify_path_a(mctx, &args, acq.chunks, acq.unique_chunk_count,
-                                                  NULL, 0, res, &gpu_ms);
+        bool ok = pr_metal_dispatch_verify(mctx, &args, acq.chunks, acq.unique_chunk_count,
+                                           NULL, 0, res, &gpu_ms);
         gpu_ms_total += gpu_ms;
         if (!ok) {
             gpu_err++;
@@ -625,7 +625,7 @@ static int run_e6_mtlio_race(PrMetalCtx *mctx, const char *path) {
         }
 
         /* GPU verifies the LAST 10 experts of half 0 (bytes 121..153 MiB) waiting ONLY on prefill_io_event[0]! */
-        PrPathADispatchArgs a0 = {0};
+        PrVerifyDispatchArgs a0 = {0};
         a0.num_experts = PR_ACTIVE_EXPERTS_PER_TOK;
         a0.expert_bytes = PR_EXPERT_BYTES;
         a0.stride_words = 4096;
@@ -635,8 +635,8 @@ static int run_e6_mtlio_race(PrMetalCtx *mctx, const char *path) {
             a0.expert_ids[k] = eids0[idx];
         }
         PrVerifyResult res0[PR_ACTIVE_EXPERTS_PER_TOK];
-        if (!pr_metal_dispatch_verify_path_a(mctx, &a0, &ring_buf, 1,
-                                             pr_cache_prefill_io_event(cache, 0u), sig0, res0, NULL)) {
+        if (!pr_metal_dispatch_verify(mctx, &a0, &ring_buf, 1,
+                                      pr_cache_prefill_io_event(cache, 0u), sig0, res0, NULL)) {
             pr_cache_destroy(cache);
             return 1;
         }
@@ -645,15 +645,15 @@ static int run_e6_mtlio_race(PrMetalCtx *mctx, const char *path) {
         }
 
         /* Also verify half 1 waiting on prefill_io_event[1] */
-        PrPathADispatchArgs a1 = {0};
+        PrVerifyDispatchArgs a1 = {0};
         a1.num_experts = 1;
         a1.expert_bytes = PR_EXPERT_BYTES;
         a1.stride_words = 4096;
         a1.gpu_addrs[0] = addrs1[0];
         a1.expert_ids[0] = eid1;
         PrVerifyResult res1[1];
-        if (!pr_metal_dispatch_verify_path_a(mctx, &a1, &ring_buf, 1,
-                                             pr_cache_prefill_io_event(cache, 1u), sig1, res1, NULL)) {
+        if (!pr_metal_dispatch_verify(mctx, &a1, &ring_buf, 1,
+                                      pr_cache_prefill_io_event(cache, 1u), sig1, res1, NULL)) {
             pr_cache_destroy(cache);
             return 1;
         }

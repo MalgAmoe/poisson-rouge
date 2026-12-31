@@ -22,12 +22,6 @@ typedef enum {
 } PrIOPriority;
 
 typedef enum {
-    PR_PURGE_NONVOLATILE = 0,
-    PR_PURGE_VOLATILE    = 1,
-    PR_PURGE_EMPTY       = 2,
-} PrPurgeState;
-
-typedef enum {
     PR_PRESSURE_NORMAL   = 1,
     PR_PRESSURE_WARN     = 2,
     PR_PRESSURE_CRITICAL = 4,
@@ -67,16 +61,16 @@ PrPressureLevel pr_os_pressure_level(void);
 bool            pr_metal_pressure_start(PrMetalCtx *ctx, PrPressureCallback cb, void *user_ctx);
 void            pr_metal_pressure_stop(PrMetalCtx *ctx);
 
-/* Path A: zero-copy wrap of a 16 KiB-aligned CPU/Mach-VM allocation */
+/* Zero-copy wrap of a 16 KiB-aligned CPU/Mach-VM allocation */
 PrMetalBuf *pr_metal_wrap_nocopy_buffer(PrMetalCtx *ctx, void *ptr, uint64_t length);
 /* Standard shared or private buffer */
 PrMetalBuf *pr_metal_alloc_buffer(PrMetalCtx *ctx, uint64_t length, bool is_private);
 uint64_t    pr_metal_buf_gpu_addr(const PrMetalBuf *buf);
 void       *pr_metal_buf_contents(const PrMetalBuf *buf);
 uint64_t    pr_metal_buf_allocated_size(const PrMetalBuf *buf);
-/* Returns previous purgeable state (0=NonVolatile, 1=Volatile, 2=Empty) */
-PrPurgeState pr_metal_buf_set_purgeable(PrMetalBuf *buf, PrPurgeState state);
-void         pr_metal_buf_destroy(PrMetalBuf *buf);
+/* Discard contents immediately (MTLPurgeableStateEmpty) before destroying a released chunk */
+void        pr_metal_buf_discard(PrMetalBuf *buf);
+void        pr_metal_buf_destroy(PrMetalBuf *buf);
 
 /* Shared events for cross-queue (MTLIO <-> Compute) synchronization */
 PrMetalEvent *pr_metal_event_create(PrMetalCtx *ctx);
@@ -120,9 +114,9 @@ bool pr_metal_io_load_batch(
 bool pr_metal_io_consume_errors(PrMetalIO *io);
 
 /* GPU Verification & Overlap Benchmarks */
-bool pr_metal_dispatch_verify_path_a(
+bool pr_metal_dispatch_verify(
     PrMetalCtx                 *ctx,
-    const PrPathADispatchArgs  *args,
+    const PrVerifyDispatchArgs *args,
     PrMetalBuf *const          *resident_chunks,
     size_t                      chunk_count,
     PrMetalEvent               *wait_event,

@@ -49,7 +49,7 @@ typedef struct {
 
 PR_STATIC_ASSERT(sizeof(PrSynthHeader) == 16, "PrSynthHeader must be 16 bytes");
 
-/* GPU dispatch arguments for Path A (gpuAddress indirection) */
+/* GPU dispatch arguments for the expert read check (gpuAddress indirection) */
 typedef struct {
     uint64_t gpu_addrs[PR_ACTIVE_EXPERTS_PER_TOK];
     uint32_t expert_ids[PR_ACTIVE_EXPERTS_PER_TOK];
@@ -57,9 +57,9 @@ typedef struct {
     uint32_t expert_bytes;
     uint32_t stride_words; /* sampling stride in uint32_t words for bandwidth sweep */
     uint32_t _pad;
-} PrPathADispatchArgs;
+} PrVerifyDispatchArgs;
 
-PR_STATIC_ASSERT(sizeof(PrPathADispatchArgs) == 136, "PrPathADispatchArgs layout");
+PR_STATIC_ASSERT(sizeof(PrVerifyDispatchArgs) == 136, "PrVerifyDispatchArgs layout");
 
 /* Per-expert verification result written by GPU benchmark kernel */
 typedef struct {

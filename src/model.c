@@ -4,7 +4,7 @@
  * Ties together:
  *   - Tier 1: Pinned BF16 trunk (trunk.bin loaded zero-copy into one Metal buffer)
  *             + disk-offloaded tok_embeddings.bin (6 KiB pread per token, saves 1.50 GiB RAM)
- *   - Tier 2: Dynamic Clock-LFU expert cache (Path A Mach VM + MTLIO + MEMORYPRESSURE hook)
+ *   - Tier 2: Dynamic Clock-LFU expert cache (Mach VM + MTLIO + MEMORYPRESSURE hook)
  *   - Tier 3: Scratch activation buffers
  *   - Tier 4: 32 GDP recurrent + conv1d states (~30 MiB) + 8 SparseMQA KV caches
  *   - Exact pre-mixer Shortcut-MoE overlap via MTLSharedEvent

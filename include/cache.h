@@ -36,7 +36,7 @@ void           pr_cache_destroy(PrExpertCache *cache);
 
 /*
  * Acquire up to PR_ACTIVE_EXPERTS_PER_TOK experts for one MoE layer.
- * Loads any misses via MTLIOCommandQueue into Path A Mach VM chunks.
+ * Loads any misses via MTLIOCommandQueue into Mach VM chunks.
  * Pins all acquired slots until pr_cache_release_layer() is called.
  */
 typedef struct {
@@ -98,7 +98,7 @@ bool pr_cache_load_prefill_ring_batch(
     PrMetalBuf    **out_ring_buf,
     uint64_t       *out_sig_val
 );
-/* Admit up to PR_PREFILL_RING_HALF missing experts into Tier 2 (Path A) and stream them
+/* Admit up to PR_PREFILL_RING_HALF missing experts into Tier 2 and stream them
  * directly into their pinned Tier 2 slots via prefill_io_event[0] (used by speculative verify
  * so cold speculative decoding populates Tier 2 instead of bypassing it via Tier 3). */
 bool pr_cache_admit_and_load_batch(

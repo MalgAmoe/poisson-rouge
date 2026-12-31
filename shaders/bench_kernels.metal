@@ -2,12 +2,12 @@
 
 /*
  * M1 Benchmark Kernels (Metal 4.0)
- *   - bench_read_experts_path_a: reads 10 experts via gpuAddress pointer table (Path A)
- *   - bench_synthetic_mixer:     configurable ~0.5-1.5 ms GPU compute workload for E5 overlap
+ *   - bench_read_experts:    reads 10 experts via gpuAddress pointer table
+ *   - bench_synthetic_mixer: configurable ~0.5-1.5 ms GPU compute workload for E5 overlap
  */
 
-kernel void bench_read_experts_path_a(
-    constant PrPathADispatchArgs &args    [[buffer(0)]],
+kernel void bench_read_experts(
+    constant PrVerifyDispatchArgs &args   [[buffer(0)]],
     device   PrVerifyResult      *results [[buffer(1)]],
     uint                          tg_id   [[threadgroup_position_in_grid]],
     uint                          tid     [[thread_position_in_threadgroup]],

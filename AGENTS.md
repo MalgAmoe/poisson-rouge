@@ -2,6 +2,8 @@
 
 See [SPEC.md](SPEC.md) for architecture and layout. Build with zero warnings (`-Wall -Wextra`) and zero third-party C/C++ dependencies.
 
+If a change renames or removes something mentioned here, update this file in the same commit. The rule itself only changes if the user agrees.
+
 ## Seven Invariants
 
 1. **Never overwrite a file that changed since it was read.** Use `pr_fs_write_atomic` (`app/pr_fs.h`) with an expected `PrFileStamp`. Require a fresh read/load stamp in the current chat before modifying existing files or memories (`pr_tools_clear_read_stamps` on chat reset and thread load).
@@ -11,6 +13,13 @@ See [SPEC.md](SPEC.md) for architecture and layout. Build with zero warnings (`-
 5. **Quitting mid-reply drops the running turn, never user edits.** `applicationWillTerminate:` calls idempotent `pr_app_destroy`, flushing dirty editor buffers or saving a `.conflict` copy on disk conflict.
 6. **Separate "rejected cleanly" from "damaged state" on errors.** Failures before state mutation (`context_overflow`, missing `vision.bin`, invalid path) leave live KV intact and show the original error. Failures mid-mutation (partial checkpoint load, `prefill_failed`, `prefill_image_failed`, `flush_pending_failed`, `generate` `reason:"error"`, async Metal IO error) reset/invalidate damaged state immediately and mark `kv_needs_sync = true`.
 7. **Validate and normalize strictly at boundaries.** Reject incomplete/corrupt `experts.bin` and `.prckpt` at load time (`--allow-missing-experts` is for synthetic tests only). Sanitize invalid UTF-8 to U+FFFD (`\xEF\xBF\xBD`), apply EXIF/PDF rotation with full-canvas scaling, and never ignore `rpc_tokenize` failures.
+
+## Keep It Clean
+
+- When a new approach replaces an old one, delete the old one in the same piece of work. Git keeps the history; put measured results in [docs/LOG.md](docs/LOG.md).
+- No code in `app/` or `src/` that only a benchmark uses. Small test helpers are fine if they call the same code the engine or app runs.
+- Don't add fields, options or constants before something reads them.
+- A feature isn't done until the user can reach it. Otherwise remove it.
 
 ## Verification
 
