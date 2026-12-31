@@ -3183,11 +3183,12 @@ static int cmp_prob_desc(const void *a, const void *b) {
     return (pa > pb) ? -1 : (pa < pb ? 1 : 0);
 }
 
-static uint64_t xorshift64(uint64_t *s) {
-    uint64_t x = *s ? *s : 0x9E3779B97F4A7C15ULL;
-    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
-    *s = x;
-    return x;
+/* splitmix64: the first number is already well mixed, also for small seeds like 1, 2, 3 */
+static uint64_t next_random(uint64_t *s) {
+    uint64_t x = (*s += 0x9E3779B97F4A7C15ULL);
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
 }
 
 /* Shared min_p + top_p candidate truncation used by both standard and speculative sampling.
@@ -3244,7 +3245,7 @@ uint32_t pr_sample_min_p(const float *logits, uint32_t vocab_size, float tempera
                                           &best_id, &keep, &cum);
     if (!cands) return best_id;
 
-    double u = (double)(xorshift64(rng_state) >> 11) * (1.0 / 9007199254740992.0) * cum;
+    double u = (double)(next_random(rng_state) >> 11) * (1.0 / 9007199254740992.0) * cum;
     double acc = 0.0;
     uint32_t chosen = cands[0].id;
     for (uint32_t i = 0; i < keep; i++) {
@@ -3536,7 +3537,7 @@ bool pr_sample_verify_step(const float *logits, uint32_t vocab_size, uint32_t dr
         if (cands[i].id == draft_tok) { p_draft = (double)cands[i].prob / cum; break; }
     }
 
-    double u = (double)(xorshift64(rng_state) >> 11) * (1.0 / 9007199254740992.0);
+    double u = (double)(next_random(rng_state) >> 11) * (1.0 / 9007199254740992.0);
     if (u < p_draft) {
         free(cands);
         *out_tok = draft_tok;
@@ -3551,7 +3552,7 @@ bool pr_sample_verify_step(const float *logits, uint32_t vocab_size, uint32_t dr
         *out_tok = chosen;
         return chosen == draft_tok;
     }
-    double u2 = (double)(xorshift64(rng_state) >> 11) * (1.0 / 9007199254740992.0) * rem_sum;
+    double u2 = (double)(next_random(rng_state) >> 11) * (1.0 / 9007199254740992.0) * rem_sum;
     double acc = 0.0;
     uint32_t chosen = cands[0].id;
     for (uint32_t i = 0; i < keep; i++) {

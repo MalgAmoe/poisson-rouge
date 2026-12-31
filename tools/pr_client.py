@@ -476,6 +476,13 @@ def run_server_test(
                     assert len(token_ids(evs)) == evs[-1]["generated"], evs
                 assert cut_off > 0, "No reply ended inside a character, so this check tested nothing"
 
+            # 5e. Different small seeds must give different first tokens
+            firsts = set()
+            for seed in range(1, 21):
+                c2.restore(name="base")
+                firsts.update(token_ids(c2.generate_stream(max_tokens=1, temp=1.0, min_p=0.0, seed=seed)))
+            assert len(firsts) > 10, f"20 seeds gave only {len(firsts)} different first tokens"
+
             # 6. Native C11 tokenizer append (only when tekken vocab fits synthetic/real model)
             if tekken and tekken.exists() and vocab >= 262144:
                 c2.append(user="Hello!", reset=True)
