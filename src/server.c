@@ -2070,6 +2070,22 @@ static void handle_kv_mount(PrServer *s, Client *c, const JsonCmd *cmd) {
     sb_free(&sb);
 }
 
+/* A character can be split over several tokens. Add the text of one token to `out`, keeping the
+ * start of an unfinished character in `u8` until the next token. */
+static void put_token_text(const PrServer *s, StrBuf *out, Utf8Stream *u8, uint32_t tid) {
+    char raw[256], text[sizeof(raw) * 3u + 4u];
+    size_t n = pr_tok_decode(s->tok, &tid, 1u, false, raw, sizeof(raw));
+    n = utf8_stream_push(u8, (const uint8_t *)raw, n, text, sizeof(text));
+    if (n > 0) sb_putn(out, text, n);
+}
+
+/* No token completes the character in `u8`: show it as U+FFFD */
+static void put_cut_off_char(StrBuf *out, Utf8Stream *u8) {
+    char text[8];
+    size_t n = utf8_stream_flush(u8, text, sizeof(text));
+    if (n > 0) sb_putn(out, text, n);
+}
+
 static void handle_top(PrServer *s, Client *c, const JsonCmd *cmd) {
     uint32_t vocab = pr_model_vocab_size(s->m);
     uint32_t topk  = (cmd->has_k && cmd->k > 0 && cmd->k <= 64u) ? cmd->k : 10u;
@@ -2129,10 +2145,15 @@ static void handle_top(PrServer *s, Client *c, const JsonCmd *cmd) {
         if (k > 0) sb_putn(&sb, ",", 1);
         sb_printf(&sb, "{\"id\":%u,\"logit\":%.6f", best_ids[k], best_vals[k]);
         if (s->tok) {
-            char dec[128];
-            size_t dl = pr_tok_decode(s->tok, &best_ids[k], 1, false, dec, sizeof(dec));
+            StrBuf dec;
+            sb_init(&dec, 64);
+            Utf8Stream u8;
+            utf8_stream_init(&u8);
+            put_token_text(s, &dec, &u8, best_ids[k]);
+            put_cut_off_char(&dec, &u8);
             sb_puts(&sb, ",\"s\":");
-            sb_json_str(&sb, dec, dl);
+            sb_json_str(&sb, dec.data ? dec.data : "", dec.len);
+            sb_free(&dec);
         }
         sb_putn(&sb, "}", 1);
     }
@@ -2234,25 +2255,23 @@ static void handle_history(PrServer *s, Client *c, const JsonCmd *cmd) {
 
     StrBuf dec;
     sb_init(&dec, (size_t)total * 6u + 64u);
+    Utf8Stream u8;
+    utf8_stream_init(&u8);
     if (s->tok) {
         uint32_t i = 0;
         while (i < s->hist_len) {
             if (s->hist[i] == 0u) {
                 uint32_t run = 0;
                 while (i < s->hist_len && s->hist[i] == 0u) { i++; run++; }
+                put_cut_off_char(&dec, &u8);
                 sb_printf(&dec, "[<KV_MOUNT: %u tokens>]", run);
                 continue;
             }
-            char tmp[256];
-            size_t n = pr_tok_decode(s->tok, &s->hist[i], 1u, false, tmp, sizeof(tmp));
-            if (n > 0) sb_putn(&dec, tmp, n);
+            put_token_text(s, &dec, &u8, s->hist[i]);
             i++;
         }
-        if (s->has_pending_tok) {
-            char tmp[256];
-            size_t n = pr_tok_decode(s->tok, &s->pending_tok, 1u, false, tmp, sizeof(tmp));
-            if (n > 0) sb_putn(&dec, tmp, n);
-        }
+        if (s->has_pending_tok) put_token_text(s, &dec, &u8, s->pending_tok);
+        put_cut_off_char(&dec, &u8);
     }
 
     StrBuf sb;

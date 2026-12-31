@@ -476,6 +476,15 @@ def run_server_test(
                     assert len(token_ids(evs)) == evs[-1]["generated"], evs
                 assert cut_off > 0, "No reply ended inside a character, so this check tested nothing"
 
+                # The history text and the top list stay valid UTF-8 too. Ids 1000..1255 are single bytes.
+                c2.append(ids=[1000 + b for b in b"\xc3\xa9\xf0\x9fA\xf0"], reset=True)
+                text = c2.history()["text"]
+                assert text == "\u00e9\ufffd\ufffdA\ufffd", repr(text)
+                broken = 0
+                for tid in range(1100, 1140):
+                    broken += sum("\ufffd" in it["s"] for it in c2.top(k=64, ids=[tid]))
+                assert broken > 0, "No top item was part of a character, so this check tested nothing"
+
             # 5e. Different small seeds must give different first tokens
             firsts = set()
             for seed in range(1, 21):
