@@ -189,25 +189,25 @@ void        pr_batch_wait_event(PrCmdBatch *b, PrMetalEvent *ev, uint64_t wait_v
 bool        pr_batch_commit(PrCmdBatch *b, bool wait_cpu, double *out_gpu_ms);
 
 void pr_enc_embed_streams(PrCmdBatch *b, PrMetalBuf *embed_bf16, const PrWideResArgs *args, PrMetalBuf *streams);
-void pr_enc_wide_read_norm_bf16(PrCmdBatch *b, PrMetalBuf *streams, PrMetalBuf *trunk, uint64_t rlogit_off,
-                                uint64_t norm_off, const PrWideResArgs *args, PrMetalBuf *out);
-void pr_enc_wide_write_bf16(PrCmdBatch *b, PrMetalBuf *streams, PrMetalBuf *sub_out, PrMetalBuf *trunk,
-                            uint64_t ret_off, uint64_t write_off, const PrWideResArgs *args);
+void pr_enc_wide_read_norm_bf16(PrCmdBatch *b, PrMetalBuf *streams, PrMetalBuf *rlogit_buf, uint64_t rlogit_off,
+                                PrMetalBuf *norm_buf, uint64_t norm_off, const PrWideResArgs *args, PrMetalBuf *out);
+void pr_enc_wide_write_bf16(PrCmdBatch *b, PrMetalBuf *streams, PrMetalBuf *sub_out, PrMetalBuf *ret_buf,
+                            uint64_t ret_off, PrMetalBuf *write_buf, uint64_t write_off, const PrWideResArgs *args);
 void pr_enc_bf16_matvec(PrCmdBatch *b, PrMetalBuf *trunk, uint64_t W_off, PrMetalBuf *x,
                         const PrBf16MatvecArgs *args, PrMetalBuf *out);
 void pr_enc_fp8_matvec(PrCmdBatch *b, PrMetalBuf *trunk, uint64_t W_off, PrMetalBuf *x,
                        const PrBf16MatvecArgs *args, PrMetalBuf *out);
 void pr_enc_rmsnorm_bf16(PrCmdBatch *b, PrMetalBuf *x, PrMetalBuf *trunk, uint64_t w_off,
                          const PrNormArgs *args, PrMetalBuf *out);
-void pr_enc_layernorm_bf16(PrCmdBatch *b, PrMetalBuf *x, PrMetalBuf *trunk, uint64_t w_off,
-                           uint64_t b_off, const PrNormArgs *args, PrMetalBuf *out);
+void pr_enc_layernorm_bf16(PrCmdBatch *b, PrMetalBuf *x, PrMetalBuf *w_buf, uint64_t w_off,
+                           PrMetalBuf *b_buf, uint64_t b_off, const PrNormArgs *args, PrMetalBuf *out);
 void pr_enc_router_topk(PrCmdBatch *b, PrMetalBuf *logits, PrMetalBuf *trunk, uint64_t bias_off,
                         const PrRouterArgs *args, PrMetalBuf *out_ids, PrMetalBuf *out_weights);
 void pr_enc_gdp_conv_norm(PrCmdBatch *b, PrMetalBuf *conv_state, uint64_t state_off,
                           PrMetalBuf *trunk, uint64_t w_off, PrMetalBuf *x_in,
                           const PrGdpConvNormArgs *args, PrMetalBuf *out);
 void pr_enc_gdp_gate_decay(PrCmdBatch *b, PrMetalBuf *beta_raw, PrMetalBuf *decay_raw,
-                           PrMetalBuf *trunk, uint64_t alog_off, uint64_t dt_off,
+                           PrMetalBuf *alog_buf, uint64_t alog_off, PrMetalBuf *dt_buf, uint64_t dt_off,
                            const PrGdpGateDecayArgs *args, PrMetalBuf *beta_out, PrMetalBuf *decay_out);
 void pr_enc_gdp_step_bf16(PrCmdBatch *b, PrMetalBuf *state, uint64_t state_off,
                           PrMetalBuf *q, PrMetalBuf *k, PrMetalBuf *v,

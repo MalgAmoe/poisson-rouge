@@ -1204,7 +1204,7 @@ static void encode_gdp_mixer(PrModel *m, PrCmdBatch *b, const BlockWeights *bw) 
     const uint32_t gid = (uint32_t)bw->desc.gdp_idx;
     PrWideResArgs wargs = { .dim = D, .num_streams = PR_WIDE_STREAMS, .max_forget = 0.1f, .norm_eps = 1e-5f };
 
-    pr_enc_wide_read_norm_bf16(b, m->streams_buf, m->trunk_buf, g->read_logit, g->norm, &wargs, m->x_norm_buf);
+    pr_enc_wide_read_norm_bf16(b, m->streams_buf, m->trunk_buf, g->read_logit, m->trunk_buf, g->norm, &wargs, m->x_norm_buf);
     pr_batch_barrier(b);
 
     /* Linear projections (all independent -> encode back-to-back before one barrier!) */
@@ -1235,7 +1235,7 @@ static void encode_gdp_mixer(PrModel *m, PrCmdBatch *b, const BlockWeights *bw) 
                          m->trunk_buf, g->k_conv, m->gdp_k_raw, &ck, m->gdp_k);
     pr_enc_gdp_conv_norm(b, m->gdp_v_conv_st, (uint64_t)gid * 3u * 4608u * sizeof(float),
                          m->trunk_buf, g->v_conv, m->gdp_v_raw, &cv, m->gdp_v);
-    pr_enc_gdp_gate_decay(b, m->gdp_beta_raw, m->gdp_decay_raw, m->trunk_buf, g->A_log, g->dt_bias,
+    pr_enc_gdp_gate_decay(b, m->gdp_beta_raw, m->gdp_decay_raw, m->trunk_buf, g->A_log, m->trunk_buf, g->dt_bias,
                           &gd, m->gdp_beta, m->gdp_decay);
     pr_batch_barrier(b);
 
@@ -1251,7 +1251,7 @@ static void encode_gdp_mixer(PrModel *m, PrCmdBatch *b, const BlockWeights *bw) 
     PrBf16MatvecArgs mo = { .M = D, .K = 1536, .mode = PR_MATVEC_PLAIN };
     enc_trunk_matvec(b, m->trunk_buf, g->wo, m->gdp_o, &mo, m->sub_out_buf);
     pr_batch_barrier(b);
-    pr_enc_wide_write_bf16(b, m->streams_buf, m->sub_out_buf, m->trunk_buf, g->ret_logit, g->write_logit, &wargs);
+    pr_enc_wide_write_bf16(b, m->streams_buf, m->sub_out_buf, m->trunk_buf, g->ret_logit, m->trunk_buf, g->write_logit, &wargs);
 }
 
 /* Encode one SparseMQA + DSA Lightning Indexer mixer sublayer into an open command batch */
@@ -1262,7 +1262,7 @@ static void encode_sparse_mqa_mixer(PrModel *m, PrCmdBatch *b, const BlockWeight
     const uint32_t seq_len = m->pos + 1;
     PrWideResArgs wargs = { .dim = D, .num_streams = PR_WIDE_STREAMS, .max_forget = 0.1f, .norm_eps = 1e-5f };
 
-    pr_enc_wide_read_norm_bf16(b, m->streams_buf, m->trunk_buf, s->read_logit, s->norm, &wargs, m->x_norm_buf);
+    pr_enc_wide_read_norm_bf16(b, m->streams_buf, m->trunk_buf, s->read_logit, m->trunk_buf, s->norm, &wargs, m->x_norm_buf);
     pr_batch_barrier(b);
 
     /* MQA Q/K/V + Indexer Q-norm/K/Weights projections */
@@ -1275,7 +1275,7 @@ static void encode_sparse_mqa_mixer(PrModel *m, PrCmdBatch *b, const BlockWeight
     enc_trunk_matvec(b, m->trunk_buf, s->wq, m->x_norm_buf, &mq,  m->mqa_q);
     enc_trunk_matvec(b, m->trunk_buf, s->wk, m->x_norm_buf, &mkv, m->mqa_k);
     enc_trunk_matvec(b, m->trunk_buf, s->wv, m->x_norm_buf, &mkv, m->mqa_v);
-    pr_enc_layernorm_bf16(b, m->x_norm_buf, m->trunk_buf, s->idx_q_norm_w, s->idx_q_norm_b, &ln_q, m->idx_qn);
+    pr_enc_layernorm_bf16(b, m->x_norm_buf, m->trunk_buf, s->idx_q_norm_w, m->trunk_buf, s->idx_q_norm_b, &ln_q, m->idx_qn);
     enc_trunk_matvec(b, m->trunk_buf, s->idx_wk,     m->x_norm_buf, &mik, m->idx_k_raw);
     enc_trunk_matvec(b, m->trunk_buf, s->idx_w_proj, m->x_norm_buf, &miw, m->idx_w);
     pr_batch_barrier(b);
@@ -1284,7 +1284,7 @@ static void encode_sparse_mqa_mixer(PrModel *m, PrCmdBatch *b, const BlockWeight
     PrBf16MatvecArgs miq = { .M = 512, .K = D, .mode = PR_MATVEC_PLAIN };
     PrNormArgs ln_k      = { .dim = 128, .eps = 1e-6f };
     enc_trunk_matvec(b, m->trunk_buf, s->idx_wq_b, m->idx_qn, &miq, m->idx_q);
-    pr_enc_layernorm_bf16(b, m->idx_k_raw, m->trunk_buf, s->idx_k_norm_w, s->idx_k_norm_b, &ln_k, m->idx_k);
+    pr_enc_layernorm_bf16(b, m->idx_k_raw, m->trunk_buf, s->idx_k_norm_w, m->trunk_buf, s->idx_k_norm_b, &ln_k, m->idx_k);
     pr_batch_barrier(b);
 
     /* Append K_idx, K, V at slot m->pos */
@@ -1309,7 +1309,7 @@ static void encode_sparse_mqa_mixer(PrModel *m, PrCmdBatch *b, const BlockWeight
     PrBf16MatvecArgs mo = { .M = D, .K = 4096, .mode = PR_MATVEC_PLAIN };
     enc_trunk_matvec(b, m->trunk_buf, s->wo, m->mqa_o, &mo, m->sub_out_buf);
     pr_batch_barrier(b);
-    pr_enc_wide_write_bf16(b, m->streams_buf, m->sub_out_buf, m->trunk_buf, s->ret_logit, s->write_logit, &wargs);
+    pr_enc_wide_write_bf16(b, m->streams_buf, m->sub_out_buf, m->trunk_buf, s->ret_logit, m->trunk_buf, s->write_logit, &wargs);
 }
 
 static void maybe_grow_tier2_cache(PrModel *m) {
@@ -1387,7 +1387,7 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
 
         if (kind == PR_BLOCK_DENSE_ONLY) {
             const DenseOffsets *d = &bw->dense;
-            pr_enc_wide_read_norm_bf16(b, m->streams_buf, m->trunk_buf, d->read_logit, d->norm, &wargs, m->x_norm_buf);
+            pr_enc_wide_read_norm_bf16(b, m->streams_buf, m->trunk_buf, d->read_logit, m->trunk_buf, d->norm, &wargs, m->x_norm_buf);
             pr_batch_barrier(b);
             PrBf16MatvecArgs mw1 = { .M = PR_DENSE_FFN_DIM, .K = D, .mode = PR_MATVEC_CLAMPED_RELU2, .clamp_scale = 16.0f };
             PrBf16MatvecArgs mw2 = { .M = D, .K = PR_DENSE_FFN_DIM, .mode = PR_MATVEC_PLAIN };
@@ -1395,7 +1395,7 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
             pr_batch_barrier(b);
             enc_trunk_matvec(b, m->trunk_buf, d->w2, m->ffn_hid_buf, &mw2, m->sub_out_buf);
             pr_batch_barrier(b);
-            pr_enc_wide_write_bf16(b, m->streams_buf, m->sub_out_buf, m->trunk_buf, d->ret_logit, d->write_logit, &wargs);
+            pr_enc_wide_write_bf16(b, m->streams_buf, m->sub_out_buf, m->trunk_buf, d->ret_logit, m->trunk_buf, d->write_logit, &wargs);
             pr_batch_barrier(b);
             continue;
         }
@@ -1404,7 +1404,7 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
         const MoeOffsets *mo = &bw->moe;
 
         /* Append CB1 (Pre-mixer Shortcut Router + Latent Down-Projection) onto the ALREADY-OPEN batch `b`! */
-        pr_enc_wide_read_norm_bf16(b, m->streams_buf, m->trunk_buf, mo->sc_read_logit, mo->sc_pre_norm,
+        pr_enc_wide_read_norm_bf16(b, m->streams_buf, m->trunk_buf, mo->sc_read_logit, m->trunk_buf, mo->sc_pre_norm,
                                    &wargs, m->sc_norm_buf);
         pr_batch_barrier(b);
 
@@ -1468,7 +1468,7 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
         pr_batch_barrier(b);
 
         /* Shared expert reads POST-mixer WideResidual streams */
-        pr_enc_wide_read_norm_bf16(b, m->streams_buf, m->trunk_buf, mo->ffn_read_logit, mo->ffn_norm,
+        pr_enc_wide_read_norm_bf16(b, m->streams_buf, m->trunk_buf, mo->ffn_read_logit, m->trunk_buf, mo->ffn_norm,
                                    &wargs, m->x_norm_buf);
         pr_batch_barrier(b);
         PrBf16MatvecArgs sw1 = { .M = PR_SHARED_HIDDEN_DIM, .K = D, .mode = PR_MATVEC_CLAMPED_RELU2, .clamp_scale = 16.0f };
@@ -1507,7 +1507,7 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
         pr_batch_barrier(b);
 
         pr_enc_wide_write_bf16(b, m->streams_buf, m->sub_out_buf, m->trunk_buf,
-                               mo->ffn_ret_logit, mo->ffn_write_logit, &wargs);
+                               mo->ffn_ret_logit, m->trunk_buf, mo->ffn_write_logit, &wargs);
         pr_batch_barrier(b);
 
         prev_acq = acq;
@@ -1518,7 +1518,7 @@ static bool forward_token_impl(PrModel *m, uint32_t token_id, bool is_prefill, b
     if (compute_logits) {
         PrMetalBuf *h_out = m->has_mtp ? m->mtp_h_last : m->x_norm_buf;
         pr_enc_wide_read_norm_bf16(b, m->streams_buf, m->trunk_buf, m->off_final_read_logit,
-                                   m->off_final_norm, &wargs, h_out);
+                                   m->trunk_buf, m->off_final_norm, &wargs, h_out);
         pr_batch_barrier(b);
         PrBf16MatvecArgs mlm = { .M = m->hdr.vocab_size, .K = D, .mode = PR_MATVEC_PLAIN };
         enc_trunk_matvec(b, m->trunk_buf, m->mat_lm_head, h_out, &mlm, m->logits_buf);
@@ -3403,7 +3403,7 @@ static bool mtp_step_one(PrModel *m, PrMetalBuf *h_in, uint32_t tok_id, uint32_t
     enc_trunk_matvec(b, m->mtp_trunk_buf, w->wq, m->x_norm_buf, &mq,  m->mqa_q);
     enc_trunk_matvec(b, m->mtp_trunk_buf, w->wk, m->x_norm_buf, &mkv, m->mqa_k);
     enc_trunk_matvec(b, m->mtp_trunk_buf, w->wv, m->x_norm_buf, &mkv, m->mqa_v);
-    pr_enc_layernorm_bf16(b, m->x_norm_buf, m->mtp_trunk_buf, w->idx_q_norm_w, w->idx_q_norm_b, &ln_q, m->idx_qn);
+    pr_enc_layernorm_bf16(b, m->x_norm_buf, m->mtp_trunk_buf, w->idx_q_norm_w, m->mtp_trunk_buf, w->idx_q_norm_b, &ln_q, m->idx_qn);
     enc_trunk_matvec(b, m->mtp_trunk_buf, w->idx_wk,     m->x_norm_buf, &mik, m->idx_k_raw);
     enc_trunk_matvec(b, m->mtp_trunk_buf, w->idx_w_proj, m->x_norm_buf, &miw, m->idx_w);
     pr_batch_barrier(b);
@@ -3411,7 +3411,7 @@ static bool mtp_step_one(PrModel *m, PrMetalBuf *h_in, uint32_t tok_id, uint32_t
     PrBf16MatvecArgs miq = { .M = 512, .K = D, .mode = PR_MATVEC_PLAIN };
     PrNormArgs ln_k      = { .dim = 128, .eps = 1e-6f };
     enc_trunk_matvec(b, m->mtp_trunk_buf, w->idx_wq_b, m->idx_qn, &miq, m->idx_q);
-    pr_enc_layernorm_bf16(b, m->idx_k_raw, m->mtp_trunk_buf, w->idx_k_norm_w, w->idx_k_norm_b, &ln_k, m->idx_k);
+    pr_enc_layernorm_bf16(b, m->idx_k_raw, m->mtp_trunk_buf, w->idx_k_norm_w, m->mtp_trunk_buf, w->idx_k_norm_b, &ln_k, m->idx_k);
     pr_batch_barrier(b);
 
     PrKvAppendArgs kva = { .pos = m->mtp_pos, .idx_dim = 128, .kv_dim = 256 };
