@@ -63,6 +63,19 @@ bool pr_vision_encode_rgb(
 
 void pr_vision_result_free(PrVisionResult *res);
 
+/* Decode an image or PDF page (1-based) to upright RGB8 resized to multiples of `unit`.
+ * Caller frees the returned buffer. Exposed for orientation/fill regression testing. */
+uint8_t *pr_vision_decode_image_rgb(
+    const char *path,
+    int         pdf_page,
+    uint32_t    unit,
+    uint32_t    max_dim,
+    uint32_t   *out_w,
+    uint32_t   *out_h,
+    char       *err_buf,
+    size_t      err_cap
+);
+
 #ifdef __cplusplus
 }
 #endif

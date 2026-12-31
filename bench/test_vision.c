@@ -61,6 +61,27 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (strcmp(argv[1], "decode") == 0 && argc >= 6) {
+        const char *ipath = argv[2];
+        int page = atoi(argv[3]);
+        uint32_t max_dim = (uint32_t)atoi(argv[4]);
+        const char *opath = argv[5];
+
+        uint32_t dw = 0, dh = 0;
+        uint8_t *rgb = pr_vision_decode_image_rgb(ipath, page, 28u, max_dim, &dw, &dh, err, sizeof(err));
+        if (!rgb) {
+            fprintf(stderr, "pr_vision_decode_image_rgb failed: %s\n", err);
+            return 1;
+        }
+        FILE *of = fopen(opath, "wb");
+        if (!of) { free(rgb); return 1; }
+        fwrite(rgb, 1, (size_t)dw * dh * 3u, of);
+        fclose(of);
+        free(rgb);
+        printf("[vision decode] %s -> %ux%u\n", ipath, dw, dh);
+        return 0;
+    }
+
     if (strcmp(argv[1], "image") == 0 && argc >= 6) {
         const char *vbin = argv[2];
         const char *ipath = argv[3];

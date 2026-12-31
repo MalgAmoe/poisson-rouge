@@ -861,10 +861,19 @@ static bool hist_push(PrServer *s, uint32_t tid) {
     return true;
 }
 
+static void server_reset_on_error(PrServer *s) {
+    pr_model_reset_state(s->m);
+    s->hist_len = 0;
+    s->has_pending_tok = false;
+}
+
 static bool flush_pending_tok(PrServer *s) {
     if (!s->has_pending_tok) return true;
     if (pr_model_pos(s->m) >= pr_model_max_seq(s->m)) return false;
-    if (!pr_model_forward_token(s->m, s->pending_tok, NULL, NULL)) return false;
+    if (!pr_model_forward_token(s->m, s->pending_tok, NULL, NULL)) {
+        server_reset_on_error(s);
+        return false;
+    }
     if (!hist_push(s, s->pending_tok)) return false;
     s->has_pending_tok = false;
     return true;
@@ -1362,6 +1371,7 @@ static void handle_append(PrServer *s, Client *c, const JsonCmd *cmd) {
     free(feed);
 
     if (!ok && !s->op_cancelled) {
+        server_reset_on_error(s);
         send_err(s, c, cmd->req_id_raw, "prefill_failed");
         return;
     }
@@ -1444,6 +1454,7 @@ static void handle_append_image(PrServer *s, Client *c, const JsonCmd *cmd) {
 
     if (!ok && !s->op_cancelled) {
         pr_vision_result_free(&vres);
+        server_reset_on_error(s);
         send_err(s, c, cmd->req_id_raw, "prefill_image_failed");
         return;
     }
@@ -1545,6 +1556,7 @@ static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
                 server_broadcast(s, c, sb.data, sb.len);
                 sb_free(&sb);
             } else {
+                server_reset_on_error(s);
                 send_err(s, c, cmd->req_id_raw, "prefill_failed");
             }
             return;
@@ -1777,12 +1789,16 @@ static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
     }
 
     if (s->op_cancelled) reason = "cancelled";
+    bool gen_error = (strcmp(reason, "error") == 0);
+    if (gen_error) {
+        server_reset_on_error(s);
+    }
     s->seed = seed;
     s->active_client = NULL;
 
     /* Optional automatic post-turn [THINK] KV garbage collection (0 re-prefill!) */
     uint32_t think_gc_evicted = 0;
-    if (cmd->gc_think && tt.think_start_pos != UINT32_MAX && tt.think_end_pos != UINT32_MAX &&
+    if (!gen_error && cmd->gc_think && tt.think_start_pos != UINT32_MAX && tt.think_end_pos != UINT32_MAX &&
         tt.think_end_pos > tt.think_start_pos) {
         if (pr_model_pos(s->m) < tt.think_end_pos && s->has_pending_tok) {
             (void)flush_pending_tok(s);
@@ -2030,6 +2046,7 @@ static void handle_top(PrServer *s, Client *c, const JsonCmd *cmd) {
         s->has_pending_tok = false;
         uint32_t skipped = 0;
         if (!pr_model_prefill_smart(s->m, cmd->ids, cmd->n_ids, false, &skipped)) {
+            server_reset_on_error(s);
             send_err(s, c, cmd->req_id_raw, "prefill_failed");
             return;
         }

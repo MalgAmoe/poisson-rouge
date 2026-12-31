@@ -430,12 +430,14 @@ def main() -> int:
                 f"Expected portrait 56x112 for EXIF orient=6, got {rot_img_ev}"
             )
 
-            # Verify rotated PDF (/MediaBox [0 0 200 100] + /Rotate 90 -> portrait img_w < img_h)
+            # Verify rotated small PDF (/MediaBox [0 0 200 100] + /Rotate 90) fills 100% of canvas (no white letterbox!)
             pdf_path = Path(tmp_m) / "rot90.pdf"
+            stream = b"0.1 0.2 0.3 rg 0 0 200 100 re f\n"
             objs = [
                 b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
                 b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
-                b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Rotate 90 >>\nendobj\n",
+                b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Rotate 90 /Contents 4 0 R >>\nendobj\n",
+                f"4 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"endstream\nendobj\n",
             ]
             pdf_b = bytearray(b"%PDF-1.4\n")
             offs = [0]
@@ -448,6 +450,23 @@ def main() -> int:
                 pdf_b += f"{of:010d} 00000 n \n".encode()
             pdf_b += f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode()
             pdf_path.write_bytes(pdf_b)
+
+            # Decode at max_dim=896 (> 200x100) and verify all 4 corners + center are filled dark (not white margins!)
+            dec_raw = Path(tmp_m) / "rot90_896.rgb"
+            dec_res = subprocess.run([test_bin, "decode", str(pdf_path), "1", "896", str(dec_raw)],
+                                     check=True, capture_output=True, text=True)
+            # Parse "[vision decode] ... -> WxH"
+            dims_part = dec_res.stdout.strip().split("->")[-1].strip()
+            dw, dh = (int(x) for x in dims_part.split("x"))
+            assert dw < dh and dh >= 392, f"Expected ~2x upscaled portrait PDF (~224x420), got {dw}x{dh}"
+            rgb_bytes = dec_raw.read_bytes()
+            assert len(rgb_bytes) == dw * dh * 3
+            for px, py in ((2, 2), (dw - 3, 2), (2, dh - 3), (dw - 3, dh - 3), (dw // 2, dh // 2)):
+                off = (py * dw + px) * 3
+                r, g, b = rgb_bytes[off], rgb_bytes[off + 1], rgb_bytes[off + 2]
+                assert r < 80 and g < 100 and b < 130, (
+                    f"PDF page did not fill canvas at ({px},{py}) in {dw}x{dh}: RGB=({r},{g},{b})"
+                )
 
             send_recv({"op": "append", "ids": [1, 3], "reset": True}, "ok")
             rot_pdf_ev = send_recv({"op": "append_image", "path": str(pdf_path), "page": 1, "max_dim": 112}, "ok")

@@ -242,7 +242,8 @@ static uint8_t *decode_and_resize_to_rgb(
                 CGContextFillRect(ctx, CGRectMake(0, 0, tw, th));
                 CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
                 CGAffineTransform xform = CGPDFPageGetDrawingTransform(
-                    page, kCGPDFMediaBox, CGRectMake(0, 0, tw, th), 0, true);
+                    page, kCGPDFMediaBox, CGRectMake(0, 0, eff_w, eff_h), 0, true);
+                CGContextScaleCTM(ctx, (CGFloat)tw / (CGFloat)eff_w, (CGFloat)th / (CGFloat)eff_h);
                 CGContextConcatCTM(ctx, xform);
                 CGContextDrawPDFPage(ctx, page);
                 CGContextRelease(ctx);
@@ -363,6 +364,19 @@ static uint8_t *decode_and_resize_to_rgb(
     *out_w = tw;
     *out_h = th;
     return rgb;
+}
+
+uint8_t *pr_vision_decode_image_rgb(
+    const char *path,
+    int         pdf_page,
+    uint32_t    unit,
+    uint32_t    max_dim,
+    uint32_t   *out_w,
+    uint32_t   *out_h,
+    char       *err_buf,
+    size_t      err_cap
+) {
+    return decode_and_resize_to_rgb(path, pdf_page, unit, max_dim, out_w, out_h, err_buf, err_cap);
 }
 
 static uint8_t *resize_rgb_bilinear(

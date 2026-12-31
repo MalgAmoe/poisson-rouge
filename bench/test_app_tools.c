@@ -40,6 +40,7 @@ typedef struct {
     bool mode_compact_rollback_fail;
     bool mode_utf8_and_tok_fail;
     bool mode_midturn_compact_lost;
+    bool mode_gen_reason_error;
 } MockRestoreFailCtx;
 
 static void mock_write_all(int fd, const char *s) {
@@ -117,6 +118,12 @@ static void *mock_restore_fail_server(void *arg) {
                              pos);
                     mock_write_all(cfd, resp);
                 }
+            } else if (ctx->mode_gen_reason_error) {
+                /* Engine hits disk/GPU error mid-generation and emits done with reason:"error" */
+                mock_write_all(cfd, "{\"ev\":\"tok\",\"id\":9,\"cls\":\"content\",\"s\":\"partial \"}\n");
+                pos = 0;
+                mock_write_all(cfd,
+                    "{\"ev\":\"done\",\"reason\":\"error\",\"pos\":0,\"generated\":1,\"think_toks\":0,\"think_gc_evicted\":0,\"tok_s\":10.0,\"hits\":1,\"misses\":0,\"spec_proposed\":0,\"spec_accepted\":0,\"phys_mib\":100.0,\"pressure\":1}\n");
             } else if (ctx->mode_utf8_and_tok_fail) {
                 mock_write_all(cfd,
                     "{\"ev\":\"tok\",\"id\":9,\"cls\":\"tool\",\"s\":\"[TOOL_CALLS]read_file[ARGS]{\\\"path\\\":\\\"latin1.txt\\\"}\"}\n");
@@ -1548,6 +1555,71 @@ int main(void) {
         assert(mctx.saw_restore_fail == 1);
         assert(mctx.saw_gen_calls == 2);
         printf("[OK] reset/load clear read_stamps & mid-turn compaction KV loss halts tool loop\n");
+    }
+
+    /* 31. Engine done(reason:"error") marks kv_needs_sync=true, skips tool_gc & session ckpt */
+    {
+        char sock_p[104];
+        snprintf(sock_p, sizeof(sock_p), "/tmp/pr_mock_gerr_%d.sock", (int)getpid());
+        unlink(sock_p);
+        int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        assert(lfd >= 0);
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_p);
+        assert(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+        assert(listen(lfd, 1) == 0);
+
+        MockRestoreFailCtx mctx = {0};
+        mctx.listen_fd = lfd;
+        mctx.mode_gen_reason_error = true;
+        snprintf(mctx.sess_ckpt_path, sizeof(mctx.sess_ckpt_path), "%s/gerr_sess.prckpt", tmp_dir);
+
+        pthread_t sth;
+        assert(pthread_create(&sth, NULL, mock_restore_fail_server, &mctx) == 0);
+
+        PrIpc *ipc9 = calloc(1, sizeof(PrIpc));
+        assert(ipc9 != NULL);
+        pr_ipc_init(ipc9, NULL, sock_p, tmp_dir);
+        assert(pr_ipc_connect(ipc9));
+        pthread_mutex_lock(&ipc9->mu);
+        ipc9->base_initialized = true;
+        ipc9->sys_tokens = 2500;
+        ipc9->pos = 10000;
+        ipc9->has_pending_gc = true;
+        ipc9->pending_gc_start = 40;
+        ipc9->pending_gc_end = 90;
+        pthread_mutex_unlock(&ipc9->mu);
+        pr_ipc_set_session_ckpt(ipc9, mctx.sess_ckpt_path);
+
+        assert(pr_ipc_send_user_message(ipc9, "trigger generation error"));
+        for (int wait_i = 0; wait_i < 200; wait_i++) {
+            pthread_mutex_lock(&ipc9->mu);
+            bool busy = ipc9->agent_busy;
+            pthread_mutex_unlock(&ipc9->mu);
+            if (!busy) break;
+            usleep(10000);
+        }
+
+        pthread_mutex_lock(&ipc9->mu);
+        assert(!ipc9->agent_busy);
+        assert(ipc9->kv_needs_sync);
+        assert(!ipc9->base_initialized);
+        assert(!ipc9->has_pending_gc);
+        assert(!ipc9->last_ckpt_ok);
+        assert(strstr(ipc9->status_msg, "Engine error") != NULL);
+        pthread_mutex_unlock(&ipc9->mu);
+
+        pr_ipc_destroy(ipc9);
+        free(ipc9);
+        pthread_join(sth, NULL);
+        close(lfd);
+        unlink(sock_p);
+
+        assert(mctx.saw_kv_evict == 0);
+        assert(mctx.saw_session_ckpt == 0);
+        printf("[OK] done(reason=error) marks kv_needs_sync=true and skips tool_gc/checkpoint\n");
     }
 
     pr_tools_destroy(&tools);

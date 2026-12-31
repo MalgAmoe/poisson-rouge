@@ -419,6 +419,15 @@ static bool rpc_tokenize(PrIpc *ipc, const char *text, size_t text_len, TokVec *
     return true;
 }
 
+static void mark_kv_lost_locked(PrIpc *ipc, const char *msg) {
+    ipc->base_initialized = false;
+    ipc->kv_needs_sync = true;
+    ipc->pending_restore_ckpt[0] = '\0';
+    pr_tools_clear_pin_mounts(&ipc->tools);
+    pr_tools_clear_memory_mounts(&ipc->tools, false);
+    if (msg && msg[0]) snprintf(ipc->status_msg, sizeof(ipc->status_msg), "%s", msg);
+}
+
 static bool rpc_append_ids(PrIpc *ipc, const uint32_t *ids, size_t n_ids, bool reset) {
     PrStr cmd = {0};
     pr_str_append(&cmd, "{\"op\":\"append\"", 14);
@@ -441,6 +450,12 @@ static bool rpc_append_ids(PrIpc *ipc, const uint32_t *ids, size_t n_ids, bool r
     bool ok = ipc_rpc_call(ipc, cmd.data, cmd.len, "ok", "append", &resp);
     pr_str_free(&cmd);
     pr_str_free(&resp);
+    if (!ok) {
+        pthread_mutex_lock(&ipc->mu);
+        mark_kv_lost_locked(ipc, "Engine error during prefill — context will resync");
+        pthread_mutex_unlock(&ipc->mu);
+        pr_plat_wakeup(ipc->plat);
+    }
     return ok;
 }
 
@@ -1237,15 +1252,24 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
             t->spec_prop += sp_prop;
             t->active_think_idx = -1;
         }
-        snprintf(ipc->status_msg, sizeof(ipc->status_msg),
-                 "Ready | %.1f tok/s | hit %.0f%% | pos %u/%u",
-                 tok_s, hit_pct, ipc->pos, ipc->max_seq);
+        PrStr reason = {0};
+        json_get_str(line, "reason", &reason);
+        bool done_err = (reason.data && strcmp(reason.data, "error") == 0);
+        pr_str_free(&reason);
+
+        if (done_err) {
+            mark_kv_lost_locked(ipc, "Engine error during generation — context will resync");
+        } else {
+            snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+                     "Ready | %.1f tok/s | hit %.0f%% | pos %u/%u",
+                     tok_s, hit_pct, ipc->pos, ipc->max_seq);
+        }
 
         if (ipc->rpc_waiting && strcmp(ipc->rpc_expect_ev, "done") == 0) {
             pr_str_clear(&ipc->rpc_last_line);
             pr_str_append(&ipc->rpc_last_line, line, strlen(line));
             ipc->rpc_done = true;
-            ipc->rpc_ok = true;
+            ipc->rpc_ok = !done_err;
             pthread_cond_broadcast(&ipc->rpc_cv);
         }
     } else if (strcmp(ev.data, "status") == 0 || strcmp(ev.data, "ready") == 0) {
