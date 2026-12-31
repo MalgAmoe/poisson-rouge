@@ -1791,43 +1791,35 @@ static bool sync_session_kv(PrIpc *ipc, int replay_limit) {
     return true;
 }
 
-/* Safe ds4-style compaction:
- *   1. Snapshots rollback .prckpt BEFORE sending internal compaction prompt (zero leakage on cancel/fail)
- *   2. Captures recent 1-2 completed turns verbatim so Nano keeps immediate context
- *   3. Stops summary generation on [TOOL_CALLS] and filters [THINK] tokens
- *   4. Rebuilds KV = base_state + 3-line-first summary + verbatim recent tail */
-static bool perform_compaction(PrIpc *ipc, const char *reason, bool is_manual, int skip_tail_turns) {
+/* ---------- Compaction ---------- */
+
+static void build_compaction_prompt(PrIpc *ipc, bool allow_mem_capture, PrBuf *out) {
     char root_goal[320] = {0};
     pthread_mutex_lock(&ipc->mu);
-    bool allow_mem_capture = (!ipc->ephemeral_session && ipc->tools_enabled);
     for (int i = 0; i < ipc->n_turns; i++) {
-        if (ipc->turns[i].role == PR_TURN_USER && ipc->turns[i].text.data && ipc->turns[i].text.len > 0) {
-            size_t n = ipc->turns[i].text.len;
-            if (n >= sizeof(root_goal)) n = sizeof(root_goal) - 1;
-            size_t w = 0;
-            for (size_t k = 0; k < n && w + 1 < sizeof(root_goal); k++) {
-                char c = ipc->turns[i].text.data[k];
-                root_goal[w++] = (c == '\r' || c == '\n' || c == '\t') ? ' ' : c;
-            }
-            root_goal[w] = '\0';
-            break;
+        const PrStr *text = &ipc->turns[i].text;
+        if (ipc->turns[i].role != PR_TURN_USER || !text->data || text->len == 0) continue;
+        size_t n = text->len < sizeof(root_goal) ? text->len : sizeof(root_goal) - 1;
+        for (size_t k = 0; k < n; k++) {
+            char c = text->data[k];
+            root_goal[k] = (c == '\r' || c == '\n' || c == '\t') ? ' ' : c;
         }
+        break;
     }
     pthread_mutex_unlock(&ipc->mu);
 
-    PrBuf compact_prompt = {0};
-    pr_buf_puts(&compact_prompt, "Internal context compaction request (NOT a user request).\n");
+    pr_buf_puts(out, "Internal context compaction request (NOT a user request).\n");
     if (root_goal[0]) {
-        pr_buf_printf(&compact_prompt, "[Original Turn-1 user request: %s]\n", root_goal);
+        pr_buf_printf(out, "[Original Turn-1 user request: %s]\n", root_goal);
     }
-    pr_buf_puts(&compact_prompt,
+    pr_buf_puts(out,
         "Write a concise handoff for continuing this session. Start with 3 short lines in this order:\n"
         "1. Original overarching user goal (preserve intent from the Turn-1 request above — do NOT narrow it to only the latest sub-task) + current active sub-task & binding constraints\n"
         "2. Latest verified evidence, file paths, or changes (and anything still unverified)\n"
         "3. Exact next step or blocker\n\n"
         "Then keep only earlier durable facts/decisions needed to continue without re-reading everything.\n");
     if (allow_mem_capture) {
-        pr_buf_puts(&compact_prompt,
+        pr_buf_puts(out,
             "If you discovered durable, reusable operational facts about this workspace (substantive structure, counts, rules, architecture, or persistent decisions — NOT bare file links or transient step state), optionally append ONE concise block at the very end:\n"
             "[MEMORY: short-slug | Human Title]\n"
             "Summary: <one short line of scope/keywords>\n"
@@ -1835,73 +1827,51 @@ static bool perform_compaction(PrIpc *ipc, const char *reason, bool is_manual, i
             "[/MEMORY]\n"
             "Omit the [MEMORY] block completely if nothing new is worth keeping across sessions.\n");
     }
-    pr_buf_puts(&compact_prompt, "Do NOT call tools, do NOT solve unfinished tasks, and stop right after the summary.");
+    pr_buf_puts(out, "Do NOT call tools, do NOT solve unfinished tasks, and stop right after the summary.");
+}
 
-    /* 1. Snapshot live KV for safe rollback if compaction is cancelled or fails */
-    CtxBackup *backup = ctx_backup(ipc, "compact_rollback.prckpt");
-
-    /* 2. Capture up to 2 recent completed exchanges verbatim (<= 5500 chars) */
-    TailTurnSnap *tail = NULL;
-    int n_tail = 0;
-    uint32_t old_pos = 0, mseq = 32768u, sys_t = 0;
-    pthread_mutex_lock(&ipc->mu);
-    old_pos = ipc->pos;
-    mseq = ipc->max_seq ? ipc->max_seq : 32768u;
-    sys_t = ipc->sys_tokens;
-    int hist_end = ipc->n_turns - skip_tail_turns;
-    if (hist_end < 0) hist_end = 0;
-    int tail_start = hist_end;
-    size_t tail_chars = 0;
+/* Copy up to 2 recent completed exchanges verbatim (<= 5500 chars) from the turns before hist_end */
+static TailTurnSnap *copy_recent_turns_locked(PrIpc *ipc, int hist_end, int *n_out) {
+    *n_out = 0;
+    int start = hist_end;
+    size_t chars = 0;
     int pairs = 0;
     for (int i = hist_end - 1; i >= 0 && pairs < 2; i--) {
         if (ipc->turns[i].role == PR_TURN_SYSTEM_NOTE) break;
         size_t tl = ipc->turns[i].text.len;
         if (tl > 3800) tl = 3800;
-        if (tail_chars + tl > 5500 && tail_start < hist_end) break;
-        tail_chars += tl;
-        tail_start = i;
+        if (chars + tl > 5500 && start < hist_end) break;
+        chars += tl;
+        start = i;
         if (ipc->turns[i].role == PR_TURN_USER) pairs++;
     }
-    while (tail_start < hist_end && ipc->turns[tail_start].role == PR_TURN_ASSISTANT) tail_start++;
-    if (hist_end > tail_start) {
-        tail = calloc((size_t)(hist_end - tail_start), sizeof(TailTurnSnap));
-        if (tail) {
-            for (int i = tail_start; i < hist_end; i++) {
-                if (ipc->turns[i].text.len == 0) continue;
-                size_t cl = ipc->turns[i].text.len;
-                if (cl > 3800) cl = 3800;
-                tail[n_tail].role = ipc->turns[i].role;
-                tail[n_tail].len  = cl;
-                tail[n_tail].text = malloc(cl + 1);
-                if (tail[n_tail].text) {
-                    memcpy(tail[n_tail].text, ipc->turns[i].text.data, cl);
-                    tail[n_tail].text[cl] = '\0';
-                    n_tail++;
-                }
-            }
-        }
+    while (start < hist_end && ipc->turns[start].role == PR_TURN_ASSISTANT) start++;
+    if (hist_end <= start) return NULL;
+    TailTurnSnap *tail = calloc((size_t)(hist_end - start), sizeof(TailTurnSnap));
+    if (!tail) return NULL;
+    for (int i = start; i < hist_end; i++) {
+        size_t len = ipc->turns[i].text.len;
+        if (len == 0) continue;
+        if (len > 3800) len = 3800;
+        char *text = malloc(len + 1);
+        if (!text) continue;
+        memcpy(text, ipc->turns[i].text.data, len);
+        text[len] = '\0';
+        tail[(*n_out)++] = (TailTurnSnap){ .role = ipc->turns[i].role, .text = text, .len = len };
     }
-    ipc->state = PR_CONN_PREFILLING;
-    snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Compacting (%s)...", reason ? reason : "context");
-    pthread_mutex_unlock(&ipc->mu);
-    pr_plat_wakeup(ipc->plat);
+    return tail;
+}
 
-    /* 3. Ensure KV has room for compaction prompt + summary even if called at 98% full */
-    if (old_pos + 1280u > mseq) {
-        uint32_t ev_start = (sys_t > 0 && sys_t + 256u < old_pos) ? sys_t : 0u;
-        uint32_t need_free = (old_pos + 1280u) - mseq + 512u;
-        if (ev_start > 0 && ev_start + need_free < old_pos) {
-            uint32_t ev = 0;
-            (void)rpc_kv_evict(ipc, ev_start, ev_start + need_free, &ev);
-        }
-    }
-
-    /* 4. Run internal summarization with [TOOL_CALLS] stop guard and isolated capture buffer */
+/* Run internal summarization with [TOOL_CALLS] stop guard and isolated capture buffer.
+ * Returns false if it failed, was cancelled or came back empty. */
+static bool generate_summary(PrIpc *ipc, bool allow_mem_capture, PrStr *summary) {
+    PrBuf prompt = {0};
+    build_compaction_prompt(ipc, allow_mem_capture, &prompt);
     TokVec ids = {0};
     tokvec_push(&ids, TOK_EOS);
     tokvec_push(&ids, TOK_INST);
-    bool ok = rpc_tokenize(ipc, compact_prompt.data, compact_prompt.len, &ids);
-    pr_buf_free(&compact_prompt);
+    bool ok = rpc_tokenize(ipc, prompt.data, prompt.len, &ids);
+    pr_buf_free(&prompt);
     tokvec_push(&ids, TOK_INST_END);
     if (ok) ok = rpc_append_ids(ipc, ids.data, ids.len, false);
     tokvec_free(&ids);
@@ -1922,173 +1892,201 @@ static bool perform_compaction(PrIpc *ipc, const char *reason, bool is_manual, i
         pthread_mutex_unlock(&ipc->mu);
     }
 
-    PrStr summary = {0};
     pthread_mutex_lock(&ipc->mu);
     if (ok && !ipc->cancel_requested && ipc->compact_buf.data &&
         str_has_nonspace(ipc->compact_buf.data, ipc->compact_buf.len)) {
-        pr_str_append(&summary, ipc->compact_buf.data, ipc->compact_buf.len);
+        pr_str_append(summary, ipc->compact_buf.data, ipc->compact_buf.len);
     }
     pr_str_clear(&ipc->compact_buf);
     pthread_mutex_unlock(&ipc->mu);
+    return summary->len > 0;
+}
 
-    if (summary.len == 0) {
-        pthread_mutex_lock(&ipc->mu);
-        bool cancelled = ipc->cancel_requested;
-        pthread_mutex_unlock(&ipc->mu);
-        const char *msg = cancelled ? "Compaction cancelled — kept previous KV"
-                                    : "Compaction skipped (empty summary)";
-        ctx_rollback(ipc, backup, msg, "Warning: compaction aborted and KV rollback failed — will resync context");
-        free_tail_snaps(tail, n_tail);
-        pr_str_free(&summary);
-        return false;
-    }
-
-    /* 4b. Optionally extract complete [MEMORY: slug | Title] ... [/MEMORY] block BEFORE rebuilding base_state */
-    char saved_mem_slug[96] = {0};
-    if (allow_mem_capture && summary.data && summary.len > 0) {
-        pthread_mutex_lock(&ipc->mu);
-        (void)pr_tools_extract_compaction_memory(&ipc->tools, summary.data, &summary.len,
-                                                 saved_mem_slug, sizeof(saved_mem_slug));
-        pthread_mutex_unlock(&ipc->mu);
-    }
-
-    /* 5. Save searchable plain-text pre-compaction transcript as spill artifact (0 extra tools!)
-     *    and rebuild clean KV: base_state + durable summary + verbatim recent tail */
-    int transcript_id = 0;
-    {
-        PrBuf xscript = {0};
-        pthread_mutex_lock(&ipc->mu);
-        bool save_xscript = ipc->tools_enabled && hist_end > 0;
-        if (save_xscript) {
-            pr_buf_puts(&xscript, "# Pre-Compaction Conversation Transcript\n\n");
-            for (int i = 0; i < hist_end && i < ipc->n_turns; i++) {
-                const PrTurn *tr = &ipc->turns[i];
-                const char *who = (tr->role == PR_TURN_USER) ? "User"
-                                : (tr->role == PR_TURN_ASSISTANT ? "Assistant" : "Compacted");
-                pr_buf_printf(&xscript, "## Turn %d [%s]\n", i + 1, who);
-                if (tr->role == PR_TURN_ASSISTANT && tr->n_tool_execs > 0) {
-                    pr_buf_puts(&xscript, "Tools: ");
-                    for (int k = 0; k < tr->n_tool_execs; k++) {
-                        if (k > 0) pr_buf_puts(&xscript, "; ");
-                        pr_buf_printf(&xscript, "%s(%s)", tr->tool_execs[k].name, tr->tool_execs[k].summary);
-                    }
-                    pr_buf_puts(&xscript, "\n");
-                }
-                if (tr->text.data && tr->text.len > 0) {
-                    pr_buf_append(&xscript, tr->text.data, tr->text.len);
-                    pr_buf_puts(&xscript, "\n");
-                }
-                pr_buf_puts(&xscript, "\n");
-            }
-            if (xscript.len > 0) {
-                transcript_id = pr_tools_save_spill(&ipc->tools, xscript.data, xscript.len);
-            }
-        }
-        pthread_mutex_unlock(&ipc->mu);
-        pr_buf_free(&xscript);
-    }
-
-    bool rebuilt = rebuild_base_context(ipc);
-    if (rebuilt) {
-        pthread_mutex_lock(&ipc->mu);
-        int active_bg = pr_tools_active_jobs(&ipc->tools);
-        pthread_mutex_unlock(&ipc->mu);
-        PrBuf handoff = {0};
-        pr_buf_printf(&handoff,
-                      "[Compacted earlier conversation (%u -> fresh KV). Durable task-state summary:]\n%s\n",
-                      old_pos, summary.data);
-        if (transcript_id > 0) {
-            pr_buf_printf(&handoff,
-                          "(Full pre-compaction chat transcript saved as output #%d — call read_tool_output(id=%d, start_line=1, end_line=200) if an earlier detail is needed.)\n",
-                          transcript_id, transcript_id);
-        }
-        if (active_bg > 0) {
-            pr_buf_printf(&handoff, "(%d background bash job%s still running — use bash_status/bash_stop if needed.)\n",
-                          active_bg, active_bg == 1 ? "" : "s");
-        }
-        if (saved_mem_slug[0]) {
-            pr_buf_printf(&handoff, "(Saved durable workspace memory '%s' — call load_memory('%s') whenever needed.)\n",
-                          saved_mem_slug, saved_mem_slug);
-        }
-        pthread_mutex_lock(&ipc->mu);
-        if (ipc->tools.n_mounted_memories > 0) {
-            int shown = 0;
-            for (int i = 0; i < ipc->tools.n_mounted_memories; i++) {
-                if (!ipc->tools.mounted_memories[i].mounted) continue;
-                if (shown == 0) pr_buf_puts(&handoff, "(Active memories kept loaded: ");
-                else            pr_buf_puts(&handoff, ", ");
-                pr_buf_puts(&handoff, ipc->tools.mounted_memories[i].slug);
-                shown++;
-            }
-            if (shown > 0) pr_buf_puts(&handoff, ".)\n");
-        }
-        pthread_mutex_unlock(&ipc->mu);
-        pr_buf_puts(&handoff, n_tail > 0
-            ? "[End summary. Most recent conversation continues verbatim below.]"
-            : "[End summary. Continue from here.]");
-
-        TokVec hids = {0};
-        bool tok_ok = push_turn_tokens(ipc, PR_TURN_SYSTEM_NOTE, handoff.data, handoff.len, &hids);
-        pr_buf_free(&handoff);
-        for (int i = 0; i < n_tail && tok_ok; i++) {
-            tok_ok = push_turn_tokens(ipc, tail[i].role, tail[i].text, tail[i].len, &hids);
-        }
-        rebuilt = tok_ok && append_turns(ipc, &hids);
-        tokvec_free(&hids);
-    }
-
-    if (!rebuilt) {
-        ctx_rollback(ipc, backup, "Compaction rebuild failed — kept previous KV",
-                     "Warning: compaction and KV rollback failed — will resync context");
-        free_tail_snaps(tail, n_tail);
-        pr_str_free(&summary);
-        return false;
-    }
-    ctx_backup_drop(backup);
-
-    /* 6. Update UI turns cleanly: NEVER wipe visible chat history — insert an inline compaction divider! */
+/* Save searchable plain-text pre-compaction transcript as spill artifact (0 extra tools!).
+ * Returns its output id, or 0. */
+static int save_transcript(PrIpc *ipc, int hist_end) {
+    int id = 0;
+    PrBuf out = {0};
     pthread_mutex_lock(&ipc->mu);
-    ctx_ready_locked(ipc);
-    if (ipc->n_turns < PR_MAX_TURNS) {
-        int insert_at = is_manual ? ipc->n_turns : (ipc->n_turns - skip_tail_turns);
-        if (insert_at < 0) insert_at = 0;
-        if (insert_at > ipc->n_turns) insert_at = ipc->n_turns;
-        if (insert_at < ipc->n_turns) {
-            memmove(&ipc->turns[insert_at + 1], &ipc->turns[insert_at],
-                    (size_t)(ipc->n_turns - insert_at) * sizeof(PrTurn));
+    if (ipc->tools_enabled && hist_end > 0) {
+        pr_buf_puts(&out, "# Pre-Compaction Conversation Transcript\n\n");
+        for (int i = 0; i < hist_end && i < ipc->n_turns; i++) {
+            const PrTurn *tr = &ipc->turns[i];
+            const char *who = (tr->role == PR_TURN_USER) ? "User"
+                            : (tr->role == PR_TURN_ASSISTANT ? "Assistant" : "Compacted");
+            pr_buf_printf(&out, "## Turn %d [%s]\n", i + 1, who);
+            if (tr->role == PR_TURN_ASSISTANT && tr->n_tool_execs > 0) {
+                pr_buf_puts(&out, "Tools: ");
+                for (int k = 0; k < tr->n_tool_execs; k++) {
+                    if (k > 0) pr_buf_puts(&out, "; ");
+                    pr_buf_printf(&out, "%s(%s)", tr->tool_execs[k].name, tr->tool_execs[k].summary);
+                }
+                pr_buf_puts(&out, "\n");
+            }
+            if (tr->text.data && tr->text.len > 0) {
+                pr_buf_append(&out, tr->text.data, tr->text.len);
+                pr_buf_puts(&out, "\n");
+            }
+            pr_buf_puts(&out, "\n");
         }
-        ipc->n_turns++;
-        PrTurn *nt = &ipc->turns[insert_at];
-        memset(nt, 0, sizeof(*nt));
-        nt->role = PR_TURN_SYSTEM_NOTE;
-        char hdr[192];
-        if (is_manual) {
-            snprintf(hdr, sizeof(hdr), "Compacted KV %u -> %u tok (earlier messages kept above; last %d kept verbatim in KV):\n\n",
-                     old_pos, ipc->pos, n_tail);
-        } else {
-            snprintf(hdr, sizeof(hdr), "Auto-compacted (%s): KV %u -> %u tok (last %d kept verbatim in KV):\n\n",
-                     reason ? reason : "context", old_pos, ipc->pos, n_tail);
-        }
-        pr_str_append(&nt->text, hdr, strlen(hdr));
-        pr_str_append(&nt->text, summary.data, summary.len);
-        if (saved_mem_slug[0]) {
-            char mnote[160];
-            snprintf(mnote, sizeof(mnote), "\n\n[Saved durable memory: '%s']", saved_mem_slug);
-            pr_str_append(&nt->text, mnote, strlen(mnote));
-        }
+        if (out.len > 0) id = pr_tools_save_spill(&ipc->tools, out.data, out.len);
     }
-    ipc->last_tool_receipt[0] = '\0';
-    ipc->has_pending_gc = false;
-    ipc->pending_gc_heavy = false;
-    ipc->pending_gc_receipt[0] = '\0';
-    snprintf(ipc->status_msg, sizeof(ipc->status_msg),
-             "%s! KV %u -> %u / %u tok", is_manual ? "Compacted" : "Auto-compacted", old_pos, ipc->pos, mseq);
+    pthread_mutex_unlock(&ipc->mu);
+    pr_buf_free(&out);
+    return id;
+}
+
+/* The message that replaces the earlier conversation */
+static void build_handoff(PrIpc *ipc, uint32_t old_pos, const char *summary, int transcript_id,
+                          const char *saved_slug, bool has_tail, PrBuf *out) {
+    pr_buf_printf(out, "[Compacted earlier conversation (%u -> fresh KV). Durable task-state summary:]\n%s\n",
+                  old_pos, summary);
+    if (transcript_id > 0) {
+        pr_buf_printf(out,
+                      "(Full pre-compaction chat transcript saved as output #%d — call read_tool_output(id=%d, start_line=1, end_line=200) if an earlier detail is needed.)\n",
+                      transcript_id, transcript_id);
+    }
+    pthread_mutex_lock(&ipc->mu);
+    int active_bg = pr_tools_active_jobs(&ipc->tools);
+    if (active_bg > 0) {
+        pr_buf_printf(out, "(%d background bash job%s still running — use bash_status/bash_stop if needed.)\n",
+                      active_bg, active_bg == 1 ? "" : "s");
+    }
+    if (saved_slug[0]) {
+        pr_buf_printf(out, "(Saved durable workspace memory '%s' — call load_memory('%s') whenever needed.)\n",
+                      saved_slug, saved_slug);
+    }
+    int shown = 0;
+    for (int i = 0; i < ipc->tools.n_mounted_memories; i++) {
+        if (!ipc->tools.mounted_memories[i].mounted) continue;
+        pr_buf_puts(out, shown == 0 ? "(Active memories kept loaded: " : ", ");
+        pr_buf_puts(out, ipc->tools.mounted_memories[i].slug);
+        shown++;
+    }
+    if (shown > 0) pr_buf_puts(out, ".)\n");
+    pthread_mutex_unlock(&ipc->mu);
+    pr_buf_puts(out, has_tail
+        ? "[End summary. Most recent conversation continues verbatim below.]"
+        : "[End summary. Continue from here.]");
+}
+
+/* Rebuild clean KV: base_state + handoff + verbatim recent tail */
+static bool rebuild_compacted_context(PrIpc *ipc, uint32_t old_pos, const char *summary, int transcript_id,
+                                      const char *saved_slug, const TailTurnSnap *tail, int n_tail) {
+    if (!rebuild_base_context(ipc)) return false;
+    PrBuf handoff = {0};
+    build_handoff(ipc, old_pos, summary, transcript_id, saved_slug, n_tail > 0, &handoff);
+    TokVec ids = {0};
+    bool ok = push_turn_tokens(ipc, PR_TURN_SYSTEM_NOTE, handoff.data, handoff.len, &ids);
+    pr_buf_free(&handoff);
+    for (int i = 0; i < n_tail && ok; i++) {
+        ok = push_turn_tokens(ipc, tail[i].role, tail[i].text, tail[i].len, &ids);
+    }
+    ok = ok && append_turns(ipc, &ids);
+    tokvec_free(&ids);
+    return ok;
+}
+
+/* NEVER wipe visible chat history — insert an inline compaction divider before the last skip_tail_turns turns */
+static void insert_compaction_note_locked(PrIpc *ipc, const char *header, const PrStr *summary,
+                                          const char *saved_slug, int skip_tail_turns) {
+    if (ipc->n_turns >= PR_MAX_TURNS) return;
+    int at = ipc->n_turns - skip_tail_turns;
+    if (at < 0) at = 0;
+    memmove(&ipc->turns[at + 1], &ipc->turns[at], (size_t)(ipc->n_turns - at) * sizeof(PrTurn));
+    ipc->n_turns++;
+    PrTurn *note = &ipc->turns[at];
+    memset(note, 0, sizeof(*note));
+    note->role = PR_TURN_SYSTEM_NOTE;
+    pr_str_append(&note->text, header, strlen(header));
+    pr_str_append(&note->text, summary->data, summary->len);
+    if (saved_slug[0]) {
+        char saved[160];
+        snprintf(saved, sizeof(saved), "\n\n[Saved durable memory: '%s']", saved_slug);
+        pr_str_append(&note->text, saved, strlen(saved));
+    }
+}
+
+/* Safe ds4-style compaction:
+ *   1. Snapshots rollback .prckpt BEFORE sending internal compaction prompt (zero leakage on cancel/fail)
+ *   2. Captures recent 1-2 completed turns verbatim so Nano keeps immediate context
+ *   3. Stops summary generation on [TOOL_CALLS] and filters [THINK] tokens
+ *   4. Rebuilds KV = base_state + 3-line-first summary + verbatim recent tail
+ * The last skip_tail_turns turns (the running one) are not part of the summary; 0 for a manual /compact. */
+static bool perform_compaction(PrIpc *ipc, const char *reason, int skip_tail_turns) {
+    CtxBackup *backup = ctx_backup(ipc, "compact_rollback.prckpt");
+
+    pthread_mutex_lock(&ipc->mu);
+    bool manual = (skip_tail_turns == 0);
+    bool allow_mem_capture = (!ipc->ephemeral_session && ipc->tools_enabled);
+    uint32_t old_pos = ipc->pos;
+    uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
+    uint32_t sys_t = ipc->sys_tokens;
+    int hist_end = ipc->n_turns > skip_tail_turns ? ipc->n_turns - skip_tail_turns : 0;
+    int n_tail = 0;
+    TailTurnSnap *tail = copy_recent_turns_locked(ipc, hist_end, &n_tail);
+    ipc->state = PR_CONN_PREFILLING;
+    snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Compacting (%s)...", reason);
     pthread_mutex_unlock(&ipc->mu);
     pr_plat_wakeup(ipc->plat);
 
+    /* Ensure KV has room for compaction prompt + summary even if called at 98% full */
+    uint32_t need_free = (old_pos + 1280u > mseq) ? (old_pos + 1280u) - mseq + 512u : 0u;
+    if (need_free > 0 && sys_t > 0 && sys_t + 256u < old_pos && sys_t + need_free < old_pos) {
+        uint32_t ev = 0;
+        (void)rpc_kv_evict(ipc, sys_t, sys_t + need_free, &ev);
+    }
+
+    PrStr summary = {0};
+    bool ok = generate_summary(ipc, allow_mem_capture, &summary);
+    if (!ok) {
+        pthread_mutex_lock(&ipc->mu);
+        bool cancelled = ipc->cancel_requested;
+        pthread_mutex_unlock(&ipc->mu);
+        ctx_rollback(ipc, backup, cancelled ? "Compaction cancelled — kept previous KV"
+                                            : "Compaction skipped (empty summary)",
+                     "Warning: compaction aborted and KV rollback failed — will resync context");
+        goto done;
+    }
+
+    /* Optionally extract complete [MEMORY: slug | Title] ... [/MEMORY] block BEFORE rebuilding base_state */
+    char saved_slug[96] = {0};
+    if (allow_mem_capture) {
+        pthread_mutex_lock(&ipc->mu);
+        (void)pr_tools_extract_compaction_memory(&ipc->tools, summary.data, &summary.len,
+                                                 saved_slug, sizeof(saved_slug));
+        pthread_mutex_unlock(&ipc->mu);
+    }
+    int transcript_id = save_transcript(ipc, hist_end);
+    ok = rebuild_compacted_context(ipc, old_pos, summary.data, transcript_id, saved_slug, tail, n_tail);
+    if (!ok) {
+        ctx_rollback(ipc, backup, "Compaction rebuild failed — kept previous KV",
+                     "Warning: compaction and KV rollback failed — will resync context");
+        goto done;
+    }
+    ctx_backup_drop(backup);
+
+    pthread_mutex_lock(&ipc->mu);
+    ctx_ready_locked(ipc);
+    char header[192];
+    if (manual) {
+        snprintf(header, sizeof(header), "Compacted KV %u -> %u tok (earlier messages kept above; last %d kept verbatim in KV):\n\n",
+                 old_pos, ipc->pos, n_tail);
+    } else {
+        snprintf(header, sizeof(header), "Auto-compacted (%s): KV %u -> %u tok (last %d kept verbatim in KV):\n\n",
+                 reason, old_pos, ipc->pos, n_tail);
+    }
+    insert_compaction_note_locked(ipc, header, &summary, saved_slug, skip_tail_turns);
+    ipc->last_tool_receipt[0] = '\0';
+    snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+             "%s! KV %u -> %u / %u tok", manual ? "Compacted" : "Auto-compacted", old_pos, ipc->pos, mseq);
+    pthread_mutex_unlock(&ipc->mu);
+    pr_plat_wakeup(ipc->plat);
+
+done:
     free_tail_snaps(tail, n_tail);
     pr_str_free(&summary);
-    return true;
+    return ok;
 }
 
 /* Save the chat's context, only if the engine really holds it. If this fails, the old file no longer
@@ -2155,7 +2153,7 @@ static void restart_tool_trace(PrIpc *ipc, AgentTurn *t) {
 static bool prepare_context(PrIpc *ipc, int hist_before_turn) {
     /* Automatic compaction before appending new user turn when KV >= 80% (never silently evicts loaded memories) */
     if (context_above(ipc, PR_COMPACT_SOFT_PCT)) {
-        (void)perform_compaction(ipc, "soft limit before user turn", false, 2);
+        (void)perform_compaction(ipc, "soft limit before user turn", 2);
     }
     /* Mount any newly pinned files or loaded memories (~15ms .prkv) or evict stale ones (<1ms) */
     sync_pinned_files_kv(ipc, false);
@@ -2460,7 +2458,7 @@ static StepResult append_tool_results(PrIpc *ipc, AgentTurn *t, TokVec *ids) {
     /* If still tight after mid-turn tool_gc, auto-compact and continue from fresh KV
      * (never append a dangling [TOOL_RESULTS] after compaction removes [TOOL_CALLS]!). */
     if (pos + ids->len > limit) {
-        if (perform_compaction(ipc, "tool result would exceed context", false, 1)) {
+        if (perform_compaction(ipc, "tool result would exceed context", 1)) {
             restart_tool_trace(ipc, t);
             return STEP_RESTART;
         }
@@ -2530,7 +2528,7 @@ static void run_agent_steps(PrIpc *ipc, AgentTurn *t) {
 
         /* Auto-compact mid-loop before next step if KV >= 84% (loaded memories stay mounted across compaction) */
         if (step > 0 && context_above(ipc, 84u)) {
-            if (perform_compaction(ipc, "soft limit during tool loop", false, 1)) restart_tool_trace(ipc, t);
+            if (perform_compaction(ipc, "soft limit during tool loop", 1)) restart_tool_trace(ipc, t);
             else if (ctx_is_lost(ipc)) return;
         }
 
@@ -2673,7 +2671,7 @@ static void *agent_worker_main(void *arg) {
     AgentJob *job = (AgentJob *)arg;
     PrIpc *ipc = job->ipc;
     bool finished = job->is_compact
-        ? sync_session_kv(ipc, -1) && perform_compaction(ipc, "manual /compact", true, 0)
+        ? sync_session_kv(ipc, -1) && perform_compaction(ipc, "manual /compact", 0)
         : run_user_turn(ipc, job);
     /* Commit session .prckpt synchronously BEFORE signaling UI to write session .json */
     if (finished) commit_session_ckpt_sync(ipc);
