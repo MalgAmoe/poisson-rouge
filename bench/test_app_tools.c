@@ -1754,19 +1754,25 @@ int main(void) {
         pr_ipc_init(ipc11, NULL, sock_p, tmp_dir);
         assert(pr_ipc_connect(ipc11));
 
-        /* Build transcript: Turn 0 (KEEP_TURN_ONE_MARKER), Turn 1 (reply), Turn 2 (huge 20KB > 8KB budget), Turn 3 (diag) */
+        /* Build transcript at 8K max_seq (char_budget = 16 KB):
+         *   Turn 0: large 10 KB message that FITS (> char_budget/2, <= char_budget) -> MUST be kept!
+         *   Turn 1: normal reply -> MUST be kept!
+         *   Turn 2: huge 20 KB message (> char_budget) -> MUST be skipped without dropping Turn 0!
+         *   Turn 3: diagnostic reply paired with skipped Turn 2 -> skipped cleanly. */
         pthread_mutex_lock(&ipc11->mu);
         ipc11->max_seq = 8192;
         ipc11->kv_needs_sync = true;
         ipc11->base_initialized = false;
         ipc11->n_turns = 4;
         ipc11->turns[0].role = PR_TURN_USER;
-        pr_str_append(&ipc11->turns[0].text, "KEEP_TURN_ONE_MARKER hello", 26);
+        pr_str_append(&ipc11->turns[0].text, "KEEP_TURN_ONE_MARKER ", 21);
+        char pad[1024];
+        memset(pad, 'A', sizeof(pad));
+        for (int pi = 0; pi < 10; pi++) pr_str_append(&ipc11->turns[0].text, pad, sizeof(pad));
         ipc11->turns[1].role = PR_TURN_ASSISTANT;
         pr_str_append(&ipc11->turns[1].text, "reply one", 9);
         ipc11->turns[2].role = PR_TURN_USER;
         pr_str_append(&ipc11->turns[2].text, "OVERSIZED_PAYLOAD_MARKER ", 25);
-        char pad[1024];
         memset(pad, 'Z', sizeof(pad));
         for (int pi = 0; pi < 20; pi++) pr_str_append(&ipc11->turns[2].text, pad, sizeof(pad));
         ipc11->turns[3].role = PR_TURN_ASSISTANT;

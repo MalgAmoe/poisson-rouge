@@ -1605,9 +1605,10 @@ static bool sync_session_kv(PrIpc *ipc, int replay_limit) {
     mseq = ipc->max_seq ? ipc->max_seq : 32768u;
     cur_pos = ipc->pos;
     size_t char_budget = (size_t)(mseq * 2u); /* ~50% of KV window in chars */
-    size_t max_turn_chars = char_budget / 2u;
+    size_t max_turn_chars = char_budget;
     if (max_turn_chars < 512u) max_turn_chars = 512u;
     size_t used_chars = 0;
+    int skipped_oversized = 0;
     bool keep[PR_MAX_TURNS];
     memset(keep, 0, sizeof(keep));
     bool skipped_turn[PR_MAX_TURNS];
@@ -1620,6 +1621,7 @@ static bool sync_session_kv(PrIpc *ipc, int replay_limit) {
          * instead of breaking and dropping earlier valid conversation turns! */
         if (tl > max_turn_chars) {
             skipped_turn[i] = true;
+            skipped_oversized++;
             continue;
         }
         if (used_chars + tl > char_budget) break;
@@ -1680,8 +1682,12 @@ static bool sync_session_kv(PrIpc *ipc, int replay_limit) {
                 tok_ok = rpc_tokenize(ipc, snaps[i].text, snaps[i].len, &tid);
                 tokvec_push(&tid, TOK_EOS);
             }
-            if (tok_ok && tid.len > 0 && rids.len + tid.len <= max_replay_toks) {
-                for (size_t k = 0; k < tid.len; k++) tokvec_push(&rids, tid.data[k]);
+            if (tok_ok && tid.len > 0) {
+                if (rids.len + tid.len <= max_replay_toks) {
+                    for (size_t k = 0; k < tid.len; k++) tokvec_push(&rids, tid.data[k]);
+                } else {
+                    skipped_oversized++;
+                }
             }
             tokvec_free(&tid);
         }
@@ -1699,7 +1705,13 @@ static bool sync_session_kv(PrIpc *ipc, int replay_limit) {
     ipc->restore_in_flight = false;
     ipc->last_ckpt_ok = false;
     ipc->pending_restore_ckpt[0] = '\0';
+    if (skipped_oversized > 0) {
+        snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+                 "Replayed %d turns (skipped %d oversized message%s)",
+                 n_snaps, skipped_oversized, skipped_oversized == 1 ? "" : "s");
+    }
     pthread_mutex_unlock(&ipc->mu);
+    if (skipped_oversized > 0) pr_plat_wakeup(ipc->plat);
     return true;
 }
 

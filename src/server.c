@@ -1814,9 +1814,13 @@ static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
     if (!gen_error && cmd->gc_think && tt.think_start_pos != UINT32_MAX && tt.think_end_pos != UINT32_MAX &&
         tt.think_end_pos > tt.think_start_pos) {
         if (pr_model_pos(s->m) < tt.think_end_pos && s->has_pending_tok) {
-            (void)flush_pending_tok(s, NULL);
+            const char *ferr = NULL;
+            if (!flush_pending_tok(s, &ferr) && ferr && strcmp(ferr, "flush_pending_failed") == 0) {
+                reason = "error";
+                gen_error = true;
+            }
         }
-        if (tt.think_end_pos <= pr_model_pos(s->m) &&
+        if (!gen_error && tt.think_end_pos <= pr_model_pos(s->m) &&
             pr_model_kv_evict_range(s->m, tt.think_start_pos, tt.think_end_pos)) {
             think_gc_evicted = tt.think_end_pos - tt.think_start_pos;
             if (tt.think_end_pos <= s->hist_len) {
@@ -1978,7 +1982,11 @@ static void handle_kv_evict(PrServer *s, Client *c, const JsonCmd *cmd) {
         s->hist_len -= evicted;
     }
     if (defer_flush && s->has_pending_tok) {
-        (void)flush_pending_tok(s, NULL);
+        const char *ferr = NULL;
+        if (!flush_pending_tok(s, &ferr)) {
+            send_err(s, c, cmd->req_id_raw, ferr ? ferr : "flush_pending_failed");
+            return;
+        }
     }
 
     StrBuf sb;
