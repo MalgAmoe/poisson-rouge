@@ -1397,7 +1397,7 @@ static void handle_append(PrServer *s, Client *c, const JsonCmd *cmd) {
     sb_printf(&sb,
               ",\"added\":%u,\"pos\":%u,\"cancelled\":%s,\"ms\":%.2f,\"hits\":%llu,\"misses\":%llu}\n",
               done, pr_model_pos(s->m),
-              s->op_cancelled ? "true" : "false",
+              done < total_feed ? "true" : "false", /* the client must know when part of it is missing */
               elapsed,
               (unsigned long long)tel.expert_hits,
               (unsigned long long)tel.expert_misses);
@@ -1478,9 +1478,9 @@ static void handle_append_image(PrServer *s, Client *c, const JsonCmd *cmd) {
     sb_puts(&sb, "{\"ev\":\"ok\",\"op\":\"append_image\"");
     sb_append_req_id(&sb, cmd->req_id_raw);
     sb_printf(&sb,
-              ",\"added\":%u,\"n_merged\":%u,\"grid_w\":%u,\"grid_h\":%u,"
+              ",\"added\":%u,\"cancelled\":%s,\"n_merged\":%u,\"grid_w\":%u,\"grid_h\":%u,"
               "\"img_w\":%u,\"img_h\":%u,\"encode_ms\":%.1f,\"prefill_ms\":%.1f,\"pos\":%u}\n",
-              done, vres.n_merged, vres.grid_w, vres.grid_h,
+              done, done < total_feed ? "true" : "false", vres.n_merged, vres.grid_w, vres.grid_h,
               vres.img_w, vres.img_h, vres.encode_ms, prefill_ms, pr_model_pos(s->m));
     pr_vision_result_free(&vres);
     client_send(s, c, sb.data, sb.len);

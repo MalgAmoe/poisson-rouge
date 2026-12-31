@@ -428,6 +428,11 @@ static void mark_kv_lost_locked(PrIpc *ipc, const char *msg) {
     if (msg && msg[0]) snprintf(ipc->status_msg, sizeof(ipc->status_msg), "%s", msg);
 }
 
+/* Stop during an append: the engine answers ok, but only part of the text went in */
+static bool resp_is_partial(const PrStr *resp) {
+    return resp->data && strstr(resp->data, "\"cancelled\":true") != NULL;
+}
+
 static bool rpc_append_ids(PrIpc *ipc, const uint32_t *ids, size_t n_ids, bool reset) {
     PrStr cmd = {0};
     pr_str_append(&cmd, "{\"op\":\"append\"", 14);
@@ -450,10 +455,13 @@ static bool rpc_append_ids(PrIpc *ipc, const uint32_t *ids, size_t n_ids, bool r
     bool ok = ipc_rpc_call(ipc, cmd.data, cmd.len, "ok", "append", &resp);
     pr_str_free(&cmd);
     bool rejected = resp.data && strstr(resp.data, "\"context_overflow\"") != NULL;
+    bool partial = resp_is_partial(&resp);
     pr_str_free(&resp);
+    if (partial) ok = false;
     if (!ok && !rejected) {
         pthread_mutex_lock(&ipc->mu);
-        mark_kv_lost_locked(ipc, "Engine error during prefill — context will resync");
+        mark_kv_lost_locked(ipc, partial ? "Stopped while reading — context will resync"
+                                         : "Engine error during prefill — context will resync");
         pthread_mutex_unlock(&ipc->mu);
         pr_plat_wakeup(ipc->plat);
     }
@@ -1514,7 +1522,13 @@ static bool rpc_append_image(PrIpc *ipc, const char *path, int page, uint32_t ma
     PrStr resp = {0};
     bool ok = ipc_rpc_call(ipc, cmd.data, cmd.len, "ok", "append_image", &resp);
     pr_str_free(&cmd);
-    if (ok && resp.data) {
+    if (resp_is_partial(&resp)) {
+        ok = false;
+        pthread_mutex_lock(&ipc->mu);
+        mark_kv_lost_locked(ipc, "Stopped while reading the image — context will resync");
+        pthread_mutex_unlock(&ipc->mu);
+        pr_plat_wakeup(ipc->plat);
+    } else if (ok && resp.data) {
         uint32_t added = 0, iw = 0, ih = 0;
         double ems = 0.0;
         json_get_u32(resp.data, "added", &added);

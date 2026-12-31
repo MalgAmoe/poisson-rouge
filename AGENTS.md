@@ -25,6 +25,7 @@ If a change renames or removes something mentioned here, update this file in the
 
 - Build: `make app build/inspect_ui build/test_app_tools build/test_app_e2e` (must compile with 0 warnings)
 - App unit & concurrency tests: `make test-app-tools` (plus `make test-app-tools-asan test-app-tools-tsan` when touching `app/` or threading)
+- What the engine holds at each reply (crash, Stop, failed save, chat switch, compaction): `make test-app-context`
 - Expert cache under memory pressure: `make test-cache-stress` when touching `src/cache.c` or `src/vm_slab.c` (writes a 1.3 GB temporary file)
 - UI scenarios: `make inspect-ui`
 - Engine suites: `make test-kernels test-tokenizer test-python test-server test-app-e2e test-vision smoke-44` (`test-vision` requires `numpy` in the Python environment if testing real vision weights; synthetic parity runs in pure Python)

@@ -1,0 +1,641 @@
+/* What does the engine hold when Nano replies?
+ *
+ * A fake engine keeps a real context (append, checkpoint, restore, evict, mount) and can fail at any
+ * step. Every scenario checks that a reply sees all messages of its own chat, in order, and none of
+ * another chat. Nothing here looks at the app's internal flags. */
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include "pr_ipc.h"
+#include "pr_sessions.h"
+
+void   pr_plat_wakeup(PrPlatform *p) { (void)p; }
+double pr_plat_time_sec(void) { return 0.0; }
+
+/* ---------- Fake engine ---------- */
+
+#define MAX_CTX   4096
+#define MAX_TEXTS 8192
+#define FIRST_TEXT_ID 1000u /* below: control tokens; one id per tokenized text */
+#define T_BOS 1u
+#define T_INST_END 4u
+#define CKPT_MAGIC 0x54504B43u
+
+typedef enum { F_NONE, F_REJECT, F_BREAK, F_CRASH, F_WAIT_FOR_STOP } FaultKind;
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_t       th;
+    int             listen_fd;
+    int             client_fd;
+    atomic_bool     quit;
+    atomic_bool     waiting_for_stop;
+
+    uint32_t        ctx[MAX_CTX];
+    uint32_t        n;
+    char           *texts[MAX_TEXTS];
+    uint32_t        n_texts;
+    int             n_replies;
+
+    char            fault_op[16];
+    int             fault_after; /* how many matching ops succeed first */
+    FaultKind       fault;
+    bool            empty_summary;
+
+    char            saw[512];    /* messages in the context at the last reply, in order */
+    bool            saw_base;    /* complete system prompt */
+    bool            saw_tools;
+    bool            saw_question; /* context ended with a complete user message */
+} Fake;
+
+static Fake F;
+
+static void reply_line(const char *s) {
+    size_t n = strlen(s), off = 0;
+    while (off < n) {
+        ssize_t w = write(F.client_fd, s + off, n - off);
+        if (w <= 0) return;
+        off += (size_t)w;
+    }
+}
+
+static uint32_t intern(const char *s) {
+    if (F.n_texts == MAX_TEXTS) { fprintf(stderr, "fake engine: too many texts\n"); exit(1); }
+    F.texts[F.n_texts] = strdup(s);
+    return FIRST_TEXT_ID + F.n_texts++;
+}
+
+static const char *text_of(uint32_t id) {
+    return (id >= FIRST_TEXT_ID && id - FIRST_TEXT_ID < F.n_texts) ? F.texts[id - FIRST_TEXT_ID] : "";
+}
+
+/* Messages are written "msg-A1"; lists their names in order of first appearance: "A1 A2" */
+static void list_messages(const uint32_t *ids, uint32_t n, char *out, size_t cap) {
+    out[0] = '\0';
+    for (uint32_t i = 0; i < n; i++) {
+        for (const char *p = text_of(ids[i]); (p = strstr(p, "msg-")) != NULL; p += 4) {
+            char name[4] = { p[4], p[4] ? p[5] : '\0', '\0', '\0' };
+            if (strstr(out, name)) continue;
+            size_t len = strlen(out);
+            snprintf(out + len, cap - len, "%s%s", len ? " " : "", name);
+        }
+    }
+}
+
+static bool ctx_has(const char *needle) {
+    for (uint32_t i = 0; i < F.n; i++) if (strstr(text_of(F.ctx[i]), needle)) return true;
+    return false;
+}
+
+static uint32_t num(const char *line, const char *key) {
+    const char *p = strstr(line, key);
+    return p ? (uint32_t)strtoul(p + strlen(key), NULL, 10) : 0u;
+}
+
+static void path_arg(const char *line, char *out, size_t cap) {
+    const char *p = strstr(line, "\"path\":\"");
+    size_t n = 0;
+    if (p) for (p += 8; *p && *p != '"' && n + 1 < cap; p++) out[n++] = *p;
+    out[n] = '\0';
+}
+
+static bool save_ids(const char *path, const uint32_t *ids, uint32_t n) {
+    uint32_t hdr[3] = { CKPT_MAGIC, 1u, n };
+    FILE *f = fopen(path, "wb");
+    if (!f) return false;
+    bool ok = fwrite(hdr, sizeof(hdr), 1, f) == 1 && fwrite(ids, sizeof(uint32_t), n, f) == n;
+    return fclose(f) == 0 && ok;
+}
+
+static bool load_ids(const char *path, uint32_t *ids, uint32_t *n) {
+    uint32_t hdr[3] = { 0 };
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    bool ok = fread(hdr, sizeof(hdr), 1, f) == 1 && hdr[0] == CKPT_MAGIC && hdr[2] <= MAX_CTX &&
+              fread(ids, sizeof(uint32_t), hdr[2], f) == hdr[2];
+    fclose(f);
+    *n = hdr[2];
+    return ok;
+}
+
+static FaultKind take_fault(const char *op) {
+    if (F.fault == F_NONE || strcmp(F.fault_op, op) != 0) return F_NONE;
+    if (F.fault_after-- > 0) return F_NONE;
+    FaultKind k = F.fault;
+    F.fault = F_NONE;
+    return k;
+}
+
+/* Reads commands until the app sends cancel. Returns false if the app went away. */
+static bool wait_for_stop(FILE *rf, char *line, size_t cap) {
+    pthread_mutex_unlock(&F.mu);
+    atomic_store(&F.waiting_for_stop, true);
+    bool got = false;
+    while (!got && fgets(line, (int)cap, rf)) got = strstr(line, "\"op\":\"cancel\"") != NULL;
+    atomic_store(&F.waiting_for_stop, false);
+    pthread_mutex_lock(&F.mu);
+    return got;
+}
+
+/* Returns false when the engine "process" ends */
+static bool handle(char *line, FILE *rf, size_t cap) {
+    char op[32] = { 0 }, out[1024], path[1024];
+    const char *o = strstr(line, "\"op\":\"");
+    if (o) sscanf(o + 6, "%31[a-z_]", op);
+    FaultKind fault = take_fault(op);
+    if (fault == F_CRASH) return false;
+    if (fault == F_REJECT) {
+        snprintf(out, sizeof(out), "{\"ev\":\"err\",\"msg\":\"%s\"}\n",
+                 strcmp(op, "append") == 0 ? "context_overflow" : "rejected");
+        reply_line(out);
+        return true;
+    }
+    if (fault == F_BREAK) {
+        /* The real engine clears its context when an operation fails halfway */
+        F.n = 0;
+        if (strcmp(op, "generate") == 0) {
+            reply_line("{\"ev\":\"tok\",\"id\":9,\"cls\":\"content\",\"s\":\"half a rep\"}\n");
+            reply_line("{\"ev\":\"done\",\"reason\":\"error\",\"pos\":0,\"generated\":1}\n");
+        } else {
+            snprintf(out, sizeof(out), "{\"ev\":\"err\",\"msg\":\"%s\"}\n",
+                     strcmp(op, "restore") == 0 ? "checkpoint_load_failed" : "prefill_failed");
+            reply_line(out);
+        }
+        return true;
+    }
+
+    if (strcmp(op, "status") == 0) {
+        snprintf(out, sizeof(out), "{\"ev\":\"status\",\"pos\":%u,\"max_seq\":65536}\n", F.n);
+        reply_line(out);
+    } else if (strcmp(op, "reset") == 0) {
+        F.n = 0;
+        reply_line("{\"ev\":\"ok\",\"op\":\"reset\",\"pos\":0}\n");
+    } else if (strcmp(op, "tokenize") == 0) {
+        snprintf(out, sizeof(out), "{\"ev\":\"ok\",\"op\":\"tokenize\",\"ids\":[%u]}\n", intern(line));
+        reply_line(out);
+    } else if (strcmp(op, "append") == 0) {
+        uint32_t ids[MAX_CTX], n = 0;
+        if (strstr(line, "\"reset\":true")) F.n = 0;
+        char *p = strstr(line, "\"ids\":[");
+        for (p = p ? p + 7 : NULL; p && *p && *p != ']'; p += (*p == ',')) ids[n++] = (uint32_t)strtoul(p, &p, 10);
+        if (fault == F_WAIT_FOR_STOP) {
+            if (!wait_for_stop(rf, line, cap)) return false;
+            n /= 2; /* like the real engine: "ok", but only part of it went in */
+        }
+        memcpy(F.ctx + F.n, ids, n * sizeof(uint32_t));
+        F.n += n;
+        snprintf(out, sizeof(out), "{\"ev\":\"ok\",\"op\":\"append\",\"added\":%u,\"pos\":%u,\"cancelled\":%s,\"ms\":1.0}\n",
+                 n, F.n, fault == F_WAIT_FOR_STOP ? "true" : "false");
+        reply_line(out);
+    } else if (strcmp(op, "append_image") == 0) {
+        if (fault == F_WAIT_FOR_STOP && !wait_for_stop(rf, line, cap)) return false;
+        if (fault != F_WAIT_FOR_STOP) F.ctx[F.n++] = intern("image");
+        snprintf(out, sizeof(out), "{\"ev\":\"ok\",\"op\":\"append_image\",\"added\":%u,\"cancelled\":%s,\"pos\":%u}\n",
+                 fault == F_WAIT_FOR_STOP ? 0u : 1u, fault == F_WAIT_FOR_STOP ? "true" : "false", F.n);
+        reply_line(out);
+    } else if (strcmp(op, "generate") == 0) {
+        char list[512];
+        list_messages(F.ctx, F.n, list, sizeof(list));
+        bool compacting = strstr(line, "stop_ids") != NULL;
+        if (!compacting) {
+            snprintf(F.saw, sizeof(F.saw), "%s", list);
+            /* [BOS][SYS] prompt [/SYS][SETTINGS] effort [/SETTINGS] */
+            F.saw_base = F.n > 6 && F.ctx[0] == T_BOS && strstr(text_of(F.ctx[2]), "You are Poisson Rouge") &&
+                         strstr(text_of(F.ctx[5]), "reasoning_effort");
+            F.saw_tools = ctx_has("List immediate subdirectories");
+            F.saw_question = F.n > 0 && F.ctx[F.n - 1] == T_INST_END;
+        }
+        char text[640] = { 0 };
+        if (compacting) {
+            /* Summarize by naming every message, so later checks can find them */
+            size_t w = 0;
+            for (char *t = strtok(list, " "); t; t = strtok(NULL, " "))
+                w += (size_t)snprintf(text + w, sizeof(text) - w, "msg-%s ", t);
+            if (F.empty_summary) text[0] = '\0';
+        } else {
+            snprintf(text, sizeof(text), "reply %d", ++F.n_replies);
+        }
+        if (text[0]) {
+            snprintf(out, sizeof(out), "{\"ev\":\"tok\",\"id\":9,\"cls\":\"content\",\"s\":\"%s\"}\n", text);
+            reply_line(out);
+            F.ctx[F.n++] = intern(text);
+        }
+        const char *reason = "eos";
+        if (fault == F_WAIT_FOR_STOP) {
+            if (!wait_for_stop(rf, line, cap)) return false;
+            reason = "cancelled";
+        }
+        snprintf(out, sizeof(out), "{\"ev\":\"done\",\"reason\":\"%s\",\"pos\":%u,\"generated\":1}\n", reason, F.n);
+        reply_line(out);
+    } else if (strcmp(op, "checkpoint") == 0) {
+        path_arg(line, path, sizeof(path));
+        if (save_ids(path, F.ctx, F.n)) {
+            snprintf(out, sizeof(out), "{\"ev\":\"ok\",\"op\":\"checkpoint\",\"pos\":%u}\n", F.n);
+            reply_line(out);
+        } else {
+            reply_line("{\"ev\":\"err\",\"msg\":\"checkpoint_save_failed\"}\n");
+        }
+    } else if (strcmp(op, "restore") == 0) {
+        path_arg(line, path, sizeof(path));
+        if (load_ids(path, F.ctx, &F.n)) {
+            snprintf(out, sizeof(out), "{\"ev\":\"ok\",\"op\":\"restore\",\"pos\":%u}\n", F.n);
+            reply_line(out);
+        } else {
+            F.n = 0;
+            reply_line("{\"ev\":\"err\",\"msg\":\"checkpoint_load_failed\"}\n");
+        }
+    } else if (strcmp(op, "kv_evict") == 0) {
+        uint32_t a = num(line, "\"start\":"), b = num(line, "\"end\":");
+        if (b > F.n || a >= b) {
+            reply_line("{\"ev\":\"err\",\"msg\":\"bad_range\"}\n");
+        } else {
+            memmove(F.ctx + a, F.ctx + b, (F.n - b) * sizeof(uint32_t));
+            F.n -= b - a;
+            snprintf(out, sizeof(out), "{\"ev\":\"ok\",\"op\":\"kv_evict\",\"evicted\":%u,\"pos\":%u}\n", b - a, F.n);
+            reply_line(out);
+        }
+    } else if (strcmp(op, "kv_save") == 0) {
+        uint32_t a = num(line, "\"start\":"), b = num(line, "\"end\":");
+        path_arg(line, path, sizeof(path));
+        bool ok = b <= F.n && a < b && save_ids(path, F.ctx + a, b - a);
+        snprintf(out, sizeof(out), ok ? "{\"ev\":\"ok\",\"op\":\"kv_save\",\"tokens\":%u}\n"
+                                      : "{\"ev\":\"err\",\"msg\":\"kv_save_failed%u\"}\n", b - a);
+        reply_line(out);
+    } else if (strcmp(op, "kv_mount") == 0) {
+        uint32_t ids[MAX_CTX], n = 0;
+        path_arg(line, path, sizeof(path));
+        if (load_ids(path, ids, &n)) {
+            memcpy(F.ctx + F.n, ids, n * sizeof(uint32_t));
+            F.n += n;
+            snprintf(out, sizeof(out), "{\"ev\":\"ok\",\"op\":\"kv_mount\",\"mounted\":%u,\"pos\":%u}\n", n, F.n);
+            reply_line(out);
+        } else {
+            reply_line("{\"ev\":\"err\",\"msg\":\"kv_mount_failed\"}\n");
+        }
+    } else if (strcmp(op, "shutdown") == 0) {
+        return false;
+    }
+    return true;
+}
+
+static void *fake_main(void *arg) {
+    (void)arg;
+    size_t cap = 1u << 20;
+    char *line = malloc(cap);
+    for (;;) {
+        int fd = accept(F.listen_fd, NULL, NULL);
+        if (fd < 0 || atomic_load(&F.quit)) { if (fd >= 0) close(fd); break; }
+        FILE *rf = fdopen(fd, "r");
+        pthread_mutex_lock(&F.mu);
+        F.client_fd = fd;
+        F.n = 0; /* a new process starts empty */
+        pthread_mutex_unlock(&F.mu);
+        while (fgets(line, (int)cap, rf)) {
+            pthread_mutex_lock(&F.mu);
+            bool alive = handle(line, rf, cap);
+            pthread_mutex_unlock(&F.mu);
+            if (!alive) break;
+        }
+        pthread_mutex_lock(&F.mu);
+        F.client_fd = -1;
+        fclose(rf);
+        pthread_mutex_unlock(&F.mu);
+    }
+    free(line);
+    return NULL;
+}
+
+/* ---------- The app side, as pr_app.c drives it ---------- */
+
+static char g_dir[256], g_vault[300], g_sock[108];
+static PrIpc *g_ipc;
+static PrSessionStore g_store;
+static const char *g_name;
+static int g_failed;
+
+static void fail(const char *what, const char *got, const char *want) {
+    printf("[FAIL] %s: %s: got \"%s\", want \"%s\"\n", g_name, what, got, want);
+    g_failed++;
+}
+
+static void wait_idle(void) {
+    for (int i = 0; i < 5000; i++) {
+        pthread_mutex_lock(&g_ipc->mu);
+        bool busy = g_ipc->agent_busy || g_ipc->restore_in_flight;
+        pthread_mutex_unlock(&g_ipc->mu);
+        if (!busy) return;
+        usleep(1000);
+    }
+    fprintf(stderr, "[FAIL] %s: app hangs\n", g_name);
+    exit(1);
+}
+
+static void wait_offline(void) {
+    for (int i = 0; i < 5000; i++) {
+        pthread_mutex_lock(&g_ipc->mu);
+        bool off = g_ipc->sock_fd < 0;
+        pthread_mutex_unlock(&g_ipc->mu);
+        if (off) return;
+        usleep(1000);
+    }
+    fprintf(stderr, "[FAIL] %s: app did not notice the engine is gone\n", g_name);
+    exit(1);
+}
+
+static void sync_ckpt_path(void) {
+    char p[1024] = { 0 };
+    if (g_store.active_id[0]) pr_sessions_ckpt_path(&g_store, g_store.active_id, p, sizeof(p));
+    pr_ipc_set_session_ckpt(g_ipc, p);
+}
+
+/* One UI frame after something happened */
+static void frame(void) {
+    wait_idle();
+    char wake[1024] = { 0 }, ckpt[1024] = { 0 };
+    pthread_mutex_lock(&g_ipc->mu);
+    bool finished = g_ipc->turn_finished_flag;
+    g_ipc->turn_finished_flag = false;
+    if (g_ipc->state == PR_CONN_READY && g_ipc->kv_needs_sync && g_ipc->pending_restore_ckpt[0]) {
+        snprintf(wake, sizeof(wake), "%s", g_ipc->pending_restore_ckpt);
+        g_ipc->pending_restore_ckpt[0] = '\0';
+    }
+    pthread_mutex_unlock(&g_ipc->mu);
+    if (wake[0]) pr_ipc_restore(g_ipc, wake);
+    if (finished) {
+        pthread_mutex_lock(&g_ipc->mu);
+        bool fallback = !g_ipc->last_ckpt_ok && !g_ipc->kv_needs_sync;
+        g_ipc->last_ckpt_ok = false;
+        pthread_mutex_unlock(&g_ipc->mu);
+        if (!pr_sessions_save_active(&g_store, g_ipc, ckpt, sizeof(ckpt))) fail("save chat", "failed", "saved");
+        else if (ckpt[0] && fallback) (void)pr_ipc_checkpoint(g_ipc, ckpt);
+    }
+    pr_ipc_request_status(g_ipc);
+    usleep(5000);
+    wait_idle();
+}
+
+static void wake_nano(void) {
+    if (!pr_ipc_connect(g_ipc)) { fprintf(stderr, "[FAIL] %s: connect\n", g_name); exit(1); }
+    usleep(5000);
+    frame();
+}
+
+static void send_msg(const char *text) {
+    pthread_mutex_lock(&F.mu);
+    F.saw[0] = '\0';
+    pthread_mutex_unlock(&F.mu);
+    if (!pr_ipc_send_user_message(g_ipc, text)) fail("send", g_ipc->status_msg, "accepted");
+}
+
+static void ask(const char *text) {
+    send_msg(text);
+    frame();
+}
+
+/* Ask, and check which messages the engine held while replying */
+static void expect(const char *text, const char *messages) {
+    ask(text);
+    pthread_mutex_lock(&F.mu);
+    if (strcmp(F.saw, messages) != 0) fail("messages in context", F.saw, messages);
+    if (F.saw[0] && !F.saw_base) fail("system prompt", "missing", "complete");
+    if (F.saw[0] && F.saw_tools != g_ipc->tools_enabled) fail("tools in prompt", F.saw_tools ? "yes" : "no", F.saw_tools ? "no" : "yes");
+    if (F.saw[0] && !F.saw_question) fail("end of context", "something else", "the user's message");
+    pthread_mutex_unlock(&F.mu);
+}
+
+static void stop_when_engine_waits(void) {
+    for (int i = 0; i < 5000 && !atomic_load(&F.waiting_for_stop); i++) usleep(1000);
+    pr_ipc_cancel(g_ipc);
+    frame();
+}
+
+static void break_next(const char *op, int after, FaultKind k) {
+    pthread_mutex_lock(&F.mu);
+    snprintf(F.fault_op, sizeof(F.fault_op), "%s", op);
+    F.fault_after = after;
+    F.fault = k;
+    pthread_mutex_unlock(&F.mu);
+}
+
+static void kill_engine(void) {
+    pthread_mutex_lock(&F.mu);
+    if (F.client_fd >= 0) shutdown(F.client_fd, SHUT_RDWR);
+    pthread_mutex_unlock(&F.mu);
+    wait_offline();
+}
+
+static void new_chat(const char *title, char *id_out) {
+    if (!pr_ipc_reset(g_ipc)) fail("new chat", "refused", "accepted");
+    pr_sessions_new_thread(&g_store, title);
+    sync_ckpt_path();
+    frame();
+    if (id_out) snprintf(id_out, 48, "%s", g_store.active_id);
+}
+
+static void open_chat(const char *id) {
+    char ckpt[1024] = { 0 };
+    if (!pr_sessions_load(&g_store, id, g_ipc, ckpt, sizeof(ckpt))) fail("open chat", "failed", "opened");
+    sync_ckpt_path();
+    if (ckpt[0]) pr_ipc_restore(g_ipc, ckpt);
+    frame();
+}
+
+static void start_app(void) {
+    g_ipc = calloc(1, sizeof(*g_ipc));
+    pr_ipc_init(g_ipc, NULL, g_sock, g_vault);
+    pr_sessions_init(&g_store, g_ipc->tools.workspace_real);
+}
+
+static void quit_app(void) {
+    pr_ipc_destroy(g_ipc);
+    free(g_ipc);
+}
+
+/* Quit, start again and open the chat: checks what was left on disk */
+static void reopen(const char *id) {
+    quit_app();
+    start_app();
+    wake_nano();
+    open_chat(id);
+}
+
+static void damage_ckpt(const char *id) {
+    char p[1024];
+    struct stat sb;
+    pr_sessions_ckpt_path(&g_store, id, p, sizeof(p));
+    if (stat(p, &sb) != 0 || truncate(p, sb.st_size / 2) != 0) fail("saved state", "missing", p);
+}
+
+/* ---------- Scenarios. Each starts with chat A holding A1 and A2. ---------- */
+
+static char A[48];
+
+static void s_plain(void)            { expect("msg-A3", "A1 A2 A3"); reopen(A); expect("msg-A4", "A1 A2 A3 A4"); }
+static void s_new_chat(void)         { new_chat("B", NULL); expect("msg-B1", "B1"); expect("msg-B2", "B1 B2"); }
+static void s_switch_chats(void) {
+    char B[48];
+    new_chat("B", B);
+    expect("msg-B1", "B1");
+    open_chat(A); expect("msg-A3", "A1 A2 A3");
+    open_chat(B); expect("msg-B2", "B1 B2");
+    open_chat(A); expect("msg-A4", "A1 A2 A3 A4");
+}
+static void s_damaged_file(void)     { new_chat("B", NULL); ask("msg-B1"); damage_ckpt(A); open_chat(A); expect("msg-A3", "A1 A2 A3"); reopen(A); expect("msg-A4", "A1 A2 A3 A4"); }
+static void s_restore_breaks(void)   { new_chat("B", NULL); ask("msg-B1"); break_next("restore", 0, F_BREAK); open_chat(A); expect("msg-A3", "A1 A2 A3"); }
+static void s_restore_crashes(void)  { new_chat("B", NULL); ask("msg-B1"); break_next("restore", 0, F_CRASH); open_chat(A); wait_offline(); wake_nano(); expect("msg-A3", "A1 A2 A3"); }
+static void s_open_while_asleep(void) {
+    new_chat("B", NULL); ask("msg-B1");
+    if (!pr_ipc_sleep_engine(g_ipc)) fail("sleep", "refused", "accepted");
+    open_chat(A); wake_nano(); expect("msg-A3", "A1 A2 A3");
+}
+static void s_sleep(void)            { if (!pr_ipc_sleep_engine(g_ipc)) fail("sleep", "refused", "accepted"); wake_nano(); expect("msg-A3", "A1 A2 A3"); reopen(A); expect("msg-A4", "A1 A2 A3 A4"); }
+static void s_crash_idle(void)       { kill_engine(); frame(); wake_nano(); expect("msg-A3", "A1 A2 A3"); reopen(A); expect("msg-A4", "A1 A2 A3 A4"); }
+static void s_crash_reopen(void)     { kill_engine(); frame(); wake_nano(); reopen(A); expect("msg-A3", "A1 A2 A3"); }
+static void s_crash_in_reply(void)   { break_next("generate", 0, F_CRASH); ask("msg-A3"); wait_offline(); wake_nano(); expect("msg-A4", "A1 A2 A3 A4"); reopen(A); expect("msg-A5", "A1 A2 A3 A4 A5"); }
+static void s_reply_breaks(void)     { break_next("generate", 0, F_BREAK); ask("msg-A3"); expect("msg-A4", "A1 A2 A3 A4"); }
+static void s_prefill_breaks(void)   { break_next("append", 0, F_BREAK); ask("msg-A3"); expect("msg-A4", "A1 A2 A3 A4"); reopen(A); expect("msg-A5", "A1 A2 A3 A4 A5"); }
+static void s_too_long(void)         { break_next("append", 0, F_REJECT); ask("msg-A3"); expect("msg-A4", "A1 A2 A4"); }
+static void s_save_fails(void)       { break_next("checkpoint", 0, F_REJECT); ask("msg-A3"); expect("msg-A4", "A1 A2 A3 A4"); reopen(A); expect("msg-A5", "A1 A2 A3 A4 A5"); }
+static void s_stop_reply(void)       { break_next("generate", 0, F_WAIT_FOR_STOP); send_msg("msg-A3"); stop_when_engine_waits(); expect("msg-A4", "A1 A2 A3 A4"); reopen(A); expect("msg-A5", "A1 A2 A3 A4 A5"); }
+static void s_stop_reading(void)     { break_next("append", 0, F_WAIT_FOR_STOP); send_msg("msg-A3"); stop_when_engine_waits(); expect("msg-A4", "A1 A2 A3 A4"); reopen(A); expect("msg-A5", "A1 A2 A3 A4 A5"); }
+static void s_stop_image(void) {
+    break_next("append_image", 0, F_WAIT_FOR_STOP);
+    if (!pr_ipc_send_user_message_ex(g_ipc, "msg-A3", "/tmp/picture.png", 0)) fail("send", "refused", "accepted");
+    stop_when_engine_waits();
+    expect("msg-A4", "A1 A2 A3 A4");
+}
+static void s_stop_base(void) {
+    /* Stop while the system prompt itself is being read, then start other chats */
+    pr_ipc_set_tools_enabled(g_ipc, false);
+    break_next("append", 0, F_WAIT_FOR_STOP); send_msg("msg-A3"); stop_when_engine_waits();
+    expect("msg-A4", "A1 A2 A3 A4");
+    new_chat("B", NULL); expect("msg-B1", "B1");
+}
+static void s_stop_replay(void) {
+    kill_engine(); frame(); wake_nano();
+    break_next("append", 0, F_WAIT_FOR_STOP); send_msg("msg-A3"); stop_when_engine_waits();
+    expect("msg-A4", "A1 A2 A3 A4");
+}
+static void s_read_only(void)        { pr_ipc_set_read_only(g_ipc, true); expect("msg-A3", "A1 A2 A3"); pr_ipc_set_read_only(g_ipc, false); expect("msg-A4", "A1 A2 A3 A4"); }
+static void s_tools_off(void)        { pr_ipc_set_tools_enabled(g_ipc, false); expect("msg-A3", "A1 A2 A3"); reopen(A); }
+static void compact(void)            { pr_ipc_compact(g_ipc); frame(); }
+static void s_compact(void)          { compact(); expect("msg-A3", "A1 A2 A3"); reopen(A); expect("msg-A4", "A1 A2 A3 A4"); }
+static void s_compact_empty(void)    { F.empty_summary = true; compact(); expect("msg-A3", "A1 A2 A3"); }
+static void s_compact_no_undo(void)  { F.empty_summary = true; break_next("restore", 0, F_BREAK); compact(); expect("msg-A3", "A1 A2 A3"); }
+static void s_compact_no_save(void)  { F.empty_summary = true; break_next("checkpoint", 0, F_REJECT); compact(); expect("msg-A3", "A1 A2 A3"); }
+static void s_compact_breaks(void)   { break_next("generate", 0, F_BREAK); compact(); expect("msg-A3", "A1 A2 A3"); }
+static void s_compact_crashes(void)  { break_next("generate", 0, F_CRASH); compact(); wait_offline(); wake_nano(); expect("msg-A3", "A1 A2 A3"); }
+static void s_compact_rebuild(void)  { break_next("append", 1, F_BREAK); compact(); expect("msg-A3", "A1 A2 A3"); }
+static void s_compact_stop(void)     { break_next("generate", 0, F_WAIT_FOR_STOP); pr_ipc_compact(g_ipc); stop_when_engine_waits(); expect("msg-A3", "A1 A2 A3"); }
+static void s_compact_after_wake(void) { kill_engine(); frame(); wake_nano(); compact(); expect("msg-A3", "A1 A2 A3"); }
+static void pin(void) {
+    char err[256] = { 0 };
+    if (!pr_ipc_toggle_pin(g_ipc, "note.md", err, sizeof(err))) fail("pin", err, "pinned");
+}
+static void s_pin(void)              { pin(); expect("msg-A3", "A1 A2 A3"); expect("msg-A4", "A1 A2 A3 A4"); }
+static void s_pin_breaks(void)       { pin(); break_next("append", 0, F_BREAK); expect("msg-A3", "A1 A2 A3"); }
+static void s_pin_no_undo(void)      { pin(); break_next("restore", 0, F_BREAK); expect("msg-A3", "A1 A2 A3"); }
+
+static const struct { const char *name; void (*run)(void); } SCENARIOS[] = {
+    { "plain chat", s_plain },
+    { "new chat", s_new_chat },
+    { "switch between chats", s_switch_chats },
+    { "saved state damaged on disk", s_damaged_file },
+    { "restore fails", s_restore_breaks },
+    { "engine crashes during restore", s_restore_crashes },
+    { "open a chat while Nano sleeps", s_open_while_asleep },
+    { "sleep and wake", s_sleep },
+    { "engine crashes while idle", s_crash_idle },
+    { "engine crashes, app quits before the next message", s_crash_reopen },
+    { "engine crashes during a reply", s_crash_in_reply },
+    { "engine error during a reply", s_reply_breaks },
+    { "engine error while reading a message", s_prefill_breaks },
+    { "message too long", s_too_long },
+    { "saving the state fails", s_save_fails },
+    { "stop during a reply", s_stop_reply },
+    { "stop while Nano reads the message", s_stop_reading },
+    { "stop while Nano reads an image", s_stop_image },
+    { "stop while Nano reads the system prompt", s_stop_base },
+    { "stop while the chat is replayed", s_stop_replay },
+    { "read-only switched mid-chat", s_read_only },
+    { "tools switched mid-chat", s_tools_off },
+    { "compaction", s_compact },
+    { "compaction gives an empty summary", s_compact_empty },
+    { "compaction fails and cannot be undone", s_compact_no_undo },
+    { "compaction without a backup", s_compact_no_save },
+    { "engine error during compaction", s_compact_breaks },
+    { "engine crashes during compaction", s_compact_crashes },
+    { "engine error after compaction", s_compact_rebuild },
+    { "stop during compaction", s_compact_stop },
+    { "compaction right after an engine crash", s_compact_after_wake },
+    { "pin a file", s_pin },
+    { "engine error while caching a pinned file", s_pin_breaks },
+    { "restore fails after caching a pinned file", s_pin_no_undo },
+};
+
+int main(int argc, char **argv) {
+    const int n = (int)(sizeof(SCENARIOS) / sizeof(SCENARIOS[0]));
+    int bad = 0, ran = 0;
+    pthread_mutex_init(&F.mu, NULL);
+    for (int i = 0; i < n; i++) {
+        g_name = SCENARIOS[i].name;
+        if (argc > 1 && strcmp(argv[1], g_name) != 0) continue;
+        ran++;
+        g_failed = 0;
+        snprintf(g_dir, sizeof(g_dir), "/tmp/pr_ctx_XXXXXX");
+        if (!mkdtemp(g_dir)) { perror("mkdtemp"); return 1; }
+        snprintf(g_vault, sizeof(g_vault), "%s/vault", g_dir);
+        snprintf(g_sock, sizeof(g_sock), "%s/s", g_dir);
+        mkdir(g_vault, 0755);
+        setenv("PR_APP_DATA_DIR", g_dir, 1);
+        char note[400];
+        snprintf(note, sizeof(note), "%s/note.md", g_vault);
+        FILE *f = fopen(note, "w");
+        if (f) { fputs("# Note\n\npinned text\n", f); fclose(f); }
+
+        struct sockaddr_un addr = { .sun_family = AF_UNIX };
+        snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", g_sock);
+        F.listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (bind(F.listen_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(F.listen_fd, 4) != 0) {
+            perror("listen");
+            return 1;
+        }
+        F.client_fd = -1;
+        F.fault = F_NONE;
+        F.empty_summary = false;
+        atomic_store(&F.quit, false);
+        pthread_create(&F.th, NULL, fake_main, NULL);
+
+        start_app();
+        wake_nano();
+        new_chat("A", A);
+        expect("msg-A1", "A1");
+        expect("msg-A2", "A1 A2");
+        SCENARIOS[i].run();
+        quit_app();
+
+        /* One last connection lets accept() return */
+        atomic_store(&F.quit, true);
+        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        (void)connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+        pthread_join(F.th, NULL);
+        close(fd);
+        close(F.listen_fd);
+        for (uint32_t k = 0; k < F.n_texts; k++) free(F.texts[k]);
+        F.n_texts = 0;
+        char cmd[320];
+        snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_dir);
+        (void)system(cmd);
+        if (g_failed) bad++;
+        else printf("[OK] %s\n", g_name);
+    }
+    printf("[%s] %d of %d context scenarios\n", bad ? "FAIL" : "PASS", ran - bad, ran);
+    return bad || ran == 0;
+}

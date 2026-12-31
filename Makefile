@@ -57,7 +57,7 @@ HEADERS   := include/shared_types.h include/model_format.h include/metal_backend
              app/pr_fs.h app/pr_ui_types.h app/pr_platform.h app/pr_ui.h app/pr_tools.h \
              app/pr_ipc.h app/pr_vault.h app/pr_editor.h app/pr_sessions.h app/pr_app.h
 
-.PHONY: all app inspect-ui clean asan tsan check test-kernels test-tokenizer test-python test-server test-vision test-app-tools test-app-tools-asan test-app-tools-tsan test-app-e2e test-cache-stress smoke-44 smoke-44-mxfp8 fetch-weights repack repack-mxfp8 repack-fp4-trunk repack-mtp repack-vision
+.PHONY: all app inspect-ui clean asan tsan check test-kernels test-tokenizer test-python test-server test-vision test-app-tools test-app-context test-app-tools-asan test-app-tools-tsan test-app-e2e test-cache-stress smoke-44 smoke-44-mxfp8 fetch-weights repack repack-mxfp8 repack-fp4-trunk repack-mtp repack-vision
 
 all: $(M1_BIN) $(M1_SHADER) $(M2_BIN) $(M2_SHADER) $(M3_BIN) $(TOK_BIN)
 
@@ -136,12 +136,21 @@ $(BUILD)/test_app_tools: $(BUILD)/app/pr_fs.o $(BUILD)/app/pr_tools.o $(BUILD)/a
 test-app-tools: $(BUILD)/test_app_tools
 	$(call RUN_BIN,$(BUILD)/test_app_tools)
 
+CONTEXT_OBJS := $(BUILD)/app/pr_fs.o $(BUILD)/app/pr_tools.o $(BUILD)/app/pr_vault.o $(BUILD)/app/pr_sessions.o $(BUILD)/app/pr_ipc.o $(BUILD)/bench/test_app_context.o
+
+$(BUILD)/test_app_context: $(CONTEXT_OBJS)
+	$(CC) $(CONTEXT_OBJS) -lpthread -o $@
+
+# What the engine holds at each reply: crashes, failed saves, Stop, chat switches, compaction
+test-app-context: $(BUILD)/test_app_context
+	$(call RUN_BIN,$(BUILD)/test_app_context)
+
 # Same tests under sanitizers, in their own build folders. Any report fails the run.
 test-app-tools-asan:
-	$(MAKE) BUILD=$(BUILD)/asan CC="$(CC) -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer" test-app-tools
+	$(MAKE) BUILD=$(BUILD)/asan CC="$(CC) -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer" test-app-tools test-app-context
 
 test-app-tools-tsan:
-	$(MAKE) BUILD=$(BUILD)/tsan CC="$(CC) -fsanitize=thread -fno-omit-frame-pointer" test-app-tools
+	$(MAKE) BUILD=$(BUILD)/tsan CC="$(CC) -fsanitize=thread -fno-omit-frame-pointer" test-app-tools test-app-context
 
 $(BUILD)/test_app_e2e: $(BUILD)/app/pr_fs.o $(BUILD)/app/pr_ipc.o $(BUILD)/app/pr_tools.o $(BUILD)/bench/test_app_e2e.o
 	$(CC) $(BUILD)/app/pr_fs.o $(BUILD)/app/pr_ipc.o $(BUILD)/app/pr_tools.o $(BUILD)/bench/test_app_e2e.o -lpthread -o $(BUILD)/test_app_e2e

@@ -526,6 +526,22 @@ def run_server_test(
             assert tops[0] == tops[1], f"Same model gave different output: {tops[0]} != {tops[1]}"
             assert tops[0] != tops[2], f"Wrong experts did not change the output: {tops[0]}"
 
+            # 9. Stop during a long append: the reply must say that part of it is missing.
+            # A short append is read in one piece, so nothing is missing.
+            c_io = PoissonRougeClient.spawn(
+                binary, model_dir, metallib=metallib, chunks=1, max_seq=16384,
+                allow_missing_experts=True, stderr=subprocess.DEVNULL,
+            )
+            for n_ids, missing in ((12288, True), (100, False)):
+                c_io.reset()
+                c_io.send({"op": "append", "ids": [(i * 37 + 11) % vocab for i in range(n_ids)]})
+                c_io.cancel()
+                ev = c_io.read_event()
+                while not (ev["ev"] == "ok" and ev["op"] == "append"):
+                    ev = c_io.read_event()
+                assert ev["cancelled"] == missing and (ev["added"] < n_ids) == missing, ev
+            c_io.close()
+
             print(
                 f"[PASS] native NDJSON server (AF_UNIX + stdio): "
                 f"ipc_rtt={ipc_us:.1f} us | hot_reconnect={reconnect_ms:.2f} ms | "
