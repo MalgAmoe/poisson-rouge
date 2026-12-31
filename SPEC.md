@@ -74,7 +74,7 @@ Verified from upstream [docs/params.json](docs/params.json) (`60,861` tensors; o
 
 ### Memory Politeness & Native NDJSON Engine Server
 - **Startup Mach VM Admission Guard** (`pr_vm_available_bytes`) clamps initial `--chunks` to preserve `>= 3 GiB` OS headroom; **elastic growth** expands `+1` chunk when `OS pressure == 1`; `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` hard-releases coldest chunks in `5 ms` on `WARN`/`CRITICAL`.
-- **[src/server.c](src/server.c) & [tools/pr_client.py](tools/pr_client.py)**: Native stateful NDJSON protocol over `--serve-sock <path>` (`AF_UNIX` daemon, default `--max-seq 32768`) and `--serve-stdio`: delta-only `append`, `tokenize`, `append_image`, native Tekken `think`/`content`/`tool` token classification with split-UTF-8 buffering, native `think_budget` + automatic post-turn `gc_think` KV eviction, explicit `.prckpt` `checkpoint`/`restore` + `.prkv` `kv_save`/`kv_mount`/`kv_evict`, `subscribe` event fan-out, and non-blocking `poll()` `cancel`.
+- **[src/server.c](src/server.c) & [tools/pr_client.py](tools/pr_client.py)**: Native stateful NDJSON protocol over `--serve-sock <path>` (`AF_UNIX` daemon, default `--max-seq 32768`) and `--serve-stdio`: delta-only `append`, `tokenize`, `append_image`, native Tekken `think`/`content`/`tool` token classification with split-UTF-8 buffering, native `think_budget` + automatic post-turn `gc_think` KV eviction, explicit `.prckpt` `checkpoint`/`restore`, `kv_evict`, `subscribe` event fan-out, and non-blocking `poll()` `cancel`.
 
 ---
 
@@ -85,18 +85,18 @@ Zero-dependency **C11 + ARC Objective-C + Metal + CoreText** desktop application
 - **RAD-Style Immediate-Mode UI (`pr_ui.c`, `pr_platform_mac.m`, `shaders/ui_rect.metal`)**: Oceanic Midnight Blue + Poisson Rouge coral-red theme (`#EB5E43`), RAD-style `frames_requested` settle redraws (instant UI response at 0% idle CPU), dockable/splittable/collapsible panel tree with drag-and-drop tab docking, universal text selection + `Cmd+C`, macOS Option/Cmd cursor navigation, auto-growing scrollable composer, hover **Quick-Peek** preview overlays, unified drag-and-drop (including macOS Finder drops), and a shared fuzzy picker unifying `Cmd+K` Command Palette, `Cmd+P` Quick Open, and **Move to...** folder autocomplete.
 - **Shortcuts**: `Cmd+N` new note, `Cmd+O` open folder, `Cmd+P` quick open, `Cmd+E` edit/split/preview, `Cmd+F` find in file, `Cmd+Shift+F` search the vault, `Cmd+K` command palette, `Cmd+L` chat box, `Cmd+B` / `Cmd+I` left/right sidebar, `Cmd+1..5` file, chat, files, sessions and trace tabs, `Esc` cancel or close.
 - **Offline-First Markdown Vault & Editor (`pr_vault.c`, `pr_editor.c`, `pr_app.c`)**:
-  - Multi-vault registry, notes, and `.prkv` caches stored in `~/Library/Application Support/poisson-rouge/` (`$PR_APP_DATA_DIR` for tests); vaults stay 100% pure plain files on disk.
+  - Multi-vault registry, notes, and `.prckpt` caches stored in `~/Library/Application Support/poisson-rouge/` (`$PR_APP_DATA_DIR` for tests); vaults stay 100% pure plain files on disk.
   - Collapsible vault file tree with `+` menu, right-click / two-finger context menu (Rename, Move to, Reveal in Finder, safe macOS Trash), drag-to-move onto folders, and automatic live refresh on Nano tool mutations + macOS `FSEventStream` / window-focus events.
   - Native Edit / Split / Preview Markdown editor (`Cmd+E`) with clickable checkboxes, clean inline `[[Wiki Links]]` + `#L42-L60` line-range highlight/jump, clickable HTTP/local Markdown links (browser open + hover URL preview / right-click copy), auto-save + immediate flush before sending a prompt, and `mtime` live reload when Nano edits a file.
   - Extensible RAD-style `PrViewRule` table (`Source`, `Image`/PDF with zoom + page nav + "Ask Vision", `Table` for CSV/TSV with Raw toggle, `Hex`, and `Diff`).
 - **Sessions, Wake/Sleep Nano & X-Ray Visibility (`pr_sessions.c`, `pr_ipc.c`)**:
-  - **Wake / Sleep Nano**: Launch and unload the 95.2B daemon on demand (`0 MiB` when writing offline) with a persistent `32K / 64K / 128K` context selector (default `64K`) and transparent `.prkv` pinned reference files.
+  - **Wake / Sleep Nano**: Launch and unload the 95.2B daemon on demand (`0 MiB` when writing offline) with a persistent `32K / 64K / 128K` context selector (default `64K`).
   - **Quick Ask** (ephemeral) & **Persistent Project Threads** (JSON history + per-thread `.prckpt` snapshots, fork/delete, loaded into the engine with the next message).
   - Dedicated dockable **Trace** (per-step thinking, tool calls, vision tokens), **Telemetry** (decode `tok/s`, Tier-2 cache `hit%`, MTP spec, OS pressure), and **KV & Context** (live token window bar, `Dump`, `Compact`, `Reset`, `GC: ON/OFF`) panels, tucked into an on-demand **X-Ray** drawer by default.
 - **Companion Tools & Context Hygiene (`pr_tools.c`, `pr_ipc.c`)**:
-  - Workspace-scoped core: `list_dir`, universal `file_map` (code symbols, CSV headers/samples, JSON/YAML/TOML keys, Markdown headings + evenly sampled landmarks), bounded `grep` (single-file POSIX `<regex.h>` Match Density Map + directory line-trimmed per-file/global caps + `glob` filter), leaner `read_file` + byte-offset mid-line `more()`, `[upto]` `edit_file` (with sub-second `mtime` concurrent-edit guard + post-edit line-shift context), `write_file`, foreground/background `bash`, macOS Seatbelt-sandboxed `run_python`, native `view_image`, dynamic workspace memory (`save_memory`, `load_memory`, `unload_memory`, `list_memories`), `pin_file`/`unpin_file`, and `read_tool_output(id)` spill reader.
-  - Automatic & manual `/compact` (`80%` / `84%` / overflow trigger) with `.prckpt` rollback safety, `[TOOL_CALLS]` stop guard, verbatim recent tail, visible inline `COMPACTED HANDOFF` card (never wipes chat UI), and pre-compaction transcript spill retrievable via `read_tool_output(id)`.
-- **Headless 6-Gate Verification (`verify_app.sh`, `tools/inspect_ui.c`)**: Builds with 0 warnings, runs C11 unit & concurrency tests (`bench/test_app_tools.c`), NDJSON server suite, live Metal AF_UNIX E2E (`bench/test_app_e2e.c`), 25 headless offscreen Metal Retina UI scenarios with geometry assertions, and Pixtral vision parity (`tools/test_vision_parity.py`).
+  - Workspace-scoped core: `list_dir`, universal `file_map` (code symbols, CSV headers/samples, JSON/YAML/TOML keys, Markdown headings + evenly sampled landmarks), bounded `grep` (single-file POSIX `<regex.h>` Match Density Map + directory line-trimmed per-file/global caps + `glob` filter), leaner `read_file` + byte-offset mid-line `more()`, `[upto]` `edit_file` (with sub-second `mtime` concurrent-edit guard + post-edit line-shift context), `write_file`, foreground/background `bash`, macOS Seatbelt-sandboxed `run_python`, native `view_image`, workspace memories (`save_memory`, `load_memory`, `unload_memory`, `list_memories`; loaded ones are in the chat as normal text, `32 KB` together), and `read_tool_output(id)` spill reader.
+  - Automatic & manual `/compact` (`80%` / `84%` / overflow trigger) with `.prckpt` rollback safety, `[TOOL_CALLS]` stop guard, verbatim recent tail, the user's own earlier messages word for word, loaded memories added again as text, visible inline `COMPACTED HANDOFF` card (never wipes chat UI), and pre-compaction transcript spill retrievable via `read_tool_output(id)`.
+- **Headless 6-Gate Verification (`verify_app.sh`, `tools/inspect_ui.c`)**: Builds with 0 warnings, runs C11 unit & concurrency tests (`bench/test_app_tools.c`), NDJSON server suite, live Metal AF_UNIX E2E (`bench/test_app_e2e.c`), 24 headless offscreen Metal Retina UI scenarios with geometry assertions, and Pixtral vision parity (`tools/test_vision_parity.py`).
 
 ---
 
@@ -127,7 +127,7 @@ poisson-rouge/
 │   ├── pr_ui.c / pr_platform_mac.m # Immediate-mode widgets, dock tree, Metal/CoreText/AppKit
 │   ├── pr_editor.c / pr_vault.c    # Markdown Edit/Split/Preview, multi-vault & [[wiki-links]]
 │   ├── pr_sessions.c / pr_ipc.c    # Persistent threads, Quick Ask, NDJSON IPC, auto-compaction
-│   └── pr_tools.c                  # Workspace tools, Seatbelt sandbox, dynamic KV memory
+│   └── pr_tools.c                  # Workspace tools, Seatbelt sandbox, memories
 ├── include/ & src/         # 95.2B Metal 4 engine (vm_slab, cache, tokenizer, model, vision, server)
 ├── shaders/                # nemochonk_kernels.metal, vision_kernels.metal, ui_rect.metal, bench_kernels.metal
 ├── bench/                  # Engine kernel/IO/cache/tokenizer/vision tests + test_app_tools.c + test_app_context.c + test_app_e2e.c
@@ -147,9 +147,9 @@ All seven engineering invariants (file safety, atomic persistence, checked saves
 Where the code keeps them:
 
 1. **Changed files:** `pr_fs_write_atomic` (`app/pr_fs.h`) takes the `PrFileStamp` from the last read. `pr_tools_clear_read_stamps` forgets the reads on chat reset and thread load.
-2. **Partial data:** `pr_fs_write_atomic` and `pr_fs_copy_file_atomic` check `fwrite`, `fclose`, `chmod` and `rename`, and keep permissions. The engine checks `fclose` before renaming `.prckpt`, `.prkv` and `.prstate` files.
+2. **Partial data:** `pr_fs_write_atomic` and `pr_fs_copy_file_atomic` check `fwrite`, `fclose`, `chmod` and `rename`, and keep permissions. The engine checks `fclose` before renaming `.prckpt` and `.prstate` files.
 3. **Failed saves and restores:** vault switch, rename, prompt send and daemon restart are cancelled, or `ctx_lost` marks the context as lost.
-4. **One thread:** `ipc->mu` guards `turns[]`, `pos`, `sock_fd` and the mounts in `ipc->tools`. The context state is `ctx_ready` and `ctx_ckpt`. The UI checks `agent_busy`, and `turn_finished_flag` for state transitions. `pr_ipc_disconnect` wakes `ipc_reader_main` with `shutdown(SHUT_RDWR)` and closes `sock_fd` after `pthread_join`.
+4. **One thread:** `ipc->mu` guards `turns[]`, `pos`, `sock_fd` and the loaded memories in `ipc->tools`. The context state is `ctx_ready` and `ctx_ckpt`. The UI checks `agent_busy`, and `turn_finished_flag` for state transitions. `pr_ipc_disconnect` wakes `ipc_reader_main` with `shutdown(SHUT_RDWR)` and closes `sock_fd` after `pthread_join`.
 5. **Quitting:** `applicationWillTerminate:` calls `pr_app_destroy`, which is safe to call twice.
 6. **Errors:** context untouched: `context_overflow`, missing `vision.bin`, invalid path. Context lost: partial checkpoint load, `prefill_failed`, `prefill_image_failed`, `flush_pending_failed`, `generate` with `reason:"error"`, async Metal IO error.
 7. **Outside input:** `experts.bin` and `.prckpt` are checked at load (`--allow-missing-experts` is for synthetic tests only). `rpc_tokenize` failures are handled. Images and PDF pages get their EXIF/PDF rotation applied with full-canvas scaling.

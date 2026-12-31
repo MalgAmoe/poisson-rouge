@@ -272,3 +272,18 @@ Live `--chat --spawn` (`T=1.0`, `gc_think=True`, `--max-chunks 56`) exposed a re
 4. **Turn-boundary `mtp_pos` reset + `--mtp-depth 0` skip**: Reset `m->mtp_pos = 0` on prompt prefill / `kv_evict` so Turn 2+ doesn't attend to stale evicted `[THINK]` KV; skip loading `590 MiB` MTP sidecars when `--mtp-depth 0`.
 5. **Adaptive MTP backoff (`src/server.c`)**: If a 16-step MTP window drops below `58%` acceptance (high-entropy `T=1.0` stretches), pause MTP for 24 tokens so free `ngram-4` + `B=1` runs at full speed.
 - **Measured Recovery (2-turn `T=1.0` `--chat --spawn`)**: Turn 1 `16.56 → 17.05–18.82 tok/s` (`hit 79.2% → 83.5%`), Turn 2 `13.80 → 17.26 tok/s` (`+25%`, `hit 76.7% → 81.6%`, matching `mtp=0` `81.6%` and beating `mtp=0`'s `16.85 tok/s`); fresh C11 `hyb` `17.54 tok/s` vs `15.81` (`ng4`) / `14.34` (`base`).
+
+### M10 — Memories as Text Instead of `.prkv` (Real 95.2B)
+Pinned files and `.prkv` were removed after this ([docs/DECISIONS.md](DECISIONS.md), section 11).
+
+Each question needs one fact that is only in the memory. `T=0`, effort `low`, `--max-seq 32768`, one run per question, new chat every time.
+
+| How Nano gets the fact | 4 memories × 3 sizes (1, 21, 61 lines) | 8 memories of 7–8 lines |
+| --- | --- | --- |
+| Not at all | `0/4` | |
+| Text in the chat | `12/12` | |
+| `.prkv`, loaded for Nano | `4/12` | |
+| `.prkv`, Nano calls `load_memory` | `1/12` (loaded in `9`) | |
+| Text, loaded for Nano | | `8/8` |
+| Text, Nano calls `load_memory` | | `8/8` |
+| Text, loaded, then compaction before the question | | `8/8` |

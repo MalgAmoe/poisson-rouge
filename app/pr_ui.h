@@ -218,6 +218,7 @@ bool pr_ui_text_edit(
 void pr_text_edit_init(PrTextEdit *ed, size_t cap);
 void pr_text_edit_free(PrTextEdit *ed);
 void pr_text_edit_clear(PrTextEdit *ed);
+void pr_text_edit_insert(PrTextEdit *ed, const char *s, size_t n); /* at the cursor, replacing the selection */
 
 /* Panel tree helpers (movable, splittable, collapsible RAD panels) */
 PrPanel *pr_panel_leaf(uint64_t id, const int *tabs, int n_tabs);

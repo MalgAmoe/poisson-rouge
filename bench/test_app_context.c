@@ -1,6 +1,6 @@
 /* What does the engine hold when Nano replies?
  *
- * A fake engine keeps a real context (append, checkpoint, restore, evict, mount) and can fail at any
+ * A fake engine keeps a real context (append, checkpoint, restore, evict) and can fail at any
  * step. Every scenario checks that a reply sees all messages of its own chat, in order, and none of
  * another chat. Nothing here looks at the app's internal flags. */
 #include <pthread.h>
@@ -54,7 +54,11 @@ typedef struct {
     bool            saw_tools;
     bool            saw_write;   /* a tool that read-only mode hides */
     bool            saw_image;
-    int             saw_pinned;  /* how often the pinned file is in there */
+    int             saw_memory;  /* copies of the loaded memory, any version */
+    bool            saw_new_memory; /* its text after an edit */
+    uint32_t        max_seq;
+    bool            forgetful;   /* summaries say nothing useful */
+    char            tool_calls[256]; /* what the next reply asks for, JSON-escaped */
     bool            saw_question; /* context ended with a complete user message */
 } Fake;
 
@@ -175,7 +179,7 @@ static bool handle(char *line, FILE *rf, size_t cap) {
     }
 
     if (strcmp(op, "status") == 0) {
-        snprintf(out, sizeof(out), "{\"ev\":\"status\",\"pos\":%u,\"max_seq\":65536}\n", F.n);
+        snprintf(out, sizeof(out), "{\"ev\":\"status\",\"pos\":%u,\"max_seq\":%u}\n", F.n, F.max_seq);
         reply_line(out);
     } else if (strcmp(op, "reset") == 0) {
         F.n = 0;
@@ -215,9 +219,19 @@ static bool handle(char *line, FILE *rf, size_t cap) {
             F.saw_tools = ctx_has("List immediate subdirectories");
             F.saw_write = ctx_has("write_file\\\"");
             F.saw_image = ctx_has("<pixels>");
-            F.saw_pinned = 0;
-            for (uint32_t i = 0; i < F.n; i++) F.saw_pinned += strstr(text_of(F.ctx[i]), "pinned text") != NULL;
+            F.saw_memory = 0;
+            for (uint32_t i = 0; i < F.n; i++) F.saw_memory += strstr(text_of(F.ctx[i]), "[Loaded memory: facts]") != NULL;
+            F.saw_new_memory = ctx_has("[Loaded memory: facts]\\nnew memory text");
             F.saw_question = F.n > 0 && F.ctx[F.n - 1] == T_INST_END;
+        }
+        if (!compacting && F.tool_calls[0]) {
+            snprintf(out, sizeof(out), "{\"ev\":\"tok\",\"id\":9,\"cls\":\"tool\",\"s\":\"%s\"}\n", F.tool_calls);
+            reply_line(out);
+            F.ctx[F.n++] = intern(F.tool_calls);
+            F.tool_calls[0] = '\0';
+            snprintf(out, sizeof(out), "{\"ev\":\"done\",\"reason\":\"eos\",\"pos\":%u,\"generated\":1}\n", F.n);
+            reply_line(out);
+            return true;
         }
         char text[640] = { 0 };
         if (compacting) {
@@ -226,6 +240,7 @@ static bool handle(char *line, FILE *rf, size_t cap) {
             for (char *t = strtok(list, " "); t; t = strtok(NULL, " "))
                 w += (size_t)snprintf(text + w, sizeof(text) - w, "msg-%s ", t);
             if (F.empty_summary) text[0] = '\0';
+            if (F.forgetful) snprintf(text, sizeof(text), "summary");
         } else {
             snprintf(text, sizeof(text), "reply %d", ++F.n_replies);
         }
@@ -267,24 +282,6 @@ static bool handle(char *line, FILE *rf, size_t cap) {
             F.n -= b - a;
             snprintf(out, sizeof(out), "{\"ev\":\"ok\",\"op\":\"kv_evict\",\"evicted\":%u,\"pos\":%u}\n", b - a, F.n);
             reply_line(out);
-        }
-    } else if (strcmp(op, "kv_save") == 0) {
-        uint32_t a = num(line, "\"start\":"), b = num(line, "\"end\":");
-        path_arg(line, path, sizeof(path));
-        bool ok = b <= F.n && a < b && save_ids(path, F.ctx + a, b - a);
-        snprintf(out, sizeof(out), ok ? "{\"ev\":\"ok\",\"op\":\"kv_save\",\"tokens\":%u}\n"
-                                      : "{\"ev\":\"err\",\"msg\":\"kv_save_failed%u\"}\n", b - a);
-        reply_line(out);
-    } else if (strcmp(op, "kv_mount") == 0) {
-        uint32_t ids[MAX_CTX], n = 0;
-        path_arg(line, path, sizeof(path));
-        if (load_ids(path, ids, &n)) {
-            memcpy(F.ctx + F.n, ids, n * sizeof(uint32_t));
-            F.n += n;
-            snprintf(out, sizeof(out), "{\"ev\":\"ok\",\"op\":\"kv_mount\",\"mounted\":%u,\"pos\":%u}\n", n, F.n);
-            reply_line(out);
-        } else {
-            reply_line("{\"ev\":\"err\",\"msg\":\"kv_mount_failed\"}\n");
         }
     } else if (strcmp(op, "shutdown") == 0) {
         return false;
@@ -402,7 +399,6 @@ static void expect(const char *text, const char *messages) {
     if (F.saw[0] && F.saw_tools != g_ipc->tools_enabled) fail("tools in prompt", F.saw_tools ? "yes" : "no", F.saw_tools ? "no" : "yes");
     if (F.saw[0] && g_ipc->tools_enabled && F.saw_write == g_ipc->tools.read_only_mode)
         fail("prompt mode", F.saw_write ? "read-write" : "read-only", F.saw_write ? "read-only" : "read-write");
-    if (F.saw[0] && F.saw_pinned != g_ipc->tools.n_pins) fail("copies of the pinned file", F.saw_pinned ? "too many" : "0", g_ipc->tools.n_pins ? "1" : "0");
     if (F.saw[0] && !F.saw_question) fail("end of context", "something else", "the user's message");
     pthread_mutex_unlock(&F.mu);
 }
@@ -530,28 +526,142 @@ static void s_compact_crashes(void)  { break_next("generate", 0, F_CRASH); compa
 static void s_compact_rebuild(void)  { break_next("append", 1, F_BREAK); compact(); expect("msg-A3", "A1 A2 A3"); }
 static void s_compact_stop(void)     { break_next("generate", 0, F_WAIT_FOR_STOP); pr_ipc_compact(g_ipc); stop_when_engine_waits(); expect("msg-A3", "A1 A2 A3"); }
 static void s_compact_after_wake(void) { kill_engine(); frame(); wake_nano(); compact(); expect("msg-A3", "A1 A2 A3"); }
-static void pin(void) {
-    char err[256] = { 0 };
-    if (!pr_ipc_toggle_pin(g_ipc, "note.md", err, sizeof(err))) fail("pin", err, "pinned");
+/* A loaded memory is in the context as text, once, in its latest version */
+static void write_memory(const char *text) {
+    char p[800];
+    snprintf(p, sizeof(p), "%s/facts.md", g_ipc->tools.memories_dir);
+    FILE *f = fopen(p, "w");
+    if (!f) { fail("memory file", "failed", "written"); return; }
+    fputs(text, f);
+    fclose(f);
 }
-static void s_pin(void)              { pin(); expect("msg-A3", "A1 A2 A3"); expect("msg-A4", "A1 A2 A3 A4"); }
-static void s_pin_breaks(void)       { pin(); break_next("append", 0, F_BREAK); ask("msg-A3"); expect("msg-A4", "A1 A2 A3 A4"); }
-static void s_pin_no_undo(void)      { pin(); break_next("restore", 0, F_BREAK); expect("msg-A3", "A1 A2 A3"); }
-
-static void s_pin_other_chat(void) {
-    /* A chat only has the file if it was pinned in there, and at its own place */
+static void toggle_memory(void) {
+    if (!pr_ipc_toggle_memory_load(g_ipc, "facts")) fail("load memory", g_ipc->status_msg, "done");
+}
+static void expect_memory(const char *text, const char *messages, int copies) {
+    expect(text, messages);
+    char got[16], want[16];
+    snprintf(got, sizeof(got), "%d", F.saw_memory);
+    snprintf(want, sizeof(want), "%d", copies);
+    if (F.saw_memory != copies) fail("copies of the memory", got, want);
+}
+static void load_facts(void)         { write_memory("memory text"); toggle_memory(); expect_memory("msg-A3", "A1 A2 A3", 1); }
+static void s_memory(void) {
+    load_facts(); expect_memory("msg-A4", "A1 A2 A3 A4", 1);
+    reopen(A); expect_memory("msg-A5", "A1 A2 A3 A4 A5", 1);
+    toggle_memory(); expect_memory("msg-A6", "A1 A2 A3 A4 A5 A6", 0);
+    toggle_memory(); expect_memory("msg-A7", "A1 A2 A3 A4 A5 A6 A7", 1);
+}
+static void s_memory_changed(void) {
+    load_facts(); write_memory("new memory text");
+    expect_memory("msg-A4", "A1 A2 A3 A4", 1);
+    if (!F.saw_new_memory) fail("memory version", "old", "new");
+}
+static void s_memory_deleted(void) {
+    load_facts();
+    if (!pr_ipc_delete_memory(g_ipc, "facts")) fail("delete memory", "failed", "deleted");
+    expect_memory("msg-A4", "A1 A2 A3 A4", 0);
+}
+static void expect_facts_now(void) {
+    pthread_mutex_lock(&F.mu);
+    if (!ctx_has("[Loaded memory: facts]")) fail("memory right after compaction", "missing", "there");
+    pthread_mutex_unlock(&F.mu);
+}
+static void s_memory_compact(void) {
+    load_facts(); compact();
+    /* Nano may go on without a new message (compaction between two tool calls) */
+    expect_facts_now();
+    expect_memory("msg-A4", "A1 A2 A3 A4", 1); reopen(A); expect_memory("msg-A5", "A1 A2 A3 A4 A5", 1);
+}
+static void s_memory_queued(void) {
+    /* Loaded, but no message was sent yet: compaction brings the text, and unloading removes only that */
+    write_memory("memory text"); toggle_memory(); compact();
+    expect_facts_now();
+    expect_memory("msg-A3", "A1 A2 A3", 1);
+    toggle_memory(); expect_memory("msg-A4", "A1 A2 A3 A4", 0);
+}
+static void set_max_seq(uint32_t n, uint32_t extra) {
+    pthread_mutex_lock(&F.mu);
+    F.max_seq = n ? n : F.n + extra;
+    pthread_mutex_unlock(&F.mu);
+    frame();
+}
+static void s_memory_no_room(void) {
+    load_facts(); write_memory("new memory text");
+    set_max_seq(0, 2);
+    expect_memory("msg-A4", "A1 A2 A3 A4", 0);
+    set_max_seq(65536, 0);
+    expect_memory("msg-A5", "A1 A2 A3 A4 A5", 1);
+}
+static void s_memory_undone(void)    { load_facts(); break_next("append", 1, F_BREAK); compact(); expect_memory("msg-A4", "A1 A2 A3 A4", 1); toggle_memory(); expect_memory("msg-A5", "A1 A2 A3 A4 A5", 0); }
+static void s_memory_too_long(void)  { write_memory("memory text"); toggle_memory(); break_next("append", 0, F_REJECT); ask("msg-A3"); expect_memory("msg-A4", "A1 A2 A4", 1); }
+static void s_memory_stop(void)      { write_memory("memory text"); toggle_memory(); break_next("append", 0, F_WAIT_FOR_STOP); send_msg("msg-A3"); stop_when_engine_waits(); expect_memory("msg-A4", "A1 A2 A3 A4", 1); }
+static void s_memory_crash(void)     { load_facts(); break_next("generate", 0, F_CRASH); ask("msg-A4"); wait_offline(); wake_nano(); expect_memory("msg-A5", "A1 A2 A3 A4 A5", 1); }
+static void s_memory_other_chat(void) {
     char B[48];
-    expect("msg-A3", "A1 A2 A3");
-    new_chat("B", B); expect("msg-B1", "B1"); pin(); expect("msg-B2", "B1 B2");
-    open_chat(A); expect("msg-A4", "A1 A2 A3 A4");
-    open_chat(B); expect("msg-B3", "B1 B2 B3");
-    open_chat(A); pin(); expect("msg-A5", "A1 A2 A3 A4 A5"); /* unpin */
-    open_chat(B); expect("msg-B4", "B1 B2 B3 B4");
+    load_facts();
+    new_chat("B", B); expect_memory("msg-B1", "B1", 0);
+    open_chat(A); expect_memory("msg-A4", "A1 A2 A3 A4", 1);
 }
-static void s_pin_compact_undone(void) {
-    pin(); expect("msg-A3", "A1 A2 A3"); expect("msg-A4", "A1 A2 A3 A4");
-    break_next("append", 1, F_BREAK); compact(); /* fails after the prompt was rebuilt */
-    pin(); expect("msg-A5", "A1 A2 A3 A4 A5"); /* unpin: removes the file, not a message */
+static void s_memory_whole(void) {
+    /* Nano loads two long memories at once: it gets every line of both, as saving over one counts on that */
+    char *text = malloc(15100);
+    if (!text) return;
+    memset(text, 'x', 15000);
+    for (int i = 79; i < 15000; i += 80) text[i] = '\n';
+    strcpy(text + 15000, "\nend of facts");
+    write_memory(text);
+    char p[800];
+    snprintf(p, sizeof(p), "%s/more.md", g_ipc->tools.memories_dir);
+    strcpy(text + 15000, "\nend of more");
+    FILE *f = fopen(p, "w");
+    if (!f || fputs(text, f) < 0 || fclose(f) != 0) fail("memory file", "failed", "written");
+    free(text);
+    pthread_mutex_lock(&F.mu);
+    snprintf(F.tool_calls, sizeof(F.tool_calls), "[TOOL_CALLS]load_memory[ARGS]{\\\"name\\\":\\\"facts\\\"}[TOOL_CALLS]load_memory[ARGS]{\\\"name\\\":\\\"more\\\"}");
+    pthread_mutex_unlock(&F.mu);
+    ask("msg-A3");
+    pthread_mutex_lock(&F.mu);
+    if (!ctx_has("end of facts")) fail("first memory", "cut", "whole");
+    if (!ctx_has("end of more")) fail("second memory", "cut", "whole");
+    pthread_mutex_unlock(&F.mu);
+}
+static void s_memory_open_no_tools(void) {
+    /* A memory is open in the editor, but Nano has no tools to load it with */
+    pr_ipc_set_active_note(g_ipc, "memory:facts");
+    pr_ipc_set_tools_enabled(g_ipc, false);
+    expect("msg-A3", "A1 A2 A3");
+    pthread_mutex_lock(&F.mu);
+    if (!ctx_has("saved memory 'facts'")) fail("open memory", "not mentioned", "mentioned");
+    if (ctx_has("load_memory")) fail("tools off", "told to call load_memory", "not told");
+    pthread_mutex_unlock(&F.mu);
+}
+static void s_memory_image(void) {
+    write_memory("memory text"); toggle_memory();
+    if (!pr_ipc_send_user_message_ex(g_ipc, "msg-A3", "/tmp/picture.png", 0)) fail("send", "refused", "accepted");
+    frame();
+    expect_memory("msg-A4", "A1 A2 A3 A4", 1);
+}
+static void s_memory_old_chat(void) {
+    /* Chats saved when memories were mounted: the invisible slots are replaced by the text */
+    load_facts();
+    char p[1024];
+    snprintf(p, sizeof(p), "%s/%s.json", g_store.sessions_dir, A);
+    char cmd[2400];
+    snprintf(cmd, sizeof(cmd), "sed -i '' -e 's/\"loaded_memories\"/\"mounted_memories\"/' -e 's/\"in_context\"/\"mounted\"/' '%s'", p);
+    if (system(cmd) != 0) fail("old chat file", "failed", "written");
+    open_chat(A);
+    if (g_ipc->tools.n_pending_unloads != 1) fail("old slots", "kept", "removed");
+    expect_memory("msg-A4", "A1 A2 A3 A4", 1);
+}
+static void s_compact_keeps_words(void) {
+    /* The summary forgets everything: the user's own words are still there, also when the chat is replayed */
+    F.forgetful = true;
+    expect("msg-A3", "A1 A2 A3"); expect("msg-A4", "A1 A2 A3 A4"); expect("msg-A5", "A1 A2 A3 A4 A5");
+    compact(); compact();
+    expect("msg-A6", "A1 A2 A3 A4 A5 A6");
+    kill_engine(); frame(); wake_nano(); damage_ckpt(A); reopen(A);
+    expect("msg-A7", "A1 A2 A3 A4 A5 A6 A7");
 }
 static void s_sleep_keeps_image(void) {
     if (!pr_ipc_send_user_message_ex(g_ipc, "msg-A3", "/tmp/picture.png", 0)) fail("send", "refused", "accepted");
@@ -633,11 +743,22 @@ static const struct { const char *name; void (*run)(void); } SCENARIOS[] = {
     { "engine error after compaction", s_compact_rebuild },
     { "stop during compaction", s_compact_stop },
     { "compaction right after an engine crash", s_compact_after_wake },
-    { "pin a file", s_pin },
-    { "engine error while caching a pinned file", s_pin_breaks },
-    { "restore fails after caching a pinned file", s_pin_no_undo },
-    { "pinned file and several chats", s_pin_other_chat },
-    { "unpin after a compaction was undone", s_pin_compact_undone },
+    { "load, reopen, unload and reload a memory", s_memory },
+    { "loaded memory edited", s_memory_changed },
+    { "loaded memory deleted", s_memory_deleted },
+    { "loaded memory and compaction", s_memory_compact },
+    { "memory loaded just before a compaction", s_memory_queued },
+    { "no room for a loaded memory", s_memory_no_room },
+    { "loaded memory and a compaction that was undone", s_memory_undone },
+    { "message with a new memory too long", s_memory_too_long },
+    { "stop while Nano reads a new memory", s_memory_stop },
+    { "engine crashes with a loaded memory", s_memory_crash },
+    { "loaded memory and another chat", s_memory_other_chat },
+    { "memory loaded with an image", s_memory_image },
+    { "chat saved with mounted memories", s_memory_old_chat },
+    { "Nano loads two long memories", s_memory_whole },
+    { "memory open in the editor, tools off", s_memory_open_no_tools },
+    { "summary forgets, the user's words stay", s_compact_keeps_words },
     { "images survive sleep and an idle crash", s_sleep_keeps_image },
     { "read-only switched, then another chat opened", s_mode_then_open },
     { "chat opened, then read-only or tools switched", s_open_then_mode },
@@ -661,11 +782,6 @@ int main(int argc, char **argv) {
         snprintf(g_sock, sizeof(g_sock), "%s/s", g_dir);
         mkdir(g_vault, 0755);
         setenv("PR_APP_DATA_DIR", g_dir, 1);
-        char note[400];
-        snprintf(note, sizeof(note), "%s/note.md", g_vault);
-        FILE *f = fopen(note, "w");
-        if (f) { fputs("# Note\n\npinned text\n", f); fclose(f); }
-
         struct sockaddr_un addr = { .sun_family = AF_UNIX };
         snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", g_sock);
         F.listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -676,6 +792,8 @@ int main(int argc, char **argv) {
         F.client_fd = -1;
         F.fault = F_NONE;
         F.empty_summary = false;
+        F.forgetful = false;
+        F.max_seq = 65536;
         atomic_store(&F.quit, false);
         pthread_create(&F.th, NULL, fake_main, NULL);
 

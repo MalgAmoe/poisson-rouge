@@ -119,14 +119,10 @@ bool     pr_model_checkpoint_load(PrModel *m, const char *path,
                                   uint32_t *out_tokens, uint32_t max_tokens,
                                   uint32_t *out_n_tokens);
 
-/* NoPE SparseMQA dynamic KV memory primitives (M8):
+/* NoPE SparseMQA KV eviction (M8):
  *   - `pr_model_kv_evict_range`: physically compacts out KV slots [start, end) across all 8
- *     SparseMQA layers without re-prefilling (reclaims KV capacity; GDP state unchanged).
- *   - `pr_model_kv_save_slice` / `pr_model_kv_mount_slice`: capture and dynamically mount
- *     pre-encoded FP16 SparseMQA KV slices (.prkv, 10 KiB/tok) without running 95B prefill. */
+ *     SparseMQA layers without re-prefilling (reclaims KV capacity; GDP state unchanged). */
 bool     pr_model_kv_evict_range(PrModel *m, uint32_t start, uint32_t end);
-bool     pr_model_kv_save_slice(const PrModel *m, uint32_t start, uint32_t end, const char *path);
-bool     pr_model_kv_mount_slice(PrModel *m, const char *path, uint32_t *out_mounted);
 
 /* Prompt-lookup speculative decoding (inspired by Lunelette):
  *   - `pr_model_verify_batch` runs B <= PR_VERIFY_MAX_BATCH tokens in one micro-batch

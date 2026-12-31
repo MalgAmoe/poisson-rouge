@@ -478,8 +478,7 @@ static void ctx_lost_locked(PrIpc *ipc, const char *msg) {
     ipc->has_pending_gc = false;
     ipc->pending_gc_heavy = false;
     ipc->pending_gc_receipt[0] = '\0';
-    pr_tools_clear_pin_mounts(&ipc->tools);
-    pr_tools_clear_memory_mounts(&ipc->tools, false);
+    pr_tools_clear_loaded_memories(&ipc->tools, false);
     if (msg && msg[0]) snprintf(ipc->status_msg, sizeof(ipc->status_msg), "%s", msg);
 }
 
@@ -496,7 +495,7 @@ static void ctx_ready_locked(PrIpc *ipc) {
     ipc->ctx_ckpt[0] = '\0';
 }
 
-/* The engine is gone. Between replies the saved state holds the same context, mounts included. */
+/* The engine is gone. Between replies the saved state holds the same context. */
 static void ctx_engine_gone_locked(PrIpc *ipc) {
     if (!ipc->ctx_ready && ipc->ctx_ckpt[0] && !ipc->agent_busy) return; /* it was not loaded yet */
     uint32_t saved = 0;
@@ -531,13 +530,11 @@ typedef struct {
     bool            read_only;
     bool            with_tools;
     uint32_t        sys_tokens;
-    PrPinnedFile    pins[PR_MAX_PINNED_FILES];
-    int             n_pins;
-    PrMountedMemory memories[PR_MAX_MOUNTED_MEMORIES];
+    PrLoadedMemory  memories[PR_MAX_LOADED_MEMORIES];
     int             n_memories;
-    uint32_t        unmount_start[PR_MAX_PENDING_UNMOUNTS];
-    uint32_t        unmount_end[PR_MAX_PENDING_UNMOUNTS];
-    int             n_unmounts;
+    uint32_t        unload_start[PR_MAX_LOADED_MEMORIES];
+    uint32_t        unload_end[PR_MAX_LOADED_MEMORIES];
+    int             n_unloads;
     bool            has_gc;
     bool            gc_heavy;
     uint32_t        gc_start;
@@ -556,13 +553,11 @@ static CtxBackup *ctx_backup(PrIpc *ipc, const char *name) {
     b->read_only = ipc->ctx_read_only;
     b->with_tools = ipc->ctx_with_tools;
     b->sys_tokens = ipc->sys_tokens;
-    memcpy(b->pins, ipc->tools.pins, sizeof(b->pins));
-    b->n_pins = ipc->tools.n_pins;
-    memcpy(b->memories, ipc->tools.mounted_memories, sizeof(b->memories));
-    b->n_memories = ipc->tools.n_mounted_memories;
-    memcpy(b->unmount_start, ipc->tools.pending_unmount_start, sizeof(b->unmount_start));
-    memcpy(b->unmount_end, ipc->tools.pending_unmount_end, sizeof(b->unmount_end));
-    b->n_unmounts = ipc->tools.n_pending_unmounts;
+    memcpy(b->memories, ipc->tools.loaded_memories, sizeof(b->memories));
+    b->n_memories = ipc->tools.n_loaded_memories;
+    memcpy(b->unload_start, ipc->tools.pending_unload_start, sizeof(b->unload_start));
+    memcpy(b->unload_end, ipc->tools.pending_unload_end, sizeof(b->unload_end));
+    b->n_unloads = ipc->tools.n_pending_unloads;
     b->has_gc = ipc->has_pending_gc;
     b->gc_heavy = ipc->pending_gc_heavy;
     b->gc_start = ipc->pending_gc_start;
@@ -593,13 +588,11 @@ static bool ctx_rollback(PrIpc *ipc, CtxBackup *b, const char *ok_msg, const cha
     ipc->ctx_read_only = b->read_only;
     ipc->ctx_with_tools = b->with_tools;
     ipc->sys_tokens = b->sys_tokens;
-    memcpy(ipc->tools.pins, b->pins, sizeof(b->pins));
-    ipc->tools.n_pins = b->n_pins;
-    memcpy(ipc->tools.mounted_memories, b->memories, sizeof(b->memories));
-    ipc->tools.n_mounted_memories = b->n_memories;
-    memcpy(ipc->tools.pending_unmount_start, b->unmount_start, sizeof(b->unmount_start));
-    memcpy(ipc->tools.pending_unmount_end, b->unmount_end, sizeof(b->unmount_end));
-    ipc->tools.n_pending_unmounts = b->n_unmounts;
+    memcpy(ipc->tools.loaded_memories, b->memories, sizeof(b->memories));
+    ipc->tools.n_loaded_memories = b->n_memories;
+    memcpy(ipc->tools.pending_unload_start, b->unload_start, sizeof(b->unload_start));
+    memcpy(ipc->tools.pending_unload_end, b->unload_end, sizeof(b->unload_end));
+    ipc->tools.n_pending_unloads = b->n_unloads;
     ipc->has_pending_gc = b->has_gc;
     ipc->pending_gc_heavy = b->gc_heavy;
     ipc->pending_gc_start = b->gc_start;
@@ -688,40 +681,7 @@ static bool rpc_kv_evict(PrIpc *ipc, uint32_t start, uint32_t end, uint32_t *out
     return ok;
 }
 
-static bool rpc_kv_save(PrIpc *ipc, uint32_t start, uint32_t end, const char *path) {
-    if (end <= start || !path || !path[0]) return false;
-    PrStr cmd = {0};
-    char hdr[96];
-    int hn = snprintf(hdr, sizeof(hdr), "{\"op\":\"kv_save\",\"start\":%u,\"end\":%u,\"path\":", start, end);
-    pr_str_append(&cmd, hdr, (size_t)hn);
-    json_append_escaped(&cmd, path, strlen(path));
-    pr_str_append(&cmd, "}\n", 2);
-    PrStr resp = {0};
-    bool ok = ipc_rpc_call(ipc, cmd.data, cmd.len, "ok", "kv_save", &resp);
-    pr_str_free(&cmd);
-    pr_str_free(&resp);
-    return ok;
-}
-
-static bool rpc_kv_mount(PrIpc *ipc, const char *path, uint32_t *out_mounted) {
-    if (!path || !path[0]) return false;
-    PrStr cmd = {0};
-    pr_str_append(&cmd, "{\"op\":\"kv_mount\",\"path\":", 24);
-    json_append_escaped(&cmd, path, strlen(path));
-    pr_str_append(&cmd, "}\n", 2);
-    PrStr resp = {0};
-    bool ok = ipc_rpc_call(ipc, cmd.data, cmd.len, "ok", "kv_mount", &resp);
-    if (ok && out_mounted && resp.data) {
-        uint32_t m = 0;
-        if (json_get_u32(resp.data, "mounted", &m)) *out_mounted = m;
-    }
-    pr_str_free(&cmd);
-    pr_str_free(&resp);
-    return ok;
-}
-
-
-static void prune_old_prkvs(const char *kv_dir, const char *prefix, const char *keep_path) {
+static void prune_old_ckpts(const char *kv_dir, const char *prefix, const char *keep_path) {
     DIR *d = opendir(kv_dir);
     if (!d) return;
     size_t plen = strlen(prefix);
@@ -736,154 +696,27 @@ static void prune_old_prkvs(const char *kv_dir, const char *prefix, const char *
     closedir(d);
 }
 
-/* Encode `doc` on its own into prkv_path. The live context is set aside and put back. */
-static bool encode_prkv(PrIpc *ipc, const PrBuf *doc, const char *label, const char *kv_dir,
-                        const char *prefix, const char *prkv_path) {
-    TokVec ids = {0};
-    tokvec_push(&ids, TOK_BOS);
-    bool ok = rpc_tokenize(ipc, doc->data, doc->len, &ids);
-
+static void set_status(PrIpc *ipc, const char *msg) {
     pthread_mutex_lock(&ipc->mu);
-    uint32_t mseq = ipc->max_seq ? ipc->max_seq : 65536u;
-    if (ok) snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Caching %s (%zu tok)...", label, ids.len - 1);
+    snprintf(ipc->status_msg, sizeof(ipc->status_msg), "%s", msg);
     pthread_mutex_unlock(&ipc->mu);
     pr_plat_wakeup(ipc->plat);
-
-    CtxBackup *live = NULL;
-    if (!ok || ids.len < 2 || ids.len + 256u >= mseq || !(live = ctx_backup(ipc, "encode_tmp.prckpt"))) {
-        tokvec_free(&ids);
-        return false;
-    }
-    ok = rpc_append_ids(ipc, ids.data, ids.len, true);
-    tokvec_free(&ids);
-    if (ok) {
-        uint32_t end_pos = ipc_get_pos(ipc);
-        ok = end_pos > 1u && rpc_kv_save(ipc, 1u, end_pos, prkv_path);
-        if (ok) prune_old_prkvs(kv_dir, prefix, prkv_path);
-    }
-    return ctx_rollback(ipc, live, NULL, "Warning: could not restore the context after caching a file — resyncing") && ok;
-}
-
-/* Build or reuse a bare-BOS .prkv cartridge for pinned reference file `idx`.
- * Filename encodes (sha12(rel_path), mtime_sec, size) so edits auto-refresh cleanly. */
-static bool ensure_pin_prkv_encoded(PrIpc *ipc, int idx) {
-    char rel[512], abs_p[1024], kv_dir[512];
-    pthread_mutex_lock(&ipc->mu);
-    if (idx < 0 || idx >= ipc->tools.n_pins) { pthread_mutex_unlock(&ipc->mu); return false; }
-    snprintf(rel, sizeof(rel), "%s", ipc->tools.pins[idx].rel_path);
-    snprintf(abs_p, sizeof(abs_p), "%s", ipc->tools.pins[idx].abs_path);
-    snprintf(kv_dir, sizeof(kv_dir), "%s", ipc->tools.kv_dir);
-    pthread_mutex_unlock(&ipc->mu);
-
-    struct stat st;
-    if (stat(abs_p, &st) != 0 || !S_ISREG(st.st_mode)) return false;
-
-    char hex[65];
-    pr_sha256_hex(rel, strlen(rel), hex);
-    char prefix[32], prkv_path[640];
-    snprintf(prefix, sizeof(prefix), "pin_%.12s_", hex);
-    snprintf(prkv_path, sizeof(prkv_path), "%s/%s%lld_%zu.prkv",
-             kv_dir, prefix, (long long)st.st_mtimespec.tv_sec, (size_t)st.st_size);
-
-    pthread_mutex_lock(&ipc->mu);
-    if (idx < ipc->tools.n_pins && strcmp(ipc->tools.pins[idx].rel_path, rel) == 0) {
-        snprintf(ipc->tools.pins[idx].prkv_path, sizeof(ipc->tools.pins[idx].prkv_path), "%s", prkv_path);
-        ipc->tools.pins[idx].mtime_sec  = (int64_t)st.st_mtimespec.tv_sec;
-        ipc->tools.pins[idx].mtime_nsec = (int64_t)st.st_mtimespec.tv_nsec;
-        ipc->tools.pins[idx].size       = (size_t)st.st_size;
-    }
-    pthread_mutex_unlock(&ipc->mu);
-
-    if (access(prkv_path, R_OK) == 0) return true;
-
-    size_t flen = 0;
-    char *txt = pr_tools_load_file_text(&ipc->tools, abs_p, PR_PIN_MAX_BYTES, &flen);
-    if (!txt || flen == 0) { free(txt); return false; }
-
-    PrBuf doc = {0};
-    pr_buf_printf(&doc, "[Reference file: %s]\n", rel);
-    pr_buf_append(&doc, txt, flen);
-    pr_buf_printf(&doc, "\n[End of %s]\n", rel);
-    free(txt);
-
-    char label[640];
-    snprintf(label, sizeof(label), "pinned ref %s", rel);
-    bool ok = encode_prkv(ipc, &doc, label, kv_dir, prefix, prkv_path);
-    pr_buf_free(&doc);
-    return ok;
-}
-
-/* Build or reuse a bare-BOS .prkv cartridge for mounted workspace memory `idx`.
- * Filename encodes (sha12(slug), mtime_sec, size) so edits auto-refresh cleanly. */
-static bool ensure_memory_prkv_encoded(PrIpc *ipc, int idx) {
-    char slug[96], abs_p[640], kv_dir[512];
-    pthread_mutex_lock(&ipc->mu);
-    if (idx < 0 || idx >= ipc->tools.n_mounted_memories) { pthread_mutex_unlock(&ipc->mu); return false; }
-    snprintf(slug, sizeof(slug), "%s", ipc->tools.mounted_memories[idx].slug);
-    snprintf(abs_p, sizeof(abs_p), "%s", ipc->tools.mounted_memories[idx].abs_path);
-    snprintf(kv_dir, sizeof(kv_dir), "%s", ipc->tools.kv_dir);
-    pthread_mutex_unlock(&ipc->mu);
-
-    struct stat st;
-    if (stat(abs_p, &st) != 0 || !S_ISREG(st.st_mode)) return false;
-
-    char hex[65];
-    pr_sha256_hex(slug, strlen(slug), hex);
-    char prefix[32], prkv_path[640];
-    snprintf(prefix, sizeof(prefix), "note_%.12s_", hex);
-    snprintf(prkv_path, sizeof(prkv_path), "%s/%s%lld_%zu.prkv",
-             kv_dir, prefix, (long long)st.st_mtimespec.tv_sec, (size_t)st.st_size);
-
-    pthread_mutex_lock(&ipc->mu);
-    if (idx < ipc->tools.n_mounted_memories && strcmp(ipc->tools.mounted_memories[idx].slug, slug) == 0) {
-        snprintf(ipc->tools.mounted_memories[idx].prkv_path,
-                 sizeof(ipc->tools.mounted_memories[idx].prkv_path), "%s", prkv_path);
-        ipc->tools.mounted_memories[idx].mtime_sec  = (int64_t)st.st_mtimespec.tv_sec;
-        ipc->tools.mounted_memories[idx].mtime_nsec = (int64_t)st.st_mtimespec.tv_nsec;
-        ipc->tools.mounted_memories[idx].size       = (size_t)st.st_size;
-    }
-    pthread_mutex_unlock(&ipc->mu);
-
-    if (access(prkv_path, R_OK) == 0) return true;
-
-    size_t flen = 0;
-    char *txt = pr_tools_load_file_text(&ipc->tools, abs_p, PR_MEMORY_MAX_BYTES, &flen);
-    if (!txt || flen == 0) { free(txt); return false; }
-
-    PrBuf doc = {0};
-    pr_buf_printf(&doc, "[Memory: %s]\n", slug);
-    pr_buf_append(&doc, txt, flen);
-    pr_buf_printf(&doc, "\n[End of memory: %s]\n", slug);
-    free(txt);
-
-    char label[640];
-    snprintf(label, sizeof(label), "memory '%s'", slug);
-    bool ok = encode_prkv(ipc, &doc, label, kv_dir, prefix, prkv_path);
-    pr_buf_free(&doc);
-    return ok;
 }
 
 static void shift_kv_slots_after_evict(PrIpc *ipc, uint32_t ev_start, uint32_t evicted) {
-    for (int i = 0; i < ipc->tools.n_pins; i++) {
-        PrPinnedFile *pf = &ipc->tools.pins[i];
-        if (pf->mounted && pf->kv_start >= ev_start) {
-            pf->kv_start = (pf->kv_start >= evicted) ? (pf->kv_start - evicted) : 0;
-            pf->kv_end   = (pf->kv_end >= evicted)   ? (pf->kv_end - evicted)   : 0;
-        }
-    }
-    for (int i = 0; i < ipc->tools.n_mounted_memories; i++) {
-        PrMountedMemory *mm = &ipc->tools.mounted_memories[i];
-        if (mm->mounted && mm->kv_start >= ev_start) {
+    for (int i = 0; i < ipc->tools.n_loaded_memories; i++) {
+        PrLoadedMemory *mm = &ipc->tools.loaded_memories[i];
+        if (mm->in_context && mm->kv_start >= ev_start) {
             mm->kv_start = (mm->kv_start >= evicted) ? (mm->kv_start - evicted) : 0;
             mm->kv_end   = (mm->kv_end >= evicted)   ? (mm->kv_end - evicted)   : 0;
         }
     }
-    for (int i = 0; i < ipc->tools.n_pending_unmounts; i++) {
-        if (ipc->tools.pending_unmount_start[i] >= ev_start) {
-            ipc->tools.pending_unmount_start[i] = (ipc->tools.pending_unmount_start[i] >= evicted)
-                ? (ipc->tools.pending_unmount_start[i] - evicted) : 0;
-            ipc->tools.pending_unmount_end[i] = (ipc->tools.pending_unmount_end[i] >= evicted)
-                ? (ipc->tools.pending_unmount_end[i] - evicted) : 0;
+    for (int i = 0; i < ipc->tools.n_pending_unloads; i++) {
+        if (ipc->tools.pending_unload_start[i] >= ev_start) {
+            ipc->tools.pending_unload_start[i] = (ipc->tools.pending_unload_start[i] >= evicted)
+                ? (ipc->tools.pending_unload_start[i] - evicted) : 0;
+            ipc->tools.pending_unload_end[i] = (ipc->tools.pending_unload_end[i] >= evicted)
+                ? (ipc->tools.pending_unload_end[i] - evicted) : 0;
         }
     }
     if (ipc->has_pending_gc && ipc->pending_gc_start >= ev_start) {
@@ -892,18 +725,19 @@ static void shift_kv_slots_after_evict(PrIpc *ipc, uint32_t ev_start, uint32_t e
     }
 }
 
-static void drain_pending_unmounts_kv(PrIpc *ipc) {
+/* Take the text of unloaded memories out of the context */
+static void evict_unloaded_memories(PrIpc *ipc) {
     for (;;) {
         uint32_t us = 0, ue = 0;
         pthread_mutex_lock(&ipc->mu);
-        if (ipc->tools.n_pending_unmounts > 0) {
-            us = ipc->tools.pending_unmount_start[0];
-            ue = ipc->tools.pending_unmount_end[0];
-            for (int k = 0; k + 1 < ipc->tools.n_pending_unmounts; k++) {
-                ipc->tools.pending_unmount_start[k] = ipc->tools.pending_unmount_start[k + 1];
-                ipc->tools.pending_unmount_end[k]   = ipc->tools.pending_unmount_end[k + 1];
+        if (ipc->tools.n_pending_unloads > 0) {
+            us = ipc->tools.pending_unload_start[0];
+            ue = ipc->tools.pending_unload_end[0];
+            for (int k = 0; k + 1 < ipc->tools.n_pending_unloads; k++) {
+                ipc->tools.pending_unload_start[k] = ipc->tools.pending_unload_start[k + 1];
+                ipc->tools.pending_unload_end[k]   = ipc->tools.pending_unload_end[k + 1];
             }
-            ipc->tools.n_pending_unmounts--;
+            ipc->tools.n_pending_unloads--;
         }
         uint32_t cur_pos = ipc->pos;
         pthread_mutex_unlock(&ipc->mu);
@@ -922,209 +756,96 @@ static void drain_pending_unmounts_kv(PrIpc *ipc) {
     }
 }
 
-/* Sync all pinned reference files into live SparseMQA KV via ~15ms kv_mount / <1ms kv_evict. */
-static void sync_pinned_files_kv(PrIpc *ipc, bool update_sys_tokens) {
-    /* 1. Process deferred unmounts (user or tool called unpin_file / unload_memory) */
-    drain_pending_unmounts_kv(ipc);
-
-    /* 2. Detect any mounted pin whose file changed on disk and evict stale version */
-    int n_pins = 0;
-    pthread_mutex_lock(&ipc->mu);
-    n_pins = ipc->tools.n_pins;
-    pthread_mutex_unlock(&ipc->mu);
-
-    for (int i = 0; i < n_pins; i++) {
-        bool stale = false;
-        uint32_t ms = 0, me = 0;
+/* Take the text of memories that changed on disk out of the context; the new text goes in with the next message */
+static void evict_changed_memories(PrIpc *ipc) {
+    for (int i = 0; i < PR_MAX_LOADED_MEMORIES; i++) {
+        uint32_t start = 0, end = 0;
         pthread_mutex_lock(&ipc->mu);
-        if (i < ipc->tools.n_pins && ipc->tools.pins[i].mounted) {
+        if (i < ipc->tools.n_loaded_memories && ipc->tools.loaded_memories[i].in_context) {
+            PrLoadedMemory *mm = &ipc->tools.loaded_memories[i];
             struct stat st;
-            if (stat(ipc->tools.pins[i].abs_path, &st) != 0 ||
-                (int64_t)st.st_mtimespec.tv_sec != ipc->tools.pins[i].mtime_sec ||
-                (size_t)st.st_size != ipc->tools.pins[i].size) {
-                stale = true;
-                ms = ipc->tools.pins[i].kv_start;
-                me = ipc->tools.pins[i].kv_end;
-                ipc->tools.pins[i].mounted = false;
-                ipc->tools.pins[i].kv_start = 0;
-                ipc->tools.pins[i].kv_end = 0;
+            if (stat(mm->abs_path, &st) != 0 || (int64_t)st.st_mtimespec.tv_sec != mm->mtime_sec ||
+                (int64_t)st.st_mtimespec.tv_nsec != mm->mtime_nsec || (size_t)st.st_size != mm->size) {
+                start = mm->kv_start;
+                end = mm->kv_end;
+                mm->in_context = false;
+                mm->kv_start = mm->kv_end = mm->tokens = 0;
             }
         }
-        uint32_t cur_pos = ipc->pos;
         pthread_mutex_unlock(&ipc->mu);
-        if (stale && me > ms && me <= cur_pos) {
-            uint32_t ev = 0;
-            if (rpc_kv_evict(ipc, ms, me, &ev) && ev > 0) {
-                pthread_mutex_lock(&ipc->mu);
-                shift_kv_slots_after_evict(ipc, ms, ev);
-                if (ms < ipc->sys_tokens) {
-                    ipc->sys_tokens = (ipc->sys_tokens >= ev) ? (ipc->sys_tokens - ev) : 0;
-                }
-                pthread_mutex_unlock(&ipc->mu);
-            }
-        }
-    }
-
-    /* 3. Mount every unmounted pinned reference file via .prkv (<= 65% of max_seq headroom) */
-    for (int i = 0; i < n_pins; i++) {
-        bool need_mount = false;
-        uint32_t cur_pos = 0, mseq = 65536u;
+        uint32_t evicted = 0;
+        if (end <= start || !rpc_kv_evict(ipc, start, end, &evicted) || evicted == 0) continue;
         pthread_mutex_lock(&ipc->mu);
-        if (i < ipc->tools.n_pins && !ipc->tools.pins[i].mounted) need_mount = true;
-        cur_pos = ipc->pos;
-        mseq = ipc->max_seq ? ipc->max_seq : 65536u;
+        shift_kv_slots_after_evict(ipc, start, evicted);
         pthread_mutex_unlock(&ipc->mu);
-        if (!need_mount) continue;
-        if (cur_pos == 0 || cur_pos >= (mseq * 65u / 100u)) break; /* 0: context lost */
-
-        if (!ensure_pin_prkv_encoded(ipc, i)) continue;
-
-        char prkv_p[640], rel[512];
-        pthread_mutex_lock(&ipc->mu);
-        if (i >= ipc->tools.n_pins) { pthread_mutex_unlock(&ipc->mu); break; }
-        snprintf(prkv_p, sizeof(prkv_p), "%s", ipc->tools.pins[i].prkv_path);
-        snprintf(rel, sizeof(rel), "%s", ipc->tools.pins[i].rel_path);
-        uint32_t s_pos = ipc->pos;
-        pthread_mutex_unlock(&ipc->mu);
-
-        uint32_t mounted = 0;
-        if (rpc_kv_mount(ipc, prkv_p, &mounted) && mounted > 0) {
-            pthread_mutex_lock(&ipc->mu);
-            if (i < ipc->tools.n_pins && strcmp(ipc->tools.pins[i].rel_path, rel) == 0) {
-                ipc->tools.pins[i].kv_start = s_pos;
-                ipc->tools.pins[i].kv_end   = ipc->pos;
-                ipc->tools.pins[i].tokens   = mounted;
-                ipc->tools.pins[i].mounted  = true;
-            }
-            snprintf(ipc->status_msg, sizeof(ipc->status_msg),
-                     "Mounted pinned %s (%u tok, .prkv)", rel, mounted);
-            pthread_mutex_unlock(&ipc->mu);
-            pr_plat_wakeup(ipc->plat);
-        }
     }
-
-    pthread_mutex_lock(&ipc->mu);
-    if (update_sys_tokens) ipc->sys_tokens = ipc->pos;
-    ipc->tools.pins_dirty = false;
-    pthread_mutex_unlock(&ipc->mu);
 }
 
-/* Sync on-demand workspace memories into live SparseMQA KV via ~15ms kv_mount / <1ms kv_evict. */
-static void sync_mounted_memories_kv(PrIpc *ipc, bool update_sys_tokens) {
-    /* 1. Drain any pending unmounts (unload_memory / unpin_file) */
-    drain_pending_unmounts_kv(ipc);
-
-    /* 2. Detect any mounted memory whose .md file changed or was deleted on disk and evict stale KV */
-    int n_mems = 0;
-    pthread_mutex_lock(&ipc->mu);
-    n_mems = ipc->tools.n_mounted_memories;
-    pthread_mutex_unlock(&ipc->mu);
-
-    for (int i = 0; i < n_mems; i++) {
-        bool stale = false, deleted = false;
-        uint32_t ms = 0, me = 0;
+/* Add the text of loaded memories that Nano does not have yet to a message. Call mark_memories_in_context
+ * once the engine has read `ids`, which must start at the current position. */
+static bool push_loaded_memories(PrIpc *ipc, TokVec *ids) {
+    bool ok = true;
+    for (int i = 0; ok; i++) {
+        PrBuf text = {0};
+        char slug[96];
         pthread_mutex_lock(&ipc->mu);
-        if (i < ipc->tools.n_mounted_memories && ipc->tools.mounted_memories[i].mounted) {
-            struct stat st;
-            if (stat(ipc->tools.mounted_memories[i].abs_path, &st) != 0 || !S_ISREG(st.st_mode)) {
-                stale = true;
-                deleted = true;
-            } else if ((int64_t)st.st_mtimespec.tv_sec != ipc->tools.mounted_memories[i].mtime_sec ||
-                       (size_t)st.st_size != ipc->tools.mounted_memories[i].size) {
-                stale = true;
-            }
-            if (stale) {
-                ms = ipc->tools.mounted_memories[i].kv_start;
-                me = ipc->tools.mounted_memories[i].kv_end;
-                ipc->tools.mounted_memories[i].mounted = false;
-                ipc->tools.mounted_memories[i].kv_start = 0;
-                ipc->tools.mounted_memories[i].kv_end = 0;
-                if (deleted) {
-                    for (int k = i; k + 1 < ipc->tools.n_mounted_memories; k++) {
-                        ipc->tools.mounted_memories[k] = ipc->tools.mounted_memories[k + 1];
-                    }
-                    ipc->tools.n_mounted_memories--;
-                    n_mems--;
-                    i--;
-                }
-            }
+        if (i >= ipc->tools.n_loaded_memories) { pthread_mutex_unlock(&ipc->mu); break; }
+        PrLoadedMemory *mm = &ipc->tools.loaded_memories[i];
+        if (mm->in_context) { pthread_mutex_unlock(&ipc->mu); continue; }
+        mm->kv_start = mm->kv_end = 0;
+        snprintf(slug, sizeof(slug), "%s", mm->slug);
+        if (!pr_tools_read_loaded_memory(&ipc->tools, i, &text)) {
+            pr_tools_unload_memory(&ipc->tools, slug);
+            i--;
+            pr_buf_printf(&text, "[Memory '%s' was unloaded: it was deleted or could not be read]\n", slug);
+            snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Memory '%s' was unloaded: could not read it", slug);
+            mm = NULL;
         }
-        uint32_t cur_pos = ipc->pos;
+        uint32_t pos = ipc->pos;
+        uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
         pthread_mutex_unlock(&ipc->mu);
-        if (stale && me > ms && me <= cur_pos) {
-            uint32_t ev = 0;
-            if (rpc_kv_evict(ipc, ms, me, &ev) && ev > 0) {
-                pthread_mutex_lock(&ipc->mu);
-                shift_kv_slots_after_evict(ipc, ms, ev);
-                if (ms < ipc->sys_tokens) {
-                    ipc->sys_tokens = (ipc->sys_tokens >= ev) ? (ipc->sys_tokens - ev) : 0;
-                }
-                pthread_mutex_unlock(&ipc->mu);
-            }
+
+        size_t start = ids->len;
+        ok = rpc_tokenize(ipc, text.data, text.len, ids);
+        pr_buf_free(&text);
+        if (!ok || !mm) continue;
+        if (pos + ids->len > mseq - mseq / 8u) {
+            ids->len = start;
+            char note[192];
+            int n = snprintf(note, sizeof(note), "[Memory '%s' does not fit in the context now: unload another memory]\n", slug);
+            ok = rpc_tokenize(ipc, note, (size_t)n, ids);
+            set_status(ipc, "A loaded memory does not fit in the context now");
+            continue;
         }
+        pthread_mutex_lock(&ipc->mu);
+        mm->kv_start = pos + (uint32_t)start;
+        mm->kv_end = pos + (uint32_t)ids->len;
+        mm->tokens = mm->kv_end - mm->kv_start;
+        pthread_mutex_unlock(&ipc->mu);
     }
+    return ok;
+}
 
-    /* 3. Mount every unmounted active memory via .prkv (<= 75% of max_seq headroom) */
+static void mark_memories_in_context(PrIpc *ipc) {
     pthread_mutex_lock(&ipc->mu);
-    n_mems = ipc->tools.n_mounted_memories;
-    pthread_mutex_unlock(&ipc->mu);
-
-    for (int i = 0; i < n_mems; i++) {
-        bool need_mount = false;
-        uint32_t cur_pos = 0, mseq = 65536u;
-        pthread_mutex_lock(&ipc->mu);
-        if (i < ipc->tools.n_mounted_memories && !ipc->tools.mounted_memories[i].mounted) need_mount = true;
-        cur_pos = ipc->pos;
-        mseq = ipc->max_seq ? ipc->max_seq : 65536u;
-        pthread_mutex_unlock(&ipc->mu);
-        if (!need_mount) continue;
-        if (cur_pos == 0 || cur_pos + 1024u >= mseq) break; /* 0: context lost */
-
-        if (!ensure_memory_prkv_encoded(ipc, i)) continue;
-
-        char prkv_p[640], slug[96];
-        pthread_mutex_lock(&ipc->mu);
-        if (i >= ipc->tools.n_mounted_memories) { pthread_mutex_unlock(&ipc->mu); break; }
-        snprintf(prkv_p, sizeof(prkv_p), "%s", ipc->tools.mounted_memories[i].prkv_path);
-        snprintf(slug, sizeof(slug), "%s", ipc->tools.mounted_memories[i].slug);
-        uint32_t s_pos = ipc->pos;
-        pthread_mutex_unlock(&ipc->mu);
-
-        uint32_t mounted = 0;
-        if (rpc_kv_mount(ipc, prkv_p, &mounted) && mounted > 0) {
-            pthread_mutex_lock(&ipc->mu);
-            if (i < ipc->tools.n_mounted_memories && strcmp(ipc->tools.mounted_memories[i].slug, slug) == 0) {
-                ipc->tools.mounted_memories[i].kv_start = s_pos;
-                ipc->tools.mounted_memories[i].kv_end   = ipc->pos;
-                ipc->tools.mounted_memories[i].tokens   = mounted;
-                ipc->tools.mounted_memories[i].mounted  = true;
-            }
-            snprintf(ipc->status_msg, sizeof(ipc->status_msg),
-                     "Loaded memory '%s' (%u tok, .prkv)", slug, mounted);
-            pthread_mutex_unlock(&ipc->mu);
-            pr_plat_wakeup(ipc->plat);
-        }
+    for (int i = 0; i < ipc->tools.n_loaded_memories; i++) {
+        PrLoadedMemory *mm = &ipc->tools.loaded_memories[i];
+        if (mm->kv_end > mm->kv_start) mm->in_context = true;
     }
-
-    pthread_mutex_lock(&ipc->mu);
-    if (update_sys_tokens) ipc->sys_tokens = ipc->pos;
-    ipc->tools.memory_mounts_dirty = false;
     pthread_mutex_unlock(&ipc->mu);
 }
 
 /* ---------- Base Context Init with Full GDN+MQA `.prckpt` Caching ---------- */
 
-static bool mount_after_base(PrIpc *ipc) {
+static bool base_ready(PrIpc *ipc) {
     pthread_mutex_lock(&ipc->mu);
     ipc->sys_tokens = ipc->pos;
     pthread_mutex_unlock(&ipc->mu);
-    sync_pinned_files_kv(ipc, true);
-    sync_mounted_memories_kv(ipc, true);
     pr_plat_wakeup(ipc->plat);
-    return ipc_get_pos(ipc) > 0; /* 0: context lost while caching a file */
+    return true;
 }
 
-/* Leaves the engine with the system prompt, tools and mounted files, but without the chat */
+/* Leaves the engine with the system prompt and tools, but without the chat */
 static bool rebuild_base_context(PrIpc *ipc) {
     pthread_mutex_lock(&ipc->mu);
     ctx_lost_locked(ipc, NULL);
@@ -1161,7 +882,7 @@ static bool rebuild_base_context(PrIpc *ipc) {
         snprintf(ipc->status_msg, sizeof(ipc->status_msg),
                  "Restored cached base state (%u tok, GDN+MQA)", ipc->pos);
         pthread_mutex_unlock(&ipc->mu);
-        return mount_after_base(ipc);
+        return base_ready(ipc);
     }
 
     /* Full native prefill once: [BOS][SYS]...[SYS_END][MODEL_SETTINGS]...[TOOLS]... */
@@ -1202,12 +923,12 @@ static bool rebuild_base_context(PrIpc *ipc) {
     if (!ok) return false;
 
     if (rpc_checkpoint(ipc, ckpt_path)) {
-        prune_old_prkvs(ipc->tools.kv_dir, "base_state.", ckpt_path);
+        prune_old_ckpts(ipc->tools.kv_dir, "base_state.", ckpt_path);
     } else {
         fprintf(stderr, "[pr_ipc] warning: failed to save base_state cache checkpoint %s\n", ckpt_path);
     }
 
-    return mount_after_base(ipc);
+    return base_ready(ipc);
 }
 
 /* ---------- Event Handling (called on reader thread under mutex) ---------- */
@@ -1507,11 +1228,9 @@ typedef struct {
     bool   is_compact;
 } AgentJob;
 
-static bool is_mount_tool_name(const char *name) {
+static bool is_loaded_memory_tool(const char *name) {
     if (!name || !name[0]) return false;
-    return strcmp(name, "pin_file") == 0 ||
-           strcmp(name, "unpin_file") == 0 ||
-           strcmp(name, "load_memory") == 0 ||
+    return strcmp(name, "load_memory") == 0 ||
            strcmp(name, "unload_memory") == 0 ||
            strcmp(name, "save_memory") == 0;
 }
@@ -1586,6 +1305,14 @@ static bool str_has_nonspace(const char *s, size_t len) {
     return false;
 }
 
+/* Ends a message that is not from the user, with a reply that keeps the turns alternating */
+static bool push_note_end(PrIpc *ipc, TokVec *out) {
+    tokvec_push(out, TOK_INST_END);
+    bool ok = rpc_tokenize(ipc, "Understood.", 11, out);
+    tokvec_push(out, TOK_EOS);
+    return ok;
+}
+
 /* One turn from its text, as it looks in the context after a normal reply */
 static bool push_turn_tokens(PrIpc *ipc, PrTurnRole role, const char *text, size_t len, TokVec *out) {
     if (role == PR_TURN_ASSISTANT) {
@@ -1595,12 +1322,43 @@ static bool push_turn_tokens(PrIpc *ipc, PrTurnRole role, const char *text, size
     }
     tokvec_push(out, TOK_INST);
     bool ok = rpc_tokenize(ipc, text, len, out);
+    if (role == PR_TURN_SYSTEM_NOTE) return ok && push_note_end(ipc, out);
     tokvec_push(out, TOK_INST_END);
-    if (role == PR_TURN_SYSTEM_NOTE) {
-        ok = ok && rpc_tokenize(ipc, "Understood.", 11, out);
-        tokvec_push(out, TOK_EOS);
-    }
     return ok;
+}
+
+/* What the user wrote before turn `end`, word for word, because summaries lose or change it.
+ * The first message and the newest ones that fit; anything left out or cut is marked. */
+static void push_user_words_locked(PrIpc *ipc, int end, PrBuf *out) {
+    enum { MAX_MESSAGE = 600, MAX_TOTAL = 4000 };
+    int first = 0;
+    while (first < end && (ipc->turns[first].role != PR_TURN_USER || ipc->turns[first].text.len == 0)) first++;
+    if (first >= end) return;
+    int from = end;
+    size_t total = 0;
+    for (int i = end - 1; i > first; i--) {
+        if (ipc->turns[i].role != PR_TURN_USER) continue;
+        total += ipc->turns[i].text.len < MAX_MESSAGE ? ipc->turns[i].text.len : MAX_MESSAGE;
+        if (total > MAX_TOTAL) break;
+        from = i;
+    }
+    int left_out = 0;
+    for (int i = first + 1; i < from; i++) left_out += ipc->turns[i].role == PR_TURN_USER;
+
+    pr_buf_puts(out, "[The user's messages before this point, word for word, oldest first. If the summary disagrees with them, they are right:]\n");
+    for (int i = first; i < end; i++) {
+        const PrStr *text = &ipc->turns[i].text;
+        if (ipc->turns[i].role != PR_TURN_USER || text->len == 0 || (i > first && i < from)) continue;
+        size_t n = text->len;
+        if (n > MAX_MESSAGE) {
+            n = MAX_MESSAGE;
+            while (n > 0 && ((unsigned char)text->data[n] & 0xC0u) == 0x80u) n--;
+        }
+        pr_buf_puts(out, "- ");
+        pr_buf_append(out, text->data, n);
+        pr_buf_puts(out, n < text->len ? " [... cut]\n" : "\n");
+        if (i == first && left_out > 0) pr_buf_printf(out, "- (%d messages left out)\n", left_out);
+    }
 }
 
 /* The next message starts with [EOS] itself, so the last turn goes in without one */
@@ -1696,13 +1454,13 @@ static bool sync_session_kv(PrIpc *ipc, int replay_limit) {
         if (snaps) {
             for (int i = 0; i < lim; i++) {
                 if (!keep[i]) continue;
-                snaps[n_snaps].role = ipc->turns[i].role;
-                snaps[n_snaps].len  = ipc->turns[i].text.len;
-                snaps[n_snaps].text = malloc(snaps[n_snaps].len + 1);
-                if (snaps[n_snaps].text) {
-                    memcpy(snaps[n_snaps].text, ipc->turns[i].text.data, snaps[n_snaps].len + 1);
-                    n_snaps++;
+                PrBuf text = {0};
+                pr_buf_append(&text, ipc->turns[i].text.data, ipc->turns[i].text.len);
+                if (ipc->turns[i].role == PR_TURN_SYSTEM_NOTE) {
+                    pr_buf_puts(&text, "\n");
+                    push_user_words_locked(ipc, i, &text);
                 }
+                if (text.data) snaps[n_snaps++] = (TailTurnSnap){ .role = ipc->turns[i].role, .text = text.data, .len = text.len };
             }
         }
     }
@@ -1831,8 +1589,9 @@ static void build_compaction_prompt(PrIpc *ipc, bool allow_mem_capture, PrBuf *o
 }
 
 /* Copy up to 2 recent completed exchanges verbatim (<= 5500 chars) from the turns before hist_end */
-static TailTurnSnap *copy_recent_turns_locked(PrIpc *ipc, int hist_end, int *n_out) {
+static TailTurnSnap *copy_recent_turns_locked(PrIpc *ipc, int hist_end, int *n_out, int *start_out) {
     *n_out = 0;
+    *start_out = hist_end;
     int start = hist_end;
     size_t chars = 0;
     int pairs = 0;
@@ -1859,6 +1618,7 @@ static TailTurnSnap *copy_recent_turns_locked(PrIpc *ipc, int hist_end, int *n_o
         text[len] = '\0';
         tail[(*n_out)++] = (TailTurnSnap){ .role = ipc->turns[i].role, .text = text, .len = len };
     }
+    *start_out = start;
     return tail;
 }
 
@@ -1937,16 +1697,20 @@ static int save_transcript(PrIpc *ipc, int hist_end) {
 }
 
 /* The message that replaces the earlier conversation */
-static void build_handoff(PrIpc *ipc, uint32_t old_pos, const char *summary, int transcript_id,
-                          const char *saved_slug, bool has_tail, PrBuf *out) {
-    pr_buf_printf(out, "[Compacted earlier conversation (%u -> fresh KV). Durable task-state summary:]\n%s\n",
-                  old_pos, summary);
+static void build_handoff(PrIpc *ipc, const char *summary, int transcript_id,
+                          const char *saved_slug, int tail_start, bool has_tail, PrBuf *out) {
+    pr_buf_printf(out, "[The earlier conversation was compacted. Durable task-state summary:]\n%s\n", summary);
+    if (strstr(summary, "[MEMORY:")) {
+        pr_buf_puts(out, "(The [MEMORY] block above is NOT saved: that memory already exists or saving failed. "
+                         "Add what is new with save_memory(append=true).)\n");
+    }
     if (transcript_id > 0) {
         pr_buf_printf(out,
                       "(Full pre-compaction chat transcript saved as output #%d — call read_tool_output(id=%d, start_line=1, end_line=200) if an earlier detail is needed.)\n",
                       transcript_id, transcript_id);
     }
     pthread_mutex_lock(&ipc->mu);
+    push_user_words_locked(ipc, tail_start, out);
     int active_bg = pr_tools_active_jobs(&ipc->tools);
     if (active_bg > 0) {
         pr_buf_printf(out, "(%d background bash job%s still running — use bash_status/bash_stop if needed.)\n",
@@ -1956,33 +1720,29 @@ static void build_handoff(PrIpc *ipc, uint32_t old_pos, const char *summary, int
         pr_buf_printf(out, "(Saved durable workspace memory '%s' — call load_memory('%s') whenever needed.)\n",
                       saved_slug, saved_slug);
     }
-    int shown = 0;
-    for (int i = 0; i < ipc->tools.n_mounted_memories; i++) {
-        if (!ipc->tools.mounted_memories[i].mounted) continue;
-        pr_buf_puts(out, shown == 0 ? "(Active memories kept loaded: " : ", ");
-        pr_buf_puts(out, ipc->tools.mounted_memories[i].slug);
-        shown++;
-    }
-    if (shown > 0) pr_buf_puts(out, ".)\n");
     pthread_mutex_unlock(&ipc->mu);
     pr_buf_puts(out, has_tail
         ? "[End summary. Most recent conversation continues verbatim below.]"
         : "[End summary. Continue from here.]");
 }
 
-/* Rebuild clean KV: base_state + handoff + verbatim recent tail */
-static bool rebuild_compacted_context(PrIpc *ipc, uint32_t old_pos, const char *summary, int transcript_id,
-                                      const char *saved_slug, const TailTurnSnap *tail, int n_tail) {
+/* Rebuild clean KV: base_state + loaded memories and handoff + verbatim recent tail */
+static bool rebuild_compacted_context(PrIpc *ipc, const char *summary, int transcript_id,
+                                      const char *saved_slug, int tail_start,
+                                      const TailTurnSnap *tail, int n_tail) {
     if (!rebuild_base_context(ipc)) return false;
     PrBuf handoff = {0};
-    build_handoff(ipc, old_pos, summary, transcript_id, saved_slug, n_tail > 0, &handoff);
+    build_handoff(ipc, summary, transcript_id, saved_slug, tail_start, n_tail > 0, &handoff);
     TokVec ids = {0};
-    bool ok = push_turn_tokens(ipc, PR_TURN_SYSTEM_NOTE, handoff.data, handoff.len, &ids);
+    tokvec_push(&ids, TOK_INST);
+    bool ok = push_loaded_memories(ipc, &ids) && rpc_tokenize(ipc, handoff.data, handoff.len, &ids);
     pr_buf_free(&handoff);
+    ok = ok && push_note_end(ipc, &ids);
     for (int i = 0; i < n_tail && ok; i++) {
         ok = push_turn_tokens(ipc, tail[i].role, tail[i].text, tail[i].len, &ids);
     }
     ok = ok && append_turns(ipc, &ids);
+    if (ok) mark_memories_in_context(ipc);
     tokvec_free(&ids);
     return ok;
 }
@@ -2023,8 +1783,8 @@ static bool perform_compaction(PrIpc *ipc, const char *reason, int skip_tail_tur
     uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
     uint32_t sys_t = ipc->sys_tokens;
     int hist_end = ipc->n_turns > skip_tail_turns ? ipc->n_turns - skip_tail_turns : 0;
-    int n_tail = 0;
-    TailTurnSnap *tail = copy_recent_turns_locked(ipc, hist_end, &n_tail);
+    int n_tail = 0, tail_start = 0;
+    TailTurnSnap *tail = copy_recent_turns_locked(ipc, hist_end, &n_tail, &tail_start);
     ipc->state = PR_CONN_PREFILLING;
     snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Compacting (%s)...", reason);
     pthread_mutex_unlock(&ipc->mu);
@@ -2058,7 +1818,7 @@ static bool perform_compaction(PrIpc *ipc, const char *reason, int skip_tail_tur
         pthread_mutex_unlock(&ipc->mu);
     }
     int transcript_id = save_transcript(ipc, hist_end);
-    ok = rebuild_compacted_context(ipc, old_pos, summary.data, transcript_id, saved_slug, tail, n_tail);
+    ok = rebuild_compacted_context(ipc, summary.data, transcript_id, saved_slug, tail_start, tail, n_tail);
     if (!ok) {
         ctx_rollback(ipc, backup, "Compaction rebuild failed — kept previous KV",
                      "Warning: compaction and KV rollback failed — will resync context");
@@ -2127,13 +1887,6 @@ static PrTurn *reply_turn_locked(PrIpc *ipc) {
     return &ipc->turns[ipc->n_turns - 1];
 }
 
-static void set_status(PrIpc *ipc, const char *msg) {
-    pthread_mutex_lock(&ipc->mu);
-    snprintf(ipc->status_msg, sizeof(ipc->status_msg), "%s", msg);
-    pthread_mutex_unlock(&ipc->mu);
-    pr_plat_wakeup(ipc->plat);
-}
-
 static bool context_above(PrIpc *ipc, uint32_t pct) {
     pthread_mutex_lock(&ipc->mu);
     uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
@@ -2149,16 +1902,15 @@ static void restart_tool_trace(PrIpc *ipc, AgentTurn *t) {
     t->warned_full = false;
 }
 
-/* The chat is in the engine: make room for the message and mount pinned files and memories */
+/* The chat is in the engine: make room for the message and update the loaded memories */
 static bool prepare_context(PrIpc *ipc, int hist_before_turn) {
     /* Automatic compaction before appending new user turn when KV >= 80% (never silently evicts loaded memories) */
     if (context_above(ipc, PR_COMPACT_SOFT_PCT)) {
         (void)perform_compaction(ipc, "soft limit before user turn", 2);
     }
-    /* Mount any newly pinned files or loaded memories (~15ms .prkv) or evict stale ones (<1ms) */
-    sync_pinned_files_kv(ipc, false);
-    sync_mounted_memories_kv(ipc, false);
-    /* If a .prkv encode failed to restore live KV, resync from transcript before continuing */
+    evict_unloaded_memories(ipc);
+    evict_changed_memories(ipc);
+    /* A failed compaction can lose the context: rebuild it before continuing */
     return !ctx_is_lost(ipc) || sync_session_kv(ipc, hist_before_turn);
 }
 
@@ -2167,27 +1919,28 @@ static void push_message_notes_locked(PrIpc *ipc, PrBuf *out) {
     if (ipc->active_note_rel[0]) {
         if (strncmp(ipc->active_note_rel, "memory:", 7) == 0 && ipc->active_note_rel[7]) {
             const char *ms = ipc->active_note_rel + 7;
-            pr_buf_printf(out,
-                          "[Currently open in editor: saved memory '%s' (stored in app data, NOT a workspace file — use load_memory('%s'), not read_file)]\n",
-                          ms, ms);
+            pr_buf_printf(out, "[Currently open in editor: saved memory '%s' (stored in app data, NOT a workspace file", ms);
+            if (ipc->tools_enabled) pr_buf_printf(out, " — use load_memory('%s'), not read_file", ms);
+            pr_buf_puts(out, ")]\n");
         } else {
             pr_buf_printf(out, "[Currently open in editor: %s]\n", ipc->active_note_rel);
         }
     }
     int shown = 0;
-    for (int i = 0; i < ipc->tools.n_mounted_memories; i++) {
-        if (!ipc->tools.mounted_memories[i].mounted) continue;
+    for (int i = 0; i < ipc->tools.n_loaded_memories; i++) {
+        if (!ipc->tools.loaded_memories[i].in_context) continue;
         pr_buf_puts(out, shown == 0
-            ? "[Active memories currently loaded in KV (directly readable; trust completed/verified items recorded here unless files changed): "
+            ? "[Loaded memories, their text is earlier in this chat (trust completed/verified items recorded there unless files changed): "
             : ", ");
-        pr_buf_puts(out, ipc->tools.mounted_memories[i].slug);
+        pr_buf_puts(out, ipc->tools.loaded_memories[i].slug);
         shown++;
     }
     if (shown > 0) pr_buf_puts(out, "]\n");
     if (ipc->last_tool_receipt[0]) {
         pr_buf_printf(out,
-                      "[Evicted earlier raw tool outputs from KV (NOT directly visible; do not cite unrecorded stdout/lines from evicted tool logs"
-                      "—anything saved in your active loaded memories remains visible; otherwise call read_tool_output(id) or re-run to verify): %s]\n\n",
+                      "[Earlier raw tool outputs were removed from this chat (NOT directly visible; do not cite unrecorded stdout/lines from them"
+                      "—anything saved in your loaded memories remains visible%s): %s]\n\n",
+                      ipc->tools_enabled ? "; otherwise call read_tool_output(id) or re-run to verify" : "",
                       ipc->last_tool_receipt);
         ipc->last_tool_receipt[0] = '\0';
     }
@@ -2228,10 +1981,11 @@ static bool send_user_message(PrIpc *ipc, AgentTurn *t, const char *user_msg,
     pr_buf_puts(&text, user_msg);
 
     TokVec ids = {0};
-    bool ok = push_message_start(ipc, first_after_base, effort, &ids);
+    bool ok = push_message_start(ipc, first_after_base, effort, &ids) && push_loaded_memories(ipc, &ids);
     if (ok && image_path) {
         /* Multimodal turn: [prefix + INST] -> append_image([IMG]..[IMG_END]) -> [\n + text + /INST] */
         ok = rpc_append_ids(ipc, ids.data, ids.len, false);
+        if (ok) mark_memories_in_context(ipc);
         ids.len = 0;
         if (ok && !rpc_append_image(ipc, image_path, image_page, 896u)) {
             ok = !ctx_is_lost(ipc);
@@ -2243,6 +1997,7 @@ static bool send_user_message(PrIpc *ipc, AgentTurn *t, const char *user_msg,
     ok = ok && rpc_tokenize(ipc, text.data, text.len, &ids);
     tokvec_push(&ids, TOK_INST_END);
     ok = ok && rpc_append_ids(ipc, ids.data, ids.len, false);
+    if (ok) mark_memories_in_context(ipc);
     tokvec_free(&ids);
     pr_buf_free(&text);
     return ok;
@@ -2317,7 +2072,7 @@ static void warn_context_filling(PrIpc *ipc, AgentTurn *t, PrToolResult *res) {
     pthread_mutex_lock(&ipc->mu);
     uint32_t pos = ipc->pos;
     uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
-    bool has_memories = (ipc->tools.n_mounted_memories > 0);
+    bool has_memories = (ipc->tools.n_loaded_memories > 0);
     pthread_mutex_unlock(&ipc->mu);
     if (pos < (mseq * PR_WARN_CTX_PCT / 100u)) return;
     pr_buf_printf(&res->output,
@@ -2361,7 +2116,7 @@ static bool run_tool_call(PrIpc *ipc, AgentTurn *t, const PrToolCall *call, int 
     int exec_idx = show_tool_running(ipc, call, step);
 
     PrToolResult res;
-    if (is_mount_tool_name(call->name)) {
+    if (is_loaded_memory_tool(call->name)) {
         pthread_mutex_lock(&ipc->mu);
         pr_tools_execute(&ipc->tools, call, &res);
         pthread_mutex_unlock(&ipc->mu);
@@ -2371,13 +2126,15 @@ static bool run_tool_call(PrIpc *ipc, AgentTurn *t, const PrToolCall *call, int 
     if (strcmp(call->name, "save_memory") == 0 && res.ok) t->saved_memory = true;
     pr_ipc_note_tool_mutation(ipc, call->name, &res);
 
-    /* Line-boundary batch pacing so parallel tool bursts stay lean */
-    if (*batch_chars + res.output.len > PR_MAX_BATCH_CHARS && res.output.len > 600) {
-        size_t allow = (PR_MAX_BATCH_CHARS > *batch_chars + 600) ? (PR_MAX_BATCH_CHARS - *batch_chars) : 600;
-        res.truncated = true;
-        pr_trim_line_boundary_id(&res.output, allow, res.output_id, res.raw_bytes);
+    /* Line-boundary batch pacing so parallel tool bursts stay lean. Memories are never cut (see pr_tools_execute) */
+    if (strcmp(call->name, "load_memory") != 0) {
+        if (*batch_chars + res.output.len > PR_MAX_BATCH_CHARS && res.output.len > 600) {
+            size_t allow = (PR_MAX_BATCH_CHARS > *batch_chars + 600) ? (PR_MAX_BATCH_CHARS - *batch_chars) : 600;
+            res.truncated = true;
+            pr_trim_line_boundary_id(&res.output, allow, res.output_id, res.raw_bytes);
+        }
+        *batch_chars += res.output.len;
     }
-    *batch_chars += res.output.len;
 
     add_receipt_entry(&t->receipt, call->name, &res);
     show_tool_result(ipc, exec_idx, &res);
@@ -2476,21 +2233,6 @@ static StepResult append_tool_results(PrIpc *ipc, AgentTurn *t, TokVec *ids) {
     return rpc_append_ids(ipc, ids->data, ids->len, false) ? STEP_OK : STEP_STOP;
 }
 
-/* If Nano called pin_file/unpin_file or load_memory/unload_memory/save_memory in this step,
- * sync .prkv immediately and protect mounted slices from tool_gc */
-static bool sync_mounts_after_tools(PrIpc *ipc, AgentTurn *t) {
-    pthread_mutex_lock(&ipc->mu);
-    bool pins = ipc->tools.pins_dirty;
-    bool memories = ipc->tools.memory_mounts_dirty;
-    pthread_mutex_unlock(&ipc->mu);
-    if (!pins && !memories) return true;
-    if (pins) sync_pinned_files_kv(ipc, false);
-    if (memories) sync_mounted_memories_kv(ipc, false);
-    if (ctx_is_lost(ipc)) return false;
-    t->trace_start = ipc_get_pos(ipc);
-    return true;
-}
-
 /* Generate once. Returns the number of tool calls Nano made; 0 ends the turn. */
 static int generate_step(PrIpc *ipc, const AgentTurn *t, int step, PrToolCall *calls) {
     pthread_mutex_lock(&ipc->mu);
@@ -2526,7 +2268,7 @@ static void run_agent_steps(PrIpc *ipc, AgentTurn *t) {
     for (int step = 0; step < PR_MAX_AGENT_STEPS; step++) {
         if (ipc_is_cancelled_cb(ipc)) return;
 
-        /* Auto-compact mid-loop before next step if KV >= 84% (loaded memories stay mounted across compaction) */
+        /* Auto-compact mid-loop before next step if KV >= 84% (loaded memories go back in after it) */
         if (step > 0 && context_above(ipc, 84u)) {
             if (perform_compaction(ipc, "soft limit during tool loop", 1)) restart_tool_trace(ipc, t);
             else if (ctx_is_lost(ipc)) return;
@@ -2544,7 +2286,6 @@ static void run_agent_steps(PrIpc *ipc, AgentTurn *t) {
         tokvec_free(&ids);
         if (fed == STEP_STOP) return;
         if (fed == STEP_RESTART) continue;
-        if (!sync_mounts_after_tools(ipc, t)) return;
         t->trace_end = ipc_get_pos(ipc);
     }
 }
@@ -3225,7 +2966,7 @@ bool pr_ipc_reset(PrIpc *ipc) {
     ipc->n_turns = 0;
     pr_ipc_ctx_open_locked(ipc, NULL, 0);
     pr_tools_clear_read_stamps(&ipc->tools);
-    pr_tools_clear_memory_mounts(&ipc->tools, true);
+    pr_tools_clear_loaded_memories(&ipc->tools, true);
     ipc->active_think_tokens = 0;
     ipc->total_think_gc = 0;
     ipc->total_tool_gc = 0;
@@ -3291,45 +3032,6 @@ bool pr_ipc_sleep_engine(PrIpc *ipc) {
     return true;
 }
 
-bool pr_ipc_is_pinned(PrIpc *ipc, const char *rel_path) {
-    if (!ipc || !rel_path || !rel_path[0]) return false;
-    pthread_mutex_lock(&ipc->mu);
-    bool pinned = (pr_tools_find_pin(&ipc->tools, rel_path) >= 0);
-    pthread_mutex_unlock(&ipc->mu);
-    return pinned;
-}
-
-bool pr_ipc_toggle_pin(PrIpc *ipc, const char *rel_path, char *err, size_t err_cap) {
-    if (err && err_cap) err[0] = '\0';
-    if (!ipc || !rel_path || !rel_path[0]) return false;
-    pthread_mutex_lock(&ipc->mu);
-    if (ipc->agent_busy) {
-        if (err && err_cap) snprintf(err, err_cap, "Wait for Nano to finish before changing pins");
-        snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Wait for Nano to finish before changing pins");
-        pthread_mutex_unlock(&ipc->mu);
-        pr_plat_wakeup(ipc->plat);
-        return false;
-    }
-    bool was_pinned = (pr_tools_find_pin(&ipc->tools, rel_path) >= 0);
-    bool ok = false;
-    if (was_pinned) {
-        ok = pr_tools_unpin_file(&ipc->tools, rel_path);
-        if (ok) snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Unpinned %s", rel_path);
-        else snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Failed to unpin %s", rel_path);
-    } else {
-        ok = pr_tools_pin_file(&ipc->tools, rel_path, err, err_cap);
-        if (ok) {
-            snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Pinned %s (mounts via .prkv on next turn)", rel_path);
-        } else if (err && err[0]) {
-            snprintf(ipc->status_msg, sizeof(ipc->status_msg), "%s", err);
-        }
-    }
-    if (ok && ipc->ctx_ready && ipc->pos <= ipc->sys_tokens) ctx_lost_locked(ipc, NULL); /* no chat yet: put it in the base */
-    pthread_mutex_unlock(&ipc->mu);
-    pr_plat_wakeup(ipc->plat);
-    return ok;
-}
-
 bool pr_ipc_toggle_memory_load(PrIpc *ipc, const char *name_or_slug) {
     if (!ipc || !name_or_slug || !name_or_slug[0]) return false;
     pthread_mutex_lock(&ipc->mu);
@@ -3340,7 +3042,7 @@ bool pr_ipc_toggle_memory_load(PrIpc *ipc, const char *name_or_slug) {
         pr_plat_wakeup(ipc->plat);
         return false;
     }
-    bool is_loaded = (pr_tools_find_mounted_memory(&ipc->tools, name_or_slug) >= 0);
+    bool is_loaded = (pr_tools_find_loaded_memory(&ipc->tools, name_or_slug) >= 0);
     bool ok = false;
     if (is_loaded) {
         ok = pr_tools_unload_memory(&ipc->tools, name_or_slug);
@@ -3406,9 +3108,7 @@ void pr_ipc_note_tool_mutation(PrIpc *ipc, const char *tool_name, const PrToolRe
         strcmp(tool_name, "edit_file") == 0 ||
         strcmp(tool_name, "bash") == 0 ||
         strcmp(tool_name, "bash_status") == 0 ||
-        strcmp(tool_name, "save_memory") == 0 ||
-        strcmp(tool_name, "pin_file") == 0 ||
-        strcmp(tool_name, "unpin_file") == 0;
+        strcmp(tool_name, "save_memory") == 0;
     if (!may_mutate) return;
 
     pthread_mutex_lock(&ipc->mu);

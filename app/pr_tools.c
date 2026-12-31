@@ -586,9 +586,10 @@ void pr_tools_set_workspace(PrTools *t, const char *workspace_root) {
 
     char app_data[400];
     get_durable_app_data_dir(app_data, sizeof(app_data));
-    snprintf(t->research_dir, sizeof(t->research_dir), "%s/workspaces/%s", app_data, t->folder_hash);
-    snprintf(t->memories_dir, sizeof(t->memories_dir), "%s/notes", t->research_dir);
-    snprintf(t->kv_dir, sizeof(t->kv_dir), "%s/kv", t->research_dir);
+    char data_dir[480]; /* durable <AppData>/workspaces/<hash> */
+    snprintf(data_dir, sizeof(data_dir), "%s/workspaces/%s", app_data, t->folder_hash);
+    snprintf(t->memories_dir, sizeof(t->memories_dir), "%s/notes", data_dir);
+    snprintf(t->kv_dir, sizeof(t->kv_dir), "%s/kv", data_dir);
     /* Keep ephemeral spills + Seatbelt run_python scratch in /tmp (never exposes $HOME to sandbox) */
     snprintf(t->scratch_dir, sizeof(t->scratch_dir), "/tmp/pr_research/%s/scratch", t->folder_hash);
 
@@ -621,12 +622,8 @@ void pr_tools_set_workspace(PrTools *t, const char *workspace_root) {
     t->last_read_mid_line = false;
     memset(t->read_stamps, 0, sizeof(t->read_stamps));
     t->read_stamp_next = 0;
-    t->n_pins = 0;
-    t->n_mounted_memories = 0;
-    t->n_pending_unmounts = 0;
-    t->pins_dirty = false;
-    t->memory_mounts_dirty = false;
-    pr_tools_load_pins(t);
+    t->n_loaded_memories = 0;
+    t->n_pending_unloads = 0;
 }
 
 void pr_tools_init(PrTools *t, const char *workspace_root, bool read_only_mode) {
@@ -688,7 +685,7 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
         "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative path to the file\"}},\"required\":[\"path\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"grep\","
-        "\"description\":\"Search text files across the workspace (or a single file/line range) using literal text or POSIX extended regex (e.g. a|b). Directory searches cap matches per file and globally, trimming long lines and listing remaining matched files; use glob (e.g. '*.md', '!*.html') to narrow.\","
+        "\"description\":\"Search text files across the workspace (or a single file/line range) using literal text or POSIX extended regex (e.g. a|b). Directory searches cap matches per file and globally, trimming long lines and listing remaining matched files; use glob (e.g. '*.md', '!*.html') to narrow. They may skip .git, build, weights, hidden and git-ignored files: to search one of those, give its path.\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
         "\"pattern\":{\"type\":\"string\",\"description\":\"Text or POSIX extended regex pattern\"},"
         "\"path\":{\"type\":\"string\",\"description\":\"Optional relative subdirectory or file\"},"
@@ -701,7 +698,7 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
         "\"required\":[\"pattern\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"read_file\","
-        "\"description\":\"Read a line range from a workspace file (supports code, markdown, CSV, JSON, logs, PDF). Default peeks ~6 KB; pass start_line/end_line for targeted sections (up to 12 KB). Call more() to continue seamlessly (even mid-line).\","
+        "\"description\":\"Read a line range from a workspace file (supports code, markdown, CSV, JSON, logs, PDF). Default is up to 100 lines or ~6 KB; pass start_line/end_line for a section (up to 220 lines or ~11 KB). Call more() to continue seamlessly (even mid-line).\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
         "\"path\":{\"type\":\"string\",\"description\":\"Relative path to the file\"},"
         "\"start_line\":{\"type\":\"integer\",\"description\":\"1-indexed start line (default 1)\"},"
@@ -723,7 +720,7 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
     if (!t->read_only_mode) {
         pr_buf_puts(out,
             "{\"type\":\"function\",\"function\":{\"name\":\"edit_file\","
-            "\"description\":\"Replace an exact unique substring in a workspace file. For long blocks, put [upto] on its own line between a unique start anchor and unique end anchor in old.\","
+            "\"description\":\"Replace an exact unique substring in a workspace file. Read the file first. For long blocks, put [upto] on its own line between a unique start anchor and unique end anchor in old.\","
             "\"parameters\":{\"type\":\"object\",\"properties\":{"
             "\"path\":{\"type\":\"string\",\"description\":\"Relative path to the file\"},"
             "\"old\":{\"type\":\"string\",\"description\":\"Exact unique text to replace (may contain [upto] span anchor)\"},"
@@ -731,7 +728,7 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
             "\"required\":[\"path\",\"old\",\"new\"]}}},"
 
             "{\"type\":\"function\",\"function\":{\"name\":\"write_file\","
-            "\"description\":\"Create or overwrite a workspace file with the given content.\","
+            "\"description\":\"Create a workspace file, or overwrite one that you have read.\","
             "\"parameters\":{\"type\":\"object\",\"properties\":{"
             "\"path\":{\"type\":\"string\",\"description\":\"Relative path to create or overwrite\"},"
             "\"content\":{\"type\":\"string\",\"description\":\"Full file content\"}},"
@@ -764,41 +761,33 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
         "\"required\":[\"code\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"save_memory\","
-        "\"description\":\"Save, update, or append to your persistent operational memory for this workspace (stored in app data, separate from repo/vault files; persists across sessions; loaded into active KV memory by default, or set load=false to store on disk only). Put substantive facts, counts, decisions, and next steps directly in content — not just links to workspace files (linked files are not automatically in KV).\","
+        "\"description\":\"Save, update, or append to your persistent operational memory for this workspace (stored in app data, separate from repo/vault files; persists across sessions; loaded by default, or set load=false to only save it). Put substantive facts, counts, decisions, and next steps directly in content — not just links to workspace files (you do not see the content of linked files).\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
         "\"name\":{\"type\":\"string\",\"description\":\"Short slug name (e.g. overview, architecture, findings)\"},"
         "\"title\":{\"type\":\"string\",\"description\":\"Human-readable title (optional when append=true or content starts with # Heading)\"},"
         "\"content\":{\"type\":\"string\",\"description\":\"Substantive operational markdown content (facts, counts, decisions, next steps — not bare file links)\"},"
-        "\"append\":{\"type\":\"boolean\",\"description\":\"Append content to an existing memory instead of replacing it (default false)\"},"
-        "\"load\":{\"type\":\"boolean\",\"description\":\"Keep this memory loaded in active KV memory immediately (default true; set false to store on disk only)\"}},"
+        "\"append\":{\"type\":\"boolean\",\"description\":\"Append content to an existing memory instead of replacing it (default false). To replace one, load it first\"},"
+        "\"load\":{\"type\":\"boolean\",\"description\":\"Keep this memory loaded (default true; set false to only save it)\"}},"
         "\"required\":[\"name\",\"content\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"load_memory\","
-        "\"description\":\"Load a saved memory entry into active KV memory so you can read and reference it directly across turns and compaction. Stays loaded until you call unload_memory.\","
+        "\"description\":\"Load a saved memory: returns its text, and keeps it in this chat, also after compaction, until you call unload_memory.\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Memory slug name\"}},\"required\":[\"name\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"unload_memory\","
-        "\"description\":\"Unload a memory entry from active KV memory when finished with that topic (the memory stays saved on disk).\","
+        "\"description\":\"Unload a memory when you are finished with that topic. Frees context space; the memory stays saved.\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Memory slug name\"}},\"required\":[\"name\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"list_memories\","
-        "\"description\":\"List persistent memory entries saved for this workspace with sizes and whether each is loaded in active memory or on disk.\","
+        "\"description\":\"List persistent memory entries saved for this workspace with sizes and whether each is loaded.\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{}}}},"
 
-        "{\"type\":\"function\",\"function\":{\"name\":\"pin_file\","
-        "\"description\":\"Pin a workspace text/Markdown/PDF file (<=96 KB) as a persistent reference document kept available across turns and sessions. For files >96 KB, use file_map and grep instead.\","
-        "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative file path to pin\"}},\"required\":[\"path\"]}}},"
-
-        "{\"type\":\"function\",\"function\":{\"name\":\"unpin_file\","
-        "\"description\":\"Unpin a previously pinned reference file to free context space.\","
-        "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative file path to unpin\"}},\"required\":[\"path\"]}}},"
-
         "{\"type\":\"function\",\"function\":{\"name\":\"read_tool_output\","
-        "\"description\":\"Read lines from a saved full tool output artifact by its numeric id (used when an earlier tool output was truncated or evicted from KV).\","
+        "\"description\":\"Read lines from a saved full tool output artifact by its numeric id (used when an earlier tool output was truncated or removed from this chat).\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
         "\"id\":{\"type\":\"integer\",\"description\":\"Numeric tool output artifact id (e.g. 2)\"},"
         "\"start_line\":{\"type\":\"integer\",\"description\":\"1-indexed start line (default 1)\"},"
-        "\"end_line\":{\"type\":\"integer\",\"description\":\"1-indexed inclusive end line (default start+149)\"}},"
+        "\"end_line\":{\"type\":\"integer\",\"description\":\"1-indexed inclusive end line (default start+199, at most 220 lines)\"}},"
         "\"required\":[\"id\"]}}}"
     );
 
@@ -888,24 +877,29 @@ void pr_tools_build_system_prompt(const PrTools *t, PrBuf *out) {
     pr_buf_printf(out,
         "You are Poisson Rouge, a concise, technically rigorous local coding & research companion running on Apple Silicon.\n"
         "Workspace: '%s' (cwd: %s%s%s | %s mode).\n"
-        "- Explore files directly with your tools. Never invent facts, symbols, numbers, or paths.\n"
-        "- Only cite file lines, counts, or command output directly visible in your current context. If an earlier tool output was evicted or truncated, call read_tool_output(id), re-read/re-run, or state that it was not verified.\n"
-        "- Link vault notes with Obsidian-style [[Note]] (no .md extension) for whole notes, and [[Note#L42|short label]] or [[Note#L42-L60|short label]] (or [short label](path#L42-L60) for non-Markdown files) whenever citing a specific line or range — works in both Chat and vault .md notes with hover Quick-Peek and full-range highlight/jump. Avoid verbose parentheticals like '(file.md, lines X-Y)'.\n"
-        "- For large files (>24 KB — code, transcripts, logs, CSV, JSON), call file_map(path) FIRST to get an instant structural map, then use grep(pattern, path, context=1, start_line=...) or targeted read_file(path, start_line, end_line) instead of reading sequentially from line 1. Use run_python for bulk aggregation/parsing.\n",
+        "- Never invent facts, symbols, numbers, or paths.\n"
+        "- Only cite file lines, counts, or command output directly visible in your current context.\n"
+        "- Link vault notes with Obsidian-style [[Note]] (no .md extension) for whole notes, and [[Note#L42|short label]] or [[Note#L42-L60|short label]] (or [short label](path#L42-L60) for non-Markdown files) whenever citing a specific line or range — works in both Chat and vault .md notes with hover Quick-Peek and full-range highlight/jump. Avoid verbose parentheticals like '(file.md, lines X-Y)'.\n",
         base,
         t->workspace_real,
         git_info[0] ? " | git: " : "",
         git_info[0] ? git_info : "",
         t->read_only_mode ? "READ-ONLY SANDBOX" : "READ-WRITE"
     );
-    if (t->tools_enabled) {
+    if (!t->tools_enabled) {
+        pr_buf_puts(out, "- Your tools are switched off: you cannot open files or run commands now.\n");
+    } else {
+        pr_buf_puts(out,
+            "- Explore files directly with your tools. If an earlier tool output was removed or truncated, call read_tool_output(id), re-read/re-run, or state that it was not verified.\n"
+            "- For large files (>24 KB — code, transcripts, logs, CSV, JSON), call file_map(path) FIRST to get an instant structural map, then use grep(pattern, path, context=1, start_line=...) or targeted read_file(path, start_line, end_line) instead of reading sequentially from line 1. Use run_python for bulk aggregation/parsing.\n"
+        );
         if (!t->read_only_mode) {
             pr_buf_puts(out,
                 "- For code edits, prefer edit_file with exact unique old->new (or [upto] between unique start/end lines for larger spans), and verify builds/tests with bash.\n"
             );
         }
         pr_buf_puts(out,
-            "- Memory (save_memory, load_memory, unload_memory, list_memories) is your operational context across runs (stored in app data, NOT workspace files, always available even in read-only mode): put substantive facts, counts, decisions, and next steps directly inside memories — not just links to workspace files (linked file contents are not automatically in KV). Before re-exploring this workspace, check Saved memories below and call load_memory(name) for any relevant entry (loaded memories stay in KV across turns and compaction until you call unload_memory). Use pin_file/unpin_file to keep key workspace files loaded.\n"
+            "- Memory (save_memory, load_memory, unload_memory, list_memories) is your operational context across runs (stored in app data, NOT workspace files, always available even in read-only mode): put substantive facts, counts, decisions, and next steps directly inside memories — not just links to workspace files (you do not see the content of linked files). Before re-exploring this workspace, check Saved memories below and call load_memory(name) for any relevant entry (its text then stays in this chat, also after compaction, until you call unload_memory).\n"
             "- When making parallel tool calls, prefer 2-4 focused calls per step so results stay untruncated.\n"
         );
     }
@@ -923,16 +917,6 @@ void pr_tools_build_system_prompt(const PrTools *t, PrBuf *out) {
             free(md_list[i]);
         }
         pr_buf_puts(out, "\n");
-    }
-
-    /* Plain 1-line manifest of pinned reference files (no engine/cartridge jargon!) */
-    if (t->n_pins > 0) {
-        pr_buf_puts(out, "Pinned reference files loaded in memory: ");
-        for (int i = 0; i < t->n_pins; i++) {
-            if (i > 0) pr_buf_puts(out, ", ");
-            pr_buf_puts(out, t->pins[i].rel_path);
-        }
-        pr_buf_puts(out, " (you can answer questions about them directly without re-reading unless you need exact line numbers for edit_file).\n");
     }
 
     /* Compact 1-line-per-memory index (memories are loaded on demand per session via load_memory) */
@@ -953,7 +937,7 @@ void pr_tools_build_system_prompt(const PrTools *t, PrBuf *out) {
 
     if (n_mems > 0) {
         qsort(names, (size_t)n_mems, sizeof(char *), cmp_str_ptr);
-        pr_buf_puts(out, "\nSaved memories for this workspace (stored in app data, NOT inside the workspace folder — call load_memory(name) to load into active KV, never read_file/grep/bash):\n");
+        pr_buf_puts(out, "\nSaved memories for this workspace (stored in app data, NOT inside the workspace folder — call load_memory(name) to read one, never read_file/grep/bash):\n");
         for (int i = 0; i < n_mems; i++) {
             char p[1024];
             snprintf(p, sizeof(p), "%s/%s", t->memories_dir, names[i]);
@@ -2385,7 +2369,7 @@ static void exec_edit_file(PrTools *t, const char *args_json, PrToolResult *res)
         snprintf(res->summary, sizeof(res->summary), "edit(%s) -> too large", norm_rel);
         pr_buf_printf(&res->output,
                       "Error: '%s' is %.1f MiB (max 8.0 MiB for edit_file to prevent truncation). "
-                      "Use bash/python for large files.",
+                      "Use bash for large files.",
                       norm_rel, (double)est.st_size / (1024.0 * 1024.0));
         goto done;
     }
@@ -2909,11 +2893,10 @@ static void exec_run_python(PrTools *t, const char *args_json, PrToolResult *res
     PrBuf prof = {0};
     build_seatbelt_profile(t, &prof);
 
-    /* Export DATA_DIR / SCRATCH_DIR / NOTES_DIR / TMPDIR via env wrapper */
-    char env_data[1200], env_scratch[600], env_notes[600], env_tmp[600];
+    /* Export DATA_DIR / SCRATCH_DIR / TMPDIR via env wrapper */
+    char env_data[1200], env_scratch[600], env_tmp[600];
     snprintf(env_data, sizeof(env_data), "DATA_DIR=%s", t->workspace_real);
     snprintf(env_scratch, sizeof(env_scratch), "SCRATCH_DIR=%s", t->scratch_dir);
-    snprintf(env_notes, sizeof(env_notes), "NOTES_DIR=%s", t->memories_dir);
     snprintf(env_tmp, sizeof(env_tmp), "TMPDIR=%s", t->scratch_dir);
 
     if (access("/usr/bin/sandbox-exec", X_OK) != 0) {
@@ -2927,7 +2910,7 @@ static void exec_run_python(PrTools *t, const char *args_json, PrToolResult *res
 
     int ec = 0;
     const char *argv[] = {
-        "/usr/bin/env", env_data, env_scratch, env_notes, env_tmp,
+        "/usr/bin/env", env_data, env_scratch, env_tmp,
         "PYTHONDONTWRITEBYTECODE=1",
         "/usr/bin/sandbox-exec", "-p", prof.data,
         "/usr/bin/python3", "-c", code.data, NULL
@@ -2959,14 +2942,23 @@ static void sanitize_slug(const char *in, char out[96]) {
     out[w] = '\0';
 }
 
-int pr_tools_find_mounted_memory(const PrTools *t, const char *name_or_slug) {
+int pr_tools_find_loaded_memory(const PrTools *t, const char *name_or_slug) {
     if (!t || !name_or_slug || !name_or_slug[0]) return -1;
     char slug[96];
     sanitize_slug(name_or_slug, slug);
-    for (int i = 0; i < t->n_mounted_memories; i++) {
-        if (strcmp(t->mounted_memories[i].slug, slug) == 0) return i;
+    for (int i = 0; i < t->n_loaded_memories; i++) {
+        if (strcmp(t->loaded_memories[i].slug, slug) == 0) return i;
     }
     return -1;
+}
+
+static size_t loaded_memory_bytes(const PrTools *t) {
+    size_t total = 0;
+    struct stat st;
+    for (int i = 0; i < t->n_loaded_memories; i++) {
+        if (stat(t->loaded_memories[i].abs_path, &st) == 0) total += (size_t)st.st_size;
+    }
+    return total;
 }
 
 bool pr_tools_load_memory(PrTools *t, const char *name_or_slug, char *err, size_t err_cap) {
@@ -2991,63 +2983,87 @@ bool pr_tools_load_memory(PrTools *t, const char *name_or_slug, char *err, size_
         }
         return false;
     }
-    int idx = pr_tools_find_mounted_memory(t, slug);
+    int idx = pr_tools_find_loaded_memory(t, slug);
     record_read_stamp(t, md_path);
     if (idx >= 0) {
-        t->memory_mounts_dirty = true;
         return true;
     }
-    if (t->n_mounted_memories >= PR_MAX_MOUNTED_MEMORIES) {
+    if (t->n_loaded_memories >= PR_MAX_LOADED_MEMORIES) {
         if (err && err_cap > 0) {
             snprintf(err, err_cap, "maximum of %d loaded memories reached (call unload_memory first).",
-                     PR_MAX_MOUNTED_MEMORIES);
+                     PR_MAX_LOADED_MEMORIES);
         }
         return false;
     }
-    PrMountedMemory *mm = &t->mounted_memories[t->n_mounted_memories++];
+    if (loaded_memory_bytes(t) + (size_t)st.st_size > PR_MEMORY_MAX_BYTES) {
+        if (err && err_cap > 0) {
+            snprintf(err, err_cap, "loaded memories can hold %u KB together (call unload_memory first).",
+                     (unsigned)(PR_MEMORY_MAX_BYTES / 1024));
+        }
+        return false;
+    }
+    PrLoadedMemory *mm = &t->loaded_memories[t->n_loaded_memories++];
     memset(mm, 0, sizeof(*mm));
     snprintf(mm->slug, sizeof(mm->slug), "%s", slug);
     snprintf(mm->abs_path, sizeof(mm->abs_path), "%s", md_path);
     mm->mtime_sec  = (int64_t)st.st_mtimespec.tv_sec;
     mm->mtime_nsec = (int64_t)st.st_mtimespec.tv_nsec;
     mm->size       = (size_t)st.st_size;
-    t->memory_mounts_dirty = true;
+    return true;
+}
+
+/* Reading counts as having seen this version, so Nano may change the memory afterwards */
+bool pr_tools_read_loaded_memory(PrTools *t, int idx, PrBuf *out) {
+    PrLoadedMemory *mm = &t->loaded_memories[idx];
+    struct stat st;
+    if (stat(mm->abs_path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    record_read_stamp(t, mm->abs_path);
+    size_t len = 0;
+    bool is_bin = false;
+    char *text = load_text_or_pdf(t, mm->abs_path, PR_MEMORY_MAX_BYTES, &len, &is_bin);
+    if (!text || len == 0) { free(text); return false; }
+    if (!mm->in_context) { /* otherwise these describe the version in the chat, which may be older */
+        mm->mtime_sec  = (int64_t)st.st_mtimespec.tv_sec;
+        mm->mtime_nsec = (int64_t)st.st_mtimespec.tv_nsec;
+        mm->size       = (size_t)st.st_size;
+    }
+    pr_buf_printf(out, "[Loaded memory: %s]\n", mm->slug);
+    pr_buf_append(out, text, len);
+    pr_buf_printf(out, "\n[End of memory: %s]\n", mm->slug);
+    free(text);
     return true;
 }
 
 bool pr_tools_unload_memory(PrTools *t, const char *name_or_slug) {
     if (!t || !name_or_slug || !name_or_slug[0]) return false;
-    int idx = pr_tools_find_mounted_memory(t, name_or_slug);
+    int idx = pr_tools_find_loaded_memory(t, name_or_slug);
     if (idx < 0) return false;
-    if (t->mounted_memories[idx].mounted &&
-        t->mounted_memories[idx].kv_end > t->mounted_memories[idx].kv_start &&
-        t->n_pending_unmounts < PR_MAX_PENDING_UNMOUNTS) {
-        t->pending_unmount_start[t->n_pending_unmounts] = t->mounted_memories[idx].kv_start;
-        t->pending_unmount_end[t->n_pending_unmounts]   = t->mounted_memories[idx].kv_end;
-        t->n_pending_unmounts++;
+    if (t->loaded_memories[idx].in_context &&
+        t->loaded_memories[idx].kv_end > t->loaded_memories[idx].kv_start &&
+        t->n_pending_unloads < PR_MAX_LOADED_MEMORIES) {
+        t->pending_unload_start[t->n_pending_unloads] = t->loaded_memories[idx].kv_start;
+        t->pending_unload_end[t->n_pending_unloads]   = t->loaded_memories[idx].kv_end;
+        t->n_pending_unloads++;
     }
-    for (int i = idx; i + 1 < t->n_mounted_memories; i++) {
-        t->mounted_memories[i] = t->mounted_memories[i + 1];
+    for (int i = idx; i + 1 < t->n_loaded_memories; i++) {
+        t->loaded_memories[i] = t->loaded_memories[i + 1];
     }
-    t->n_mounted_memories--;
-    t->memory_mounts_dirty = true;
+    t->n_loaded_memories--;
     return true;
 }
 
-void pr_tools_clear_memory_mounts(PrTools *t, bool drop_list) {
+void pr_tools_clear_loaded_memories(PrTools *t, bool drop_list) {
     if (!t) return;
     if (drop_list) {
-        t->n_mounted_memories = 0;
-        t->memory_mounts_dirty = false;
+        t->n_loaded_memories = 0;
     } else {
-        for (int i = 0; i < t->n_mounted_memories; i++) {
-            t->mounted_memories[i].mounted = false;
-            t->mounted_memories[i].kv_start = 0;
-            t->mounted_memories[i].kv_end = 0;
+        for (int i = 0; i < t->n_loaded_memories; i++) {
+            t->loaded_memories[i].in_context = false;
+            t->loaded_memories[i].kv_start = 0;
+            t->loaded_memories[i].kv_end = 0;
         }
-        if (t->n_mounted_memories > 0) t->memory_mounts_dirty = true;
     }
-    t->n_pending_unmounts = 0;
+    t->n_pending_unloads = 0;
 }
 
 bool pr_tools_delete_memory(PrTools *t, const char *name_or_slug) {
@@ -3058,23 +3074,6 @@ bool pr_tools_delete_memory(PrTools *t, const char *name_or_slug) {
     char md_path[640];
     snprintf(md_path, sizeof(md_path), "%s/%s.md", t->memories_dir, slug);
     if (unlink(md_path) != 0) return false;
-    /* Clean up cached .prkv files for this memory */
-    char hex[65], prefix[32];
-    pr_sha256_hex(slug, strlen(slug), hex);
-    snprintf(prefix, sizeof(prefix), "note_%.12s_", hex);
-    DIR *kd = opendir(t->kv_dir);
-    if (kd) {
-        struct dirent *de;
-        size_t plen = strlen(prefix);
-        while ((de = readdir(kd)) != NULL) {
-            if (strncmp(de->d_name, prefix, plen) == 0) {
-                char kp[768];
-                snprintf(kp, sizeof(kp), "%s/%s", t->kv_dir, de->d_name);
-                unlink(kp);
-            }
-        }
-        closedir(kd);
-    }
     t->memories_dirty = true;
     return true;
 }
@@ -3199,31 +3198,6 @@ static bool save_memory_file_checked(PrTools *t, const char *slug, const char *t
     return true;
 }
 
-bool pr_tools_save_memory_direct(PrTools *t, const char *name, const char *title,
-                                 const char *content, bool append, bool load_now,
-                                 char *out_slug, size_t slug_cap) {
-    if (out_slug && slug_cap > 0) out_slug[0] = '\0';
-    if (!t || !name || !name[0] || !content || !content[0]) return false;
-
-    char slug[96];
-    sanitize_slug(name, slug);
-    if (!save_memory_file_checked(t, slug, title, content, strlen(content),
-                                  append, false, NULL, NULL, NULL, 0)) {
-        return false;
-    }
-
-    t->memories_dirty = true;
-    int midx = pr_tools_find_mounted_memory(t, slug);
-    if (midx >= 0) {
-        t->memory_mounts_dirty = true;
-    } else if (load_now) {
-        char lerr[128] = {0};
-        (void)pr_tools_load_memory(t, slug, lerr, sizeof(lerr));
-    }
-    if (out_slug && slug_cap > 0) snprintf(out_slug, slug_cap, "%s", slug);
-    return true;
-}
-
 bool pr_tools_extract_compaction_memory(PrTools *t, char *summary_in_out, size_t *io_len,
                                         char *out_saved_slug, size_t slug_cap) {
     if (out_saved_slug && slug_cap > 0) out_saved_slug[0] = '\0';
@@ -3269,18 +3243,18 @@ bool pr_tools_extract_compaction_memory(PrTools *t, char *summary_in_out, size_t
     while (be > bs && (be[-1] == '\r' || be[-1] == '\n' || be[-1] == ' ' || be[-1] == '\t')) be--;
     size_t blen = (size_t)(be - bs);
 
-    bool saved = false;
-    if (raw_slug[0] && blen >= 8) {
-        char *body = malloc(blen + 1);
-        if (body) {
-            memcpy(body, bs, blen);
-            body[blen] = '\0';
-            /* Save to disk (or refresh if already mounted — compaction handoff already carries current context) */
-            saved = pr_tools_save_memory_direct(t, raw_slug, raw_title[0] ? raw_title : raw_slug,
-                                                body, false, false, out_saved_slug, slug_cap);
-            free(body);
-        }
-    }
+    if (!raw_slug[0] || blen < 8) return false;
+    char slug[96], md_path[640];
+    sanitize_slug(raw_slug, slug);
+    snprintf(md_path, sizeof(md_path), "%s/%s.md", t->memories_dir, slug);
+    if (access(md_path, F_OK) == 0) return false;
+    char *body = strndup(bs, blen);
+    bool saved = body && save_memory_file_checked(t, slug, raw_title[0] ? raw_title : slug, body, blen,
+                                                  false, true, NULL, NULL, NULL, 0);
+    free(body);
+    if (!saved) return false;
+    t->memories_dirty = true;
+    if (out_saved_slug && slug_cap > 0) snprintf(out_saved_slug, slug_cap, "%s", slug);
 
     /* Strip the [MEMORY:...]...[/MEMORY] block cleanly from the visible compaction summary */
     char *after = close_tag + 9;
@@ -3294,7 +3268,7 @@ bool pr_tools_extract_compaction_memory(PrTools *t, char *summary_in_out, size_t
     }
     memmove(cut, after, tail_len + 1);
     *io_len = (size_t)(cut - summary_in_out) + tail_len;
-    return saved;
+    return true;
 }
 
 static void exec_save_memory(PrTools *t, const char *args_json, PrToolResult *res) {
@@ -3329,25 +3303,26 @@ static void exec_save_memory(PrTools *t, const char *args_json, PrToolResult *re
     }
 
     t->memories_dirty = true;
-    int midx = pr_tools_find_mounted_memory(t, slug);
-    bool will_mount = false;
-    if (midx >= 0) {
-        t->memory_mounts_dirty = true;
-        will_mount = true;
-    } else if (load_now) {
-        char lerr[160] = {0};
-        will_mount = pr_tools_load_memory(t, slug, lerr, sizeof(lerr));
+    char lerr[192] = {0};
+    bool loaded = pr_tools_find_loaded_memory(t, slug) >= 0;
+    if (loaded && loaded_memory_bytes(t) > PR_MEMORY_MAX_BYTES) {
+        pr_tools_unload_memory(t, slug);
+        loaded = false;
+        snprintf(lerr, sizeof(lerr), "it was unloaded, because loaded memories can hold %u KB together.",
+                 (unsigned)(PR_MEMORY_MAX_BYTES / 1024));
+    } else if (!loaded && load_now) {
+        loaded = pr_tools_load_memory(t, slug, lerr, sizeof(lerr));
     }
 
     res->ok = true;
     snprintf(res->summary, sizeof(res->summary), "%s memory '%s' (%zu B%s)",
              appended_existing ? "appended" : "saved", slug, final_len,
-             will_mount ? ", loaded" : "");
+             loaded ? ", loaded" : "");
     pr_buf_printf(&res->output, "%s memory '%s' (%zu B, ~%zu tok).%s",
                   appended_existing ? "Appended to" : "Saved",
                   slug, final_len, (final_len + 3u) / 4u,
-                  will_mount ? " Loaded/refreshed in active memory."
-                             : " Stored on disk (call load_memory to load into active memory later).");
+                  loaded ? " It is loaded: you get its new text with the next message." : " It is not loaded.");
+    if (!loaded && lerr[0]) pr_buf_printf(&res->output, " Reason: %s", lerr);
 
 done:
     pr_buf_free(&name);
@@ -3375,11 +3350,17 @@ static void exec_load_memory(PrTools *t, const char *args_json, PrToolResult *re
         pr_buf_free(&name);
         return;
     }
+    if (!pr_tools_read_loaded_memory(t, pr_tools_find_loaded_memory(t, slug), &res->output)) {
+        pr_tools_unload_memory(t, slug);
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "load_memory(%s) -> failed", slug);
+        pr_buf_printf(&res->output, "Error: could not read memory '%s'.", slug);
+        pr_buf_free(&name);
+        return;
+    }
     res->ok = true;
     snprintf(res->summary, sizeof(res->summary), "loaded memory '%s'", slug);
-    pr_buf_printf(&res->output,
-                  "Loaded memory '%s' into active memory. You can reference it directly across turns and compaction; call unload_memory('%s') when done to free context space.",
-                  slug, slug);
+    pr_buf_printf(&res->output, "(It stays loaded, also after compaction, until you call unload_memory('%s').)", slug);
     pr_buf_free(&name);
 }
 
@@ -3398,13 +3379,13 @@ static void exec_unload_memory(PrTools *t, const char *args_json, PrToolResult *
     if (!pr_tools_unload_memory(t, slug)) {
         res->ok = false;
         snprintf(res->summary, sizeof(res->summary), "unload_memory(%s) -> not loaded", slug);
-        pr_buf_printf(&res->output, "Memory '%s' is not currently loaded in active memory.", slug);
+        pr_buf_printf(&res->output, "Memory '%s' is not loaded.", slug);
         pr_buf_free(&name);
         return;
     }
     res->ok = true;
     snprintf(res->summary, sizeof(res->summary), "unloaded memory '%s'", slug);
-    pr_buf_printf(&res->output, "Unloaded memory '%s' from active memory (kept on disk).", slug);
+    pr_buf_printf(&res->output, "Unloaded memory '%s' (it stays saved). Its text leaves the chat with the next message.", slug);
     pr_buf_free(&name);
 }
 
@@ -3433,10 +3414,8 @@ static void exec_list_memories(PrTools *t, PrToolResult *res) {
             }
             char slug[96];
             sanitize_slug(de->d_name, slug);
-            int midx = pr_tools_find_mounted_memory(t, slug);
-            const char *state = (midx >= 0)
-                ? (t->mounted_memories[midx].mounted ? "[in memory]" : "[loading]")
-                : "[on disk]";
+            int midx = pr_tools_find_loaded_memory(t, slug);
+            const char *state = midx >= 0 ? "[loaded]" : "[not loaded]";
             pr_buf_printf(&res->output, "  - %s (%s, ~%zu tok) %s\n",
                           slug, sz, (fsz + 3u) / 4u, state);
             n++;
@@ -3585,200 +3564,6 @@ static void exec_read_tool_output(PrTools *t, const char *args_json, PrToolResul
     pr_trim_line_boundary_id(&res->output, PR_MAX_TOOL_CHARS, 0, res->output.len);
 }
 
-char *pr_tools_load_file_text(PrTools *t, const char *abs_p, size_t max_bytes, size_t *out_len) {
-    bool is_bin = false;
-    return load_text_or_pdf(t, abs_p, max_bytes, out_len, &is_bin);
-}
-
-int pr_tools_find_pin(const PrTools *t, const char *rel_path) {
-    if (!t || !rel_path || !rel_path[0]) return -1;
-    for (int i = 0; i < t->n_pins; i++) {
-        if (strcmp(t->pins[i].rel_path, rel_path) == 0) return i;
-    }
-    return -1;
-}
-
-void pr_tools_clear_pin_mounts(PrTools *t) {
-    if (!t) return;
-    for (int i = 0; i < t->n_pins; i++) {
-        t->pins[i].mounted = false;
-        t->pins[i].kv_start = 0;
-        t->pins[i].kv_end = 0;
-    }
-    t->n_pending_unmounts = 0;
-}
-
-bool pr_tools_save_pins(const PrTools *t) {
-    if (!t || !t->research_dir[0]) return false;
-    char ppath[640];
-    snprintf(ppath, sizeof(ppath), "%s/pins.json", t->research_dir);
-    PrBuf sb = {0};
-    pr_buf_puts(&sb, "{\n  \"pins\": [\n");
-    for (int i = 0; i < t->n_pins; i++) {
-        pr_buf_puts(&sb, "    ");
-        pr_buf_json_str(&sb, t->pins[i].rel_path, strlen(t->pins[i].rel_path));
-        pr_buf_puts(&sb, (i + 1 < t->n_pins) ? ",\n" : "\n");
-    }
-    pr_buf_puts(&sb, "  ]\n}\n");
-    bool ok = (pr_fs_write_atomic(ppath, sb.data, sb.len, true, NULL, NULL) == PR_WRITE_OK);
-    pr_buf_free(&sb);
-    return ok;
-}
-
-bool pr_tools_pin_file(PrTools *t, const char *path_arg, char *err, size_t err_cap) {
-    if (err && err_cap) err[0] = '\0';
-    if (!t || !path_arg || !path_arg[0]) {
-        if (err) snprintf(err, err_cap, "pin_file requires a non-empty path.");
-        return false;
-    }
-    char abs_p[1024], norm_rel[512];
-    if (!resolve_scoped_path(t, path_arg, false, abs_p, norm_rel)) {
-        if (err) snprintf(err, err_cap, "File '%s' not found inside workspace.", path_arg);
-        return false;
-    }
-    struct stat st;
-    if (stat(abs_p, &st) != 0 || !S_ISREG(st.st_mode)) {
-        if (err) snprintf(err, err_cap, "'%s' is not a regular file.", norm_rel);
-        return false;
-    }
-    bool is_pdf = (strlen(norm_rel) > 4 && strcasecmp(norm_rel + strlen(norm_rel) - 4, ".pdf") == 0);
-    if (!is_pdf && (size_t)st.st_size > PR_PIN_MAX_BYTES) {
-        if (err) snprintf(err, err_cap, "'%s' is %.1f KB (max %d KB to pin). Use file_map(\"%s\") and grep() instead.",
-                          norm_rel, (double)st.st_size / 1024.0, PR_PIN_MAX_BYTES / 1024, norm_rel);
-        return false;
-    }
-    int idx = pr_tools_find_pin(t, norm_rel);
-    if (idx >= 0) {
-        t->pins[idx].mtime_sec  = (int64_t)st.st_mtimespec.tv_sec;
-        t->pins[idx].mtime_nsec = (int64_t)st.st_mtimespec.tv_nsec;
-        t->pins[idx].size       = (size_t)st.st_size;
-        return true;
-    }
-    if (t->n_pins >= PR_MAX_PINNED_FILES) {
-        if (err) snprintf(err, err_cap, "Maximum %d pinned files reached; unpin one first.", PR_MAX_PINNED_FILES);
-        return false;
-    }
-    PrPinnedFile *pf = &t->pins[t->n_pins++];
-    memset(pf, 0, sizeof(*pf));
-    snprintf(pf->rel_path, sizeof(pf->rel_path), "%s", norm_rel);
-    snprintf(pf->abs_path, sizeof(pf->abs_path), "%s", abs_p);
-    pf->mtime_sec  = (int64_t)st.st_mtimespec.tv_sec;
-    pf->mtime_nsec = (int64_t)st.st_mtimespec.tv_nsec;
-    pf->size       = (size_t)st.st_size;
-    t->pins_dirty = true;
-    if (!pr_tools_save_pins(t)) {
-        t->n_pins--;
-        if (err && err_cap > 0) snprintf(err, err_cap, "Could not save pins.json: %s", strerror(errno));
-        return false;
-    }
-    return true;
-}
-
-bool pr_tools_unpin_file(PrTools *t, const char *path_arg) {
-    if (!t || !path_arg || !path_arg[0]) return false;
-    char abs_p[1024], norm_rel[512];
-    const char *key = path_arg;
-    if (resolve_scoped_path(t, path_arg, false, abs_p, norm_rel)) key = norm_rel;
-    int idx = pr_tools_find_pin(t, key);
-    if (idx < 0) return false;
-    PrPinnedFile saved = t->pins[idx];
-    for (int i = idx; i + 1 < t->n_pins; i++) t->pins[i] = t->pins[i + 1];
-    t->n_pins--;
-    if (!pr_tools_save_pins(t)) {
-        for (int i = t->n_pins; i > idx; i--) t->pins[i] = t->pins[i - 1];
-        t->pins[idx] = saved;
-        t->n_pins++;
-        return false;
-    }
-    if (saved.mounted && saved.kv_end > saved.kv_start &&
-        t->n_pending_unmounts < PR_MAX_PENDING_UNMOUNTS) {
-        t->pending_unmount_start[t->n_pending_unmounts] = saved.kv_start;
-        t->pending_unmount_end[t->n_pending_unmounts]   = saved.kv_end;
-        t->n_pending_unmounts++;
-    }
-    t->pins_dirty = true;
-    return true;
-}
-
-void pr_tools_load_pins(PrTools *t) {
-    if (!t || !t->research_dir[0]) return;
-    t->n_pins = 0;
-    char ppath[640];
-    snprintf(ppath, sizeof(ppath), "%s/pins.json", t->research_dir);
-    size_t flen = 0;
-    char *buf = read_entire_file(ppath, 64 * 1024, &flen);
-    if (!buf) return;
-    const char *p = pr_json_find_key(buf, "pins");
-    if (p && *p == '[') {
-        p++;
-        while (*p && *p != ']' && t->n_pins < PR_MAX_PINNED_FILES) {
-            while (*p && *p != '"' && *p != ']') p++;
-            if (*p != '"') break;
-            p++;
-            PrBuf rel = {0};
-            while (*p && *p != '"') {
-                if (*p == '\\' && p[1]) p++;
-                pr_buf_append(&rel, p, 1);
-                p++;
-            }
-            if (*p == '"') p++;
-            if (rel.data && rel.data[0]) {
-                char abs_p[1024], norm_rel[512];
-                struct stat st;
-                if (resolve_scoped_path(t, rel.data, false, abs_p, norm_rel) &&
-                    stat(abs_p, &st) == 0 && S_ISREG(st.st_mode)) {
-                    PrPinnedFile *pf = &t->pins[t->n_pins++];
-                    memset(pf, 0, sizeof(*pf));
-                    snprintf(pf->rel_path, sizeof(pf->rel_path), "%s", norm_rel);
-                    snprintf(pf->abs_path, sizeof(pf->abs_path), "%s", abs_p);
-                    pf->mtime_sec  = (int64_t)st.st_mtimespec.tv_sec;
-                    pf->mtime_nsec = (int64_t)st.st_mtimespec.tv_nsec;
-                    pf->size       = (size_t)st.st_size;
-                }
-            }
-            pr_buf_free(&rel);
-        }
-    }
-    free(buf);
-}
-
-static void exec_pin_file(PrTools *t, const char *args_json, PrToolResult *res) {
-    PrBuf path_arg = {0};
-    pr_json_get_str(args_json, "path", &path_arg);
-    char err[256] = {0};
-    if (!pr_tools_pin_file(t, path_arg.data ? path_arg.data : "", err, sizeof(err))) {
-        res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "pin_file -> failed");
-        pr_buf_printf(&res->output, "Error: %s", err[0] ? err : "could not pin file.");
-        pr_buf_free(&path_arg);
-        return;
-    }
-    char abs_p[1024], norm_rel[512];
-    const char *rel = resolve_scoped_path(t, path_arg.data, false, abs_p, norm_rel) ? norm_rel : path_arg.data;
-    res->ok = true;
-    snprintf(res->summary, sizeof(res->summary), "pinned %s", rel);
-    snprintf(res->jump_path, sizeof(res->jump_path), "%s", rel);
-    res->jump_line = 1;
-    pr_buf_printf(&res->output, "Pinned '%s' as a persistent reference document across turns and sessions.", rel);
-    pr_buf_free(&path_arg);
-}
-
-static void exec_unpin_file(PrTools *t, const char *args_json, PrToolResult *res) {
-    PrBuf path_arg = {0};
-    pr_json_get_str(args_json, "path", &path_arg);
-    if (!path_arg.data || !path_arg.data[0] || !pr_tools_unpin_file(t, path_arg.data)) {
-        res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "unpin_file -> not pinned");
-        pr_buf_printf(&res->output, "Error: '%s' is not currently pinned.", path_arg.data ? path_arg.data : "");
-        pr_buf_free(&path_arg);
-        return;
-    }
-    res->ok = true;
-    snprintf(res->summary, sizeof(res->summary), "unpinned %s", path_arg.data);
-    pr_buf_printf(&res->output, "Unpinned '%s' and released its reference context.", path_arg.data);
-    pr_buf_free(&path_arg);
-}
-
 int pr_tools_save_spill(PrTools *t, const char *data, size_t len) {
     if (!t || !t->scratch_dir[0] || !data || len == 0) return 0;
     int oid = ++t->next_output_id;
@@ -3824,8 +3609,6 @@ void pr_tools_execute(PrTools *t, const PrToolCall *call, PrToolResult *out) {
     else if (strcmp(call->name, "load_memory") == 0)        exec_load_memory(t, args, out);
     else if (strcmp(call->name, "unload_memory") == 0)      exec_unload_memory(t, args, out);
     else if (strcmp(call->name, "list_memories") == 0)      exec_list_memories(t, out);
-    else if (strcmp(call->name, "pin_file") == 0)           exec_pin_file(t, args, out);
-    else if (strcmp(call->name, "unpin_file") == 0)         exec_unpin_file(t, args, out);
     else if (strcmp(call->name, "read_tool_output") == 0)   exec_read_tool_output(t, args, out);
     else {
         out->ok = false;
@@ -3838,7 +3621,8 @@ void pr_tools_execute(PrTools *t, const PrToolCall *call, PrToolResult *out) {
         out->raw_bytes = out->output.len;
         extract_meaningful_tail(out->output.data, out->output.len, out->tail_line);
         out->output_id = pr_tools_save_spill(t, out->output.data, out->output.len);
-        if (out->output.len > PR_MAX_TOOL_CHARS) {
+        /* A memory is never cut: loading it allows Nano to replace it, and all loaded ones share PR_MEMORY_MAX_BYTES */
+        if (out->output.len > PR_MAX_TOOL_CHARS && strcmp(call->name, "load_memory") != 0) {
             out->truncated = true;
             pr_trim_line_boundary_id(&out->output, PR_MAX_TOOL_CHARS, out->output_id, out->raw_bytes);
         }

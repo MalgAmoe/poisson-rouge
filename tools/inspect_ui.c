@@ -543,7 +543,7 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
             "# Architecture\n\nSee [[Research Notes]] for empirical findings and [[Home]] for overview.\n",
             a1, sizeof(a1), r1, sizeof(r1));
         pr_vault_create_note(vdir, "Research Notes",
-            "# Research Notes\n\nKey takeaway: **NoPE SparseMQA** lets us mount pre-encoded `.prkv` slices in **8 ms**.\n\n"
+            "# Research Notes\n\nKey takeaway: **NoPE SparseMQA** lets us evict old tool outputs in **0.2 ms**.\n\n"
             "- 100% Top-1 parity\n- Zero shader changes\n",
             a2, sizeof(a2), r2, sizeof(r2));
         strncpy(app->workspace_root, vdir, sizeof(app->workspace_root) - 1);
@@ -586,7 +586,7 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         pr_plat_inject_event(plat, (PrEvent){ .kind = PR_EV_MOUSE_UP,   .pos = { 600.0f, 300.0f }, .button = 0 });
         pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
 
-        /* 2. Switch to Conversation, drag Home.md (row 2, y=172) onto Chat -> pins Home.md */
+        /* 2. Switch to Conversation, drag Home.md (row 2, y=172) onto Chat -> its path goes into the message */
         focus_panel_view(app, VIEW_CONVERSATION);
         pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
         pr_plat_inject_event(plat, (PrEvent){ .kind = PR_EV_MOUSE_DOWN, .pos = { 90.0f, 172.0f }, .button = 0, .clicks = 1 });
@@ -779,8 +779,8 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         if (!app->editor.buf || strstr(app->editor.buf, "[[Beta]]") == NULL) {
             fprintf(stderr, "[inspect_ui] FAIL unified-drag-drop: expected [[Beta]] inserted in editor\n");
             ok = false;
-        } else if (pr_tools_find_pin(&app->ipc.tools, "Home.md") < 0) {
-            fprintf(stderr, "[inspect_ui] FAIL unified-drag-drop: expected Home.md pinned after drag to Chat\n");
+        } else if (strstr(app->composer.buf, "`Home.md` ") == NULL) {
+            fprintf(stderr, "[inspect_ui] FAIL unified-drag-drop: expected `Home.md` in the message after drag to Chat\n");
             ok = false;
         } else if (strstr(app->attached_image_path, "welcome.png") == NULL) {
             fprintf(stderr, "[inspect_ui] FAIL unified-drag-drop: expected welcome.png attached via PR_EV_FILE_DROP\n");

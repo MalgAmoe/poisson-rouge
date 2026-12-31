@@ -99,28 +99,12 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* Turn 2: pin README.md -> triggers bare-BOS .prkv kv_save + kv_mount on live Metal engine! */
-    char perr[256] = {0};
-    if (!pr_ipc_toggle_pin(&ipc, "README.md", perr, sizeof(perr))) {
-        fprintf(stderr, "[E2E pin] FAIL: could not pin README.md (%s)\n", perr);
-        pr_ipc_destroy(&ipc);
-        return 1;
-    }
+    /* Turn 2 */
     pr_ipc_send_user_message(&ipc, "And a short second turn.");
     if (!wait_turn(&ipc, "turn2")) {
         pr_ipc_destroy(&ipc);
         return 1;
     }
-    if (ipc.tools.n_pins != 1 || !ipc.tools.pins[0].mounted || ipc.tools.pins[0].tokens == 0) {
-        fprintf(stderr, "[E2E pin] FAIL: README.md .prkv did not mount (n=%d mounted=%d tok=%u)\n",
-                ipc.tools.n_pins, ipc.tools.n_pins > 0 ? ipc.tools.pins[0].mounted : 0,
-                ipc.tools.n_pins > 0 ? ipc.tools.pins[0].tokens : 0);
-        pr_ipc_destroy(&ipc);
-        return 1;
-    }
-    printf("[E2E pin] OK: README.md mounted via .prkv (%u tok @ [%u..%u])\n",
-           ipc.tools.pins[0].tokens, ipc.tools.pins[0].kv_start, ipc.tools.pins[0].kv_end);
-
     /* History dump (>8KB response over non-blocking AF_UNIX!) — MUST still contain Turn 1 after overflow! */
     pr_ipc_request_history(&ipc);
     bool got_hist = false;
@@ -164,15 +148,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* Verify compaction ALSO re-mounted the pinned .prkv cleanly in ~15ms! */
-    if (ipc.tools.n_pins != 1 || !ipc.tools.pins[0].mounted || ipc.tools.pins[0].tokens == 0) {
-        fprintf(stderr, "[E2E compact-pin] FAIL: pinned README.md not re-mounted after compaction\n");
-        pr_ipc_destroy(&ipc);
-        return 1;
-    }
-    (void)pr_ipc_toggle_pin(&ipc, "README.md", perr, sizeof(perr));
-
-    printf("[PASS] full E2E multi-turn + >8KB tokenize + >8KB history dump + .prkv pin/mount + safe compaction succeeded with 0 disconnects!\n");
+    printf("[PASS] full E2E multi-turn + >8KB tokenize + >8KB history dump + safe compaction succeeded with 0 disconnects!\n");
     pr_ipc_destroy(&ipc);
     char rm_cmd[256];
     snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", e2e_appdata);

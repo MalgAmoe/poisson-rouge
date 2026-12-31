@@ -38,7 +38,8 @@ Notes and files work right away. To chat with Nano, [get the model](#get-the-mod
 - Edit and search folders of Markdown notes. They stay plain files on your disk.
 - View images, PDFs, tables and code.
 - Chat with Nano about your files. It can search, read and edit them, and run commands.
-- Put Nano to sleep to free its memory.
+- Nano keeps notes for itself between chats, called *memories*. Each folder has its own, stored outside the folder. Nano sees the list in every chat and loads the ones it needs.
+- Put Nano to sleep to free the RAM it uses.
 
 By default Nano can change files, and its shell commands run with your permissions. **Read-Only** mode stops it from changing files.
 
@@ -92,7 +93,7 @@ The converted model is about 50 GB, so it can't all be in memory. It doesn't nee
 
 **It makes room for your other apps.** When macOS runs low on memory, the engine frees part of its experts right away, and takes the memory back later. Nano gets slower in the meantime, but keeps working.
 
-**The conversation can be edited.** Finished thinking and old tool results can be cut out without reading everything again. A pinned file is read once and saved, then added to a chat in milliseconds instead of seconds.
+**The conversation can be edited.** Finished thinking and old tool results can be cut out without reading everything again.
 
 ### How the weights are compressed
 

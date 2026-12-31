@@ -3062,16 +3062,6 @@ bool pr_model_checkpoint_load(PrModel *m, const char *path,
     return true;
 }
 
-#define PR_KV_MAGIC 0x564B5250U /* "PRKV" */
-
-typedef struct {
-    uint32_t magic;
-    uint32_t version;
-    uint32_t n_tokens;
-    uint32_t n_mqa_layers;
-    uint64_t trunk_fingerprint;
-} PrKvSliceHdr;
-
 bool pr_model_kv_evict_range(PrModel *m, uint32_t start, uint32_t end) {
     if (!m || start >= end || end > m->pos) return false;
     uint32_t count = end - start;
@@ -3096,77 +3086,6 @@ bool pr_model_kv_evict_range(PrModel *m, uint32_t start, uint32_t end) {
     m->pos -= count;
     m->snap_pos = 0;
     m->mtp_pos = 0;
-    return true;
-}
-
-bool pr_model_kv_save_slice(const PrModel *m, uint32_t start, uint32_t end, const char *path) {
-    if (!m || !path || path[0] == '\0' || start >= end || end > m->pos) return false;
-    uint32_t n_tokens = end - start;
-
-    char tmp_path[1040];
-    int n_wr = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
-    if (n_wr <= 0 || (size_t)n_wr >= sizeof(tmp_path)) return false;
-
-    FILE *f = fopen(tmp_path, "wb");
-    if (!f) return false;
-
-    PrKvSliceHdr fh = {
-        .magic             = PR_KV_MAGIC,
-        .version           = 1u,
-        .n_tokens          = n_tokens,
-        .n_mqa_layers      = m->n_mqa_layers,
-        .trunk_fingerprint = m->trunk_fingerprint,
-    };
-
-    bool ok = write_exact_file(f, &fh, sizeof(fh));
-    for (uint32_t i = 0; ok && i < m->n_mqa_layers && i < 8u; i++) {
-        const uint16_t *ki = (const uint16_t *)pr_metal_buf_contents(m->kv_k_idx[i]);
-        const uint16_t *kk = (const uint16_t *)pr_metal_buf_contents(m->kv_k[i]);
-        const uint16_t *kv = (const uint16_t *)pr_metal_buf_contents(m->kv_v[i]);
-        ok = write_exact_file(f, ki + (size_t)start * PR_DSA_IDX_DIM,  (size_t)n_tokens * PR_DSA_IDX_DIM  * sizeof(uint16_t)) &&
-             write_exact_file(f, kk + (size_t)start * PR_MQA_HEAD_DIM, (size_t)n_tokens * PR_MQA_HEAD_DIM * sizeof(uint16_t)) &&
-             write_exact_file(f, kv + (size_t)start * PR_MQA_HEAD_DIM, (size_t)n_tokens * PR_MQA_HEAD_DIM * sizeof(uint16_t));
-    }
-    if (fclose(f) != 0) ok = false;
-    if (!ok) { remove(tmp_path); return false; }
-    if (rename(tmp_path, path) != 0) { remove(tmp_path); return false; }
-    return true;
-}
-
-bool pr_model_kv_mount_slice(PrModel *m, const char *path, uint32_t *out_mounted) {
-    if (out_mounted) *out_mounted = 0;
-    if (!m || !path || path[0] == '\0') return false;
-
-    FILE *f = fopen(path, "rb");
-    if (!f) return false;
-
-    PrKvSliceHdr fh;
-    if (!read_exact_file(f, &fh, sizeof(fh)) ||
-        fh.magic != PR_KV_MAGIC || fh.version != 1u ||
-        fh.trunk_fingerprint != m->trunk_fingerprint ||
-        fh.n_mqa_layers != m->n_mqa_layers ||
-        fh.n_tokens == 0 ||
-        m->pos + fh.n_tokens > m->max_seq_len) {
-        fclose(f);
-        return false;
-    }
-
-    uint32_t dst = m->pos;
-    bool ok = true;
-    for (uint32_t i = 0; ok && i < m->n_mqa_layers && i < 8u; i++) {
-        uint16_t *ki = (uint16_t *)pr_metal_buf_contents(m->kv_k_idx[i]);
-        uint16_t *kk = (uint16_t *)pr_metal_buf_contents(m->kv_k[i]);
-        uint16_t *kv = (uint16_t *)pr_metal_buf_contents(m->kv_v[i]);
-        ok = read_exact_file(f, ki + (size_t)dst * PR_DSA_IDX_DIM,  (size_t)fh.n_tokens * PR_DSA_IDX_DIM  * sizeof(uint16_t)) &&
-             read_exact_file(f, kk + (size_t)dst * PR_MQA_HEAD_DIM, (size_t)fh.n_tokens * PR_MQA_HEAD_DIM * sizeof(uint16_t)) &&
-             read_exact_file(f, kv + (size_t)dst * PR_MQA_HEAD_DIM, (size_t)fh.n_tokens * PR_MQA_HEAD_DIM * sizeof(uint16_t));
-    }
-    fclose(f);
-    if (!ok) return false;
-
-    m->pos += fh.n_tokens;
-    m->snap_pos = 0;
-    if (out_mounted) *out_mounted = fh.n_tokens;
     return true;
 }
 

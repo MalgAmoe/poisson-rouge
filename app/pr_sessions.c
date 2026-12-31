@@ -301,25 +301,14 @@ bool pr_sessions_save_active(PrSessionStore *st, PrIpc *ipc, char *out_ckpt_path
         }
         pr_buf_printf(&sb, "]}%s\n", (i + 1 < ipc->n_turns) ? "," : "");
     }
-    pr_buf_puts(&sb, "  ],\n  \"mounted_memories\": [");
-    for (int i = 0; i < ipc->tools.n_mounted_memories; i++) {
-        const PrMountedMemory *mm = &ipc->tools.mounted_memories[i];
+    pr_buf_puts(&sb, "  ],\n  \"loaded_memories\": [");
+    for (int i = 0; i < ipc->tools.n_loaded_memories; i++) {
+        const PrLoadedMemory *mm = &ipc->tools.loaded_memories[i];
         pr_buf_printf(&sb, "%s{\"slug\": ", i > 0 ? ", " : "");
         pr_buf_json_str(&sb, mm->slug, strlen(mm->slug));
-        pr_buf_printf(&sb, ", \"kv_start\": %u, \"kv_end\": %u, \"tokens\": %u, \"mtime\": %lld, \"size\": %zu, \"mounted\": %s}",
+        pr_buf_printf(&sb, ", \"kv_start\": %u, \"kv_end\": %u, \"tokens\": %u, \"mtime\": %lld, \"mtime_nsec\": %lld, \"size\": %zu, \"in_context\": %s}",
                       mm->kv_start, mm->kv_end, mm->tokens,
-                      (long long)mm->mtime_sec, mm->size, mm->mounted ? "true" : "false");
-    }
-    pr_buf_puts(&sb, "],\n  \"mounted_pins\": [");
-    bool first_pin = true;
-    for (int i = 0; i < ipc->tools.n_pins; i++) {
-        const PrPinnedFile *pf = &ipc->tools.pins[i];
-        if (!pf->mounted) continue;
-        pr_buf_printf(&sb, "%s{\"path\": ", first_pin ? "" : ", ");
-        pr_buf_json_str(&sb, pf->rel_path, strlen(pf->rel_path));
-        pr_buf_printf(&sb, ", \"kv_start\": %u, \"kv_end\": %u, \"mtime\": %lld, \"size\": %zu}",
-                      pf->kv_start, pf->kv_end, (long long)pf->mtime_sec, pf->size);
-        first_pin = false;
+                      (long long)mm->mtime_sec, (long long)mm->mtime_nsec, mm->size, mm->in_context ? "true" : "false");
     }
     pr_buf_puts(&sb, "]\n}\n");
     pthread_mutex_unlock(&ipc->mu);
@@ -367,36 +356,45 @@ static const char *next_json_obj(const char *p, char **out_obj) {
     return p;
 }
 
-/* Where the pinned files sit in the saved state. A file unpinned since then is removed from it. */
-static void restore_pin_mounts(PrTools *t, const char *json) {
-    const char *arr = pr_json_find_key(json, "mounted_pins");
+/* The memories loaded in the chat, and where their text sits in the saved state. Chats saved before
+ * memories were given as text list them as "mounted_memories": those slots are removed, and the text goes
+ * in with the next message. */
+static void restore_loaded_memories(PrTools *t, const char *json, bool has_ckpt) {
+    const char *arr = pr_json_find_key(json, "loaded_memories");
+    bool as_text = arr != NULL;
+    if (!arr) arr = pr_json_find_key(json, "mounted_memories");
     if (!arr || *arr != '[') return;
     const char *p = arr + 1;
     char *obj = NULL;
     while ((p = next_json_obj(p, &obj)) != NULL) {
-        PrBuf path = {0};
-        int ks = 0, ke = 0, size = 0;
+        PrBuf slug = {0};
+        int ks = 0, ke = 0, tokens = 0, size = 0, nsec = 0;
+        bool in_context = false;
+        pr_json_get_bool(obj, as_text ? "in_context" : "mounted", &in_context);
         pr_json_get_int(obj, "kv_start", &ks);
         pr_json_get_int(obj, "kv_end", &ke);
+        pr_json_get_int(obj, "tokens", &tokens);
         pr_json_get_int(obj, "size", &size);
+        pr_json_get_int(obj, "mtime_nsec", &nsec);
         const char *mt = pr_json_find_key(obj, "mtime");
-        if (pr_json_get_str(obj, "path", &path) && path.data && ks > 0 && ke > ks) {
-            int idx = pr_tools_find_pin(t, path.data);
-            if (idx >= 0) {
-                PrPinnedFile *pf = &t->pins[idx];
-                pf->kv_start = (uint32_t)ks;
-                pf->kv_end = (uint32_t)ke;
-                pf->tokens = (uint32_t)(ke - ks);
-                pf->mtime_sec = mt ? (int64_t)strtoll(mt, NULL, 10) : 0;
-                pf->size = (size_t)size;
-                pf->mounted = true;
-            } else if (t->n_pending_unmounts < PR_MAX_PENDING_UNMOUNTS) {
-                t->pending_unmount_start[t->n_pending_unmounts] = (uint32_t)ks;
-                t->pending_unmount_end[t->n_pending_unmounts] = (uint32_t)ke;
-                t->n_pending_unmounts++;
-            }
+        in_context = in_context && has_ckpt && ks > 0 && ke > ks;
+        bool loaded = pr_json_get_str(obj, "slug", &slug) && slug.data && slug.data[0] &&
+                      pr_tools_load_memory(t, slug.data, NULL, 0);
+        if (in_context && loaded && as_text) {
+            PrLoadedMemory *mm = &t->loaded_memories[pr_tools_find_loaded_memory(t, slug.data)];
+            mm->kv_start   = (uint32_t)ks;
+            mm->kv_end     = (uint32_t)ke;
+            mm->tokens     = (uint32_t)tokens;
+            mm->mtime_sec  = mt ? (int64_t)strtoll(mt, NULL, 10) : 0;
+            mm->mtime_nsec = nsec;
+            mm->size       = (size_t)size;
+            mm->in_context = true;
+        } else if (in_context && t->n_pending_unloads < PR_MAX_LOADED_MEMORIES) {
+            t->pending_unload_start[t->n_pending_unloads] = (uint32_t)ks;
+            t->pending_unload_end[t->n_pending_unloads] = (uint32_t)ke;
+            t->n_pending_unloads++;
         }
-        pr_buf_free(&path);
+        pr_buf_free(&slug);
         free(obj);
     }
 }
@@ -520,7 +518,7 @@ bool pr_sessions_load(PrSessionStore *st, const char *id, PrIpc *ipc) {
         }
     }
     pr_tools_clear_read_stamps(&ipc->tools);
-    pr_tools_clear_memory_mounts(&ipc->tools, true);
+    pr_tools_clear_loaded_memories(&ipc->tools, true);
     char ckpt[1024];
     uint32_t ckpt_toks = 0;
     pr_sessions_ckpt_path(st, id, ckpt, sizeof(ckpt));
@@ -530,44 +528,7 @@ bool pr_sessions_load(PrSessionStore *st, const char *id, PrIpc *ipc) {
     ipc->ctx_with_tools = ipc->tools_enabled;
     pr_json_get_bool(buf, "ctx_read_only", &ipc->ctx_read_only);
     pr_json_get_bool(buf, "ctx_with_tools", &ipc->ctx_with_tools);
-    if (has_ckpt) restore_pin_mounts(&ipc->tools, buf);
-    /* Restore thread's active mounted memories (preserving exact KV slots when .prckpt exists) */
-    const char *mm_arr = pr_json_find_key(buf, "mounted_memories");
-    if (mm_arr && *mm_arr == '[') {
-        const char *mp = mm_arr + 1;
-        char *mobj = NULL;
-        while ((mp = next_json_obj(mp, &mobj)) != NULL &&
-               ipc->tools.n_mounted_memories < PR_MAX_MOUNTED_MEMORIES) {
-            PrBuf slug = {0};
-            if (pr_json_get_str(mobj, "slug", &slug) && slug.data && slug.data[0]) {
-                if (pr_tools_load_memory(&ipc->tools, slug.data, NULL, 0)) {
-                    int idx = pr_tools_find_mounted_memory(&ipc->tools, slug.data);
-                    if (idx >= 0 && has_ckpt) {
-                        bool was_m = false;
-                        int ks = 0, ke = 0, toks = 0, msz = 0;
-                        pr_json_get_bool(mobj, "mounted", &was_m);
-                        pr_json_get_int(mobj, "kv_start", &ks);
-                        pr_json_get_int(mobj, "kv_end", &ke);
-                        pr_json_get_int(mobj, "tokens", &toks);
-                        pr_json_get_int(mobj, "size", &msz);
-                        if (was_m && ke > ks && ks >= 0) {
-                            PrMountedMemory *mm = &ipc->tools.mounted_memories[idx];
-                            mm->kv_start = (uint32_t)ks;
-                            mm->kv_end   = (uint32_t)ke;
-                            mm->tokens   = (uint32_t)(toks > 0 ? toks : (ke - ks));
-                            mm->mounted  = true;
-                            /* Parse 64-bit mtime if present so stale-edit detection stays exact */
-                            const char *mtp = pr_json_find_key(mobj, "mtime");
-                            if (mtp) mm->mtime_sec = (int64_t)strtoll(mtp, NULL, 10);
-                            if (msz > 0) mm->size = (size_t)msz;
-                        }
-                    }
-                }
-            }
-            pr_buf_free(&slug);
-            free(mobj);
-        }
-    }
+    restore_loaded_memories(&ipc->tools, buf, has_ckpt);
     pthread_mutex_unlock(&ipc->mu);
 
     st->is_quick_ask = false;

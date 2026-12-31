@@ -2008,68 +2008,6 @@ static void handle_kv_evict(PrServer *s, Client *c, const JsonCmd *cmd) {
     sb_free(&sb);
 }
 
-static void handle_kv_save(PrServer *s, Client *c, const JsonCmd *cmd) {
-    if (!cmd->has_start || !cmd->has_end || !cmd->path || cmd->path[0] == '\0') {
-        send_err(s, c, cmd->req_id_raw, "kv_save_requires_start_end_path");
-        return;
-    }
-    const char *ferr = NULL;
-    if (!flush_pending_tok(s, &ferr)) {
-        send_err(s, c, cmd->req_id_raw, ferr ? ferr : "flush_pending_failed");
-        return;
-    }
-    double t0 = now_ms();
-    if (!pr_model_kv_save_slice(s->m, cmd->start, cmd->end, cmd->path)) {
-        send_err(s, c, cmd->req_id_raw, "kv_save_failed");
-        return;
-    }
-    double ms = now_ms() - t0;
-
-    StrBuf sb;
-    sb_init(&sb, 256);
-    sb_puts(&sb, "{\"ev\":\"ok\",\"op\":\"kv_save\"");
-    sb_append_req_id(&sb, cmd->req_id_raw);
-    sb_puts(&sb, ",\"path\":");
-    sb_json_str(&sb, cmd->path, strlen(cmd->path));
-    sb_printf(&sb, ",\"tokens\":%u,\"ms\":%.3f}\n", cmd->end - cmd->start, ms);
-    client_send(s, c, sb.data, sb.len);
-    sb_free(&sb);
-}
-
-static void handle_kv_mount(PrServer *s, Client *c, const JsonCmd *cmd) {
-    if (!cmd->path || cmd->path[0] == '\0') {
-        send_err(s, c, cmd->req_id_raw, "kv_mount_requires_path");
-        return;
-    }
-    const char *ferr = NULL;
-    if (!flush_pending_tok(s, &ferr)) {
-        send_err(s, c, cmd->req_id_raw, ferr ? ferr : "flush_pending_failed");
-        return;
-    }
-    double t0 = now_ms();
-    uint32_t mounted = 0;
-    if (!pr_model_kv_mount_slice(s->m, cmd->path, &mounted)) {
-        send_err(s, c, cmd->req_id_raw, "kv_mount_failed");
-        return;
-    }
-    double ms = now_ms() - t0;
-    if (hist_ensure(s, s->hist_len + mounted)) {
-        memset(s->hist + s->hist_len, 0, (size_t)mounted * sizeof(uint32_t));
-        s->hist_len += mounted;
-    }
-
-    StrBuf sb;
-    sb_init(&sb, 256);
-    sb_puts(&sb, "{\"ev\":\"ok\",\"op\":\"kv_mount\"");
-    sb_append_req_id(&sb, cmd->req_id_raw);
-    sb_puts(&sb, ",\"path\":");
-    sb_json_str(&sb, cmd->path, strlen(cmd->path));
-    sb_printf(&sb, ",\"mounted\":%u,\"pos\":%u,\"ms\":%.3f}\n",
-              mounted, pr_model_pos(s->m), ms);
-    server_broadcast(s, c, sb.data, sb.len);
-    sb_free(&sb);
-}
-
 /* A character can be split over several tokens. Add the text of one token to `out`, keeping the
  * start of an unfinished character in `u8` until the next token. */
 static void put_token_text(const PrServer *s, StrBuf *out, Utf8Stream *u8, uint32_t tid) {
@@ -2258,18 +2196,7 @@ static void handle_history(PrServer *s, Client *c, const JsonCmd *cmd) {
     Utf8Stream u8;
     utf8_stream_init(&u8);
     if (s->tok) {
-        uint32_t i = 0;
-        while (i < s->hist_len) {
-            if (s->hist[i] == 0u) {
-                uint32_t run = 0;
-                while (i < s->hist_len && s->hist[i] == 0u) { i++; run++; }
-                put_cut_off_char(&dec, &u8);
-                sb_printf(&dec, "[<KV_MOUNT: %u tokens>]", run);
-                continue;
-            }
-            put_token_text(s, &dec, &u8, s->hist[i]);
-            i++;
-        }
+        for (uint32_t i = 0; i < s->hist_len; i++) put_token_text(s, &dec, &u8, s->hist[i]);
         if (s->has_pending_tok) put_token_text(s, &dec, &u8, s->pending_tok);
         put_cut_off_char(&dec, &u8);
     }
@@ -2378,10 +2305,6 @@ static void dispatch_line(PrServer *s, Client *c, const char *line, size_t len) 
         handle_restore(s, c, &cmd);
     } else if (strcmp(cmd.op, "kv_evict") == 0) {
         handle_kv_evict(s, c, &cmd);
-    } else if (strcmp(cmd.op, "kv_save") == 0) {
-        handle_kv_save(s, c, &cmd);
-    } else if (strcmp(cmd.op, "kv_mount") == 0) {
-        handle_kv_mount(s, c, &cmd);
     } else if (strcmp(cmd.op, "top") == 0) {
         handle_top(s, c, &cmd);
     } else if (strcmp(cmd.op, "score") == 0) {

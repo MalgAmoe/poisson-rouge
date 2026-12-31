@@ -406,7 +406,7 @@ void pr_app_open_file_at(PrApp *app, const char *abs_path, const char *display_t
 
     /* 2. Binary file -> RAD Hex Memory Inspector */
     bool is_bin = has_ext_ci(abs_path, ".bin") || has_ext_ci(abs_path, ".prckpt") ||
-                  has_ext_ci(abs_path, ".prkv") || has_ext_ci(abs_path, ".metallib") ||
+                  has_ext_ci(abs_path, ".metallib") ||
                   has_ext_ci(abs_path, ".o");
     if (!is_bin) {
         size_t check = got < 4096 ? got : 4096;
@@ -1210,7 +1210,6 @@ static void draw_view_files(PrApp *app, PrRect r, PrRect clip) {
 
             float right_pad = 8.0f;
             if (!e->is_dir) {
-                bool is_pinned = pr_ipc_is_pinned(&app->ipc, e->rel);
                 char sz[32];
                 if (e->size >= 1048576) snprintf(sz, sizeof(sz), "%.1fM", (double)e->size / 1048576.0);
                 else if (e->size >= 1024) snprintf(sz, sizeof(sz), "%.1fK", (double)e->size / 1024.0);
@@ -1218,11 +1217,6 @@ static void draw_view_files(PrApp *app, PrRect r, PrRect clip) {
                 float sw = pr_plat_measure_text(ui->plat, PR_FONT_MONO, 10.0f, sz, strlen(sz));
                 pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.0f, (PrVec2){rr.x1 - sw - 6.0f, rr.y0 + 6.0f}, ui->theme.text_dim, sc.clip, sz, strlen(sz));
                 right_pad = sw + 14.0f;
-                if (is_pinned) {
-                    PrRect pb = pr_rect(rr.x1 - sw - 38.0f, rr.y0 + 4.0f, rr.x1 - sw - 12.0f, rr.y1 - 4.0f);
-                    pr_ui_pill(ui, 0, pb, sc.clip, "PIN", pr_rgba(0xECC276, 0.16f), ui->theme.amber);
-                    right_pad = sw + 44.0f;
-                }
             }
 
             float indent = 8.0f + (float)e->depth * 14.0f;
@@ -1260,11 +1254,11 @@ static void draw_view_memory(PrApp *app, PrRect r, PrRect clip) {
     PrUi *ui = &app->ui;
     float pad = 10.0f;
 
-    /* Snapshot mounted-memory state under IPC mutex */
+    /* Snapshot loaded-memory state under IPC mutex */
     int n_in_kv = 0, n_queued = 0;
     pthread_mutex_lock(&app->ipc.mu);
-    for (int i = 0; i < app->ipc.tools.n_mounted_memories; i++) {
-        if (app->ipc.tools.mounted_memories[i].mounted) n_in_kv++;
+    for (int i = 0; i < app->ipc.tools.n_loaded_memories; i++) {
+        if (app->ipc.tools.loaded_memories[i].in_context) n_in_kv++;
         else n_queued++;
     }
     pthread_mutex_unlock(&app->ipc.mu);
@@ -1297,14 +1291,14 @@ static void draw_view_memory(PrApp *app, PrRect r, PrRect clip) {
             if (rr.y1 >= sc.clip.y0 && rr.y0 <= sc.clip.y1) {
                 uint64_t k = pr_ui_hash("memory_row") ^ ((uint64_t)(i + 1) * 0x517CC1B727220A95ULL);
 
-                bool is_loaded = false, is_mounted = false;
+                bool is_loaded = false, in_context = false;
                 uint32_t mtoks = 0;
                 pthread_mutex_lock(&app->ipc.mu);
-                int midx = pr_tools_find_mounted_memory(&app->ipc.tools, e->name);
+                int midx = pr_tools_find_loaded_memory(&app->ipc.tools, e->name);
                 if (midx >= 0) {
                     is_loaded = true;
-                    is_mounted = app->ipc.tools.mounted_memories[midx].mounted;
-                    mtoks = app->ipc.tools.mounted_memories[midx].tokens;
+                    in_context = app->ipc.tools.loaded_memories[midx].in_context;
+                    mtoks = app->ipc.tools.loaded_memories[midx].tokens;
                 }
                 pthread_mutex_unlock(&app->ipc.mu);
 
@@ -1316,7 +1310,7 @@ static void draw_view_memory(PrApp *app, PrRect r, PrRect clip) {
                 if (sig.hovered) {
                     pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
                     pr_plat_push_rect(ui->plat, rr, ui->theme.bg_hover, sc.clip, 4.0f, 0.0f, 0.5f);
-                } else if (is_mounted) {
+                } else if (in_context) {
                     pr_plat_push_rect(ui->plat, rr, pr_rgba(0x3FB950, 0.08f), sc.clip, 4.0f, 0.0f, 0.5f);
                 }
                 if (sig.clicked) {
@@ -1330,7 +1324,7 @@ static void draw_view_memory(PrApp *app, PrRect r, PrRect clip) {
                 if (nlen > 3 && strcasecmp(e->name + nlen - 3, ".md") == 0) nlen -= 3;
                 PrRect tclip = pr_rect_intersect(pr_rect(rr.x0 + 6.0f, rr.y0, pill_r.x0 - 6.0f, rr.y1), sc.clip);
                 pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 11.5f, (PrVec2){rr.x0 + 8.0f, rr.y0 + 6.0f},
-                                  is_mounted ? ui->theme.green : ui->theme.text, tclip, e->name, nlen);
+                                  in_context ? ui->theme.green : ui->theme.text, tclip, e->name, nlen);
 
                 /* Interactive IN KV / QUEUED / DISK pill */
                 PrUiSignal psig = pr_ui_interact(ui, k ^ 0xA11CEULL, pill_r, sc.clip);
@@ -1339,7 +1333,7 @@ static void draw_view_memory(PrApp *app, PrRect r, PrRect clip) {
                     (void)pr_ipc_toggle_memory_load(&app->ipc, e->name);
                 }
                 char plbl[24];
-                if (is_mounted) {
+                if (in_context) {
                     if (mtoks > 0) snprintf(plbl, sizeof(plbl), "KV %ut", mtoks);
                     else           snprintf(plbl, sizeof(plbl), "IN KV");
                 } else if (is_loaded) {
@@ -1347,12 +1341,12 @@ static void draw_view_memory(PrApp *app, PrRect r, PrRect clip) {
                 } else {
                     snprintf(plbl, sizeof(plbl), "DISK");
                 }
-                PrColor pbg = is_mounted ? pr_rgba(0x3FB950, psig.hovered ? 0.28f : 0.16f)
+                PrColor pbg = in_context ? pr_rgba(0x3FB950, psig.hovered ? 0.28f : 0.16f)
                             : is_loaded  ? pr_rgba(0x58A6FF, psig.hovered ? 0.26f : 0.16f)
                                          : (psig.hovered ? ui->theme.bg_hover : ui->theme.bg_card);
-                PrColor pbd = is_mounted ? pr_rgba(0x3FB950, 0.55f)
+                PrColor pbd = in_context ? pr_rgba(0x3FB950, 0.55f)
                             : is_loaded  ? pr_rgba(0x58A6FF, 0.55f) : ui->theme.border;
-                PrColor pfg = is_mounted ? ui->theme.green
+                PrColor pfg = in_context ? ui->theme.green
                             : is_loaded  ? ui->theme.blue : ui->theme.text_dim;
                 pr_plat_push_rect(ui->plat, pill_r, pbg, sc.clip, 4.0f, 0.0f, 0.5f);
                 pr_plat_push_rect(ui->plat, pill_r, pbd, sc.clip, 4.0f, 1.0f, 0.5f);
@@ -1596,8 +1590,8 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
             y += 32.0f;
         }
         const char *hints =
-            "Write in your Markdown vault with zero RAM overhead, or wake Nano when you want local 95B reasoning, "
-            "pinned reference files, and sandboxed research tools.\n\n"
+            "Write in your Markdown vault with zero RAM overhead, or wake Nano when you want local 95B reasoning "
+            "and sandboxed research tools.\n\n"
             "Cmd+N New Note   ·   Cmd+P Quick Open   ·   Cmd+E Preview   ·   Cmd+I X-Ray   ·   Cmd+K Menu";
         y += pr_ui_draw_wrapped(ui, PR_FONT_UI, 12.5f, (PrVec2){hx, y}, max_w - 24.0f,
                                 ui->theme.text_dim, sc.clip, hints, strlen(hints)) + 24.0f;
@@ -2019,14 +2013,6 @@ static void vrule_text_toolbar(PrApp *app, PrRect hdr, PrRect clip, float *io_rx
         if (app->viewer_find_open) ui->focus_key = pr_ui_hash("fv_find_edit");
     }
     rx -= 48.0f;
-    bool is_pin = pr_ipc_is_pinned(&app->ipc, app->viewer_title);
-    float pin_w = is_pin ? 58.0f : 38.0f;
-    if (pr_ui_button(ui, pr_ui_hash("fv_pin"), pr_rect(rx - pin_w, by0, rx, by1), clip,
-                     is_pin ? "Pinned" : "Pin", is_pin)) {
-        char perr[256] = {0};
-        (void)pr_ipc_toggle_pin(&app->ipc, app->viewer_title, perr, sizeof(perr));
-    }
-    rx -= (pin_w + 6.0f);
     const char *save_lbl = app->editor.read_only ? "RO >2M"
                          : (app->editor.conflict_on_disk ? "Force*"
                          : (app->editor.dirty ? "Save*" : "Save"));
@@ -2551,17 +2537,12 @@ static void draw_view_kv_inspector(PrApp *app, PrRect r, PrRect clip) {
     uint32_t th_gc = app->ipc.total_think_gc;
     uint32_t tool_gc = app->ipc.total_tool_gc;
     bool gc_on = app->ipc.gc_think;
-    int n_pins = app->ipc.tools.n_pins;
-    uint32_t pin_toks = 0;
-    for (int i = 0; i < n_pins; i++) {
-        if (app->ipc.tools.pins[i].mounted) pin_toks += app->ipc.tools.pins[i].tokens;
-    }
     int n_mmems = 0;
     uint32_t mmem_toks = 0;
-    for (int i = 0; i < app->ipc.tools.n_mounted_memories; i++) {
-        if (app->ipc.tools.mounted_memories[i].mounted) {
+    for (int i = 0; i < app->ipc.tools.n_loaded_memories; i++) {
+        if (app->ipc.tools.loaded_memories[i].in_context) {
             n_mmems++;
-            mmem_toks += app->ipc.tools.mounted_memories[i].tokens;
+            mmem_toks += app->ipc.tools.loaded_memories[i].tokens;
         }
     }
     pthread_mutex_unlock(&app->ipc.mu);
@@ -2588,13 +2569,13 @@ static void draw_view_kv_inspector(PrApp *app, PrRect r, PrRect clip) {
     y += 22.0f;
 
     char leg[224];
-    if (n_pins > 0 || n_mmems > 0) {
+    if (n_mmems > 0) {
         if (compact_kv) {
-            snprintf(leg, sizeof(leg), "S:%u T:%.0f P:%d M:%d(%ut)",
-                     sys_t, conv_t, n_pins, n_mmems, pin_toks + mmem_toks);
+            snprintf(leg, sizeof(leg), "S:%u T:%.0f M:%d(%ut)",
+                     sys_t, conv_t, n_mmems, mmem_toks);
         } else {
-            snprintf(leg, sizeof(leg), "SYS:%u TURNS:%.0f P:%d(%ut) MEM:%d(%ut) GC:-%u/-%u",
-                     sys_t, conv_t, n_pins, pin_toks, n_mmems, mmem_toks, th_gc, tool_gc);
+            snprintf(leg, sizeof(leg), "SYS:%u TURNS:%.0f MEM:%d(%ut) GC:-%u/-%u",
+                     sys_t, conv_t, n_mmems, mmem_toks, th_gc, tool_gc);
         }
     } else {
         if (compact_kv) snprintf(leg, sizeof(leg), "S:%u T:%.0f GC:-%u/-%u", sys_t, conv_t, th_gc, tool_gc);
@@ -3562,6 +3543,13 @@ static void draw_vault_modal(PrApp *app) {
     }
 }
 
+/* Put a file's path in the message being written, so Nano knows which file to read */
+static void app_mention_file(PrApp *app, const char *rel) {
+    char ref[520];
+    int n = snprintf(ref, sizeof(ref), "`%s` ", rel);
+    if (n > 0 && (size_t)n < sizeof(ref)) pr_text_edit_insert(&app->composer, ref, (size_t)n);
+}
+
 static void draw_file_menu(PrApp *app) {
     PrUi *ui = &app->ui;
     PrRect vp = ui->viewport;
@@ -3579,7 +3567,6 @@ static void draw_file_menu(PrApp *app) {
         ACT_OPEN,
         ACT_RENAME,
         ACT_MOVE,
-        ACT_TOGGLE_PIN,
         ACT_REVEAL,
         ACT_TRASH,
         ACT_REFRESH,
@@ -3587,9 +3574,6 @@ static void draw_file_menu(PrApp *app) {
 
     MenuItem items[8];
     int n_items = 0;
-    bool is_pinned = (app->file_menu_kind == PR_FMENU_FILE &&
-                      pr_ipc_is_pinned(&app->ipc, app->file_menu_target));
-
     if (app->file_menu_kind == PR_FMENU_PLUS) {
         items[n_items++] = (MenuItem){ "New Note    Cmd+N", ACT_NEW_NOTE,   false, false };
         items[n_items++] = (MenuItem){ "New Folder",        ACT_NEW_FOLDER, false, false };
@@ -3608,7 +3592,6 @@ static void draw_file_menu(PrApp *app) {
         items[n_items++] = (MenuItem){ "Open",              ACT_OPEN,       false, false };
         items[n_items++] = (MenuItem){ "Rename...",         ACT_RENAME,     false, true  };
         items[n_items++] = (MenuItem){ "Move to...",        ACT_MOVE,       false, false };
-        items[n_items++] = (MenuItem){ is_pinned ? "Unpin from Nano" : "Pin for Nano", ACT_TOGGLE_PIN, false, false };
         items[n_items++] = (MenuItem){ "Reveal in Finder",  ACT_REVEAL,     false, true  };
         items[n_items++] = (MenuItem){ "Move to Trash",     ACT_TRASH,      true,  false };
     }
@@ -3687,9 +3670,6 @@ static void draw_file_menu(PrApp *app) {
         app_open_file_modal(app, PR_FMODAL_RENAME, tgt, bn);
     } else if (chosen == ACT_MOVE && tgt[0]) {
         app_open_file_modal(app, PR_FMODAL_MOVE, tgt, NULL);
-    } else if (chosen == ACT_TOGGLE_PIN && tgt[0]) {
-        char perr[256] = {0};
-        (void)pr_ipc_toggle_pin(&app->ipc, tgt, perr, sizeof(perr));
     } else if (chosen == ACT_REVEAL && tgt[0]) {
         char abs_p[1280];
         snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, tgt);
@@ -4084,7 +4064,7 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
         app->left_panel   = pr_panel_find_view(app->root_panel, VIEW_FILES, NULL);
     }
 
-    /* Unified intra-app drag-and-drop completion (Files folder move, Chat attach/pin, Editor link/open) */
+    /* Unified intra-app drag-and-drop completion (Files folder move, Chat attach/mention, Editor link/open) */
     if (app->file_drag_armed && !ui->mouse_down) {
         if (app->file_drag_active && app->file_drag_src[0]) {
             if (app->file_drag_target == PR_FDROP_FILES_DIR) {
@@ -4095,9 +4075,8 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
                     snprintf(app->attached_image_path, sizeof(app->attached_image_path),
                              "%s/%s", app->workspace_root, app->file_drag_src);
                     app->attached_image_page = 0;
-                } else if (!pr_ipc_is_pinned(&app->ipc, app->file_drag_src)) {
-                    char perr[256] = {0};
-                    (void)pr_ipc_toggle_pin(&app->ipc, app->file_drag_src, perr, sizeof(perr));
+                } else {
+                    app_mention_file(app, app->file_drag_src);
                 }
                 ui->focus_key = pr_ui_hash("composer_edit");
             } else if (app->file_drag_target == PR_FDROP_EDITOR && !app->file_drag_is_dir) {
@@ -4141,8 +4120,7 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
                     app->vault_idx.dirty = true;
                     app->proj_index_dirty = true;
                     pr_app_refresh_dir(app);
-                    char perr[256] = {0};
-                    (void)pr_ipc_toggle_pin(&app->ipc, c_rel, perr, sizeof(perr));
+                    app_mention_file(app, c_rel);
                 }
             }
             ui->focus_key = pr_ui_hash("composer_edit");
@@ -4166,7 +4144,7 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
         char glbl[260];
         if (app->file_drag_target == PR_FDROP_CHAT) {
             snprintf(glbl, sizeof(glbl), "%s %s",
-                     is_image_or_pdf_path(app->file_drag_src) ? "Attach to Chat:" : "Pin for Nano:", bn);
+                     is_image_or_pdf_path(app->file_drag_src) ? "Attach to Chat:" : "Mention to Nano:", bn);
         } else if (app->file_drag_target == PR_FDROP_EDITOR) {
             bool drop_is_md = has_ext_ci(app->file_drag_src, ".md") || has_ext_ci(app->file_drag_src, ".markdown");
             bool can_wl = (app->viewer_mode == PR_VIEWER_TEXT && app->editor.is_markdown &&

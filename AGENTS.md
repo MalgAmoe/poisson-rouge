@@ -14,7 +14,7 @@ If a change renames or removes something mentioned here or in SPEC.md, update th
 4. **Only one thread may change conversation state at a time.**
    - Shared chat state is only touched while holding `ipc->mu`.
    - Only the `ctx_` functions change the context state, and only the worker thread sends the engine commands that change its context.
-   - Resets, workspace switches, sleeps and mount changes are blocked while Nano is busy.
+   - Resets, workspace switches, sleeps and loading or unloading memories are blocked while Nano is busy.
    - The socket is closed only after the reader thread has ended.
 5. **Quitting mid-reply drops the running turn, never user edits.** Unsaved edits are saved, or kept as a `.conflict` copy if the file changed on disk.
 6. **After an error, the context is either untouched or lost.** If nothing changed yet, keep the context and show the original error. If it failed halfway, reset the damaged state immediately and mark the context as lost.

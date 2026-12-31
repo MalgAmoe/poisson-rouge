@@ -191,13 +191,8 @@ static void *mock_restore_fail_server(void *arg) {
                          pos);
                 mock_write_all(cfd, resp);
             } else {
-                mock_write_all(cfd,
-                    "{\"ev\":\"tok\",\"id\":9,\"cls\":\"tool\",\"s\":\"[TOOL_CALLS]save_memory[ARGS]{\\\"name\\\":\\\"fail-mem\\\",\\\"content\\\":\\\"durable body\\\",\\\"load\\\":true}\"}\n");
-                pos += 20;
-                char resp[256];
-                snprintf(resp, sizeof(resp),
-                         "{\"ev\":\"done\",\"reason\":\"eos\",\"pos\":%u,\"generated\":20,\"think_toks\":0,\"think_gc_evicted\":0,\"tok_s\":20.0,\"hits\":10,\"misses\":0,\"spec_proposed\":0,\"spec_accepted\":0,\"phys_mib\":100.0,\"pressure\":1}\n",
-                         pos);
+                char resp[160];
+                snprintf(resp, sizeof(resp), "{\"ev\":\"done\",\"reason\":\"eos\",\"pos\":%u,\"generated\":1}\n", ++pos);
                 mock_write_all(cfd, resp);
             }
         } else if (strstr(line, "\"op\":\"checkpoint\"")) {
@@ -211,8 +206,6 @@ static void *mock_restore_fail_server(void *arg) {
             char resp[160];
             snprintf(resp, sizeof(resp), "{\"ev\":\"ok\",\"op\":\"checkpoint\",\"pos\":%u}\n", pos);
             mock_write_all(cfd, resp);
-        } else if (strstr(line, "\"op\":\"kv_save\"")) {
-            mock_write_all(cfd, "{\"ev\":\"ok\",\"op\":\"kv_save\",\"tokens\":119,\"ms\":1.0}\n");
         } else if (strstr(line, "\"op\":\"restore\"")) {
             ctx->saw_restore_fail++;
             mock_write_all(cfd, "{\"ev\":\"err\",\"msg\":\"simulated_restore_fail\"}\n");
@@ -345,12 +338,12 @@ int main(void) {
     exec_helper(&tools, "save_memory",
                 "{\"name\":\"overview\",\"title\":\"Test Overview\",\"content\":\"Key fact: BETA_DELTA\",\"load\":false}", &r);
     assert(r.ok && tools.memories_dirty);
-    assert(tools.n_mounted_memories == 0); /* explicit load=false stays on disk */
+    assert(tools.n_loaded_memories == 0); /* explicit load=false stays on disk */
     pr_tool_result_free(&r);
 
     exec_helper(&tools, "save_memory",
                 "{\"name\":\"overview\",\"content\":\"Second fact: GAMMA_OMEGA\",\"append\":true,\"load\":false}", &r);
-    assert(r.ok && tools.n_mounted_memories == 0);
+    assert(r.ok && tools.n_loaded_memories == 0);
     pr_tool_result_free(&r);
 
     /* Content starting with '# ' must NOT get a duplicate '# slug' prepended */
@@ -372,7 +365,7 @@ int main(void) {
     }
 
     exec_helper(&tools, "list_memories", "{}", &r);
-    assert(r.ok && strstr(r.output.data, "overview") != NULL && strstr(r.output.data, "[on disk]") != NULL);
+    assert(r.ok && strstr(r.output.data, "overview") != NULL && strstr(r.output.data, "[not loaded]") != NULL);
     pr_tool_result_free(&r);
 
     /* Trying read_file / file_map on a saved memory redirects clearly to load_memory */
@@ -396,6 +389,8 @@ int main(void) {
     pr_tools_build_system_prompt(&tools, &sysp);
     assert(sysp.data && strstr(sysp.data, "Saved memories for this workspace") == NULL);
     assert(strstr(sysp.data, "save_memory") == NULL);
+    assert(strstr(sysp.data, "file_map") == NULL && strstr(sysp.data, "read_tool_output") == NULL);
+    assert(strstr(sysp.data, "Your tools are switched off") != NULL);
     pr_buf_free(&sysp);
     tools.tools_enabled = true;
 
@@ -428,6 +423,18 @@ int main(void) {
         assert(mr > 0 && strstr(mbuf, "Folder Cleanup Rules") != NULL &&
                strstr(mbuf, "Keep originals in Archive/") != NULL);
 
+        /* The same name again: the memory keeps its text and the block stays in the summary */
+        char again[256] = "1. Goal\n\n[MEMORY: folder-rules | Folder Cleanup Rules]\n- Only this fact\n[/MEMORY]\n";
+        size_t alen = strlen(again);
+        assert(!pr_tools_extract_compaction_memory(&tools, again, &alen, slug_out, sizeof(slug_out)));
+        assert(slug_out[0] == '\0' && strstr(again, "- Only this fact") != NULL && alen == strlen(again));
+        mf = fopen(mp, "rb");
+        assert(mf != NULL);
+        memset(mbuf, 0, sizeof(mbuf));
+        mr = fread(mbuf, 1, sizeof(mbuf) - 1, mf);
+        fclose(mf);
+        assert(mr > 0 && strstr(mbuf, "Keep originals in Archive/") != NULL);
+
         /* Verify Summary: prefix is stripped cleanly in the 1-line index preview */
         pr_tools_build_system_prompt(&tools, &sysp);
         assert(sysp.data && strstr(sysp.data, "folder-rules: \"Folder Cleanup Rules\" — target dirs, duplicate policy, archive naming") != NULL);
@@ -437,30 +444,76 @@ int main(void) {
 
     /* load_memory / unload_memory + default save_memory (auto-loads!) + compaction vs reset clear */
     exec_helper(&tools, "load_memory", "{\"name\":\"overview.md\"}", &r);
-    assert(r.ok && tools.n_mounted_memories == 1 && tools.memory_mounts_dirty);
+    assert(r.ok && tools.n_loaded_memories == 1 && strstr(r.output.data, "Key fact: BETA_DELTA") != NULL);
     pr_tool_result_free(&r);
 
     exec_helper(&tools, "save_memory",
                 "{\"name\":\"scratch\",\"title\":\"Scratch\",\"content\":\"Temp map\"}", &r);
-    assert(r.ok && tools.n_mounted_memories == 2); /* load defaults to true */
+    assert(r.ok && tools.n_loaded_memories == 2); /* load defaults to true */
     pr_tool_result_free(&r);
 
-    /* Simulate KV mount ranges then unload_memory queues KV eviction */
-    tools.mounted_memories[0].mounted = true;
-    tools.mounted_memories[0].kv_start = 100;
-    tools.mounted_memories[0].kv_end = 220;
-    tools.mounted_memories[0].tokens = 120;
+    /* Give a memory a place in the context: unload_memory queues KV eviction */
+    tools.loaded_memories[0].in_context = true;
+    tools.loaded_memories[0].kv_start = 100;
+    tools.loaded_memories[0].kv_end = 220;
+    tools.loaded_memories[0].tokens = 120;
     exec_helper(&tools, "unload_memory", "{\"name\":\"overview\"}", &r);
-    assert(r.ok && tools.n_mounted_memories == 1 && tools.n_pending_unmounts == 1);
-    assert(tools.pending_unmount_start[0] == 100 && tools.pending_unmount_end[0] == 220);
+    assert(r.ok && tools.n_loaded_memories == 1 && tools.n_pending_unloads == 1);
+    assert(tools.pending_unload_start[0] == 100 && tools.pending_unload_end[0] == 220);
     pr_tool_result_free(&r);
 
-    /* Compaction clear preserves desired mounted list; session reset drops it */
-    tools.mounted_memories[0].mounted = true;
-    pr_tools_clear_memory_mounts(&tools, false);
-    assert(tools.n_mounted_memories == 1 && !tools.mounted_memories[0].mounted && tools.memory_mounts_dirty);
-    pr_tools_clear_memory_mounts(&tools, true);
-    assert(tools.n_mounted_memories == 0);
+    /* Compaction clear keeps the list of loaded memories; session reset drops it */
+    tools.loaded_memories[0].in_context = true;
+    pr_tools_clear_loaded_memories(&tools, false);
+    assert(tools.n_loaded_memories == 1 && !tools.loaded_memories[0].in_context);
+    pr_tools_clear_loaded_memories(&tools, true);
+    assert(tools.n_loaded_memories == 0);
+
+    /* Reading a loaded memory again must not hide that the text in the chat is an older version */
+    exec_helper(&tools, "load_memory", "{\"name\":\"overview\"}", &r);
+    assert(r.ok);
+    pr_tool_result_free(&r);
+    tools.loaded_memories[0].in_context = true;
+    size_t size_in_chat = tools.loaded_memories[0].size;
+    exec_helper(&tools, "save_memory", "{\"name\":\"overview\",\"append\":true,\"content\":\"Third fact\"}", &r);
+    assert(r.ok);
+    pr_tool_result_free(&r);
+    exec_helper(&tools, "load_memory", "{\"name\":\"overview\"}", &r);
+    assert(r.ok && strstr(r.output.data, "Third fact") != NULL);
+    assert(tools.loaded_memories[0].in_context && tools.loaded_memories[0].size == size_in_chat);
+    pr_tool_result_free(&r);
+    pr_tools_clear_loaded_memories(&tools, true);
+
+    /* Loaded memories share one limit; one that grows past it is unloaded, not lost */
+    {
+        char *args = malloc(20000);
+        assert(args != NULL);
+        const char *names[2] = { "big-a", "big-b" };
+        for (int i = 0; i < 2; i++) {
+            int n = snprintf(args, 20000, "{\"name\":\"%s\",\"content\":\"", names[i]);
+            memset(args + n, 'x', 17000);
+            strcpy(args + n + 17000, "\"}");
+            exec_helper(&tools, "save_memory", args, &r);
+            assert(r.ok && tools.n_loaded_memories == 1); /* big-b does not fit beside big-a */
+            pr_tool_result_free(&r);
+        }
+        assert(pr_tools_unload_memory(&tools, "big-a"));
+        exec_helper(&tools, "load_memory", "{\"name\":\"big-b\"}", &r);
+        assert(r.ok);
+        pr_tool_result_free(&r);
+        exec_helper(&tools, "load_memory", "{\"name\":\"overview\"}", &r);
+        assert(r.ok && tools.n_loaded_memories == 2);
+        pr_tool_result_free(&r);
+        int n = snprintf(args, 20000, "{\"name\":\"overview\",\"append\":true,\"content\":\"");
+        memset(args + n, 'y', 16000);
+        strcpy(args + n + 16000, "\"}");
+        exec_helper(&tools, "save_memory", args, &r);
+        assert(r.ok && strstr(r.output.data, "unloaded") != NULL && pr_tools_find_loaded_memory(&tools, "overview") < 0);
+        pr_tool_result_free(&r);
+        free(args);
+        pr_tools_clear_loaded_memories(&tools, true);
+        assert(pr_tools_delete_memory(&tools, "big-a") && pr_tools_delete_memory(&tools, "big-b"));
+    }
 
     /* UI-side delete_memory removes file cleanly */
     assert(pr_tools_delete_memory(&tools, "scratch"));
@@ -601,12 +654,14 @@ int main(void) {
         pr_str_append(&mock_ipc.turns[2].text, "Follow-up after trailing backslash", 34);
 
         PrSessionStore ss;
-        /* Persist active mounted memory across session save/load */
-        assert(pr_tools_save_memory_direct(&mock_ipc.tools, "plan", "Plan", "Step 1 done", false, true, NULL, 0));
-        mock_ipc.tools.mounted_memories[0].mounted = true;
-        mock_ipc.tools.mounted_memories[0].kv_start = 500;
-        mock_ipc.tools.mounted_memories[0].kv_end = 680;
-        mock_ipc.tools.mounted_memories[0].tokens = 180;
+        /* Persist loaded memory across session save/load */
+        exec_helper(&mock_ipc.tools, "save_memory", "{\"name\":\"plan\",\"content\":\"Step 1 done\"}", &r);
+        assert(r.ok && mock_ipc.tools.n_loaded_memories == 1);
+        pr_tool_result_free(&r);
+        mock_ipc.tools.loaded_memories[0].in_context = true;
+        mock_ipc.tools.loaded_memories[0].kv_start = 500;
+        mock_ipc.tools.loaded_memories[0].kv_end = 680;
+        mock_ipc.tools.loaded_memories[0].tokens = 180;
 
         pr_sessions_init(&ss, vault_dir);
         pr_sessions_new_thread(&ss, NULL);
@@ -621,11 +676,11 @@ int main(void) {
         assert(ss.count == 2 && strcmp(fork_id, saved_id) != 0);
 
         pr_ipc_reset(&mock_ipc);
-        assert(mock_ipc.n_turns == 0 && mock_ipc.tools.n_mounted_memories == 0);
+        assert(mock_ipc.n_turns == 0 && mock_ipc.tools.n_loaded_memories == 0);
         assert(pr_sessions_load(&ss, saved_id, &mock_ipc));
         assert(!mock_ipc.ctx_ready);
-        assert(mock_ipc.tools.n_mounted_memories == 1 &&
-               strcmp(mock_ipc.tools.mounted_memories[0].slug, "plan") == 0);
+        assert(mock_ipc.tools.n_loaded_memories == 1 &&
+               strcmp(mock_ipc.tools.loaded_memories[0].slug, "plan") == 0);
         assert(mock_ipc.n_turns == 3 &&
                strstr(mock_ipc.turns[1].text.data, "Core Idea.md") != NULL &&
                strcmp(mock_ipc.turns[2].text.data, "Follow-up after trailing backslash") == 0);
@@ -793,48 +848,21 @@ int main(void) {
         printf("[OK] concurrent-edit mtime guard + pre-compaction transcript spill (read-only safe)\n");
     }
 
-    /* 18. Durable App Data notes/kv dirs, Vault Markdown map, and pin_file/unpin_file persistence */
+    /* 18. Durable App Data notes/kv dirs, and Vault Markdown map */
     {
         /* Durable notes & kv live under PR_APP_DATA_DIR; ephemeral Seatbelt scratch stays in /tmp */
         assert(strstr(tools.memories_dir, test_app_data) != NULL);
         assert(strstr(tools.kv_dir, test_app_data) != NULL);
         assert(strstr(tools.scratch_dir, "/tmp/pr_research/") != NULL);
 
-        /* Pin sub/demo.txt via tool -> persisted in pins.json & shown in system prompt manifest */
-        exec_helper(&tools, "pin_file", "{\"path\":\"sub/demo.txt\"}", &r);
-        assert(r.ok && tools.n_pins == 1 && pr_tools_find_pin(&tools, "sub/demo.txt") == 0);
-        pr_tool_result_free(&r);
-
-        /* Oversized file (>96 KB) rejected cleanly with file_map hint */
-        char huge_p[512];
-        snprintf(huge_p, sizeof(huge_p), "%s/huge_ref.md", tmp_dir);
-        FILE *hf = fopen(huge_p, "wb");
-        assert(hf != NULL);
-        for (int k = 0; k < 12000; k++) fprintf(hf, "0123456789\n");
-        fclose(hf);
-        exec_helper(&tools, "pin_file", "{\"path\":\"huge_ref.md\"}", &r);
-        assert(!r.ok && strstr(r.output.data, "file_map(") != NULL);
-        pr_tool_result_free(&r);
-
-        /* System prompt includes Vault Markdown map AND plain pinned manifest (zero cartridge jargon!) */
+        /* System prompt includes the Vault Markdown map */
         PrBuf sp = {0};
         pr_tools_build_system_prompt(&tools, &sp);
         assert(strstr(sp.data, "Vault Markdown notes") != NULL);
         assert(strstr(sp.data, "chatgpt_long.md") != NULL);
-        assert(strstr(sp.data, "Pinned reference files loaded in memory: sub/demo.txt") != NULL);
-        assert(strstr(sp.data, "cartridge") == NULL);
         pr_buf_free(&sp);
 
-        /* Fresh PrTools instance reloads pins.json durably */
-        PrTools tools2;
-        pr_tools_init(&tools2, tmp_dir, false);
-        assert(tools2.n_pins == 1 && strcmp(tools2.pins[0].rel_path, "sub/demo.txt") == 0);
-        pr_tools_destroy(&tools2);
-
-        exec_helper(&tools, "unpin_file", "{\"path\":\"sub/demo.txt\"}", &r);
-        assert(r.ok && tools.n_pins == 0);
-        pr_tool_result_free(&r);
-        printf("[OK] durable AppData notes/kv + Vault Markdown map + pin_file/unpin_file persistence\n");
+        printf("[OK] durable AppData notes/kv + Vault Markdown map\n");
     }
 
     /* 19. Vault folder creation, rename, drag-move into subfolder & back to root, and safety guards */
@@ -872,16 +900,16 @@ int main(void) {
         assert(ipc != NULL);
         pr_ipc_init(ipc, NULL, "/tmp/pr_test_unused.sock", tmp_dir);
 
-        /* Create a memory file so mounted_memories round-trip can be verified */
+        /* Create a memory file so loaded_memories round-trip can be verified */
         exec_helper(&ipc->tools, "save_memory",
                     "{\"name\":\"ckpt-test\",\"content\":\"Summary: test\\n- fact 1\",\"load\":true}", &r);
         assert(r.ok);
         pr_tool_result_free(&r);
-        assert(ipc->tools.n_mounted_memories == 1);
-        ipc->tools.mounted_memories[0].mounted  = true;
-        ipc->tools.mounted_memories[0].kv_start = 2900;
-        ipc->tools.mounted_memories[0].kv_end   = 3100;
-        ipc->tools.mounted_memories[0].tokens   = 200;
+        assert(ipc->tools.n_loaded_memories == 1);
+        ipc->tools.loaded_memories[0].in_context  = true;
+        ipc->tools.loaded_memories[0].kv_start = 2900;
+        ipc->tools.loaded_memories[0].kv_end   = 3100;
+        ipc->tools.loaded_memories[0].tokens   = 200;
 
         ipc->pos = 3632;
         ipc->n_turns = 2;
@@ -912,9 +940,9 @@ int main(void) {
         assert(pr_sessions_load(&st, saved_id, ipc));
         assert(ipc->ctx_ckpt[0] == '\0');
         assert(!ipc->ctx_ready);
-        /* Memory remains queued for clean .prkv remount, NOT keeping stale KV offsets */
-        assert(ipc->tools.n_mounted_memories == 1);
-        assert(!ipc->tools.mounted_memories[0].mounted);
+        /* The memory stays loaded, but its text has to go in again */
+        assert(ipc->tools.n_loaded_memories == 1);
+        assert(!ipc->tools.loaded_memories[0].in_context);
 
         /* Case B: Corrupt magic header MUST be rejected */
         cf = fopen(ckpt_path, "wb");
@@ -925,7 +953,7 @@ int main(void) {
         assert(pr_sessions_load(&st, saved_id, ipc));
         assert(ipc->ctx_ckpt[0] == '\0');
 
-        /* Case C: Valid matching .prckpt (n_tokens=3632 == json pos=3632) is accepted + mounts preserved */
+        /* Case C: Valid matching .prckpt (n_tokens=3632 == json pos=3632) is accepted + loaded memories preserved */
         cf = fopen(ckpt_path, "wb");
         assert(cf != NULL);
         uint32_t ok_hdr[3] = { 0x54504B43U, 1u, 3632u };
@@ -937,10 +965,10 @@ int main(void) {
 
         assert(pr_sessions_load(&st, saved_id, ipc));
         assert(strcmp(ipc->ctx_ckpt, ckpt_path) == 0);
-        assert(ipc->tools.n_mounted_memories == 1);
-        assert(ipc->tools.mounted_memories[0].mounted);
-        assert(ipc->tools.mounted_memories[0].kv_start == 2900);
-        assert(ipc->tools.mounted_memories[0].kv_end == 3100);
+        assert(ipc->tools.n_loaded_memories == 1);
+        assert(ipc->tools.loaded_memories[0].in_context);
+        assert(ipc->tools.loaded_memories[0].kv_start == 2900);
+        assert(ipc->tools.loaded_memories[0].kv_end == 3100);
 
         pr_ipc_destroy(ipc);
         free(ipc);
@@ -1200,72 +1228,7 @@ int main(void) {
         printf("[OK] shared pr_fs_write_atomic (mode bits, conflict refusal, error handling)\n");
     }
 
-    /* 24. Mid-turn .prkv restore failure skips stale tool_gc evictions and session checkpoint overwrite */
-    {
-        char sock_p[104];
-        snprintf(sock_p, sizeof(sock_p), "/tmp/pr_mock_rf_%d.sock", (int)getpid());
-        unlink(sock_p);
-        int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
-        assert(lfd >= 0);
-        struct sockaddr_un addr;
-        memset(&addr, 0, sizeof(addr));
-        addr.sun_family = AF_UNIX;
-        snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_p);
-        assert(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
-        assert(listen(lfd, 1) == 0);
-
-        MockRestoreFailCtx mctx = {0};
-        mctx.listen_fd = lfd;
-        snprintf(mctx.sess_ckpt_path, sizeof(mctx.sess_ckpt_path), "%s/sess_guard_test.prckpt", tmp_dir);
-
-        pthread_t sth;
-        assert(pthread_create(&sth, NULL, mock_restore_fail_server, &mctx) == 0);
-
-        PrIpc *ipc3 = calloc(1, sizeof(PrIpc));
-        assert(ipc3 != NULL);
-        pr_ipc_init(ipc3, NULL, sock_p, tmp_dir);
-        assert(pr_ipc_connect(ipc3));
-
-        /* Pretend base state + a previous turn's deferred pending_gc exist at stale positions */
-        pthread_mutex_lock(&ipc3->mu);
-        ipc3->ctx_ready = true;
-        ipc3->sys_tokens = 2500;
-        ipc3->pos = 15000;
-        ipc3->has_pending_gc = true;
-        ipc3->pending_gc_start = 40;
-        ipc3->pending_gc_end = 90; /* <= 120 so stale tool_gc WOULD fire if unguarded! */
-        ipc3->pending_gc_turn_idx = 0;
-        pthread_mutex_unlock(&ipc3->mu);
-        pr_ipc_set_session_ckpt(ipc3, mctx.sess_ckpt_path);
-
-        assert(pr_ipc_send_user_message(ipc3, "save memory and trigger restore fail"));
-        for (int wait_i = 0; wait_i < 200; wait_i++) {
-            pthread_mutex_lock(&ipc3->mu);
-            bool busy = ipc3->agent_busy;
-            pthread_mutex_unlock(&ipc3->mu);
-            if (!busy) break;
-            usleep(10000);
-        }
-
-        pthread_mutex_lock(&ipc3->mu);
-        assert(!ipc3->agent_busy);
-        assert(!ipc3->ctx_ready);
-        assert(!ipc3->has_pending_gc);
-        pthread_mutex_unlock(&ipc3->mu);
-
-        pr_ipc_destroy(ipc3);
-        free(ipc3);
-        pthread_join(sth, NULL);
-        close(lfd);
-        unlink(sock_p);
-
-        assert(mctx.saw_restore_fail == 1);
-        assert(mctx.saw_kv_evict == 0);
-        assert(mctx.saw_session_ckpt == 0);
-        printf("[OK] mid-turn .prkv restore failure skips stale tool_gc and session ckpt overwrite\n");
-    }
-
-    /* 25. Shared pr_fs_copy_file_atomic + atomic pins/spill failure handling (Rules 2-3) */
+    /* 25. Shared pr_fs_copy_file_atomic + atomic spill failure handling (Rules 2-3) */
     {
         char src_p[512], dst_p[512];
         snprintf(src_p, sizeof(src_p), "%s/copy_src.bin", tmp_dir);
@@ -1283,22 +1246,16 @@ int main(void) {
         assert(!pr_fs_copy_file_atomic(bad_src, bad_dst, false));
         assert(access(bad_dst, F_OK) != 0);
 
-        /* pr_tools_save_pins returns false & pr_tools_pin_file rolls back if research_dir is unwritable */
-        PrTools ro_pins;
-        pr_tools_init(&ro_pins, tmp_dir, false);
-        snprintf(ro_pins.research_dir, sizeof(ro_pins.research_dir), "%s/copy_src.bin/impossible", tmp_dir);
-        char perr[128] = {0};
-        assert(!pr_tools_pin_file(&ro_pins, "sub/demo.txt", perr, sizeof(perr)));
-        assert(ro_pins.n_pins == 0);
-
+        PrTools ro;
+        pr_tools_init(&ro, tmp_dir, false);
         /* pr_tools_save_spill returns 0 cleanly when scratch_dir is unwritable */
-        snprintf(ro_pins.scratch_dir, sizeof(ro_pins.scratch_dir), "%s/copy_src.bin/impossible", tmp_dir);
-        assert(pr_tools_save_spill(&ro_pins, "hello", 5) == 0);
-        pr_tools_destroy(&ro_pins);
-        printf("[OK] pr_fs_copy_file_atomic + atomic pins/spill rollback on I/O failure\n");
+        snprintf(ro.scratch_dir, sizeof(ro.scratch_dir), "%s/copy_src.bin/impossible", tmp_dir);
+        assert(pr_tools_save_spill(&ro, "hello", 5) == 0);
+        pr_tools_destroy(&ro);
+        printf("[OK] pr_fs_copy_file_atomic + spill failure on I/O error\n");
     }
 
-    /* 26. save_memory Rule 1 (unread / concurrent edit) & Rule 2 (>64 KiB append) guards */
+    /* 26. save_memory Rule 1 (unread / concurrent edit) & Rule 2 (> 32 KiB append) guards */
     {
         /* Pre-existing memory on disk not yet loaded in a fresh PrTools refuses overwrite (append=false) */
         char ext_mem[640];
@@ -1320,7 +1277,7 @@ int main(void) {
         assert(!r.ok && strstr(r.output.data, "modified on disk") != NULL);
         pr_tool_result_free(&r);
 
-        /* Oversized existing memory (>64 KiB) refuses append=true without silently clamping/truncating */
+        /* Oversized existing memory (> 32 KiB) refuses append=true without silently clamping/truncating */
         char big_mem[640];
         snprintf(big_mem, sizeof(big_mem), "%s/oversized.md", tools.memories_dir);
         size_t over_sz = PR_MEMORY_MAX_BYTES + 2048;
@@ -1340,7 +1297,7 @@ int main(void) {
 
         assert(pr_tools_delete_memory(&tools, "preexisting"));
         assert(pr_tools_delete_memory(&tools, "oversized"));
-        printf("[OK] save_memory Rule 1 (unread/concurrent edit) & Rule 2 (>64 KiB append) guards\n");
+        printf("[OK] save_memory Rule 1 (unread/concurrent edit) & Rule 2 (> 32 KiB append) guards\n");
     }
 
     /* 27. Compaction rollback restore failure marks the context lost & honest warning (Rule 3) */
@@ -1404,7 +1361,7 @@ int main(void) {
         printf("[OK] compaction rollback restore failure marks the context lost with honest warning\n");
     }
 
-    /* 28. Rule 4 PrIpc ownership guards: busy & turn_finished_flag block reset/workspace/sleep/mounts */
+    /* 28. Rule 4 PrIpc ownership guards: busy & turn_finished_flag block reset/workspace/sleep/memory changes */
     {
         PrIpc *ipc5 = calloc(1, sizeof(PrIpc));
         assert(ipc5 != NULL);
@@ -1417,11 +1374,9 @@ int main(void) {
         pthread_mutex_lock(&ipc5->mu);
         ipc5->agent_busy = true;
         pthread_mutex_unlock(&ipc5->mu);
-        char perr[128] = {0};
         assert(!pr_ipc_reset(ipc5));
         assert(!pr_ipc_set_workspace(ipc5, tmp_dir));
         assert(!pr_ipc_sleep_engine(ipc5));
-        assert(!pr_ipc_toggle_pin(ipc5, "sub/demo.txt", perr, sizeof(perr)));
         assert(!pr_ipc_toggle_memory_load(ipc5, "overview"));
         assert(!pr_ipc_delete_memory(ipc5, "overview"));
         assert(ipc5->n_turns == 1);
@@ -1567,6 +1522,7 @@ int main(void) {
         MockRestoreFailCtx mctx = {0};
         mctx.listen_fd = lfd;
         mctx.mode_midturn_compact_lost = true;
+        snprintf(mctx.sess_ckpt_path, sizeof(mctx.sess_ckpt_path), "%s/sess_guard_test.prckpt", tmp_dir);
 
         pthread_t sth;
         assert(pthread_create(&sth, NULL, mock_restore_fail_server, &mctx) == 0);
@@ -1580,7 +1536,12 @@ int main(void) {
         ipc8->sys_tokens = 2500;
         ipc8->pos = 10000;
         ipc8->max_seq = 65536;
+        ipc8->has_pending_gc = true; /* tool outputs of the previous turn: these positions are wrong once the context is lost */
+        ipc8->pending_gc_start = 40;
+        ipc8->pending_gc_end = 90;
+        ipc8->pending_gc_turn_idx = 0;
         pthread_mutex_unlock(&ipc8->mu);
+        pr_ipc_set_session_ckpt(ipc8, mctx.sess_ckpt_path);
 
         assert(pr_ipc_send_user_message(ipc8, "list dir and hit mid-turn compact failure"));
         for (int wait_i = 0; wait_i < 200; wait_i++) {
@@ -1594,6 +1555,7 @@ int main(void) {
         pthread_mutex_lock(&ipc8->mu);
         assert(!ipc8->agent_busy);
         assert(!ipc8->ctx_ready);
+        assert(!ipc8->has_pending_gc);
         pthread_mutex_unlock(&ipc8->mu);
 
         pr_ipc_destroy(ipc8);
@@ -1605,6 +1567,8 @@ int main(void) {
         /* Exactly 2 generate calls: step 0 tool call + step 1 compaction summary (NOT a 3rd broken-KV step!) */
         assert(mctx.saw_restore_fail == 1);
         assert(mctx.saw_gen_calls == 2);
+        assert(mctx.saw_kv_evict == 0);
+        assert(mctx.saw_session_ckpt == 0);
         printf("[OK] reset/load clear read_stamps & mid-turn compaction KV loss halts tool loop\n");
     }
 
@@ -1849,7 +1813,7 @@ int main(void) {
         printf("[OK] sync_session_kv skips oversized turns & .prckpt LRU prunes oldest beyond 3\n");
     }
 
-    /* 34. Engine flush_pending_failed error marks the context lost & clears mounts (Rule 6) */
+    /* 34. Engine flush_pending_failed error marks the context lost & clears loaded memories (Rule 6) */
     {
         char sock_p[104];
         snprintf(sock_p, sizeof(sock_p), "/tmp/pr_mock_fpf_%d.sock", (int)getpid());

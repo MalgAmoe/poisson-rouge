@@ -780,7 +780,7 @@ float pr_ui_text_edit_preferred_height(PrUi *ui, const PrTextEdit *ed, float box
     return h;
 }
 
-static void text_edit_insert(PrTextEdit *ed, const char *s, size_t n) {
+void pr_text_edit_insert(PrTextEdit *ed, const char *s, size_t n) {
     if (!ed->buf || !s || n == 0) return;
     if (ed->sel_anchor != ed->cursor) text_edit_delete_sel(ed);
     if (ed->len + n + 1 >= ed->cap) {
@@ -970,7 +970,7 @@ bool pr_ui_text_edit(
             if (ui->events_taken[i]) continue;
             PrEvent *e = &ui->events[i];
             if (e->kind == PR_EV_TEXT) {
-                text_edit_insert(ed, e->text, strlen(e->text));
+                pr_text_edit_insert(ed, e->text, strlen(e->text));
                 caret_moved = true;
                 ui->events_taken[i] = true;
             } else if (e->kind == PR_EV_KEY_DOWN) {
@@ -980,7 +980,7 @@ bool pr_ui_text_edit(
                 bool ctrl  = (e->mods & PR_MOD_CTRL) != 0;
                 if (e->key == PR_KEY_ENTER) {
                     if (multiline && shift) {
-                        text_edit_insert(ed, "\n", 1);
+                        pr_text_edit_insert(ed, "\n", 1);
                         caret_moved = true;
                     } else {
                         submitted = true;
@@ -1165,7 +1165,7 @@ bool pr_ui_text_edit(
                 } else if (e->key == PR_KEY_V && cmd) {
                     char *clip_txt = pr_plat_clipboard_get();
                     if (clip_txt) {
-                        text_edit_insert(ed, clip_txt, strlen(clip_txt));
+                        pr_text_edit_insert(ed, clip_txt, strlen(clip_txt));
                         free(clip_txt);
                         caret_moved = true;
                     }

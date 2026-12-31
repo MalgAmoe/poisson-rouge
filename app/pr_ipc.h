@@ -229,8 +229,6 @@ bool pr_ipc_sleep_engine(PrIpc *ipc);
 void pr_ipc_set_active_note(PrIpc *ipc, const char *rel_path);
 void pr_ipc_set_effort(PrIpc *ipc, const char *effort);
 void pr_ipc_set_spawn_max_seq(PrIpc *ipc, uint32_t max_seq);
-bool pr_ipc_is_pinned(PrIpc *ipc, const char *rel_path);
-bool pr_ipc_toggle_pin(PrIpc *ipc, const char *rel_path, char *err, size_t err_cap);
 bool pr_ipc_toggle_memory_load(PrIpc *ipc, const char *name_or_slug);
 bool pr_ipc_delete_memory(PrIpc *ipc, const char *name_or_slug);
 void pr_ipc_note_tool_mutation(PrIpc *ipc, const char *tool_name, const PrToolResult *tres);
