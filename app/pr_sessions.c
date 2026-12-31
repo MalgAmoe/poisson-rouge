@@ -186,6 +186,73 @@ static void derive_title_from_turns(const PrIpc *ipc, char *out, size_t cap) {
     snprintf(out, cap, "Untitled Thread");
 }
 
+/* Keep at most PR_MAX_HOT_CKPTS per workspace (~1.9 GiB at 64K) while preserving all .json transcripts */
+#define PR_MAX_HOT_CKPTS 3
+
+typedef struct {
+    char    path[1024];
+    int64_t mtime_sec;
+    int64_t mtime_nsec;
+} CkptEntry;
+
+static int cmp_ckpt_newest(const void *a, const void *b) {
+    const CkptEntry *ca = (const CkptEntry *)a;
+    const CkptEntry *cb = (const CkptEntry *)b;
+    if (ca->mtime_sec != cb->mtime_sec) return (cb->mtime_sec > ca->mtime_sec) ? 1 : -1;
+    if (ca->mtime_nsec != cb->mtime_nsec) return (cb->mtime_nsec > ca->mtime_nsec) ? 1 : -1;
+    return 0;
+}
+
+static void prune_old_session_ckpts(const PrSessionStore *st) {
+    if (!st || !st->kv_dir[0]) return;
+    DIR *d = opendir(st->kv_dir);
+    if (!d) return;
+
+    char active_name[96] = {0};
+    if (!st->is_quick_ask && st->active_id[0]) {
+        snprintf(active_name, sizeof(active_name), "sess_%s.prckpt", st->active_id);
+    }
+
+    CkptEntry *entries = NULL;
+    size_t count = 0, cap = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        size_t l = strlen(de->d_name);
+        if (l <= 12 || strncmp(de->d_name, "sess_", 5) != 0 ||
+            strcmp(de->d_name + l - 7, ".prckpt") != 0) {
+            continue;
+        }
+        if (active_name[0] && strcmp(de->d_name, active_name) == 0) continue;
+
+        char full[1024];
+        snprintf(full, sizeof(full), "%s/%s", st->kv_dir, de->d_name);
+        struct stat sb;
+        if (stat(full, &sb) != 0 || !S_ISREG(sb.st_mode)) continue;
+
+        if (count >= cap) {
+            size_t ncap = cap ? cap * 2u : 16u;
+            CkptEntry *ne = realloc(entries, ncap * sizeof(CkptEntry));
+            if (!ne) break;
+            entries = ne;
+            cap = ncap;
+        }
+        snprintf(entries[count].path, sizeof(entries[count].path), "%s", full);
+        entries[count].mtime_sec  = (int64_t)sb.st_mtimespec.tv_sec;
+        entries[count].mtime_nsec = (int64_t)sb.st_mtimespec.tv_nsec;
+        count++;
+    }
+    closedir(d);
+
+    size_t keep_others = active_name[0] ? (size_t)(PR_MAX_HOT_CKPTS - 1) : (size_t)PR_MAX_HOT_CKPTS;
+    if (count > keep_others) {
+        qsort(entries, count, sizeof(CkptEntry), cmp_ckpt_newest);
+        for (size_t i = keep_others; i < count; i++) {
+            (void)unlink(entries[i].path);
+        }
+    }
+    free(entries);
+}
+
 bool pr_sessions_save_active(PrSessionStore *st, PrIpc *ipc, char *out_ckpt_path, size_t ckpt_cap) {
     if (out_ckpt_path && ckpt_cap > 0) out_ckpt_path[0] = '\0';
     if (!st || !ipc || st->is_quick_ask) return false;
@@ -270,6 +337,7 @@ bool pr_sessions_save_active(PrSessionStore *st, PrIpc *ipc, char *out_ckpt_path
     if (out_ckpt_path && ckpt_cap > 0) {
         pr_sessions_ckpt_path(st, st->active_id, out_ckpt_path, ckpt_cap);
     }
+    prune_old_session_ckpts(st);
     pr_sessions_refresh(st);
     return true;
 }

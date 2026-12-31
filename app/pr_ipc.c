@@ -1594,27 +1594,56 @@ static bool sync_session_kv(PrIpc *ipc, int replay_limit) {
 
     TailTurnSnap *snaps = NULL;
     int n_snaps = 0;
+    uint32_t mseq = 32768u;
+    uint32_t cur_pos = 0;
     pthread_mutex_lock(&ipc->mu);
     int lim = (replay_limit >= 0 && replay_limit <= ipc->n_turns) ? replay_limit : ipc->n_turns;
-    uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
+    mseq = ipc->max_seq ? ipc->max_seq : 32768u;
+    cur_pos = ipc->pos;
     size_t char_budget = (size_t)(mseq * 2u); /* ~50% of KV window in chars */
+    size_t max_turn_chars = char_budget / 2u;
+    if (max_turn_chars < 512u) max_turn_chars = 512u;
     size_t used_chars = 0;
-    int start_idx = lim;
+    bool keep[PR_MAX_TURNS];
+    memset(keep, 0, sizeof(keep));
+    bool skipped_turn[PR_MAX_TURNS];
+    memset(skipped_turn, 0, sizeof(skipped_turn));
+
     for (int i = lim - 1; i >= 0; i--) {
         size_t tl = ipc->turns[i].text.len;
-        if (used_chars + tl > char_budget && start_idx < lim) break;
+        if (tl == 0) continue;
+        /* Skip individual oversized turns (e.g. an earlier context_overflow message)
+         * instead of breaking and dropping earlier valid conversation turns! */
+        if (tl > max_turn_chars) {
+            skipped_turn[i] = true;
+            continue;
+        }
+        if (used_chars + tl > char_budget) break;
         used_chars += tl;
-        start_idx = i;
+        keep[i] = true;
         /* Stop at the latest compaction handoff card — everything before it is already summarized */
         if (ipc->turns[i].role == PR_TURN_SYSTEM_NOTE) break;
     }
-    while (start_idx < lim && ipc->turns[start_idx].role == PR_TURN_ASSISTANT) start_idx++;
+    /* Drop any assistant turn paired directly with a skipped oversized user turn, and any leading assistant */
+    for (int i = 0; i + 1 < lim; i++) {
+        if (skipped_turn[i] && ipc->turns[i].role == PR_TURN_USER &&
+            ipc->turns[i + 1].role == PR_TURN_ASSISTANT) {
+            keep[i + 1] = false;
+        }
+    }
+    for (int i = 0; i < lim; i++) {
+        if (!keep[i]) continue;
+        if (ipc->turns[i].role == PR_TURN_ASSISTANT) keep[i] = false;
+        else break;
+    }
 
-    if (lim > start_idx) {
-        snaps = calloc((size_t)(lim - start_idx), sizeof(TailTurnSnap));
+    int kept_count = 0;
+    for (int i = 0; i < lim; i++) if (keep[i]) kept_count++;
+    if (kept_count > 0) {
+        snaps = calloc((size_t)kept_count, sizeof(TailTurnSnap));
         if (snaps) {
-            for (int i = start_idx; i < lim; i++) {
-                if (ipc->turns[i].text.len == 0) continue;
+            for (int i = 0; i < lim; i++) {
+                if (!keep[i]) continue;
                 snaps[n_snaps].role = ipc->turns[i].role;
                 snaps[n_snaps].len  = ipc->turns[i].text.len;
                 snaps[n_snaps].text = malloc(snaps[n_snaps].len + 1);
@@ -1630,21 +1659,27 @@ static bool sync_session_kv(PrIpc *ipc, int replay_limit) {
     pr_plat_wakeup(ipc->plat);
 
     if (n_snaps > 0) {
+        uint32_t max_replay_toks = (mseq > cur_pos + 1024u) ? (mseq - cur_pos - 1024u) : 0u;
         TokVec rids = {0};
         bool tok_ok = true;
         for (int i = 0; i < n_snaps && tok_ok; i++) {
+            TokVec tid = {0};
             if (snaps[i].role == PR_TURN_USER || snaps[i].role == PR_TURN_SYSTEM_NOTE) {
-                tokvec_push(&rids, TOK_INST);
-                tok_ok = rpc_tokenize(ipc, snaps[i].text, snaps[i].len, &rids);
-                tokvec_push(&rids, TOK_INST_END);
+                tokvec_push(&tid, TOK_INST);
+                tok_ok = rpc_tokenize(ipc, snaps[i].text, snaps[i].len, &tid);
+                tokvec_push(&tid, TOK_INST_END);
                 if (tok_ok && snaps[i].role == PR_TURN_SYSTEM_NOTE) {
-                    tok_ok = rpc_tokenize(ipc, "Understood.", 11, &rids);
-                    tokvec_push(&rids, TOK_EOS);
+                    tok_ok = rpc_tokenize(ipc, "Understood.", 11, &tid);
+                    tokvec_push(&tid, TOK_EOS);
                 }
             } else if (snaps[i].role == PR_TURN_ASSISTANT) {
-                tok_ok = rpc_tokenize(ipc, snaps[i].text, snaps[i].len, &rids);
-                tokvec_push(&rids, TOK_EOS);
+                tok_ok = rpc_tokenize(ipc, snaps[i].text, snaps[i].len, &tid);
+                tokvec_push(&tid, TOK_EOS);
             }
+            if (tok_ok && tid.len > 0 && rids.len + tid.len <= max_replay_toks) {
+                for (size_t k = 0; k < tid.len; k++) tokvec_push(&rids, tid.data[k]);
+            }
+            tokvec_free(&tid);
         }
         bool app_ok = tok_ok && (rids.len == 0 || rpc_append_ids(ipc, rids.data, rids.len, false));
         tokvec_free(&rids);

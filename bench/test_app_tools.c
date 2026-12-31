@@ -38,11 +38,14 @@ typedef struct {
     int  saw_empty_tool_append;
     int  saw_gen_calls;
     int  saw_append_calls;
+    int  saw_turn1_replayed;
+    int  saw_oversized_replayed;
     bool mode_compact_rollback_fail;
     bool mode_utf8_and_tok_fail;
     bool mode_midturn_compact_lost;
     bool mode_gen_reason_error;
     bool mode_overflow_and_img_fail;
+    bool mode_replay_skip_oversized;
 } MockRestoreFailCtx;
 
 static void mock_write_all(int fd, const char *s) {
@@ -65,11 +68,16 @@ static void *mock_restore_fail_server(void *arg) {
     uint32_t pos = 15000;
     while (fgets(line, sizeof(line), rf)) {
         if (strstr(line, "\"op\":\"status\"")) {
+            uint32_t mseq = ctx->mode_replay_skip_oversized ? 8192u : 65536u;
             char resp[256];
-            snprintf(resp, sizeof(resp), "{\"ev\":\"status\",\"pos\":%u,\"max_seq\":65536,\"phys_mib\":100.0,\"pressure\":1}\n", pos);
+            snprintf(resp, sizeof(resp), "{\"ev\":\"status\",\"pos\":%u,\"max_seq\":%u,\"phys_mib\":100.0,\"pressure\":1}\n", pos, mseq);
             mock_write_all(cfd, resp);
         } else if (strstr(line, "\"op\":\"tokenize\"")) {
-            if (ctx->mode_utf8_and_tok_fail) {
+            if (ctx->mode_replay_skip_oversized) {
+                if (strstr(line, "KEEP_TURN_ONE_MARKER")) ctx->saw_turn1_replayed++;
+                if (strstr(line, "OVERSIZED_PAYLOAD_MARKER")) ctx->saw_oversized_replayed++;
+                mock_write_all(cfd, "{\"ev\":\"ok\",\"op\":\"tokenize\",\"ids\":[10,11,12]}\n");
+            } else if (ctx->mode_utf8_and_tok_fail) {
                 if (strstr(line, "\xEF\xBF\xBD")) ctx->saw_utf8_repl++;
                 if (strchr(line, (char)0xE9) != NULL) ctx->saw_raw_latin1++;
                 if (strstr(line, "Caf")) {
@@ -137,6 +145,11 @@ static void *mock_restore_fail_server(void *arg) {
                 pos = 0;
                 mock_write_all(cfd,
                     "{\"ev\":\"done\",\"reason\":\"error\",\"pos\":0,\"generated\":1,\"think_toks\":0,\"think_gc_evicted\":0,\"tok_s\":10.0,\"hits\":1,\"misses\":0,\"spec_proposed\":0,\"spec_accepted\":0,\"phys_mib\":100.0,\"pressure\":1}\n");
+            } else if (ctx->mode_replay_skip_oversized) {
+                mock_write_all(cfd, "{\"ev\":\"tok\",\"id\":9,\"cls\":\"content\",\"s\":\"ok\"}\n");
+                pos += 2;
+                mock_write_all(cfd,
+                    "{\"ev\":\"done\",\"reason\":\"eos\",\"pos\":200,\"generated\":2,\"think_toks\":0,\"think_gc_evicted\":0,\"tok_s\":20.0,\"hits\":10,\"misses\":0,\"spec_proposed\":0,\"spec_accepted\":0,\"phys_mib\":100.0,\"pressure\":1}\n");
             } else if (ctx->mode_utf8_and_tok_fail) {
                 mock_write_all(cfd,
                     "{\"ev\":\"tok\",\"id\":9,\"cls\":\"tool\",\"s\":\"[TOOL_CALLS]read_file[ARGS]{\\\"path\\\":\\\"latin1.txt\\\"}\"}\n");
@@ -1708,6 +1721,107 @@ int main(void) {
         unlink(sock_p);
         assert(mctx.saw_gen_calls == 0);
         printf("[OK] context_overflow preserves KV & prefill_image_failed marks kv_needs_sync and halts\n");
+    }
+
+    /* 33. sync_session_kv skips oversized turn without dropping Turn 1; session .prckpt LRU caps at 3 */
+    {
+        /* Part A: replay from transcript with an oversized turn in the middle still replays Turn 1 */
+        char sock_p[104];
+        snprintf(sock_p, sizeof(sock_p), "/tmp/pr_mock_rep_%d.sock", (int)getpid());
+        unlink(sock_p);
+        int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        assert(lfd >= 0);
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_p);
+        assert(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+        assert(listen(lfd, 1) == 0);
+
+        MockRestoreFailCtx mctx = {0};
+        mctx.listen_fd = lfd;
+        mctx.mode_replay_skip_oversized = true;
+        pthread_t sth;
+        assert(pthread_create(&sth, NULL, mock_restore_fail_server, &mctx) == 0);
+
+        PrIpc *ipc11 = calloc(1, sizeof(PrIpc));
+        assert(ipc11 != NULL);
+        pr_ipc_init(ipc11, NULL, sock_p, tmp_dir);
+        assert(pr_ipc_connect(ipc11));
+
+        /* Build transcript: Turn 0 (KEEP_TURN_ONE_MARKER), Turn 1 (reply), Turn 2 (huge 20KB > 8KB budget), Turn 3 (diag) */
+        pthread_mutex_lock(&ipc11->mu);
+        ipc11->max_seq = 8192;
+        ipc11->kv_needs_sync = true;
+        ipc11->base_initialized = false;
+        ipc11->n_turns = 4;
+        ipc11->turns[0].role = PR_TURN_USER;
+        pr_str_append(&ipc11->turns[0].text, "KEEP_TURN_ONE_MARKER hello", 26);
+        ipc11->turns[1].role = PR_TURN_ASSISTANT;
+        pr_str_append(&ipc11->turns[1].text, "reply one", 9);
+        ipc11->turns[2].role = PR_TURN_USER;
+        pr_str_append(&ipc11->turns[2].text, "OVERSIZED_PAYLOAD_MARKER ", 25);
+        char pad[1024];
+        memset(pad, 'Z', sizeof(pad));
+        for (int pi = 0; pi < 20; pi++) pr_str_append(&ipc11->turns[2].text, pad, sizeof(pad));
+        ipc11->turns[3].role = PR_TURN_ASSISTANT;
+        pr_str_append(&ipc11->turns[3].text, "[Model ended turn without a text reply]", 39);
+        pthread_mutex_unlock(&ipc11->mu);
+
+        assert(pr_ipc_send_user_message(ipc11, "normal follow-up"));
+        for (int wait_i = 0; wait_i < 200; wait_i++) {
+            pthread_mutex_lock(&ipc11->mu);
+            bool busy = ipc11->agent_busy;
+            pthread_mutex_unlock(&ipc11->mu);
+            if (!busy) break;
+            usleep(10000);
+        }
+        pr_ipc_destroy(ipc11);
+        free(ipc11);
+        pthread_join(sth, NULL);
+        close(lfd);
+        unlink(sock_p);
+
+        assert(mctx.saw_turn1_replayed >= 1);
+        assert(mctx.saw_oversized_replayed == 0);
+
+        /* Part B: saving 5 threads with .prckpt files keeps only the 3 newest .prckpt files & all 5 .json files */
+        char lru_vault[512];
+        snprintf(lru_vault, sizeof(lru_vault), "%s/lru_vault", tmp_dir);
+        mkdir(lru_vault, 0755);
+        PrIpc *ipc12 = calloc(1, sizeof(PrIpc));
+        assert(ipc12 != NULL);
+        pr_ipc_init(ipc12, NULL, "/tmp/pr_test_unused12.sock", lru_vault);
+        ipc12->pos = 100;
+        ipc12->n_turns = 1;
+        ipc12->turns[0].role = PR_TURN_USER;
+        pr_str_append(&ipc12->turns[0].text, "thread body", 11);
+
+        PrSessionStore ss_lru;
+        pr_sessions_init(&ss_lru, ipc12->tools.workspace_real);
+        char ckpts[5][1024];
+        for (int ti = 0; ti < 5; ti++) {
+            char ttl[32];
+            snprintf(ttl, sizeof(ttl), "LRU Thread %d", ti);
+            pr_sessions_new_thread(&ss_lru, ttl);
+            assert(pr_sessions_save_active(&ss_lru, ipc12, ckpts[ti], sizeof(ckpts[ti])));
+            uint32_t hdr[3] = { 0x54504B43U, 1u, 100u };
+            assert(pr_fs_write_atomic(ckpts[ti], hdr, sizeof(hdr), true, NULL, NULL) == PR_WRITE_OK);
+            usleep(20000); /* distinct mtime_nsec order */
+        }
+        /* Trigger one more save on thread 4 so pruning sees all 5 .prckpt files */
+        assert(pr_sessions_save_active(&ss_lru, ipc12, NULL, 0));
+        assert(ss_lru.count == 5);
+        int hot_ckpts = 0;
+        for (int ti = 0; ti < 5; ti++) {
+            if (access(ckpts[ti], F_OK) == 0) hot_ckpts++;
+        }
+        assert(hot_ckpts == 3);
+        assert(access(ckpts[0], F_OK) != 0 && access(ckpts[1], F_OK) != 0);
+        assert(access(ckpts[2], F_OK) == 0 && access(ckpts[3], F_OK) == 0 && access(ckpts[4], F_OK) == 0);
+        pr_ipc_destroy(ipc12);
+        free(ipc12);
+        printf("[OK] sync_session_kv skips oversized turns & .prckpt LRU prunes oldest beyond 3\n");
     }
 
     pr_tools_destroy(&tools);
