@@ -567,8 +567,21 @@ static bool ensure_pin_prkv_encoded(PrIpc *ipc, int idx) {
     }
 
     if (saved_live) {
-        (void)rpc_restore(ipc, tmp_ckpt);
+        bool restored = rpc_restore(ipc, tmp_ckpt);
         unlink(tmp_ckpt);
+        if (!restored) {
+            pthread_mutex_lock(&ipc->mu);
+            ipc->base_initialized = false;
+            ipc->kv_needs_sync = true;
+            ipc->pending_restore_ckpt[0] = '\0';
+            pr_tools_clear_pin_mounts(&ipc->tools);
+            pr_tools_clear_memory_mounts(&ipc->tools, false);
+            snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+                     "Warning: live KV restore failed after caching pin — resyncing context");
+            pthread_mutex_unlock(&ipc->mu);
+            pr_plat_wakeup(ipc->plat);
+            return false;
+        }
     }
     return ok;
 }
@@ -655,8 +668,21 @@ static bool ensure_memory_prkv_encoded(PrIpc *ipc, int idx) {
     }
 
     if (saved_live) {
-        (void)rpc_restore(ipc, tmp_ckpt);
+        bool restored = rpc_restore(ipc, tmp_ckpt);
         unlink(tmp_ckpt);
+        if (!restored) {
+            pthread_mutex_lock(&ipc->mu);
+            ipc->base_initialized = false;
+            ipc->kv_needs_sync = true;
+            ipc->pending_restore_ckpt[0] = '\0';
+            pr_tools_clear_pin_mounts(&ipc->tools);
+            pr_tools_clear_memory_mounts(&ipc->tools, false);
+            snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+                     "Warning: live KV restore failed after caching memory — resyncing context");
+            pthread_mutex_unlock(&ipc->mu);
+            pr_plat_wakeup(ipc->plat);
+            return false;
+        }
     }
     return ok;
 }
@@ -1891,6 +1917,15 @@ static void *agent_worker_main(void *arg) {
     /* Mount any newly pinned files or loaded memories (~15ms .prkv) or evict stale ones (<1ms) */
     sync_pinned_files_kv(ipc, false);
     sync_mounted_memories_kv(ipc, false);
+    /* If a .prkv encode failed to restore live KV, resync from transcript before continuing */
+    pthread_mutex_lock(&ipc->mu);
+    bool lost_kv = ipc->kv_needs_sync;
+    pthread_mutex_unlock(&ipc->mu);
+    if (lost_kv && !sync_session_kv(ipc, hist_before_turn)) {
+        free(user_msg);
+        free(image_path);
+        goto finish;
+    }
 
     /* Build user prompt (prepending active editor hint, live loaded-memories manifest, & evicted-tool receipt) */
     PrBuf full_user = {0};
@@ -2298,6 +2333,10 @@ static void *agent_worker_main(void *arg) {
         if (ipc->tools.pins_dirty || ipc->tools.memory_mounts_dirty) {
             if (ipc->tools.pins_dirty)          sync_pinned_files_kv(ipc, false);
             if (ipc->tools.memory_mounts_dirty) sync_mounted_memories_kv(ipc, false);
+            pthread_mutex_lock(&ipc->mu);
+            bool lost_mid = ipc->kv_needs_sync;
+            pthread_mutex_unlock(&ipc->mu);
+            if (lost_mid) break;
             tool_trace_start = ipc->pos;
         }
         last_step_end = ipc->pos;
@@ -2628,6 +2667,7 @@ static void *spawn_wait_thread(void *arg) {
         pthread_mutex_unlock(&ipc->mu);
         pr_plat_wakeup(ipc->plat);
 
+        bool reaped = false;
         for (int tries = 0; tries < 1200; tries++) {
             pthread_mutex_lock(&ipc->mu);
             bool stop = ipc->spawn_cancel;
@@ -2641,9 +2681,24 @@ static void *spawn_wait_thread(void *arg) {
                 return NULL;
             }
             int st = 0;
-            if (waitpid(pid, &st, WNOHANG) == pid) break;
+            if (waitpid(pid, &st, WNOHANG) == pid) {
+                reaped = true;
+                break;
+            }
             usleep(50000);
         }
+        if (!reaped) {
+            kill(pid, SIGTERM);
+            usleep(100000);
+            int st = 0;
+            if (waitpid(pid, &st, WNOHANG) == 0) {
+                kill(pid, SIGKILL);
+                (void)waitpid(pid, &st, 0);
+            }
+        }
+        pthread_mutex_lock(&ipc->mu);
+        if (ipc->spawned_pid == pid) ipc->spawned_pid = -1;
+        pthread_mutex_unlock(&ipc->mu);
     }
 
     pthread_mutex_lock(&ipc->mu);
