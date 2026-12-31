@@ -77,6 +77,38 @@ Measured on a 32 GB M5:
 | Reading a prompt | 345–397 tokens per second |
 | Memory at 128K context | about 16 GB |
 
+### How a 95B model fits in 32 GB
+
+The converted model is about 50 GB, so it can't all be in memory. It doesn't need to be.
+
+**Only the useful part is in memory.** Nano has a core that is used for every token, and 14,336 *experts* of about 3 MB each. Each token uses only 280 of them. The experts stay on the SSD, and the engine keeps the most used ones in memory. When one is missing, it is read from the SSD while the GPU works on something else.
+
+| In memory | Size |
+| --- | --- |
+| The core, always there | 2.85 GB |
+| The most used experts | about 12 GB |
+| Working space | about 0.5 GB |
+| The conversation | up to 1.3 GB, at 128K tokens |
+
+**It makes room for your other apps.** When macOS runs low on memory, the engine frees part of its experts right away, and takes the memory back later. Nano gets slower in the meantime, but keeps working.
+
+**The conversation can be edited.** Finished thinking and old tool results can be cut out without reading everything again. A pinned file is read once and saved, then added to a chat in milliseconds instead of seconds.
+
+### How the weights are compressed
+
+Each part is compressed only as far as it can be without hurting the answers much:
+
+| Part | Format | Why |
+| --- | --- | --- |
+| Experts | 4-bit, exactly as published | Going below 4-bit already hurt quality when tried on two layers |
+| Largest parts of the core | 4-bit, with more precise scales | They take the most memory and lose little |
+| Output layer, attention and a few others | 8-bit | Attention lost too much at 4-bit |
+| The parts that choose experts, and other small parts | 16-bit, as published | They are small, and mistakes there matter most |
+
+This brings the core from 7.85 GB down to 2.85 GB, which leaves more room for experts, so replies are faster. Compared with the original core, the converted model picked the same most likely token in all 67 test positions, and its perplexity went up by 2.3% (lower is better).
+
+The full details and measurements are in [SPEC.md](SPEC.md) and [docs/DECISIONS.md](docs/DECISIONS.md).
+
 ## Get the model
 
 Only needed once, and only if you want to use Nano:
