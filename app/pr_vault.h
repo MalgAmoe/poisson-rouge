@@ -2,14 +2,13 @@
 #define PR_VAULT_H
 
 /*
- * Poisson Rouge — Obsidian-Style Vault Registry & Fast [[Wiki-Link]] / Backlinks Index
+ * Poisson Rouge — Obsidian-Style Vault Registry & Fast [[Wiki-Link]] Index
  *
  * Pure C11, zero dependencies.
  *   - Durable app data lives in ~/Library/Application Support/poisson-rouge/
  *     (overridable via $PR_APP_DATA_DIR for isolated testing).
  *   - Vaults themselves stay 100% pure plain files on disk (.md, PDF, images, etc.).
- *   - Shared PrVaultIndex exposes notes, headings, [[links]], backlinks, and #tags
- *     as a clean seam for future graph views or plugins.
+ *   - Shared PrVaultIndex exposes notes and headings for fast [[wiki-link]] resolution.
  */
 
 #include <stdbool.h>
@@ -23,7 +22,6 @@ extern "C" {
 
 #define PR_MAX_VAULTS         32
 #define PR_MAX_VAULT_NOTES    2048
-#define PR_MAX_NOTE_LINKS     64
 
 typedef struct {
     char   name[128];
@@ -40,26 +38,10 @@ typedef struct {
 } PrVaultConfig;
 
 typedef struct {
-    char   target[160]; /* normalized link target (without |alias or #heading) */
-    int    line;        /* 1-based line number in source note */
-    char   snippet[160];/* surrounding line text for backlink preview */
-} PrWikiLink;
-
-typedef struct {
     char        rel_path[256]; /* e.g. "ideas/local-memory.md" */
     char        stem[128];     /* e.g. "local-memory" */
     char        title[160];    /* first # Heading, or stem */
-    PrWikiLink *links;
-    int         n_links;
-    int         cap_links;
 } PrVaultNote;
-
-typedef struct {
-    char   source_rel[256];
-    char   source_title[160];
-    int    line;
-    char   snippet[160];
-} PrBacklink;
 
 typedef struct {
     char         vault_root[1024];
@@ -82,14 +64,10 @@ bool pr_vault_config_save(const PrVaultConfig *cfg);
 bool pr_vault_register(PrVaultConfig *cfg, const char *abs_path);
 bool pr_vault_create_new(PrVaultConfig *cfg, const char *dir_path, bool write_starter_note);
 
-/* Fast vault markdown scanner & [[wiki-link]] / backlinks index */
+/* Fast vault markdown scanner & [[wiki-link]] index */
 void pr_vault_index_init(PrVaultIndex *idx);
 void pr_vault_index_free(PrVaultIndex *idx);
 void pr_vault_index_rebuild(PrVaultIndex *idx, const char *vault_root);
-
-/* Find all notes linking to `target_rel` (by stem or relative path) */
-int  pr_vault_get_backlinks(const PrVaultIndex *idx, const char *target_rel,
-                            PrBacklink *out, int max_out);
 
 /* Resolve a [[wikilink]] target to an existing vault-relative .md path.
  * Returns true if an existing note matched; if false, writes a suggested

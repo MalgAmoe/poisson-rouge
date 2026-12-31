@@ -124,7 +124,7 @@ poisson-rouge/
 │   ├── pr_fs.c                     # Shared atomic file write/copy & optimistic mtime-stamp checks
 │   ├── pr_app_main.c / pr_app.c    # Workbench panels, modals, shortcuts, universal viewer
 │   ├── pr_ui.c / pr_platform_mac.m # Immediate-mode widgets, dock tree, Metal/CoreText/AppKit
-│   ├── pr_editor.c / pr_vault.c    # Markdown Edit/Split/Preview, multi-vault & [[backlinks]]
+│   ├── pr_editor.c / pr_vault.c    # Markdown Edit/Split/Preview, multi-vault & [[wiki-links]]
 │   ├── pr_sessions.c / pr_ipc.c    # Persistent threads, Quick Ask, NDJSON IPC, auto-compaction
 │   └── pr_tools.c                  # Workspace tools, Seatbelt sandbox, dynamic KV memory
 ├── include/ & src/         # 95.2B Metal 4 engine (vm_slab, cache, tokenizer, model, vision, server)

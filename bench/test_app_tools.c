@@ -543,7 +543,7 @@ int main(void) {
         printf("[OK] tool output spill + read_tool_output(id) + [exit=0] + clean ellipsis + cwd\n");
     }
 
-    /* 13. Vault registry, [[wiki-link]] backlinks index, and persistent Sessions save/load/fork */
+    /* 13. Vault registry, [[wiki-link]] resolution, and persistent Sessions save/load/fork */
     {
         char app_data[256], vault_dir[256];
         snprintf(app_data,  sizeof(app_data),  "%s/appdata", tmp_dir);
@@ -577,10 +577,6 @@ int main(void) {
         char res_rel[256];
         assert(pr_vault_resolve_wikilink(&vidx, "Core Idea", res_rel, sizeof(res_rel)));
         assert(strcmp(res_rel, "ideas/Core Idea.md") == 0);
-
-        PrBacklink bls[8];
-        int nbl = pr_vault_get_backlinks(&vidx, "ideas/Core Idea.md", bls, 8);
-        assert(nbl == 1 && strcmp(bls[0].source_rel, "Next Step.md") == 0 && bls[0].line == 3);
         pr_vault_index_free(&vidx);
 
         /* Persistent Sessions round-trip (offline save/load + fork + delete) */
@@ -629,7 +625,7 @@ int main(void) {
 
         pr_ipc_destroy(&mock_ipc);
         setenv("PR_APP_DATA_DIR", test_app_data, 1);
-        printf("[OK] vault registry, [[wiki-link]] backlinks index, and persistent sessions (save/load/fork/delete)\n");
+        printf("[OK] vault registry, [[wiki-link]] resolution, and persistent sessions (save/load/fork/delete)\n");
     }
 
     /* 15. Large dense Markdown file (ChatGPT transcript style): lossless read_file + more() cursor + giant single line */
