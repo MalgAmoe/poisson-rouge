@@ -142,3 +142,13 @@ poisson-rouge/
 ## 8. Engineering Invariants
 
 All seven engineering invariants (file safety, atomic persistence, checked saves/restores, single-writer conversation locking, quit preservation, clean-rejection vs. damaged-state recovery, and strict boundary validation) and verification commands are maintained in [AGENTS.md](AGENTS.md).
+
+Where the code keeps them:
+
+1. **Changed files:** `pr_fs_write_atomic` (`app/pr_fs.h`) takes the `PrFileStamp` from the last read. `pr_tools_clear_read_stamps` forgets the reads on chat reset and thread load.
+2. **Partial data:** `pr_fs_write_atomic` and `pr_fs_copy_file_atomic` check `fwrite`, `fclose`, `chmod` and `rename`, and keep permissions. The engine checks `fclose` before renaming `.prckpt`, `.prkv` and `.prstate` files.
+3. **Failed saves and restores:** vault switch, rename, prompt send and daemon restart are cancelled, or `ctx_lost` marks the context as lost.
+4. **One thread:** `ipc->mu` guards `turns[]`, `pos`, `sock_fd` and the mounts in `ipc->tools`. The context state is `ctx_ready` and `ctx_ckpt`. The UI checks `agent_busy`, and `turn_finished_flag` for state transitions. `pr_ipc_disconnect` wakes `ipc_reader_main` with `shutdown(SHUT_RDWR)` and closes `sock_fd` after `pthread_join`.
+5. **Quitting:** `applicationWillTerminate:` calls `pr_app_destroy`, which is safe to call twice.
+6. **Errors:** context untouched: `context_overflow`, missing `vision.bin`, invalid path. Context lost: partial checkpoint load, `prefill_failed`, `prefill_image_failed`, `flush_pending_failed`, `generate` with `reason:"error"`, async Metal IO error.
+7. **Outside input:** `experts.bin` and `.prckpt` are checked at load (`--allow-missing-experts` is for synthetic tests only). `rpc_tokenize` failures are handled. Images and PDF pages get their EXIF/PDF rotation applied with full-canvas scaling.
