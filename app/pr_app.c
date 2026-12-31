@@ -3810,11 +3810,19 @@ static void draw_file_modal(PrApp *app) {
             }
         } else if (app->file_modal_kind == PR_FMODAL_RENAME && val[0]) {
             if (app->editor.dirty && !pr_editor_save(&app->editor)) {
-        char cpath[1120] = {0};
-        if (pr_editor_save_conflict_copy(&app->editor, cpath, sizeof(cpath))) {
-            fprintf(stderr, "[pr_app] saved conflicted editor buffer to %s\n", cpath);
-        }
-    }
+                char cpath[1120] = {0};
+                if (pr_editor_save_conflict_copy(&app->editor, cpath, sizeof(cpath))) {
+                    const char *bn = strrchr(cpath, '/');
+                    bn = bn ? (bn + 1) : cpath;
+                    pthread_mutex_lock(&app->ipc.mu);
+                    snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg),
+                             "Disk changed — saved your edits to %s", bn);
+                    pthread_mutex_unlock(&app->ipc.mu);
+                    app->proj_index_dirty = true;
+                    pr_app_refresh_dir(app);
+                    fprintf(stderr, "[pr_app] saved conflicted editor buffer to %s\n", cpath);
+                }
+            }
             const char *sl = strrchr(app->file_modal_target, '/');
             char dst_rel[768];
             if (sl) {
@@ -4258,13 +4266,16 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
             } else {
                 fprintf(stderr, "[pr_app] auto-prompt OK (frames=%d, state=%d, pos=%u, turns=%d, msg=%s)\n",
                         app->frame_count, (int)st, pos, nt, smsg);
-                exit((st == PR_CONN_READY && pos > 0) ? 0 : 1);
+                int rc = (st == PR_CONN_READY && pos > 0) ? 0 : 1;
+                pr_app_destroy(app);
+                exit(rc);
             }
         } else if (app->frame_count < 3) {
             pr_plat_request_anim(plat);
         } else {
             fprintf(stderr, "[pr_app] smoke render OK (%d frames, %.0fx%.0f @ %.1fx DPI)\n",
                     app->frame_count, vp.x1, vp.y1, pr_plat_dpi_scale(plat));
+            pr_app_destroy(app);
             exit(0);
         }
     }
@@ -4348,7 +4359,8 @@ void pr_app_init(PrApp *app, PrPlatform *plat, const PrAppConfig *cfg) {
 }
 
 void pr_app_destroy(PrApp *app) {
-    if (!app) return;
+    if (!app || app->destroyed) return;
+    app->destroyed = true;
     pthread_mutex_lock(&app->ipc.mu);
     bool flush_sess = (!app->ipc.agent_busy && app->ipc.turn_finished_flag);
     if (flush_sess) app->ipc.turn_finished_flag = false;

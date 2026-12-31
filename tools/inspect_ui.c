@@ -889,8 +889,10 @@ int main(int argc, char **argv) {
 
     /* Editor conflict, reload, conflict-copy, and >2 MiB read-only unit assertions */
     if (strcmp(only, "all") == 0) {
-        char ed_dir[512], ed_note[600], ed_big[600], conflict_out[1120];
+        char ed_dir[512], rm_ed[600], ed_note[600], ed_big[600], conflict_out[1120];
         snprintf(ed_dir, sizeof(ed_dir), "%s/ed_conflict_check", out_dir);
+        snprintf(rm_ed, sizeof(rm_ed), "rm -rf '%s'", ed_dir);
+        (void)system(rm_ed);
         mkdir(ed_dir, 0755);
         snprintf(ed_note, sizeof(ed_note), "%s/note.md", ed_dir);
         FILE *ef = fopen(ed_note, "wb");

@@ -7,6 +7,7 @@ typedef struct PrPlatform PrPlatform;
 typedef struct PrImage    PrImage;
 
 typedef void (*PrFrameCallback)(PrPlatform *plat, void *userdata, float dt_sec);
+typedef void (*PrQuitCallback)(void *userdata);
 
 typedef struct {
     const char *title;
@@ -20,6 +21,7 @@ PrPlatform *pr_plat_create_headless(int width, int height, float dpi_scale, cons
 void        pr_plat_destroy(PrPlatform *plat);
 
 /* Run native macOS event loop (event-driven: 0% CPU when idle). */
+void pr_plat_set_quit_handler(PrPlatform *plat, PrQuitCallback on_quit, void *userdata);
 void pr_plat_run(PrPlatform *plat, PrFrameCallback on_frame, void *userdata);
 
 /* Headless deterministic stepping + offscreen Metal -> Retina PNG snapshot */

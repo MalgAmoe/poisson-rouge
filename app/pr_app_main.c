@@ -5,6 +5,11 @@
 
 #include "pr_app.h"
 
+static void on_app_quit(void *ud) {
+    PrApp *app = (PrApp *)ud;
+    if (app) pr_app_destroy(app);
+}
+
 int main(int argc, char **argv) {
     PrAppConfig cfg = {
         .workspace_root = NULL,
@@ -50,8 +55,10 @@ int main(int argc, char **argv) {
     }
 
     pr_app_init(app, plat, &cfg);
+    pr_plat_set_quit_handler(plat, on_app_quit, app);
     pr_plat_run(plat, pr_app_frame, app);
 
+    pr_plat_set_quit_handler(plat, NULL, NULL);
     pr_app_destroy(app);
     free(app);
     pr_plat_destroy(plat);

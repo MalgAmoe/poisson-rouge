@@ -112,6 +112,9 @@ struct PrPlatform {
     NSTimer        *anim_timer;
     PrFrameCallback on_frame;
     void           *userdata;
+    PrQuitCallback  on_quit;
+    void           *quit_userdata;
+    bool            quit_ran;
 
     /* Async native folder picker state */
     bool            picker_open;
@@ -789,6 +792,20 @@ static void render_frame(PrPlatform *p) {
     (void)sender;
     return YES;
 }
+- (void)applicationWillTerminate:(NSNotification *)notification {
+    (void)notification;
+    if (self.plat && !self.plat->quit_ran) {
+        self.plat->quit_ran = true;
+        if (self.plat->anim_timer) {
+            [self.plat->anim_timer invalidate];
+            self.plat->anim_timer = nil;
+        }
+        self.plat->on_frame = NULL;
+        if (self.plat->on_quit) {
+            self.plat->on_quit(self.plat->quit_userdata);
+        }
+    }
+}
 - (void)windowDidResize:(NSNotification *)notification {
     (void)notification;
     [self.plat->view setNeedsDisplay:YES];
@@ -1109,8 +1126,20 @@ bool pr_plat_take_fs_dirty(PrPlatform *p) {
     return true;
 }
 
+void pr_plat_set_quit_handler(PrPlatform *p, PrQuitCallback on_quit, void *userdata) {
+    if (!p) return;
+    p->on_quit = on_quit;
+    p->quit_userdata = userdata;
+    p->quit_ran = false;
+}
+
 void pr_plat_destroy(PrPlatform *p) {
     if (!p) return;
+    if (!p->quit_ran && p->on_quit) {
+        p->quit_ran = true;
+        p->on_frame = NULL;
+        p->on_quit(p->quit_userdata);
+    }
     stop_fs_watch(p);
     if (p->anim_timer) {
         [p->anim_timer invalidate];

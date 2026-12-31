@@ -218,6 +218,7 @@ typedef struct {
     PrTextEdit   palette_input;
     int          palette_sel;
     bool         smoke_exit;
+    bool         destroyed;
     int          frame_count;
     char         auto_prompt[512];
     bool         auto_prompt_sent;
