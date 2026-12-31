@@ -465,7 +465,7 @@ static bool load_mtp_sidecars(PrModel *m, const PrModelConfig *cfg) {
     if (!ok) { fclose(tf); return false; }
 
     size_t slab_bytes = (size_t)mhdr.payload_bytes;
-    if (!pr_vm_slab_alloc(&m->mtp_slab, mhdr.payload_bytes, PR_VM_ALLOC_VM_ALLOCATE)) { fclose(tf); return false; }
+    if (!pr_vm_slab_alloc(&m->mtp_slab, mhdr.payload_bytes)) { fclose(tf); return false; }
     if (fseeko(tf, (off_t)mhdr.payload_offset, SEEK_SET) != 0 ||
         fread(m->mtp_slab.ptr, 1, slab_bytes, tf) != slab_bytes) {
         fclose(tf);
@@ -478,16 +478,10 @@ static bool load_mtp_sidecars(PrModel *m, const PrModelConfig *cfg) {
     if (!m->mtp_trunk_buf) { destroy_mtp_sidecars(m); return false; }
 
     PrCacheConfig mccfg = {
-        .backend              = PR_BACKEND_PATH_A,
-        .evict_policy         = PR_EVICT_CLOCK_LFU,
-        .shrink_mode          = PR_SHRINK_HARD_RELEASE,
-        .sparse_page_size     = PR_SPARSE_16K,
         .initial_chunks       = 2, /* 510 MiB = 160/512 hot MTP experts (31.3%) */
         .max_chunks           = 3,
         .min_chunks           = 1,
         .age_interval_tokens  = 256,
-        .use_mtlio_for_path_a = true,
-        .pread_threads        = 4,
         .io_scratch_cap_bytes = 32ULL << 20,
         .io_priority          = PR_IO_PRIO_NORMAL,
         .experts_path         = mtp_exp_path,
@@ -704,7 +698,7 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
     }
     free(entries);
 
-    if (!pr_vm_slab_alloc(&m->trunk_slab, m->hdr.payload_bytes, PR_VM_ALLOC_VM_ALLOCATE)) {
+    if (!pr_vm_slab_alloc(&m->trunk_slab, m->hdr.payload_bytes)) {
         close(tfd);
         pr_model_destroy(m);
         return NULL;
@@ -755,16 +749,10 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
     }
 
     PrCacheConfig ccfg = {
-        .backend              = cfg->cache_backend,
-        .evict_policy         = PR_EVICT_CLOCK_LFU,
-        .shrink_mode          = cfg->shrink_mode,
-        .sparse_page_size     = PR_SPARSE_16K,
         .initial_chunks       = cfg->cache_chunks ? cfg->cache_chunks : 4,
         .max_chunks           = cfg->cache_max_chunks ? cfg->cache_max_chunks : (cfg->cache_chunks ? cfg->cache_chunks : 4),
         .min_chunks           = cfg->cache_min_chunks ? cfg->cache_min_chunks : 1,
         .age_interval_tokens  = 256,
-        .use_mtlio_for_path_a = true,
-        .pread_threads        = 4,
         .io_scratch_cap_bytes = 64ULL << 20,
         .io_priority          = PR_IO_PRIO_NORMAL,
         .experts_path         = (exp_size > 0) ? experts_path : NULL,

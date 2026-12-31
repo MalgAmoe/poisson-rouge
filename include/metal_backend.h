@@ -13,7 +13,6 @@ extern "C" {
 
 typedef struct PrMetalCtx   PrMetalCtx;
 typedef struct PrMetalBuf   PrMetalBuf;
-typedef struct PrMetalHeap  PrMetalHeap;
 typedef struct PrMetalIO    PrMetalIO;
 typedef struct PrMetalEvent PrMetalEvent;
 
@@ -27,11 +26,6 @@ typedef enum {
     PR_PURGE_VOLATILE    = 1,
     PR_PURGE_EMPTY       = 2,
 } PrPurgeState;
-
-typedef enum {
-    PR_SPARSE_16K  = 16384,
-    PR_SPARSE_64K  = 65536,
-} PrSparsePageSize;
 
 typedef enum {
     PR_PRESSURE_NORMAL   = 1,
@@ -84,37 +78,7 @@ uint64_t    pr_metal_buf_allocated_size(const PrMetalBuf *buf);
 PrPurgeState pr_metal_buf_set_purgeable(PrMetalBuf *buf, PrPurgeState state);
 void         pr_metal_buf_destroy(PrMetalBuf *buf);
 
-/* Path B: Metal 4 Placement Sparse Buffer & Backing Placement Heaps */
-PrMetalBuf  *pr_metal_create_sparse_buffer(PrMetalCtx *ctx, uint64_t virtual_length, PrSparsePageSize page_size);
-PrMetalHeap *pr_metal_create_placement_heap(PrMetalCtx *ctx, uint64_t length, PrSparsePageSize page_size);
-PrPurgeState pr_metal_heap_set_purgeable(PrMetalHeap *heap, PrPurgeState state);
-void         pr_metal_heap_destroy(PrMetalHeap *heap);
-
-typedef struct {
-    bool     map;           /* true = map tiles from heap, false = unmap */
-    uint64_t buf_tile_off;  /* tile index in sparse buffer */
-    uint64_t tile_count;    /* number of tiles */
-    uint64_t heap_tile_off; /* tile index in placement heap (ignored when map == false) */
-} PrSparseMapOp;
-
-/* Execute sparse tile map/unmap operations on MTL4CommandQueue.
- * If wait_event != NULL, waits for wait_val before mapping.
- * If signal_event != NULL, signals signal_val after mapping.
- * If wait_cpu == true, blocks until mapping finishes (via internal shared event). */
-bool pr_metal_sparse_update(
-    PrMetalCtx          *ctx,
-    PrMetalBuf          *sparse_buf,
-    PrMetalHeap         *heap, /* may be NULL if all ops are unmaps */
-    const PrSparseMapOp *ops,
-    size_t               op_count,
-    PrMetalEvent        *wait_event,
-    uint64_t             wait_val,
-    PrMetalEvent        *signal_event,
-    uint64_t             signal_val,
-    bool                 wait_cpu
-);
-
-/* Shared events for cross-queue (MTL4 <-> MTLIO <-> Compute) synchronization */
+/* Shared events for cross-queue (MTLIO <-> Compute) synchronization */
 PrMetalEvent *pr_metal_event_create(PrMetalCtx *ctx);
 void          pr_metal_event_destroy(PrMetalEvent *ev);
 uint64_t      pr_metal_event_next_value(PrMetalEvent *ev);
@@ -164,18 +128,6 @@ bool pr_metal_dispatch_verify_path_a(
     PrMetalEvent               *wait_event,
     uint64_t                    wait_val,
     PrVerifyResult             *out_results, /* array of args->num_experts */
-    double                     *out_gpu_ms
-);
-
-bool pr_metal_dispatch_verify_path_b(
-    PrMetalCtx                 *ctx,
-    PrMetalBuf                 *sparse_buf,
-    const PrPathBDispatchArgs  *args,
-    PrMetalHeap *const         *resident_heaps,
-    size_t                      heap_count,
-    PrMetalEvent               *wait_event,
-    uint64_t                    wait_val,
-    PrVerifyResult             *out_results,
     double                     *out_gpu_ms
 );
 

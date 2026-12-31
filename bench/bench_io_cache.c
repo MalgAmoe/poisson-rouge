@@ -1,14 +1,15 @@
 /*
- * Poisson Rouge — M1 Memory & I/O Benchmark Harness (Experiments E1–E5)
+ * Poisson Rouge — M1 Memory & I/O Benchmark Harness (Experiments E1–E6)
  *
  * Subcommands:
  *   create <path> [num_experts]   Create synthetic experts.bin (real NVMe blocks + head/tail sentinels)
- *   e1     <path>                 NVMe I/O: F_NOCACHE pread (1/4/8 threads) vs MTLIOCommandQueue
- *   e2     <path>                 Path A (Mach VM Shared slabs) vs Path B (Metal 4 Placement Sparse 16K/64K)
- *   e3     [num_tokens]           Eviction: LRU vs Clock-LFU (Zipfian) + Prefill Ring Isolation check
- *   e4     <path>                 Memory pressure shrink/regrow: Hard Release vs Lazy Volatile + phys_footprint
+ *   e1     <path>                 NVMe I/O: MTLIOCommandQueue (Normal/Low, Shared/Private)
+ *   e2     <path>                 Path A (Mach VM Shared slabs + MTLIO) end-to-end GPU verify
+ *   e3     [path]                 Clock-LFU (Zipfian) + Prefill Ring Isolation check
+ *   e4     <path>                 Memory pressure shrink/regrow: Path A Hard Release + salvage + phys_footprint
  *   e5     <path>                 Shortcut-MoE overlap: Sequential vs Overlapped (MTLIO || GPU mixer)
- *   all    <path>                 Run E1 through E5 in sequence
+ *   e6     <path>                 Concurrent MTLIO per-ring-half race & forced-saturation rollback test
+ *   all    <path>                 Run E1 through E6 in sequence
  */
 
 #include <errno.h>
@@ -128,51 +129,6 @@ static int cmd_create(const char *path, uint32_t num_experts) {
 
 /* ---------- Experiment E1: NVMe I/O Path & Alignment ---------- */
 
-static void run_e1_pread(const char *path, uint32_t num_experts, uint32_t threads, uint32_t batches) {
-    PrPreadPool *pool = pr_pread_pool_open(path, threads, true);
-    if (!pool) return;
-
-    PrVmSlab dst;
-    pr_vm_slab_alloc(&dst, PR_ACTIVE_EXPERTS_PER_TOK * PR_EXPERT_BYTES, PR_VM_ALLOC_VM_ALLOCATE);
-
-    uint64_t rng = 0x123456789ABCDEF0ULL ^ threads;
-    double *lats = calloc(batches, sizeof(double));
-    uint64_t verify_err = 0;
-
-    double t_all0 = now_ms();
-    for (uint32_t b = 0; b < batches; b++) {
-        PrPreadReq reqs[PR_ACTIVE_EXPERTS_PER_TOK];
-        uint32_t eids[PR_ACTIVE_EXPERTS_PER_TOK];
-        for (uint32_t i = 0; i < PR_ACTIVE_EXPERTS_PER_TOK; i++) {
-            uint32_t eid = (uint32_t)(xorshift64(&rng) % num_experts);
-            eids[i] = eid;
-            reqs[i].dst = (uint8_t *)dst.ptr + (uint64_t)i * PR_EXPERT_BYTES;
-            reqs[i].file_offset = (uint64_t)eid * PR_EXPERT_BYTES;
-            reqs[i].size = PR_EXPERT_BYTES;
-        }
-        double t0 = now_ms();
-        bool ok = pr_pread_pool_exec(pool, reqs, PR_ACTIVE_EXPERTS_PER_TOK);
-        lats[b] = now_ms() - t0;
-        if (!ok) { verify_err++; continue; }
-        for (uint32_t i = 0; i < PR_ACTIVE_EXPERTS_PER_TOK; i++) {
-            const PrSynthHeader *h = (const PrSynthHeader *)reqs[i].dst;
-            if (h->magic != PR_SYNTH_MAGIC || h->expert_id != eids[i]) verify_err++;
-        }
-    }
-    double total_ms = now_ms() - t_all0;
-    qsort(lats, batches, sizeof(double), cmp_double);
-    double total_gb = ((double)batches * PR_ACTIVE_EXPERTS_PER_TOK * PR_EXPERT_BYTES) / 1e9;
-
-    printf("  F_NOCACHE pread (%u thr) : %5.2f GB/s | p50=%5.2f ms  p95=%5.2f ms  p99=%5.2f ms | err=%llu\n",
-           threads, total_gb / (total_ms / 1000.0),
-           lats[batches / 2], lats[(size_t)(batches * 0.95)], lats[(size_t)(batches * 0.99)],
-           (unsigned long long)verify_err);
-
-    free(lats);
-    pr_vm_slab_free(&dst);
-    pr_pread_pool_close(pool);
-}
-
 static void run_e1_mtlio(PrMetalCtx *mctx, const char *path, uint32_t num_experts,
                          PrIOPriority prio, const char *prio_name,
                          bool dst_private, uint64_t scratch_cap, uint32_t batches) {
@@ -232,44 +188,37 @@ static void run_e1(PrMetalCtx *mctx, const char *path) {
     uint32_t batches = 60; /* 60 layers × 10 experts × 3.1875 MiB = 1.91 GiB read per row */
     printf("\n=== E1: NVMe I/O Benchmark (10 experts/batch × %u batches = %.2f GB random reads, %u-expert file) ===\n",
            batches, (double)batches * 10 * PR_EXPERT_BYTES / 1e9, n);
-    run_e1_pread(path, n, 1, batches);
-    run_e1_pread(path, n, 4, batches);
-    run_e1_pread(path, n, 8, batches);
     run_e1_mtlio(mctx, path, n, PR_IO_PRIO_NORMAL, "Normal", false, 64ULL << 20, batches);
     run_e1_mtlio(mctx, path, n, PR_IO_PRIO_NORMAL, "Normal", true,  64ULL << 20, batches);
     run_e1_mtlio(mctx, path, n, PR_IO_PRIO_LOW,    "Low",    true,  64ULL << 20, batches);
 }
 
-/* ---------- Experiment E2: Path A vs Path B End-to-End (IO + Remap + GPU Verify) ---------- */
+/* ---------- Experiment E2: Path A End-to-End (IO + GPU Verify) ---------- */
 
-static void run_e2_variant(PrMetalCtx *mctx, const char *path, uint32_t file_n,
-                           const char *label, PrCacheBackendKind backend,
-                           PrSparsePageSize page_size, bool use_mtlio_a) {
+static void run_e2(PrMetalCtx *mctx, const char *path) {
+    uint32_t file_n = file_expert_count(path);
+    if (file_n < 64) { fprintf(stderr, "[e2] invalid experts file '%s'\n", path); return; }
+    printf("\n=== E2: Path A (Mach VM Shared + MTLIO) End-to-End ===\n");
+    printf("  (4 chunks = 320 slots = 1.02 GiB, 60 layers × 10 experts, full 31.9 MiB GPU sweep + sentinel check)\n");
+
     PrProcMemStats mem_before, mem_after;
     pr_proc_mem_stats(&mem_before);
 
     PrCacheConfig cfg = {
-        .backend              = backend,
-        .evict_policy         = PR_EVICT_CLOCK_LFU,
-        .shrink_mode          = PR_SHRINK_HARD_RELEASE,
-        .sparse_page_size     = page_size,
         .initial_chunks       = 4, /* 4 × 255 MiB = 1.02 GiB (320 expert slots) */
         .max_chunks           = 4,
         .min_chunks           = 1,
         .age_interval_tokens  = 256,
-        .use_mtlio_for_path_a = use_mtlio_a,
-        .pread_threads        = 4,
         .io_scratch_cap_bytes = 64ULL << 20,
         .io_priority          = PR_IO_PRIO_NORMAL,
         .experts_path         = path,
     };
     PrExpertCache *cache = pr_cache_create(mctx, &cfg);
     if (!cache) {
-        printf("  %-34s : FAILED to create cache\n", label);
+        printf("  %-34s : FAILED to create cache\n", "Path A (Mach VM + MTLIO)");
         return;
     }
 
-    /* Warmup + test across 60 layers (600 expert accesses over working set of 400 -> forces evictions/remaps!) */
     uint32_t ws = (file_n < 500) ? file_n : 500;
     uint64_t rng = 0xCAFEBABE12345678ULL;
     double gpu_ms_total = 0.0;
@@ -279,7 +228,6 @@ static void run_e2_variant(PrMetalCtx *mctx, const char *path, uint32_t file_n,
     double t_all0 = now_ms();
     for (uint32_t it = 0; it < iters; it++) {
         uint32_t eids[PR_ACTIVE_EXPERTS_PER_TOK];
-        /* Pick 10 distinct experts in [0, ws) */
         for (uint32_t i = 0; i < PR_ACTIVE_EXPERTS_PER_TOK; i++) {
             uint32_t cand;
             bool dup;
@@ -293,36 +241,22 @@ static void run_e2_variant(PrMetalCtx *mctx, const char *path, uint32_t file_n,
 
         PrLayerAcquire acq;
         if (!pr_cache_acquire_layer(cache, eids, PR_ACTIVE_EXPERTS_PER_TOK, false, &acq)) {
-            fprintf(stderr, "[e2] acquire failed on %s iter %u\n", label, it);
+            fprintf(stderr, "[e2] acquire failed on iter %u\n", it);
             break;
         }
 
         PrVerifyResult res[PR_ACTIVE_EXPERTS_PER_TOK];
         double gpu_ms = 0.0;
-        bool ok = false;
-        if (backend == PR_BACKEND_PATH_A) {
-            PrPathADispatchArgs args = {0};
-            args.num_experts = acq.count;
-            args.expert_bytes = PR_EXPERT_BYTES;
-            args.stride_words = 1; /* Full bandwidth sweep of all 31.875 MiB! */
-            for (uint32_t i = 0; i < acq.count; i++) {
-                args.gpu_addrs[i] = acq.gpu_addrs[i];
-                args.expert_ids[i] = acq.expert_ids[i];
-            }
-            ok = pr_metal_dispatch_verify_path_a(mctx, &args, acq.chunks, acq.unique_chunk_count,
-                                                 NULL, 0, res, &gpu_ms);
-        } else {
-            PrPathBDispatchArgs args = {0};
-            args.num_experts = acq.count;
-            args.expert_stride_bytes = PR_EXPERT_BYTES;
-            args.stride_words = 1; /* Full bandwidth sweep of all 31.875 MiB! */
-            for (uint32_t i = 0; i < acq.count; i++) {
-                args.expert_ids[i] = acq.expert_ids[i];
-            }
-            ok = pr_metal_dispatch_verify_path_b(mctx, pr_cache_sparse_buffer(cache), &args,
-                                                 acq.heaps, acq.unique_heap_count,
-                                                 NULL, 0, res, &gpu_ms);
+        PrPathADispatchArgs args = {0};
+        args.num_experts = acq.count;
+        args.expert_bytes = PR_EXPERT_BYTES;
+        args.stride_words = 1; /* Full bandwidth sweep of all 31.875 MiB! */
+        for (uint32_t i = 0; i < acq.count; i++) {
+            args.gpu_addrs[i] = acq.gpu_addrs[i];
+            args.expert_ids[i] = acq.expert_ids[i];
         }
+        bool ok = pr_metal_dispatch_verify_path_a(mctx, &args, acq.chunks, acq.unique_chunk_count,
+                                                  NULL, 0, res, &gpu_ms);
         gpu_ms_total += gpu_ms;
         if (!ok) {
             gpu_err++;
@@ -341,8 +275,8 @@ static void run_e2_variant(PrMetalCtx *mctx, const char *path, uint32_t file_n,
     double gpu_bw_gbs = ((double)iters * 10.0 * PR_EXPERT_BYTES / 1e9) / (gpu_ms_total / 1000.0);
     double delta_phys_mib = (double)((int64_t)mem_after.phys_footprint - (int64_t)mem_before.phys_footprint) / (1024.0 * 1024.0);
 
-    printf("  %-34s | wall=%6.1fms | io=%5.1fms | remap=%5.2fms | gpu=%5.1fms (%5.1f GB/s) | hit=%.1f%% | dPhys=%6.0f MiB | err=%llu\n",
-           label, total_ms, st.io_ms_total, st.sparse_remap_ms_total,
+    printf("  %-34s | wall=%6.1fms | io=%5.1fms | gpu=%5.1fms (%5.1f GB/s) | hit=%.1f%% | dPhys=%6.0f MiB | err=%llu\n",
+           "Path A (Mach VM + MTLIO)", total_ms, st.io_ms_total,
            gpu_ms_total, gpu_bw_gbs,
            100.0 * (double)st.hits / (double)(st.total_lookups ? st.total_lookups : 1),
            delta_phys_mib, (unsigned long long)gpu_err);
@@ -350,18 +284,7 @@ static void run_e2_variant(PrMetalCtx *mctx, const char *path, uint32_t file_n,
     pr_cache_destroy(cache);
 }
 
-static void run_e2(PrMetalCtx *mctx, const char *path) {
-    uint32_t n = file_expert_count(path);
-    if (n < 64) { fprintf(stderr, "[e2] invalid experts file '%s'\n", path); return; }
-    printf("\n=== E2: Path A (Mach VM Shared) vs Path B (Metal 4 44.625 GiB Placement Sparse) ===\n");
-    printf("  (4 chunks = 320 slots = 1.02 GiB, 60 layers × 10 experts, full 31.9 MiB GPU sweep + sentinel check)\n");
-    run_e2_variant(mctx, path, n, "Path A (Mach VM + pread 4T)",     PR_BACKEND_PATH_A, PR_SPARSE_16K, false);
-    run_e2_variant(mctx, path, n, "Path A (Mach VM + MTLIO)",        PR_BACKEND_PATH_A, PR_SPARSE_16K, true);
-    run_e2_variant(mctx, path, n, "Path B (Metal4 Sparse 16K)",      PR_BACKEND_PATH_B, PR_SPARSE_16K, true);
-    run_e2_variant(mctx, path, n, "Path B (Metal4 Sparse 64K)",      PR_BACKEND_PATH_B, PR_SPARSE_64K, true);
-}
-
-/* ---------- Experiment E3: Eviction Policy (LRU vs Clock-LFU) + Prefill Isolation ---------- */
+/* ---------- Experiment E3: Clock-LFU Eviction + Prefill Ring Isolation ---------- */
 
 static void build_zipf_cdf(double *cdf, uint32_t n, double alpha) {
     double sum = 0.0;
@@ -382,13 +305,9 @@ static uint32_t sample_zipf(const double *cdf, uint32_t n, uint64_t *rng) {
     return lo;
 }
 
-static void run_e3_policy(PrMetalCtx *mctx, const char *label, PrEvictPolicy policy,
-                          double alpha, uint32_t chunks, uint32_t tokens) {
+static void run_e3_policy(PrMetalCtx *mctx, double alpha, uint32_t chunks, uint32_t tokens) {
     /* Metadata-only run (experts_path = NULL -> zero disk I/O, tests exact hit rate) */
     PrCacheConfig cfg = {
-        .backend             = PR_BACKEND_PATH_A,
-        .evict_policy        = policy,
-        .shrink_mode         = PR_SHRINK_HARD_RELEASE,
         .initial_chunks      = chunks,
         .max_chunks          = chunks,
         .min_chunks          = 1,
@@ -449,15 +368,15 @@ static void run_e3_policy(PrMetalCtx *mctx, const char *label, PrEvictPolicy pol
     PrCacheStats st;
     pr_cache_get_stats(cache, &st);
 
-    /* Simulate a 64-expert prefill scan through the isolated prefill ring (verifies 0 Tier-2 evictions) */
-    uint32_t prefill_ids[64];
-    for (uint32_t i = 0; i < 64; i++) prefill_ids[i] = i;
+    /* Simulate a 48-expert prefill scan through the isolated prefill ring (verifies 0 Tier-2 evictions) */
+    uint32_t prefill_ids[PR_PREFILL_RING_HALF];
+    for (uint32_t i = 0; i < PR_PREFILL_RING_HALF; i++) prefill_ids[i] = i;
     uint32_t res_before = pr_cache_resident_experts(cache);
-    pr_cache_stream_prefill_batch(cache, prefill_ids, 64);
+    pr_cache_load_prefill_ring_batch(cache, prefill_ids, PR_PREFILL_RING_HALF, 0u, false, NULL, NULL, NULL);
     uint32_t res_after = pr_cache_resident_experts(cache);
 
     printf("  %-18s (Zipf a=%.2f, 39%% cap) | hit=%5.2f%% | evictions=%6llu | prefill_evicted=%u\n",
-           label, alpha,
+           "Clock-LFU", alpha,
            100.0 * (double)st.hits / (double)st.total_lookups,
            (unsigned long long)st.evictions,
            (res_before > res_after) ? (res_before - res_after) : 0u);
@@ -466,27 +385,22 @@ static void run_e3_policy(PrMetalCtx *mctx, const char *label, PrEvictPolicy pol
 }
 
 static int run_e3(PrMetalCtx *mctx, const char *path) {
-    printf("\n=== E3: Eviction Policy (LRU vs Clock-LFU Aging) + Real-I/O Prefill Ring Isolation ===\n");
+    printf("\n=== E3: Clock-LFU Aging + Real-I/O Prefill Ring Isolation ===\n");
     printf("  (Scaled 39%% cache capacity = 800/2048 experts, matching ~17 GiB / 44.6 GiB on M5)\n");
     double alphas[] = {0.85, 1.05, 1.25};
     for (int i = 0; i < 3; i++) {
-        run_e3_policy(mctx, "LRU",       PR_EVICT_LRU,       alphas[i], 10, 400);
-        run_e3_policy(mctx, "Clock-LFU", PR_EVICT_CLOCK_LFU, alphas[i], 10, 400);
+        run_e3_policy(mctx, alphas[i], 10, 400);
     }
     if (!path) return 0;
 
-    /* Real-I/O 64-expert prefill ring isolation regression test (exercises >20 batch size with MTLIO!) */
+    /* Real-I/O 64-expert prefill ring isolation regression test (two ring halves with MTLIO!) */
     uint32_t n = file_expert_count(path);
     if (n < 80) return 0;
     PrCacheConfig cfg = {
-        .backend              = PR_BACKEND_PATH_A,
-        .evict_policy         = PR_EVICT_CLOCK_LFU,
-        .shrink_mode          = PR_SHRINK_HARD_RELEASE,
         .initial_chunks       = 1,
         .max_chunks           = 1,
         .min_chunks           = 1,
         .io_priority          = PR_IO_PRIO_NORMAL,
-        .use_mtlio_for_path_a = true,
         .experts_path         = path,
     };
     PrExpertCache *cache = pr_cache_create(mctx, &cfg);
@@ -503,7 +417,8 @@ static int run_e3(PrMetalCtx *mctx, const char *path) {
     uint32_t res_before = pr_cache_resident_experts(cache);
     PrCacheStats st0, st1;
     pr_cache_get_stats(cache, &st0);
-    ok = ok && pr_cache_stream_prefill_batch(cache, prefill_ids, 64);
+    ok = ok && pr_cache_load_prefill_ring_batch(cache, prefill_ids, PR_PREFILL_RING_HALF, 0u, false, NULL, NULL, NULL);
+    ok = ok && pr_cache_load_prefill_ring_batch(cache, prefill_ids + PR_PREFILL_RING_HALF, 64u - PR_PREFILL_RING_HALF, 1u, false, NULL, NULL, NULL);
     uint32_t res_after = pr_cache_resident_experts(cache);
     pr_cache_get_stats(cache, &st1);
     pr_cache_destroy(cache);
@@ -515,23 +430,20 @@ static int run_e3(PrMetalCtx *mctx, const char *path) {
     return pass ? 0 : 1;
 }
 
-/* ---------- Experiment E4: Memory Pressure Reclamation (Hard Release vs Volatile) ---------- */
+/* ---------- Experiment E4: Memory Pressure Reclamation (Path A + Hard Release) ---------- */
 
-static void run_e4_variant(PrMetalCtx *mctx, const char *path, uint32_t file_n,
-                           const char *label, PrCacheBackendKind backend, PrShrinkMode mode) {
+static void run_e4(PrMetalCtx *mctx, const char *path) {
+    uint32_t file_n = file_expert_count(path);
+    if (file_n < 64) { fprintf(stderr, "[e4] invalid experts file '%s'\n", path); return; }
+    printf("\n=== E4: Memory-Pressure Reclamation (phys_footprint in MiB, 8 chunks = 2.04 GiB -> WARN -> CRITICAL -> Regrow) ===\n");
+
     PrProcMemStats m0, m_warm, m_warn, m_crit, m_regrow;
     pr_proc_mem_stats(&m0);
 
     PrCacheConfig cfg = {
-        .backend              = backend,
-        .evict_policy         = PR_EVICT_CLOCK_LFU,
-        .shrink_mode          = mode,
-        .sparse_page_size     = PR_SPARSE_64K,
         .initial_chunks       = 8, /* 8 × 255 MiB = 2.04 GiB */
         .max_chunks           = 8,
         .min_chunks           = 1,
-        .use_mtlio_for_path_a = false,
-        .pread_threads        = 4,
         .io_scratch_cap_bytes = 64ULL << 20,
         .io_priority          = PR_IO_PRIO_NORMAL,
         .experts_path         = path,
@@ -583,7 +495,7 @@ static void run_e4_variant(PrMetalCtx *mctx, const char *path, uint32_t file_n,
     pr_cache_get_stats(cache, &st);
     double mib = 1024.0 * 1024.0;
     printf("  %-34s | base=%.0f warm=%.0f warn(%uch)=%.0f(%.1fms) crit(%uch)=%.0f(%.1fms) regrow(4ch)=%.0f(%.1fms) | salvage=%llu\n",
-           label,
+           "Path A + Hard Release",
            m0.phys_footprint / mib,
            m_warm.phys_footprint / mib,
            chunks_warn, m_warn.phys_footprint / mib, warn_ms,
@@ -592,16 +504,6 @@ static void run_e4_variant(PrMetalCtx *mctx, const char *path, uint32_t file_n,
            (unsigned long long)st.salvaged_slots);
 
     pr_cache_destroy(cache);
-}
-
-static void run_e4(PrMetalCtx *mctx, const char *path) {
-    uint32_t n = file_expert_count(path);
-    if (n < 64) { fprintf(stderr, "[e4] invalid experts file '%s'\n", path); return; }
-    printf("\n=== E4: Memory-Pressure Reclamation (phys_footprint in MiB, 8 chunks = 2.04 GiB -> WARN -> CRITICAL -> Regrow) ===\n");
-    run_e4_variant(mctx, path, n, "Path A + Hard Release",  PR_BACKEND_PATH_A, PR_SHRINK_HARD_RELEASE);
-    run_e4_variant(mctx, path, n, "Path A + Lazy Volatile", PR_BACKEND_PATH_A, PR_SHRINK_VOLATILE);
-    run_e4_variant(mctx, path, n, "Path B + Hard Release",  PR_BACKEND_PATH_B, PR_SHRINK_HARD_RELEASE);
-    run_e4_variant(mctx, path, n, "Path B + Lazy Volatile", PR_BACKEND_PATH_B, PR_SHRINK_VOLATILE);
 }
 
 /* ---------- Experiment E5: Shortcut-MoE Overlap (MTLIO || GPU Mixer Compute) ---------- */
@@ -693,14 +595,10 @@ static int run_e6_mtlio_race(PrMetalCtx *mctx, const char *path) {
     }
     printf("\n=== E6: Concurrent MTLIO Ring-Half Event Race Regression (48-exp half0 vs 1-exp half1) ===\n");
     PrCacheConfig cfg = {
-        .backend              = PR_BACKEND_PATH_A,
-        .evict_policy         = PR_EVICT_CLOCK_LFU,
-        .shrink_mode          = PR_SHRINK_HARD_RELEASE,
         .initial_chunks       = 1,
         .max_chunks           = 1,
         .min_chunks           = 1,
         .io_priority          = PR_IO_PRIO_NORMAL,
-        .use_mtlio_for_path_a = true,
         .experts_path         = path,
     };
     PrExpertCache *cache = pr_cache_create(mctx, &cfg);

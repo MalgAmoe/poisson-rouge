@@ -291,8 +291,6 @@ int main(int argc, char **argv) {
         .cache_chunks          = chunks,
         .cache_max_chunks      = max_chunks,
         .cache_min_chunks      = 1,
-        .cache_backend         = PR_BACKEND_PATH_A,
-        .shrink_mode           = PR_SHRINK_HARD_RELEASE,
         .enable_pressure_hook  = true,
         .allow_missing_experts = allow_missing_experts,
         .disable_mtp           = (mtp_depth == 0),

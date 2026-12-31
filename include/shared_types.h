@@ -61,17 +61,6 @@ typedef struct {
 
 PR_STATIC_ASSERT(sizeof(PrPathADispatchArgs) == 136, "PrPathADispatchArgs layout");
 
-/* GPU dispatch arguments for Path B (linear placement sparse addressing) */
-typedef struct {
-    uint32_t expert_ids[PR_ACTIVE_EXPERTS_PER_TOK];
-    uint32_t num_experts;
-    uint32_t expert_stride_bytes; /* >= PR_EXPERT_BYTES (e.g. 3342336 for 16K/64K) */
-    uint32_t stride_words;
-    uint32_t _pad;
-} PrPathBDispatchArgs;
-
-PR_STATIC_ASSERT(sizeof(PrPathBDispatchArgs) == 56, "PrPathBDispatchArgs layout");
-
 /* Per-expert verification result written by GPU benchmark kernel */
 typedef struct {
     uint32_t magic_ok;

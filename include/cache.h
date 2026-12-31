@@ -9,35 +9,14 @@
 #include "shared_types.h"
 #include "vm_slab.h"
 
-typedef enum {
-    PR_BACKEND_PATH_A = 0, /* Mach VM zero-copy Shared slabs + gpuAddress table */
-    PR_BACKEND_PATH_B = 1, /* Metal 4 Placement Sparse Private buffer + heaps   */
-} PrCacheBackendKind;
-
-typedef enum {
-    PR_EVICT_LRU       = 0,
-    PR_EVICT_CLOCK_LFU = 1,
-} PrEvictPolicy;
-
-typedef enum {
-    PR_SHRINK_HARD_RELEASE = 0, /* Drain & destroy MTLBuffer/MTLHeap */
-    PR_SHRINK_VOLATILE     = 1, /* Keep handle, flip MTLPurgeableStateVolatile */
-} PrShrinkMode;
-
 typedef struct {
-    PrCacheBackendKind backend;
-    PrEvictPolicy      evict_policy;
-    PrShrinkMode       shrink_mode;
-    PrSparsePageSize   sparse_page_size; /* Path B only (16K or 64K) */
-    uint32_t           initial_chunks;   /* Each chunk = 80 slots = 255 MiB */
-    uint32_t           max_chunks;
-    uint32_t           min_chunks;
-    uint32_t           age_interval_tokens; /* Clock-LFU freq >>= 1 interval */
-    bool               use_mtlio_for_path_a; /* false => F_NOCACHE pread pool */
-    uint32_t           pread_threads;
-    uint64_t           io_scratch_cap_bytes;
-    PrIOPriority       io_priority;
-    const char        *experts_path;
+    uint32_t     initial_chunks;      /* Each chunk = 80 slots = 255 MiB */
+    uint32_t     max_chunks;
+    uint32_t     min_chunks;
+    uint32_t     age_interval_tokens; /* Clock-LFU freq >>= 1 interval */
+    uint64_t     io_scratch_cap_bytes;
+    PrIOPriority io_priority;
+    const char  *experts_path;
 } PrCacheConfig;
 
 typedef struct {
@@ -46,10 +25,8 @@ typedef struct {
     uint64_t misses;
     uint64_t evictions;
     uint64_t salvaged_slots;
-    uint64_t volatile_reclaimed_chunks;
     uint64_t io_bytes_read;
     double   io_ms_total;
-    double   sparse_remap_ms_total;
 } PrCacheStats;
 
 typedef struct PrExpertCache PrExpertCache;
@@ -59,12 +36,8 @@ void           pr_cache_destroy(PrExpertCache *cache);
 
 /*
  * Acquire up to PR_ACTIVE_EXPERTS_PER_TOK experts for one MoE layer.
- * Loads any misses via configured I/O backend (and maps sparse tiles in Path B).
+ * Loads any misses via MTLIOCommandQueue into Path A Mach VM chunks.
  * Pins all acquired slots until pr_cache_release_layer() is called.
- *
- * If out_gpu_addrs != NULL (Path A), fills gpuAddress per expert.
- * If out_resident_chunks != NULL (Path A), writes distinct resident chunk buffers.
- * If out_resident_heaps != NULL (Path B), writes distinct resident placement heaps.
  */
 typedef struct {
     uint32_t     count;
@@ -73,10 +46,8 @@ typedef struct {
     uint64_t     gpu_addrs[PR_ACTIVE_EXPERTS_PER_TOK];
     PrMetalBuf  *chunks[PR_ACTIVE_EXPERTS_PER_TOK];
     size_t       unique_chunk_count;
-    PrMetalHeap *heaps[PR_ACTIVE_EXPERTS_PER_TOK];
-    size_t       unique_heap_count;
     uint32_t     miss_count;
-    uint64_t     io_signal_val; /* For Path B / MTLIO event wait */
+    uint64_t     io_signal_val; /* MTLIO shared event value */
 } PrLayerAcquire;
 
 bool pr_cache_acquire_layer(
@@ -91,14 +62,6 @@ void pr_cache_release_layer(PrExpertCache *cache, const PrLayerAcquire *acq);
 
 /* Advance token counter (triggers Clock-LFU periodic aging) */
 void pr_cache_on_token_done(PrExpertCache *cache);
-
-/* Prefill isolation: stream a batch of experts through the dedicated ring buffer
- * WITHOUT touching or evicting Tier 2 decode cache slots. */
-bool pr_cache_stream_prefill_batch(
-    PrExpertCache  *cache,
-    const uint32_t *expert_ids,
-    uint32_t        count
-);
 
 /* Acquire up to PR_ACTIVE_EXPERTS_PER_TOK experts into the Tier 3 prefill ring buffer
  * without evicting any warm Tier 2 decode slots (used by pr_model_prefill!). */
@@ -160,8 +123,7 @@ bool     pr_cache_try_grow_chunk(PrExpertCache *cache);
 uint32_t pr_cache_live_chunks(const PrExpertCache *cache);
 uint32_t pr_cache_resident_experts(const PrExpertCache *cache);
 
-/* Accessors for Path B sparse buffer & shared events */
-PrMetalBuf   *pr_cache_sparse_buffer(const PrExpertCache *cache);
+/* Accessors for shared MTLIO events & telemetry */
 PrMetalEvent *pr_cache_io_event(const PrExpertCache *cache);
 PrMetalEvent *pr_cache_prefill_io_event(const PrExpertCache *cache, uint32_t ring_half);
 bool          pr_cache_consume_io_error(PrExpertCache *cache);

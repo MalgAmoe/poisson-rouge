@@ -1,7 +1,6 @@
 /*
  * Single Objective-C (-fobjc-arc) hardware driver for Poisson Rouge.
  * Exposes a flat C11 ABI (include/metal_backend.h) for:
- *   - Metal 4 Placement Sparse Buffers (MTLHeapTypePlacement + MTL4CommandQueue)
  *   - Zero-copy Mach VM buffer wrapping (Path A)
  *   - MTLIOCommandQueue + custom bounded MTLIOScratchBufferAllocator
  *   - Cross-queue MTLSharedEvent synchronization
@@ -13,7 +12,6 @@
 #import <dispatch/dispatch.h>
 #include <mach/mach.h>
 #include <mach/task_info.h>
-#include <os/lock.h>
 #include <os/lock.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -116,14 +114,10 @@
 struct PrMetalCtx {
     id<MTLDevice>               device;
     id<MTLCommandQueue>         compute_queue;
-    id<MTL4CommandQueue>        mtl4_queue;
     id<MTLLibrary>              library;
     id<MTLComputePipelineState> pso_verify_a;
-    id<MTLComputePipelineState> pso_verify_b;
     id<MTLComputePipelineState> pso_mixer;
     id<MTLBuffer>               result_buf; /* tiny shared buffer for PrVerifyResult[10] */
-    id<MTLSharedEvent>          internal_sync_ev;
-    _Atomic uint64_t            internal_sync_val;
     dispatch_queue_t            pressure_q;
     dispatch_source_t           pressure_src;
     dispatch_semaphore_t        pressure_cancel_sem;
@@ -131,10 +125,6 @@ struct PrMetalCtx {
 
 struct PrMetalBuf {
     id<MTLBuffer> buf;
-};
-
-struct PrMetalHeap {
-    id<MTLHeap> heap;
 };
 
 struct PrMetalEvent {
@@ -153,14 +143,6 @@ struct PrMetalIO {
     id<MTLIOCommandBuffer> inflight[PR_IO_INFLIGHT_RING];
     uint32_t               inflight_head;
 };
-
-static MTLSparsePageSize to_mtl_sparse_page(PrSparsePageSize ps) {
-    switch (ps) {
-        case PR_SPARSE_16K:  return MTLSparsePageSize16;
-        case PR_SPARSE_64K:  return MTLSparsePageSize64;
-    }
-    return MTLSparsePageSize16;
-}
 
 static MTLPurgeableState to_mtl_purge(PrPurgeState s) {
     switch (s) {
@@ -199,17 +181,6 @@ PrMetalCtx *pr_metal_init(const char *metallib_path) {
             return NULL;
         }
 
-        if (@available(macOS 26.0, *)) {
-            if ([dev supportsFamily:MTLGPUFamilyMetal4]) {
-                ctx->mtl4_queue = [dev newMTL4CommandQueue];
-                if (!ctx->mtl4_queue) {
-                    fprintf(stderr, "[metal_backend] warning: newMTL4CommandQueue returned nil\n");
-                }
-            }
-        }
-
-        ctx->internal_sync_ev = [dev newSharedEvent];
-        atomic_init(&ctx->internal_sync_val, 0);
         ctx->result_buf = [dev newBufferWithLength:sizeof(PrVerifyResult) * PR_ACTIVE_EXPERTS_PER_TOK
                                            options:MTLResourceStorageModeShared];
 
@@ -222,12 +193,10 @@ PrMetalCtx *pr_metal_init(const char *metallib_path) {
                         metallib_path, err ? err.localizedDescription.UTF8String : "unknown");
             } else {
                 id<MTLFunction> fn_a = [ctx->library newFunctionWithName:@"bench_read_experts_path_a"];
-                id<MTLFunction> fn_b = [ctx->library newFunctionWithName:@"bench_read_experts_path_b"];
                 id<MTLFunction> fn_m = [ctx->library newFunctionWithName:@"bench_synthetic_mixer"];
                 if (fn_a) ctx->pso_verify_a = [dev newComputePipelineStateWithFunction:fn_a error:&err];
-                if (fn_b) ctx->pso_verify_b = [dev newComputePipelineStateWithFunction:fn_b error:&err];
                 if (fn_m) ctx->pso_mixer    = [dev newComputePipelineStateWithFunction:fn_m error:&err];
-                if (!ctx->pso_verify_a || !ctx->pso_verify_b || !ctx->pso_mixer) {
+                if (!ctx->pso_verify_a || !ctx->pso_mixer) {
                     fprintf(stderr, "[metal_backend] pipeline compile error: %s\n",
                             err ? err.localizedDescription.UTF8String : "missing kernel");
                 }
@@ -241,13 +210,10 @@ void pr_metal_destroy(PrMetalCtx *ctx) {
     if (!ctx) return;
     pr_metal_pressure_stop(ctx);
     @autoreleasepool {
-        ctx->internal_sync_ev = nil;
         ctx->result_buf       = nil;
         ctx->pso_verify_a     = nil;
-        ctx->pso_verify_b     = nil;
         ctx->pso_mixer        = nil;
         ctx->library          = nil;
-        ctx->mtl4_queue       = nil;
         ctx->compute_queue    = nil;
         ctx->device           = nil;
     }
@@ -394,118 +360,6 @@ void pr_metal_buf_destroy(PrMetalBuf *buf) {
         buf->buf = nil;
     }
     free(buf);
-}
-
-/* ---------- Path B: Metal 4 Placement Sparse Buffer & Heaps ---------- */
-
-PrMetalBuf *pr_metal_create_sparse_buffer(PrMetalCtx *ctx, uint64_t virtual_length, PrSparsePageSize page_size) {
-    if (!ctx || virtual_length == 0) return NULL;
-    @autoreleasepool {
-        if (@available(macOS 26.0, *)) {
-            id<MTLBuffer> b = [ctx->device newBufferWithLength:(NSUInteger)virtual_length
-                                                       options:MTLResourceStorageModePrivate
-                                       placementSparsePageSize:to_mtl_sparse_page(page_size)];
-            if (!b) return NULL;
-            PrMetalBuf *out = calloc(1, sizeof(PrMetalBuf));
-            if (!out) return NULL;
-            out->buf = b;
-            return out;
-        }
-        return NULL;
-    }
-}
-
-PrMetalHeap *pr_metal_create_placement_heap(PrMetalCtx *ctx, uint64_t length, PrSparsePageSize page_size) {
-    if (!ctx || length == 0) return NULL;
-    @autoreleasepool {
-        if (@available(macOS 26.0, *)) {
-            MTLHeapDescriptor *desc = [MTLHeapDescriptor new];
-            desc.type = MTLHeapTypePlacement;
-            desc.storageMode = MTLStorageModePrivate;
-            desc.size = (NSUInteger)length;
-            desc.maxCompatiblePlacementSparsePageSize = to_mtl_sparse_page(page_size);
-            id<MTLHeap> h = [ctx->device newHeapWithDescriptor:desc];
-            if (!h) return NULL;
-            PrMetalHeap *out = calloc(1, sizeof(PrMetalHeap));
-            if (!out) return NULL;
-            out->heap = h;
-            return out;
-        }
-        return NULL;
-    }
-}
-
-PrPurgeState pr_metal_heap_set_purgeable(PrMetalHeap *heap, PrPurgeState state) {
-    if (!heap || !heap->heap) return PR_PURGE_EMPTY;
-    return from_mtl_purge([heap->heap setPurgeableState:to_mtl_purge(state)]);
-}
-
-void pr_metal_heap_destroy(PrMetalHeap *heap) {
-    if (!heap) return;
-    @autoreleasepool {
-        heap->heap = nil;
-    }
-    free(heap);
-}
-
-bool pr_metal_sparse_update(
-    PrMetalCtx          *ctx,
-    PrMetalBuf          *sparse_buf,
-    PrMetalHeap         *heap,
-    const PrSparseMapOp *ops,
-    size_t               op_count,
-    PrMetalEvent        *wait_event,
-    uint64_t             wait_val,
-    PrMetalEvent        *signal_event,
-    uint64_t             signal_val,
-    bool                 wait_cpu
-) {
-    if (!ctx || !ctx->mtl4_queue || !sparse_buf || !sparse_buf->buf || !ops || op_count == 0) {
-        return false;
-    }
-    @autoreleasepool {
-        if (@available(macOS 26.0, *)) {
-            MTL4UpdateSparseBufferMappingOperation stack_ops[64];
-            MTL4UpdateSparseBufferMappingOperation *mtl_ops = stack_ops;
-            if (op_count > 64) {
-                mtl_ops = calloc(op_count, sizeof(MTL4UpdateSparseBufferMappingOperation));
-                if (!mtl_ops) return false;
-            }
-            for (size_t i = 0; i < op_count; i++) {
-                mtl_ops[i].mode = ops[i].map
-                    ? MTLSparseTextureMappingModeMap
-                    : MTLSparseTextureMappingModeUnmap;
-                mtl_ops[i].bufferRange = NSMakeRange((NSUInteger)ops[i].buf_tile_off,
-                                                     (NSUInteger)ops[i].tile_count);
-                mtl_ops[i].heapOffset = (NSUInteger)ops[i].heap_tile_off;
-            }
-
-            if (wait_event && wait_event->ev) {
-                [ctx->mtl4_queue waitForEvent:wait_event->ev value:wait_val];
-            }
-            [ctx->mtl4_queue updateBufferMappings:sparse_buf->buf
-                                             heap:(heap ? heap->heap : nil)
-                                       operations:mtl_ops
-                                            count:(NSUInteger)op_count];
-            if (signal_event && signal_event->ev) {
-                [ctx->mtl4_queue signalEvent:signal_event->ev value:signal_val];
-            }
-
-            uint64_t cpu_val = 0;
-            if (wait_cpu) {
-                cpu_val = atomic_fetch_add_explicit(&ctx->internal_sync_val, 1, memory_order_relaxed) + 1;
-                [ctx->mtl4_queue signalEvent:ctx->internal_sync_ev value:cpu_val];
-            }
-
-            if (mtl_ops != stack_ops) free(mtl_ops);
-
-            if (wait_cpu) {
-                [ctx->internal_sync_ev waitUntilSignaledValue:cpu_val timeoutMS:5000];
-            }
-            return true;
-        }
-        return false;
-    }
 }
 
 /* ---------- Shared Events ---------- */
@@ -751,58 +605,6 @@ bool pr_metal_dispatch_verify_path_a(
         [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) {
             fprintf(stderr, "[metal_backend] Path A verify GPU error: %s\n",
-                    cb.error ? cb.error.localizedDescription.UTF8String : "unknown");
-            return false;
-        }
-        if (out_gpu_ms) {
-            *out_gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
-        }
-        if (out_results) {
-            memcpy(out_results, ctx->result_buf.contents,
-                   sizeof(PrVerifyResult) * args->num_experts);
-        }
-        return true;
-    }
-}
-
-bool pr_metal_dispatch_verify_path_b(
-    PrMetalCtx                 *ctx,
-    PrMetalBuf                 *sparse_buf,
-    const PrPathBDispatchArgs  *args,
-    PrMetalHeap *const         *resident_heaps,
-    size_t                      heap_count,
-    PrMetalEvent               *wait_event,
-    uint64_t                    wait_val,
-    PrVerifyResult             *out_results,
-    double                     *out_gpu_ms
-) {
-    if (!ctx || !ctx->pso_verify_b || !sparse_buf || !sparse_buf->buf || !args || args->num_experts == 0) {
-        return false;
-    }
-    @autoreleasepool {
-        id<MTLCommandBuffer> cb = [ctx->compute_queue commandBuffer];
-        if (!cb) return false;
-        if (wait_event && wait_event->ev) {
-            [cb encodeWaitForEvent:wait_event->ev value:wait_val];
-        }
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:ctx->pso_verify_b];
-        [enc setBuffer:sparse_buf->buf offset:0 atIndex:0];
-        [enc setBytes:args length:sizeof(*args) atIndex:1];
-        [enc setBuffer:ctx->result_buf offset:0 atIndex:2];
-        for (size_t i = 0; i < heap_count; i++) {
-            if (resident_heaps[i] && resident_heaps[i]->heap) {
-                [enc useHeap:resident_heaps[i]->heap];
-            }
-        }
-        MTLSize tg = MTLSizeMake(256, 1, 1);
-        MTLSize grid = MTLSizeMake(args->num_experts, 1, 1);
-        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-        [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) {
-            fprintf(stderr, "[metal_backend] Path B verify GPU error: %s\n",
                     cb.error ? cb.error.localizedDescription.UTF8String : "unknown");
             return false;
         }

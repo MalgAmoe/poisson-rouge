@@ -14,8 +14,6 @@ typedef struct {
     uint32_t           cache_chunks;     /* Initial Tier 2 chunks (each = 255 MiB = 80 experts) */
     uint32_t           cache_max_chunks;
     uint32_t           cache_min_chunks;
-    PrCacheBackendKind cache_backend;    /* PR_BACKEND_PATH_A (default) or PR_BACKEND_PATH_B */
-    PrShrinkMode       shrink_mode;
     bool               enable_pressure_hook;
     bool               allow_missing_experts; /* For lightweight smoke tests with fewer experts */
     bool               disable_mtp;           /* Skip loading optional mtp_trunk.bin / mtp_experts.bin */
