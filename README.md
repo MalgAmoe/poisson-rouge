@@ -4,54 +4,98 @@
 
 # Poisson Rouge
 
-A zero-dependency **C11 + ARC Objective-C + Metal 4.0** local 95B inference engine and native macOS **RAD-Debugger-style Markdown Vault & Research Workbench** built for a **32 GiB Apple M5 Mac**.
+Poisson Rouge is two things:
 
-## What It Is
+- **An engine** that runs [NemoChonk Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), a 95B model, entirely on a 32 GB Apple M5 Mac.
+- **A Mac app** for working with your notes and files, with Nano's help when you want it.
 
-1. **95.2B Local Engine on 32 GiB Unified Memory**: Runs `mistralai/NemoChonk-Nano-95B-A7B-Preview` (95.2B total / 6.7B active) up to **128K context (`131,072` tokens)** without locking up macOS—combining native MXFP4 latent experts, surgical FP4-F16 trunk (`2.85 GiB`), Mach VM zero-copy slabs, `MTLIOCommandQueue` Clock-LFU expert caching, M5 Neural Accelerators (`mpp::tensor_ops::matmul2d`), hybrid `ngram-4 + MTP-1` speculation, on-demand Pixtral vision (`0 MiB` when idle), and `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` shrinking.
-2. **Offline-First Markdown Vault & Research Workbench (`poisson_rouge_app`)**: Native immediate-mode Metal + CoreText desktop app (~40–60 MiB RAM when Nano is asleep, 0% idle CPU) with an Obsidian-style multi-vault file tree (collapsible folders, right-click menu, drag-to-move & Finder drops, live macOS `FSEventStream` auto-refresh), Markdown editor (Edit/Split/Preview, inline `[[Wiki Links]]` + line ranges, hover Quick-Peek, clickable HTTP/local links), extensible `PrViewRule` file inspector (Source/Images/PDFs/CSV/Hex/Git Diff), shared fuzzy picker (`Cmd+K`/`Cmd+P`/Move-to), persistent project threads + ephemeral Quick Ask, on-demand **Wake / Sleep Nano** (32K/64K/128K context selector, default 64K, `.prkv` pinned files), dockable **Trace** & **KV X-Ray** panels, and local agent tools (`file_map`, smart `grep`, byte-offset `read_file`/`more()`, `[upto]` `edit_file`, kernel-sandboxed `run_python`, `view_image`, and dynamic workspace memory). Note: in default Read-Write mode, `bash` runs unsandboxed as your user; toggle **Read-Only** mode for Seatbelt kernel-sandboxed shell execution.
-3. **Native Stateful NDJSON Daemon**: Exposes `--serve-sock` (`AF_UNIX`) and `--serve-stdio` with delta-only `append`, `tokenize`, `append_image`, native Tekken `think`/`content`/`tool` tagging, `.prckpt` checkpoint/restore, `.prkv` KV compaction/mounting, `subscribe` event fan-out, and non-blocking `cancel`.
+The engine also runs on its own, so other programs can use it. The app also works without the model.
 
-## Documentation
+Both are written in C and Objective-C with Metal, with no third-party libraries.
 
-- [SPEC.md](SPEC.md) — Current-state architecture (engine memory/pipeline, native workbench, tools, and repo layout).
-- [docs/DECISIONS.md](docs/DECISIONS.md) — Measured architecture decisions, tradeoffs, and empirical harness laws.
-- [docs/LOG.md](docs/LOG.md) — Historical M0–M9 engine experiment & benchmark journal.
+## Requirements
 
-## Quick Build & Run (macOS 26+, Apple Silicon)
+- An Apple M5 Mac with 32 GB of memory. This is the only machine it has been tuned and measured on.
+- macOS 26 and Xcode.
+- About 115 GB of free disk space: 59 GB for the original model and 54 GB for the converted one. The engine only needs the converted model and `tekken.json` from the original.
+- To get the model: Python 3, [`uv`](https://docs.astral.sh/uv/) and the Hugging Face `hf` command.
+
+## The app
+
+### Run it
+
+From the project folder:
 
 ```bash
-# Build engine, native macOS workbench app, and test suites
-make                     # Build M1/M2/M3 engine binaries & Metal 4 shaders
-make app                 # Build native macOS workbench (build/poisson_rouge_app)
-
-# Verify everything
-./verify_app.sh          # 6-gate app & engine verification (unit, server, live E2E, 25 Retina UI scenarios, vision parity)
-make check               # Full engine kernel, BF16/MXFP8 smoke, server, and tokenizer gate
-
-# Download & repack NemoChonk-Nano weights into git-ignored weights/
-make fetch-weights
-make repack-fp4-trunk    # Daily driver: Surgical FP4-F16 trunk (2.85 GiB, +48 cached chunks, 128K ready)
-make repack-mtp          # Optional native MTP sidecars (+22–49% decode speedup)
-make repack-vision       # Optional native Pixtral vision encoder (on-demand, 0 MiB when idle)
-
-# Launch the native desktop workbench (works offline; click "Wake Nano" when you want 95B AI)
-./build/poisson_rouge_app
+make app                     # build the app and the engine
+./build/poisson_rouge_app    # open the app
 ```
 
-### Workbench Shortcuts
-- `Cmd+N` New Markdown Note · `Cmd+P` Quick Open · `Cmd+E` Edit / Split / Preview · `Cmd+F` Find in File · `Cmd+Shift+F` Vault Search
-- `Cmd+L` Focus Chat Composer · `Cmd+K` Command Palette · `Cmd+B` / `Cmd+I` Toggle Sidebars · `Cmd+1..5` Jump Tabs · `Esc` Cancel / Close
+Notes and files work right away. To chat with Nano, [get the model](#get-the-model) once, then click **Wake Nano** in the app. It starts the engine for you.
 
-### CLI & Daemon Usage
+### What it does
+
+- Edit and search folders of Markdown notes. They stay plain files on your disk.
+- View images, PDFs, tables and code.
+- Chat with Nano about your files. It can search, read and edit them, and run commands.
+- Put Nano to sleep to free its memory.
+
+By default Nano can change files, and its shell commands run with your permissions. **Read-Only** mode stops it from changing files.
+
+## The engine
+
+### Run it
+
+The app starts the engine by itself. To use it without the app, [get the model](#get-the-model), then from the project folder:
 
 ```bash
-# Start persistent native NDJSON Unix-socket daemon directly (32K default working window)
+make
 ./build/poisson_rouge --model-dir weights/repacked-fp4-trunk --tekken weights/hf/tekken.json \
-    --profile weights/cache_profile.bin --checkpoint-dir weights/checkpoints \
-    --chunks 48 --max-chunks 56 --max-seq 32768 --spec-draft 4 --mtp-depth 1 \
-    --serve-sock /tmp/poisson-rouge.sock
+    --chunks 48 --max-chunks 56 --serve-sock /tmp/poisson-rouge.sock
+```
 
-# Optional CLI chat over the running daemon
+Wait until it says `Listening`, then chat with it from another terminal:
+
+```bash
 python3 tools/pr_client.py --chat
 ```
+
+Programs talk to it with one JSON message per line, over a Unix socket or standard input and output (`--serve-stdio`). [tools/pr_client.py](tools/pr_client.py) is a small Python client you can start from.
+
+### What it does
+
+- Up to 128K tokens of context.
+- Reads images and PDF pages.
+- Saves a conversation and restores it later.
+- Gives memory back when macOS runs low.
+
+Measured on a 32 GB M5:
+
+| | |
+| --- | --- |
+| Writing a reply | 16–20 tokens per second (with `repack-mtp`) |
+| Reading a prompt | 345–397 tokens per second |
+| Memory at 128K context | about 16 GB |
+
+## Get the model
+
+Only needed once, and only if you want to use Nano:
+
+```bash
+REPACK=0 make fetch-weights    # download
+make repack-fp4-trunk          # convert
+make repack-mtp                # optional: faster replies
+make repack-vision             # optional: lets Nano read images and PDF pages
+```
+
+## Development
+
+```bash
+make check         # engine tests
+./verify_app.sh    # app tests
+```
+
+- [SPEC.md](SPEC.md): how the engine and the app work
+- [AGENTS.md](AGENTS.md): the rules the code must follow
+- [docs/DECISIONS.md](docs/DECISIONS.md): design decisions and why they were made
+- [docs/LOG.md](docs/LOG.md): experiments and measurements

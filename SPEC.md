@@ -83,6 +83,7 @@ Verified from upstream [docs/params.json](docs/params.json) (`60,861` tensors; o
 Zero-dependency **C11 + ARC Objective-C + Metal + CoreText** desktop application (`build/poisson_rouge_app`, ~40–60 MiB RAM while Nano is asleep):
 
 - **RAD-Style Immediate-Mode UI (`pr_ui.c`, `pr_platform_mac.m`, `shaders/ui_rect.metal`)**: Oceanic Midnight Blue + Poisson Rouge coral-red theme (`#EB5E43`), RAD-style `frames_requested` settle redraws (instant UI response at 0% idle CPU), dockable/splittable/collapsible panel tree with drag-and-drop tab docking, universal text selection + `Cmd+C`, macOS Option/Cmd cursor navigation, auto-growing scrollable composer, hover **Quick-Peek** preview overlays, unified drag-and-drop (including macOS Finder drops), and a shared fuzzy picker unifying `Cmd+K` Command Palette, `Cmd+P` Quick Open, and **Move to...** folder autocomplete.
+- **Shortcuts**: `Cmd+N` new note, `Cmd+O` open folder, `Cmd+P` quick open, `Cmd+E` edit/split/preview, `Cmd+F` find in file, `Cmd+Shift+F` search the vault, `Cmd+K` command palette, `Cmd+L` chat box, `Cmd+B` / `Cmd+I` left/right sidebar, `Cmd+1..5` file, chat, files, sessions and trace tabs, `Esc` cancel or close.
 - **Offline-First Markdown Vault & Editor (`pr_vault.c`, `pr_editor.c`, `pr_app.c`)**:
   - Multi-vault registry, notes, and `.prkv` caches stored in `~/Library/Application Support/poisson-rouge/` (`$PR_APP_DATA_DIR` for tests); vaults stay 100% pure plain files on disk.
   - Collapsible vault file tree with `+` menu, right-click / two-finger context menu (Rename, Move to, Reveal in Finder, safe macOS Trash), drag-to-move onto folders, and automatic live refresh on Nano tool mutations + macOS `FSEventStream` / window-focus events.
@@ -95,7 +96,7 @@ Zero-dependency **C11 + ARC Objective-C + Metal + CoreText** desktop application
 - **Companion Tools & Context Hygiene (`pr_tools.c`, `pr_ipc.c`)**:
   - Workspace-scoped core: `list_dir`, universal `file_map` (code symbols, CSV headers/samples, JSON/YAML/TOML keys, Markdown headings + evenly sampled landmarks), bounded `grep` (single-file POSIX `<regex.h>` Match Density Map + directory line-trimmed per-file/global caps + `glob` filter), leaner `read_file` + byte-offset mid-line `more()`, `[upto]` `edit_file` (with sub-second `mtime` concurrent-edit guard + post-edit line-shift context), `write_file`, foreground/background `bash`, macOS Seatbelt-sandboxed `run_python`, native `view_image`, dynamic workspace memory (`save_memory`, `load_memory`, `unload_memory`, `list_memories`), `pin_file`/`unpin_file`, and `read_tool_output(id)` spill reader.
   - Automatic & manual `/compact` (`80%` / `84%` / overflow trigger) with `.prckpt` rollback safety, `[TOOL_CALLS]` stop guard, verbatim recent tail, visible inline `COMPACTED HANDOFF` card (never wipes chat UI), and pre-compaction transcript spill retrievable via `read_tool_output(id)`.
-- **Headless 6-Gate Verification (`verify_app.sh`, `tools/inspect_ui.c`)**: Builds with 0 warnings, runs C11 unit & concurrency tests (`bench/test_app_tools.c`), NDJSON server suite, live Metal AF_UNIX E2E (`bench/test_app_e2e.c`), 24 headless offscreen Metal Retina UI scenarios with geometry assertions, and Pixtral vision parity (`tools/test_vision_parity.py`).
+- **Headless 6-Gate Verification (`verify_app.sh`, `tools/inspect_ui.c`)**: Builds with 0 warnings, runs C11 unit & concurrency tests (`bench/test_app_tools.c`), NDJSON server suite, live Metal AF_UNIX E2E (`bench/test_app_e2e.c`), 25 headless offscreen Metal Retina UI scenarios with geometry assertions, and Pixtral vision parity (`tools/test_vision_parity.py`).
 
 ---
 
@@ -116,7 +117,7 @@ Zero-dependency **C11 + ARC Objective-C + Metal + CoreText** desktop application
 ```text
 poisson-rouge/
 ├── AGENTS.md               # Core engineering invariants & test commands for coding agents
-├── README.md               # Overview, build/run commands, and workbench shortcuts
+├── README.md               # What it is, how to build and run it
 ├── SPEC.md                 # Current-state architecture (engine + native workbench)
 ├── Makefile                # xcrun clang + xcrun metal + app/check/repack targets
 ├── verify_app.sh           # 6-gate app + engine + Retina UI + vision verification
