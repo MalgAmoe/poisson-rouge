@@ -1510,370 +1510,388 @@ static void think_track_note(const PrServer *s, ThinkTrack *tt, uint32_t tid,
     }
 }
 
-static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
-    uint32_t vocab    = pr_model_vocab_size(s->m);
-    uint32_t max_seq  = pr_model_max_seq(s->m);
-    uint32_t max_toks = cmd->has_max_tokens ? cmd->max_tokens : 256u;
-    float    temp     = cmd->has_temp ? (float)cmd->temp : 1.0f;
-    float    min_p    = cmd->has_min_p ? (float)cmd->min_p : 0.005f;
-    uint32_t eos_id   = cmd->has_eos_id ? cmd->eos_id : s->eos_id;
-    uint32_t spec_d   = cmd->has_spec_draft ? cmd->spec_draft : s->default_spec_draft;
-    uint32_t mtp_d    = cmd->has_mtp_depth ? cmd->mtp_depth : s->default_mtp_depth;
-    if (!pr_model_has_mtp(s->m)) mtp_d = 0u;
-    if (mtp_d > PR_MTP_MAX_DEPTH) mtp_d = PR_MTP_MAX_DEPTH;
-    uint64_t seed     = cmd->has_seed ? cmd->seed : s->seed;
+/* One running generate command */
+typedef struct {
+    PrServer      *s;
+    Client        *c;
+    const JsonCmd *cmd;
 
-    double t_req0 = now_ms();
-    uint32_t prompt_skipped = 0;
+    uint32_t vocab;
+    uint32_t max_seq;
+    uint32_t max_toks;
+    float    temp;
+    float    min_p;
+    uint32_t eos_id;
+    uint32_t spec_d; /* longest n-gram draft, 0 = off */
+    uint32_t mtp_d;  /* longest MTP draft, 0 = off */
+    uint64_t seed;
 
-    s->op_cancelled  = false;
-    s->active_client = c;
+    TokenChan   chan;
+    Utf8Stream  u8;
+    ThinkTrack  tt;
+    uint32_t    generated;
+    const char *reason;
 
-    /* Optional one-shot prompt mode: ids provided inline on generate */
-    if (cmd->has_ids) {
-        if (cmd->n_ids == 0) {
-            s->active_client = NULL;
-            send_err(s, c, cmd->req_id_raw, "empty_prompt");
-            return;
-        }
-        if (cmd->n_ids > max_seq) {
-            s->active_client = NULL;
-            send_err(s, c, cmd->req_id_raw, "context_overflow");
-            return;
-        }
-        for (uint32_t i = 0; i < cmd->n_ids; i++) {
-            if (cmd->ids[i] >= vocab) {
-                s->active_client = NULL;
-                send_err(s, c, cmd->req_id_raw, "token_id_out_of_range");
-                return;
-            }
-        }
-        s->has_pending_tok = false;
-        bool use_smart = cmd->has_smart_prefix ? cmd->smart_prefix : !cmd->reset;
-        bool ok = false;
-        if (use_smart) {
-            ok = pr_model_prefill_smart(s->m, cmd->ids, cmd->n_ids, true, &prompt_skipped);
-        } else {
-            pr_model_reset_state(s->m);
-            PrefillCbCtx pctx = { .s = s, .client = c, .req_id_raw = cmd->req_id_raw };
-            uint32_t done = 0;
-            ok = pr_model_prefill_ex(s->m, cmd->ids, cmd->n_ids, NULL, NULL,
-                                     on_prefill_progress, &pctx, &done);
-        }
-        if (!ok) {
-            s->active_client = NULL;
-            if (s->op_cancelled) {
-                StrBuf sb; sb_init(&sb, 128);
-                sb_puts(&sb, "{\"ev\":\"done\"");
-                sb_append_req_id(&sb, cmd->req_id_raw);
-                sb_printf(&sb, ",\"reason\":\"cancelled\",\"pos\":%u,\"generated\":0}\n", pr_model_pos(s->m));
-                server_broadcast(s, c, sb.data, sb.len);
-                sb_free(&sb);
-            } else {
-                server_reset_on_error(s);
-                send_err(s, c, cmd->req_id_raw, "prefill_failed");
-            }
-            return;
-        }
-        if (hist_ensure(s, cmd->n_ids)) {
-            memcpy(s->hist, cmd->ids, (size_t)cmd->n_ids * sizeof(uint32_t));
-            s->hist_len = cmd->n_ids;
-        }
+    /* Pause MTP when too few of its drafts are accepted */
+    uint32_t mtp_win_acc;
+    uint32_t mtp_win_tot;
+    uint32_t mtp_cooldown;
+
+    /* Reported in the done event */
+    uint32_t prompt_skipped;
+    double   ttft_ms;
+    double   decode_ms_sum;
+    double   mtp_draft_ms;
+    uint64_t hits;
+    uint64_t misses;
+    uint32_t spec_proposed;
+    uint32_t spec_accepted;
+} GenRun;
+
+/* One-shot prompt mode: the prompt ids come with the generate command.
+ * Returns NULL, or the error to send ("cancelled" if the client stopped it). */
+static const char *load_inline_prompt(PrServer *s, Client *c, const JsonCmd *cmd, uint32_t *out_skipped) {
+    if (cmd->n_ids == 0) return "empty_prompt";
+    if (cmd->n_ids > pr_model_max_seq(s->m)) return "context_overflow";
+    uint32_t vocab = pr_model_vocab_size(s->m);
+    for (uint32_t i = 0; i < cmd->n_ids; i++) {
+        if (cmd->ids[i] >= vocab) return "token_id_out_of_range";
+    }
+
+    s->has_pending_tok = false;
+    bool use_smart = cmd->has_smart_prefix ? cmd->smart_prefix : !cmd->reset;
+    bool ok = false;
+    if (use_smart) {
+        ok = pr_model_prefill_smart(s->m, cmd->ids, cmd->n_ids, true, out_skipped);
     } else {
-        /* Stateful mode: flush any pending token from previous generate() first */
-        if (s->has_pending_tok) {
-            const char *ferr = NULL;
-            if (!flush_pending_tok(s, &ferr)) {
-                s->active_client = NULL;
-                send_err(s, c, cmd->req_id_raw, ferr ? ferr : "flush_pending_failed");
-                return;
-            }
-        }
-        if (!pr_model_has_logits(s->m)) {
-            s->active_client = NULL;
-            send_err(s, c, cmd->req_id_raw, "no_logits_append_first");
-            return;
-        }
+        pr_model_reset_state(s->m);
+        PrefillCbCtx pctx = { .s = s, .client = c, .req_id_raw = cmd->req_id_raw };
+        uint32_t done = 0;
+        ok = pr_model_prefill_ex(s->m, cmd->ids, cmd->n_ids, NULL, NULL,
+                                 on_prefill_progress, &pctx, &done);
     }
-
-    TokenChan chan = CHAN_CONTENT;
-    Utf8Stream u8;
-    utf8_stream_init(&u8);
-
-    ThinkTrack tt = {
-        .gen_start_pos   = pr_model_pos(s->m),
-        .think_toks      = 0u,
-        .think_start_pos = UINT32_MAX,
-        .think_end_pos   = UINT32_MAX,
-        .think_closed    = false,
-    };
-
-    double   ttft_ms       = 0.0;
-    double   decode_ms_sum = 0.0;
-    double   mtp_draft_ms  = 0.0;
-    uint64_t hits          = 0;
-    uint64_t misses        = 0;
-    uint32_t generated     = 0;
-    uint32_t spec_proposed = 0;
-    uint32_t spec_accepted = 0;
-    uint32_t mtp_win_acc   = 0;
-    uint32_t mtp_win_tot   = 0;
-    uint32_t mtp_cooldown  = 0;
-    const char *reason     = "length";
-
-    /* Emit first token directly from current logits_buf */
-    if (max_toks > 0 && !s->op_cancelled) {
-        const float *logits = pr_model_logits_ptr(s->m);
-        uint32_t first_tok = pr_sample_min_p(logits, vocab, temp, 1.0f, min_p, &seed);
-        ttft_ms = now_ms() - t_req0;
-        if (is_stop_tok(first_tok, eos_id, cmd)) {
-            reason = (first_tok == eos_id) ? "eos" : "stop";
-            max_toks = 0;
-        } else {
-            emit_token_event(s, c, cmd->req_id_raw, first_tok, &chan, &u8);
-            s->pending_tok     = first_tok;
-            s->has_pending_tok = true;
-            generated          = 1u;
-            think_track_note(s, &tt, first_tok, chan, generated);
-        }
-    }
-
-    while (generated < max_toks && !s->op_cancelled) {
-        poll_during_op(s);
-        if (s->op_cancelled) { reason = "cancelled"; break; }
-
-        /* Native think_budget enforcement: inject [/THINK] cleanly inside the decode loop */
-        if (cmd->has_think_budget && chan == CHAN_THINK && !tt.think_closed &&
-            tt.think_toks >= cmd->think_budget) {
-            const char *ferr = NULL;
-            if (!flush_pending_tok(s, &ferr)) {
-                reason = (ferr && strcmp(ferr, "flush_pending_failed") == 0) ? "error" : "context_limit";
-                break;
-            }
-            uint32_t close_tid = (uint32_t)s->think_close_id;
-            emit_token_event(s, c, cmd->req_id_raw, close_tid, &chan, &u8);
-            s->pending_tok     = close_tid;
-            s->has_pending_tok = true;
-            generated++;
-            think_track_note(s, &tt, close_tid, chan, generated);
-            if (generated >= max_toks) break;
-        }
-
-        uint32_t cur_pos = pr_model_pos(s->m);
-        if (cur_pos >= max_seq) { reason = "context_limit"; break; }
-
-        uint32_t cur_tok = s->pending_tok;
-        uint32_t rem     = max_toks - generated;
-        uint32_t max_ng  = (spec_d > 0 && rem > 1u) ? ((rem - 1u < spec_d) ? (rem - 1u) : spec_d) : 0u;
-        uint32_t max_mtp = (mtp_d > 0 && rem > 1u)  ? ((rem - 1u < mtp_d)  ? (rem - 1u) : mtp_d)  : 0u;
-        if (cmd->has_think_budget && chan == CHAN_THINK && !tt.think_closed) {
-            uint32_t rem_th = (cmd->think_budget > tt.think_toks) ? (cmd->think_budget - tt.think_toks) : 0u;
-            if (max_ng  > rem_th) max_ng  = rem_th;
-            if (max_mtp > rem_th) max_mtp = rem_th;
-        }
-        if (max_ng  > PR_VERIFY_MAX_BATCH - 1u) max_ng  = PR_VERIFY_MAX_BATCH - 1u;
-        if (max_mtp > PR_VERIFY_MAX_BATCH - 1u) max_mtp = PR_VERIFY_MAX_BATCH - 1u;
-        uint32_t avail_seq = (cur_pos + 1u < max_seq) ? (max_seq - cur_pos - 1u) : 0u;
-        if (max_ng  > avail_seq) max_ng  = avail_seq;
-        if (max_mtp > avail_seq) max_mtp = avail_seq;
-
-        /* Draft candidate tokens: try free prompt-lookup n-gram first, else native MTP head! */
-        uint32_t draft[PR_VERIFY_MAX_BATCH];
-        uint32_t dlen = 0;
-        bool used_mtp = false;
-        if (max_ng > 0 && hist_ensure(s, s->hist_len + 1u)) {
-            s->hist[s->hist_len] = cur_tok;
-            dlen = find_ngram_draft(s->hist, s->hist_len + 1u, eos_id, vocab, draft, max_ng);
-        }
-        if (dlen == 0 && max_mtp > 0) {
-            if (mtp_cooldown > 0) {
-                mtp_cooldown--;
-            } else {
-                double dms = 0.0;
-                dlen = pr_model_mtp_draft(s->m, cur_tok, max_mtp, eos_id, draft, &dms);
-                mtp_draft_ms  += dms;
-                decode_ms_sum += dms;
-                used_mtp = (dlen > 0);
-            }
-        }
-
-        if (dlen > 0) {
-            uint32_t batch[PR_VERIFY_MAX_BATCH];
-            batch[0] = cur_tok;
-            for (uint32_t i = 0; i < dlen; i++) batch[1u + i] = draft[i];
-            uint32_t B = 1u + dlen;
-
-            PrStepTelemetry tel = {0};
-            if (!pr_model_verify_batch(s->m, batch, B, &tel)) { reason = "error"; break; }
-            decode_ms_sum += tel.total_ms;
-            hits          += tel.expert_hits;
-            misses        += tel.expert_misses;
-            spec_proposed += dlen;
-
-            /* cur_tok is now committed into m->pos; update hist_len as tokens are kept */
-            s->has_pending_tok = false;
-            (void)hist_push(s, cur_tok);
-
-            bool all_acc = true;
-            bool stopped = false;
-            uint32_t keep_n = B;
-            for (uint32_t i = 0; i < dlen; i++) {
-                uint32_t chosen = 0;
-                bool acc = pr_sample_verify_step(
-                    pr_model_verify_logits_ptr(s->m, i), vocab, draft[i],
-                    temp, 1.0f, min_p, &seed, &chosen);
-                if (acc) spec_accepted++;
-
-                if (is_stop_tok(chosen, eos_id, cmd)) {
-                    keep_n = i + 1u;
-                    pr_model_rollback_verify(s->m, B, keep_n);
-                    reason  = (chosen == eos_id) ? "eos" : "stop";
-                    stopped = true;
-                    all_acc = false;
-                    break;
-                }
-
-                emit_token_event(s, c, cmd->req_id_raw, chosen, &chan, &u8);
-                generated++;
-                think_track_note(s, &tt, chosen, chan, generated);
-
-                if (!acc) {
-                    /* Keep batch[0..i] (which are already in hist), discard batch[i+1..B-1].
-                     * `chosen` becomes pending_tok (not yet fed into m->pos). */
-                    keep_n = i + 1u;
-                    pr_model_rollback_verify(s->m, B, keep_n);
-                    s->pending_tok     = chosen;
-                    s->has_pending_tok = true;
-                    all_acc = false;
-                    break;
-                }
-
-                /* Accepted draft[i] WAS fed as batch[i + 1] */
-                (void)hist_push(s, chosen);
-            }
-            if (used_mtp) {
-                pr_model_mtp_after_verify(s->m, dlen, keep_n);
-                uint32_t step_acc = (keep_n > 1u) ? (keep_n - 1u) : 0u;
-                mtp_win_acc += step_acc;
-                mtp_win_tot += dlen;
-                /* Adaptive MTP backoff: if recent acceptance drops below 58% (e.g. high-entropy T=1.0
-                 * chat), pause MTP for 24 steps so free ngram-4 + B=1 decode runs at full speed. */
-                if (mtp_win_tot >= 16u) {
-                    if (mtp_win_acc * 100u < mtp_win_tot * 58u) {
-                        mtp_cooldown = 24u;
-                    }
-                    mtp_win_acc = 0u;
-                    mtp_win_tot = 0u;
-                }
-            }
-
-            if (stopped) break;
-            if (all_acc) {
-                if (generated < max_toks) {
-                    uint32_t bonus = pr_sample_min_p(
-                        pr_model_verify_logits_ptr(s->m, dlen), vocab, temp, 1.0f, min_p, &seed);
-                    if (is_stop_tok(bonus, eos_id, cmd)) {
-                        reason = (bonus == eos_id) ? "eos" : "stop";
-                        break;
-                    }
-                    emit_token_event(s, c, cmd->req_id_raw, bonus, &chan, &u8);
-                    s->pending_tok     = bonus;
-                    s->has_pending_tok = true;
-                    generated++;
-                    think_track_note(s, &tt, bonus, chan, generated);
-                }
-                /* If generated == max_toks with all_acc, all generated tokens are already in m->pos! */
-            }
-        } else {
-            PrStepTelemetry tel = {0};
-            if (!pr_model_forward_token(s->m, cur_tok, NULL, &tel)) { reason = "error"; break; }
-            decode_ms_sum += tel.total_ms;
-            hits          += tel.expert_hits;
-            misses        += tel.expert_misses;
-            s->has_pending_tok = false;
-            (void)hist_push(s, cur_tok);
-
-            const float *logits = pr_model_logits_ptr(s->m);
-            uint32_t next_tok = pr_sample_min_p(logits, vocab, temp, 1.0f, min_p, &seed);
-            if (is_stop_tok(next_tok, eos_id, cmd)) {
-                reason = (next_tok == eos_id) ? "eos" : "stop";
-                break;
-            }
-            emit_token_event(s, c, cmd->req_id_raw, next_tok, &chan, &u8);
-            s->pending_tok     = next_tok;
-            s->has_pending_tok = true;
-            generated++;
-            think_track_note(s, &tt, next_tok, chan, generated);
-        }
-    }
-
-    if (s->op_cancelled) reason = "cancelled";
-    bool gen_error = (strcmp(reason, "error") == 0);
-    if (gen_error) {
+    if (!ok) {
+        if (s->op_cancelled) return "cancelled";
         server_reset_on_error(s);
+        return "prefill_failed";
     }
-    s->seed = seed;
-    s->active_client = NULL;
+    if (hist_ensure(s, cmd->n_ids)) {
+        memcpy(s->hist, cmd->ids, (size_t)cmd->n_ids * sizeof(uint32_t));
+        s->hist_len = cmd->n_ids;
+    }
+    return NULL;
+}
 
-    /* Optional automatic post-turn [THINK] KV garbage collection (0 re-prefill!) */
-    uint32_t think_gc_evicted = 0;
-    if (!gen_error && cmd->gc_think && tt.think_start_pos != UINT32_MAX && tt.think_end_pos != UINT32_MAX &&
-        tt.think_end_pos > tt.think_start_pos) {
-        if (pr_model_pos(s->m) < tt.think_end_pos && s->has_pending_tok) {
-            const char *ferr = NULL;
-            if (!flush_pending_tok(s, &ferr) && ferr && strcmp(ferr, "flush_pending_failed") == 0) {
-                reason = "error";
-                gen_error = true;
-            }
+/* Continue from what the engine holds. Returns NULL, or the error to send. */
+static const char *continue_from_context(PrServer *s) {
+    /* The last token of the previous generate may not be in the model yet */
+    const char *ferr = NULL;
+    if (!flush_pending_tok(s, &ferr)) return ferr ? ferr : "flush_pending_failed";
+    return pr_model_has_logits(s->m) ? NULL : "no_logits_append_first";
+}
+
+static void send_prompt_cancelled(PrServer *s, Client *c, const JsonCmd *cmd) {
+    StrBuf sb;
+    sb_init(&sb, 128);
+    sb_puts(&sb, "{\"ev\":\"done\"");
+    sb_append_req_id(&sb, cmd->req_id_raw);
+    sb_printf(&sb, ",\"reason\":\"cancelled\",\"pos\":%u,\"generated\":0}\n", pr_model_pos(s->m));
+    server_broadcast(s, c, sb.data, sb.len);
+    sb_free(&sb);
+}
+
+static uint32_t gen_sample(GenRun *g, const float *logits) {
+    return pr_sample_min_p(logits, g->vocab, g->temp, 1.0f, g->min_p, &g->seed);
+}
+
+static bool gen_is_stop(GenRun *g, uint32_t tid) {
+    if (!is_stop_tok(tid, g->eos_id, g->cmd)) return false;
+    g->reason = (tid == g->eos_id) ? "eos" : "stop";
+    return true;
+}
+
+static void gen_emit(GenRun *g, uint32_t tid) {
+    emit_token_event(g->s, g->c, g->cmd->req_id_raw, tid, &g->chan, &g->u8);
+    g->generated++;
+    think_track_note(g->s, &g->tt, tid, g->chan, g->generated);
+}
+
+/* Send a token that the model has not read yet */
+static void gen_emit_pending(GenRun *g, uint32_t tid) {
+    gen_emit(g, tid);
+    g->s->pending_tok     = tid;
+    g->s->has_pending_tok = true;
+}
+
+/* Take a sampled token. Returns false if it ends the reply. */
+static bool gen_take(GenRun *g, uint32_t tid) {
+    if (gen_is_stop(g, tid)) return false;
+    gen_emit_pending(g, tid);
+    return true;
+}
+
+static void gen_add_telemetry(GenRun *g, const PrStepTelemetry *tel) {
+    g->decode_ms_sum += tel->total_ms;
+    g->hits          += tel->expert_hits;
+    g->misses        += tel->expert_misses;
+}
+
+static bool gen_thinking_on_budget(const GenRun *g) {
+    return g->cmd->has_think_budget && g->chan == CHAN_THINK && !g->tt.think_closed;
+}
+
+/* Insert [/THINK] once the think budget is used up. Returns false if the reply must end. */
+static bool enforce_think_budget(GenRun *g) {
+    if (!gen_thinking_on_budget(g) || g->tt.think_toks < g->cmd->think_budget) return true;
+    const char *ferr = NULL;
+    if (!flush_pending_tok(g->s, &ferr)) {
+        g->reason = (ferr && strcmp(ferr, "flush_pending_failed") == 0) ? "error" : "context_limit";
+        return false;
+    }
+    gen_emit_pending(g, (uint32_t)g->s->think_close_id);
+    return g->generated < g->max_toks;
+}
+
+/* Shorten a draft so it stays within max_tokens, the think budget, the batch and the context */
+static uint32_t limit_draft(const GenRun *g, uint32_t want) {
+    uint32_t cur_pos = pr_model_pos(g->s->m);
+    uint32_t rem     = g->max_toks - g->generated;
+    uint32_t avail   = (cur_pos + 1u < g->max_seq) ? (g->max_seq - cur_pos - 1u) : 0u;
+    if (want > rem - 1u) want = rem - 1u;
+    if (gen_thinking_on_budget(g)) {
+        uint32_t used   = g->tt.think_toks;
+        uint32_t rem_th = (g->cmd->think_budget > used) ? (g->cmd->think_budget - used) : 0u;
+        if (want > rem_th) want = rem_th;
+    }
+    if (want > PR_VERIFY_MAX_BATCH - 1u) want = PR_VERIFY_MAX_BATCH - 1u;
+    if (want > avail) want = avail;
+    return want;
+}
+
+/* Draft candidate tokens: free prompt-lookup n-gram first, else the native MTP head */
+static uint32_t draft_tokens(GenRun *g, uint32_t *draft, bool *used_mtp) {
+    PrServer *s = g->s;
+    uint32_t max_ng  = limit_draft(g, g->spec_d);
+    uint32_t max_mtp = limit_draft(g, g->mtp_d);
+    uint32_t dlen = 0;
+    *used_mtp = false;
+    if (max_ng > 0 && hist_ensure(s, s->hist_len + 1u)) {
+        s->hist[s->hist_len] = s->pending_tok;
+        dlen = find_ngram_draft(s->hist, s->hist_len + 1u, g->eos_id, g->vocab, draft, max_ng);
+    }
+    if (dlen > 0 || max_mtp == 0) return dlen;
+    if (g->mtp_cooldown > 0) {
+        g->mtp_cooldown--;
+        return 0;
+    }
+    double dms = 0.0;
+    dlen = pr_model_mtp_draft(s->m, s->pending_tok, max_mtp, g->eos_id, draft, &dms);
+    g->mtp_draft_ms  += dms;
+    g->decode_ms_sum += dms;
+    *used_mtp = (dlen > 0);
+    return dlen;
+}
+
+static void note_mtp_result(GenRun *g, uint32_t dlen, uint32_t keep_n) {
+    pr_model_mtp_after_verify(g->s->m, dlen, keep_n);
+    g->mtp_win_acc += keep_n - 1u;
+    g->mtp_win_tot += dlen;
+    /* Adaptive MTP backoff: if recent acceptance drops below 58% (e.g. high-entropy T=1.0
+     * chat), pause MTP for 24 steps so free ngram-4 + B=1 decode runs at full speed. */
+    if (g->mtp_win_tot >= 16u) {
+        if (g->mtp_win_acc * 100u < g->mtp_win_tot * 58u) g->mtp_cooldown = 24u;
+        g->mtp_win_acc = 0u;
+        g->mtp_win_tot = 0u;
+    }
+}
+
+/* Check the draft in one batch and keep the accepted part. Returns false if the reply ended. */
+static bool decode_draft(GenRun *g, const uint32_t *draft, uint32_t dlen, bool used_mtp) {
+    PrServer *s = g->s;
+    uint32_t batch[PR_VERIFY_MAX_BATCH];
+    batch[0] = s->pending_tok;
+    for (uint32_t i = 0; i < dlen; i++) batch[1u + i] = draft[i];
+    uint32_t B = 1u + dlen;
+
+    PrStepTelemetry tel = {0};
+    if (!pr_model_verify_batch(s->m, batch, B, &tel)) { g->reason = "error"; return false; }
+    gen_add_telemetry(g, &tel);
+    g->spec_proposed += dlen;
+
+    /* The pending token is now in the model; add to hist as tokens are kept */
+    s->has_pending_tok = false;
+    (void)hist_push(s, batch[0]);
+
+    bool stopped = false;
+    uint32_t keep_n = B; /* tokens of the batch that stay in the model */
+    for (uint32_t i = 0; i < dlen; i++) {
+        uint32_t chosen = 0;
+        bool acc = pr_sample_verify_step(
+            pr_model_verify_logits_ptr(s->m, i), g->vocab, draft[i],
+            g->temp, 1.0f, g->min_p, &g->seed, &chosen);
+        if (acc) g->spec_accepted++;
+
+        stopped = gen_is_stop(g, chosen);
+        if (stopped || !acc) {
+            /* Keep batch[0..i] (already in hist), discard batch[i+1..B-1] */
+            if (!stopped) gen_emit_pending(g, chosen);
+            keep_n = i + 1u;
+            pr_model_rollback_verify(s->m, B, keep_n);
+            break;
         }
-        if (!gen_error && tt.think_end_pos <= pr_model_pos(s->m) &&
-            pr_model_kv_evict_range(s->m, tt.think_start_pos, tt.think_end_pos)) {
-            think_gc_evicted = tt.think_end_pos - tt.think_start_pos;
-            if (tt.think_end_pos <= s->hist_len) {
-                memmove(s->hist + tt.think_start_pos, s->hist + tt.think_end_pos,
-                        (size_t)(s->hist_len - tt.think_end_pos) * sizeof(uint32_t));
-                s->hist_len -= think_gc_evicted;
-            }
+        /* Accepted draft[i] was fed as batch[i + 1] */
+        gen_emit(g, chosen);
+        (void)hist_push(s, chosen);
+    }
+    if (used_mtp) note_mtp_result(g, dlen, keep_n);
+
+    if (stopped) return false;
+    if (keep_n < B) return true;
+    /* All accepted: the batch also gives the token after it (limit_draft leaves room for it) */
+    return gen_take(g, gen_sample(g, pr_model_verify_logits_ptr(s->m, dlen)));
+}
+
+/* Decode one token without a draft. Returns false if the reply ended. */
+static bool decode_single(GenRun *g) {
+    PrServer *s = g->s;
+    uint32_t cur_tok = s->pending_tok;
+    PrStepTelemetry tel = {0};
+    if (!pr_model_forward_token(s->m, cur_tok, NULL, &tel)) { g->reason = "error"; return false; }
+    gen_add_telemetry(g, &tel);
+    s->has_pending_tok = false;
+    (void)hist_push(s, cur_tok);
+    return gen_take(g, gen_sample(g, pr_model_logits_ptr(s->m)));
+}
+
+static void run_decode_loop(GenRun *g) {
+    PrServer *s = g->s;
+    while (g->generated < g->max_toks && !s->op_cancelled) {
+        poll_during_op(s);
+        if (s->op_cancelled || !enforce_think_budget(g)) return;
+        if (pr_model_pos(s->m) >= g->max_seq) { g->reason = "context_limit"; return; }
+
+        uint32_t draft[PR_VERIFY_MAX_BATCH];
+        bool used_mtp = false;
+        uint32_t dlen = draft_tokens(g, draft, &used_mtp);
+        bool more = (dlen > 0) ? decode_draft(g, draft, dlen, used_mtp) : decode_single(g);
+        if (!more) return;
+    }
+}
+
+/* Remove the finished [THINK] block from the KV cache (no prefill needed).
+ * Returns the number of tokens removed. */
+static uint32_t evict_thinking(GenRun *g) {
+    PrServer *s = g->s;
+    uint32_t start = g->tt.think_start_pos;
+    uint32_t end   = g->tt.think_end_pos;
+    if (start == UINT32_MAX || end == UINT32_MAX || end <= start) return 0;
+    if (pr_model_pos(s->m) < end && s->has_pending_tok) {
+        const char *ferr = NULL;
+        if (!flush_pending_tok(s, &ferr) && ferr && strcmp(ferr, "flush_pending_failed") == 0) {
+            g->reason = "error";
+            return 0;
         }
     }
+    if (end > pr_model_pos(s->m) || !pr_model_kv_evict_range(s->m, start, end)) return 0;
+    if (end <= s->hist_len) {
+        memmove(s->hist + start, s->hist + end, (size_t)(s->hist_len - end) * sizeof(uint32_t));
+        s->hist_len -= end - start;
+    }
+    return end - start;
+}
 
-    /* Flush any trailing partial UTF-8 bytes */
-    emit_leftover_bytes(s, c, cmd->req_id_raw, chan, &u8);
-
+static void send_generate_done(const GenRun *g, uint32_t think_gc_evicted) {
+    PrServer *s = g->s;
     PrProcMemStats mem = {0};
     pr_proc_mem_stats(&mem);
-    double tok_s = (generated > 1u && decode_ms_sum > 0.0)
-                       ? ((double)(generated - 1u) * 1000.0 / decode_ms_sum)
+    double tok_s = (g->generated > 1u && g->decode_ms_sum > 0.0)
+                       ? ((double)(g->generated - 1u) * 1000.0 / g->decode_ms_sum)
                        : 0.0;
 
     StrBuf sb;
     sb_init(&sb, 320);
     sb_puts(&sb, "{\"ev\":\"done\"");
-    sb_append_req_id(&sb, cmd->req_id_raw);
+    sb_append_req_id(&sb, g->cmd->req_id_raw);
     sb_printf(&sb,
               ",\"reason\":\"%s\",\"pos\":%u,\"generated\":%u,\"skipped\":%u,"
               "\"think_toks\":%u,\"think_gc_evicted\":%u,"
               "\"ttft_ms\":%.2f,\"decode_ms\":%.2f,\"mtp_draft_ms\":%.2f,\"tok_s\":%.2f,"
               "\"hits\":%llu,\"misses\":%llu,\"spec_proposed\":%u,\"spec_accepted\":%u,"
               "\"phys_mib\":%.1f,\"pressure\":%d}\n",
-              reason,
+              g->reason,
               pr_model_pos(s->m) + (s->has_pending_tok ? 1u : 0u),
-              generated,
-              prompt_skipped,
-              tt.think_toks,
+              g->generated,
+              g->prompt_skipped,
+              g->tt.think_toks,
               think_gc_evicted,
-              ttft_ms,
-              decode_ms_sum,
-              mtp_draft_ms,
+              g->ttft_ms,
+              g->decode_ms_sum,
+              g->mtp_draft_ms,
               tok_s,
-              (unsigned long long)hits,
-              (unsigned long long)misses,
-              spec_proposed,
-              spec_accepted,
+              (unsigned long long)g->hits,
+              (unsigned long long)g->misses,
+              g->spec_proposed,
+              g->spec_accepted,
               (double)mem.phys_footprint / (1024.0 * 1024.0),
               (int)pr_os_pressure_level());
-    server_broadcast(s, c, sb.data, sb.len);
+    server_broadcast(s, g->c, sb.data, sb.len);
     sb_free(&sb);
+}
+
+static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
+    double t_req0 = now_ms();
+    GenRun g = {
+        .s        = s,
+        .c        = c,
+        .cmd      = cmd,
+        .vocab    = pr_model_vocab_size(s->m),
+        .max_seq  = pr_model_max_seq(s->m),
+        .max_toks = cmd->has_max_tokens ? cmd->max_tokens : 256u,
+        .temp     = cmd->has_temp ? (float)cmd->temp : 1.0f,
+        .min_p    = cmd->has_min_p ? (float)cmd->min_p : 0.005f,
+        .eos_id   = cmd->has_eos_id ? cmd->eos_id : s->eos_id,
+        .spec_d   = cmd->has_spec_draft ? cmd->spec_draft : s->default_spec_draft,
+        .mtp_d    = cmd->has_mtp_depth ? cmd->mtp_depth : s->default_mtp_depth,
+        .seed     = cmd->has_seed ? cmd->seed : s->seed,
+        .chan     = CHAN_CONTENT,
+        .reason   = "length",
+    };
+    if (!pr_model_has_mtp(s->m)) g.mtp_d = 0u;
+    if (g.mtp_d > PR_MTP_MAX_DEPTH) g.mtp_d = PR_MTP_MAX_DEPTH;
+    utf8_stream_init(&g.u8);
+
+    s->op_cancelled  = false;
+    s->active_client = c;
+    const char *err = cmd->has_ids ? load_inline_prompt(s, c, cmd, &g.prompt_skipped)
+                                   : continue_from_context(s);
+    if (err) {
+        s->active_client = NULL;
+        if (strcmp(err, "cancelled") == 0) send_prompt_cancelled(s, c, cmd);
+        else send_err(s, c, cmd->req_id_raw, err);
+        return;
+    }
+    g.tt = (ThinkTrack){
+        .gen_start_pos   = pr_model_pos(s->m),
+        .think_start_pos = UINT32_MAX,
+        .think_end_pos   = UINT32_MAX,
+    };
+
+    /* The first token comes from the logits the prompt left behind */
+    if (g.max_toks > 0 && !s->op_cancelled) {
+        uint32_t first_tok = gen_sample(&g, pr_model_logits_ptr(s->m));
+        g.ttft_ms = now_ms() - t_req0;
+        if (gen_take(&g, first_tok)) run_decode_loop(&g);
+    }
+
+    if (s->op_cancelled) g.reason = "cancelled";
+    bool failed = (strcmp(g.reason, "error") == 0);
+    if (failed) server_reset_on_error(s);
+    s->seed = g.seed;
+    s->active_client = NULL;
+
+    uint32_t think_gc_evicted = (cmd->gc_think && !failed) ? evict_thinking(&g) : 0u;
+    emit_leftover_bytes(s, c, cmd->req_id_raw, g.chan, &g.u8);
+    send_generate_done(&g, think_gc_evicted);
 }
 
 static void handle_checkpoint(PrServer *s, Client *c, const JsonCmd *cmd) {
