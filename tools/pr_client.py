@@ -16,13 +16,11 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterator
 import json
-import os
 from pathlib import Path
 import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from typing import Any
 

@@ -523,13 +523,13 @@ static bool parse_blocks_from_pattern(const char *pat, BlockWeights *blocks, uin
                                       uint32_t *out_gdp, uint32_t *out_mqa) {
     size_t len = strlen(pat);
     uint32_t nb = 0;
-    int8_t gdp_ord = 0, mqa_ord = 0, moe_ord = 0, dense_ord = 0;
+    int8_t gdp_ord = 0, mqa_ord = 0, moe_ord = 0;
     size_t i = 0;
     while (i < len) {
         if (nb >= PR_NUM_BLOCKS) return false;
         PrBlockDesc *d = &blocks[nb].desc;
         d->ckpt_layer_idx = (uint16_t)i;
-        d->gdp_idx = -1; d->mqa_idx = -1; d->moe_idx = -1; d->dense_idx = -1;
+        d->gdp_idx = -1; d->mqa_idx = -1; d->moe_idx = -1;
 
         char ch = pat[i];
         if (ch == 'M' && i + 1 < len && pat[i + 1] == 'E') {
@@ -548,7 +548,6 @@ static bool parse_blocks_from_pattern(const char *pat, BlockWeights *blocks, uin
             i += 1;
         } else if (ch == '-') {
             d->kind = PR_BLOCK_DENSE_ONLY;
-            d->dense_idx = dense_ord++;
             i += 1;
         } else {
             fprintf(stderr, "[model] unexpected char '%c' at pattern index %zu\n", ch, i);

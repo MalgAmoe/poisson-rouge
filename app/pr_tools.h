@@ -138,7 +138,6 @@ typedef struct PrTools {
     /* `more()` read cursor state (ds4 byte-offset + mid-line pattern) */
     char        last_read_rel[512];
     int         last_read_next_line;
-    int         last_read_total_lines;
     size_t      last_read_byte_offset;
     bool        last_read_mid_line;
 

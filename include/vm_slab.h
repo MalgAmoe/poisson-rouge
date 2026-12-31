@@ -7,7 +7,6 @@
 
 typedef enum {
     PR_VM_ALLOC_VM_ALLOCATE = 0, /* mach vm_allocate (16 KiB aligned) */
-    PR_VM_ALLOC_MMAP_ANON   = 1, /* mmap MAP_ANON | MAP_PRIVATE */
 } PrVmAllocKind;
 
 typedef struct {

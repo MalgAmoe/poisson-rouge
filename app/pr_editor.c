@@ -381,7 +381,6 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
                 if (!ed->read_only) {
                     undo_push(ed);
                     ed_insert(ed, e->text, strlen(e->text), now_sec);
-                    ev_out->modified = true;
                 }
                 ui->events_taken[i] = true;
             } else if (e->kind == PR_EV_KEY_DOWN) {
@@ -403,7 +402,6 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
                             ed->len = snap.len;
                             ed->cursor = ed->sel_anchor = (snap.cursor <= ed->len) ? snap.cursor : ed->len;
                             ed_mark_dirty(ed, now_sec);
-                            ev_out->modified = true;
                         }
                         free(snap.text);
                     }
@@ -421,7 +419,6 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
                             undo_push(ed);
                             ed_delete_selection(ed);
                             ed_mark_dirty(ed, now_sec);
-                            ev_out->modified = true;
                         }
                     }
                     ui->events_taken[i] = true;
@@ -432,7 +429,6 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
                             undo_push(ed);
                             ed_insert(ed, ct, strlen(ct), now_sec);
                             free(ct);
-                            ev_out->modified = true;
                         }
                     }
                     ui->events_taken[i] = true;
@@ -440,14 +436,12 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
                     if (!ed->read_only) {
                         undo_push(ed);
                         ed_insert(ed, "\n", 1, now_sec);
-                        ev_out->modified = true;
                     }
                     ui->events_taken[i] = true;
                 } else if (e->key == PR_KEY_TAB) {
                     if (!ed->read_only) {
                         undo_push(ed);
                         ed_insert(ed, "  ", 2, now_sec);
-                        ev_out->modified = true;
                     }
                     ui->events_taken[i] = true;
                 } else if (e->key == PR_KEY_BACKSPACE) {
@@ -456,7 +450,6 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
                             undo_push(ed);
                             ed_delete_selection(ed);
                             ed_mark_dirty(ed, now_sec);
-                            ev_out->modified = true;
                         } else if (ed->cursor > 0) {
                             undo_push(ed);
                             size_t prev = ed->cursor - 1;
@@ -472,7 +465,6 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
                             ed->len -= (ed->cursor - prev);
                             ed->cursor = ed->sel_anchor = prev;
                             ed_mark_dirty(ed, now_sec);
-                            ev_out->modified = true;
                         }
                     }
                     ui->events_taken[i] = true;
@@ -482,7 +474,6 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
                             undo_push(ed);
                             ed_delete_selection(ed);
                             ed_mark_dirty(ed, now_sec);
-                            ev_out->modified = true;
                         } else if (ed->cursor < ed->len) {
                             undo_push(ed);
                             size_t nxt = ed->cursor + 1;
@@ -497,7 +488,6 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
                             memmove(ed->buf + ed->cursor, ed->buf + nxt, ed->len - nxt + 1);
                             ed->len -= (nxt - ed->cursor);
                             ed_mark_dirty(ed, now_sec);
-                            ev_out->modified = true;
                         }
                     }
                     ui->events_taken[i] = true;
@@ -739,7 +729,6 @@ static void draw_preview_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, Pr
             undo_push(ed);
             ed->buf[co] = (ed->buf[co] == ' ') ? 'x' : ' ';
             ed_mark_dirty(ed, pr_plat_time_sec());
-            ev_out->modified = true;
         }
     }
     if (mds.clicked_wikilink[0]) {

@@ -29,7 +29,6 @@ struct PrImage {
     id<MTLTexture> tex;
     int            w;
     int            h;
-    int            total_pages;
 };
 
 typedef struct {
@@ -1379,7 +1378,6 @@ PrImage *pr_plat_load_image(PrPlatform *p, const char *abs_path, int pdf_page,
         img->tex = tex;
         img->w = iw;
         img->h = ih;
-        img->total_pages = total_pages;
         if (out_w) *out_w = iw;
         if (out_h) *out_h = ih;
         if (out_total_pages) *out_total_pages = total_pages;

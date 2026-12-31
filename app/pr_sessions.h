@@ -24,7 +24,6 @@ extern "C" {
 typedef struct {
     char    id[48];
     char    title[96];
-    int64_t created_at;
     int64_t updated_at;
     uint32_t pos;
     int     n_turns;
@@ -40,7 +39,6 @@ typedef struct {
     bool          is_quick_ask;        /* true = ephemeral scratch mode (not persisted) */
     char          active_id[48];       /* empty when Quick Ask or unsaved fresh thread */
     char          active_title[96];
-    int           last_saved_n_turns;
 } PrSessionStore;
 
 void pr_sessions_init(PrSessionStore *st, const char *workspace_real);

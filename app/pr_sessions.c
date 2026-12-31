@@ -121,7 +121,6 @@ void pr_sessions_refresh(PrSessionStore *st) {
         pr_buf_free(&ttl);
 
         int iv = 0;
-        if (pr_json_get_int(buf, "created_at", &iv)) m->created_at = iv;
         if (pr_json_get_int(buf, "updated_at", &iv)) m->updated_at = iv;
         if (pr_json_get_int(buf, "pos", &iv))        m->pos = (uint32_t)(iv > 0 ? iv : 0);
         if (pr_json_get_int(buf, "n_turns", &iv))    m->n_turns = iv;
@@ -152,7 +151,6 @@ void pr_sessions_new_thread(PrSessionStore *st, const char *title) {
     snprintf(st->active_id, sizeof(st->active_id), "t%lld_%u", (long long)time(NULL), seq++);
     snprintf(st->active_title, sizeof(st->active_title), "%s",
              (title && title[0]) ? title : "New Thread");
-    st->last_saved_n_turns = 0;
 }
 
 void pr_sessions_enter_quick_ask(PrSessionStore *st) {
@@ -160,7 +158,6 @@ void pr_sessions_enter_quick_ask(PrSessionStore *st) {
     st->is_quick_ask = true;
     st->active_id[0] = '\0';
     snprintf(st->active_title, sizeof(st->active_title), "Quick Ask (ephemeral)");
-    st->last_saved_n_turns = 0;
 }
 
 static void derive_title_from_turns(const PrIpc *ipc, char *out, size_t cap) {
@@ -275,8 +272,8 @@ bool pr_sessions_save_active(PrSessionStore *st, PrIpc *ipc, char *out_ckpt_path
     pr_buf_json_str(&sb, st->active_id, strlen(st->active_id));
     pr_buf_puts(&sb, ",\n  \"title\": ");
     pr_buf_json_str(&sb, st->active_title, strlen(st->active_title));
-    pr_buf_printf(&sb, ",\n  \"created_at\": %lld,\n  \"updated_at\": %lld,\n  \"pos\": %u,\n  \"n_turns\": %d,\n  \"turns\": [\n",
-                  (long long)now_s, (long long)now_s, ipc->pos, ipc->n_turns);
+    pr_buf_printf(&sb, ",\n  \"updated_at\": %lld,\n  \"pos\": %u,\n  \"n_turns\": %d,\n  \"turns\": [\n",
+                  (long long)now_s, ipc->pos, ipc->n_turns);
 
     for (int i = 0; i < ipc->n_turns; i++) {
         const PrTurn *t = &ipc->turns[i];
@@ -325,7 +322,6 @@ bool pr_sessions_save_active(PrSessionStore *st, PrIpc *ipc, char *out_ckpt_path
                       (long long)mm->mtime_sec, mm->size, mm->mounted ? "true" : "false");
     }
     pr_buf_puts(&sb, "]\n}\n");
-    st->last_saved_n_turns = ipc->n_turns;
     pthread_mutex_unlock(&ipc->mu);
 
     char jpath[1024];
@@ -492,7 +488,6 @@ bool pr_sessions_load(PrSessionStore *st, const char *id, PrIpc *ipc,
             free(tobj);
         }
     }
-    st->last_saved_n_turns = ipc->n_turns;
     pr_tools_clear_read_stamps(&ipc->tools);
     pr_tools_clear_memory_mounts(&ipc->tools, true);
     ipc->kv_needs_sync = true;

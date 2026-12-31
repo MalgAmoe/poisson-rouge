@@ -11,7 +11,6 @@
 typedef struct {
     bool hovered;
     bool pressed;
-    bool released;
     bool clicked;
     bool dragging;
 } PrUiSignal;
@@ -102,7 +101,6 @@ typedef struct {
     PrRect       viewport;
     PrVec2       mouse;
     bool         mouse_down;
-    bool         mouse_pressed;
     bool         mouse_released;
     int          mouse_clicks;
     uint32_t     mouse_mods;
@@ -112,7 +110,6 @@ typedef struct {
     size_t       n_events;
 
     PrRect       blacklist_rect; /* RAD-style overlay occlusion rect */
-    uint64_t     hot_key;
     uint64_t     active_key;
     uint64_t     focus_key;
     PrTabDrag    tab_drag;

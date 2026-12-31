@@ -41,7 +41,6 @@ typedef struct {
 } SlotMeta;
 
 typedef struct {
-    uint32_t     chunk_id;
     bool         allocated;
     bool         draining;
     bool         is_volatile; /* Used in PR_SHRINK_VOLATILE mode */
@@ -99,7 +98,6 @@ static bool alloc_chunk_locked(PrExpertCache *c, uint32_t cid) {
     SlabChunk *ch = &c->chunks[cid];
     if (ch->allocated) return true;
     memset(ch, 0, sizeof(*ch));
-    ch->chunk_id = cid;
     for (uint32_t i = 0; i < PR_SLOTS_PER_CHUNK; i++) {
         ch->slots[i].expert_id = -1;
         ch->slots[i].state = SLOT_EMPTY;

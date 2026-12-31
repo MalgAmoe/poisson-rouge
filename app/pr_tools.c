@@ -617,7 +617,6 @@ void pr_tools_set_workspace(PrTools *t, const char *workspace_root) {
 
     t->last_read_rel[0] = '\0';
     t->last_read_next_line = 1;
-    t->last_read_total_lines = 0;
     t->last_read_byte_offset = 0;
     t->last_read_mid_line = false;
     memset(t->read_stamps, 0, sizeof(t->read_stamps));
@@ -2106,7 +2105,6 @@ void pr_tools_clear_read_stamps(PrTools *t) {
     t->read_stamp_next = 0;
     t->last_read_rel[0] = '\0';
     t->last_read_next_line = 0;
-    t->last_read_total_lines = 0;
     t->last_read_byte_offset = 0;
     t->last_read_mid_line = false;
 }
@@ -2267,7 +2265,6 @@ static void read_file_range(PrTools *t, const char *rel, int start_line, int end
     record_read_stamp(t, abs_p);
     snprintf(t->last_read_rel, sizeof(t->last_read_rel), "%s", norm_rel);
     t->last_read_next_line = next_mid_line ? actual_end : (actual_end + 1);
-    t->last_read_total_lines = total_lines;
     t->last_read_byte_offset = next_byte_off;
     t->last_read_mid_line = next_mid_line;
 

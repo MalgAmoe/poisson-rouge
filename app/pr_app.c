@@ -1136,7 +1136,6 @@ static void draw_view_files(PrApp *app, PrRect r, PrRect clip) {
         app->file_menu_kind = PR_FMENU_PLUS;
         app->file_menu_pos = (PrVec2){ plus_r.x0 - 80.0f, plus_r.y1 + 4.0f };
         app->file_menu_target[0] = '\0';
-        app->file_menu_is_dir = true;
     }
     if (pr_ui_button(ui, pr_ui_hash("btn_refresh_dir"), ref_r, clip, compact ? "Ref" : "Refresh", false)) {
         pr_app_refresh_dir(app);
@@ -1164,7 +1163,6 @@ static void draw_view_files(PrApp *app, PrRect r, PrRect clip) {
                 app->file_menu_kind = e->is_dir ? PR_FMENU_DIR : PR_FMENU_FILE;
                 app->file_menu_pos = rclick_pos;
                 snprintf(app->file_menu_target, sizeof(app->file_menu_target), "%s", e->rel);
-                app->file_menu_is_dir = e->is_dir;
                 rclick_handled = true;
                 if (rclick_ev_idx >= 0) ui->events[rclick_ev_idx].kind = PR_EV_NONE;
             }
@@ -1251,7 +1249,6 @@ static void draw_view_files(PrApp *app, PrRect r, PrRect clip) {
         app->file_menu_kind = PR_FMENU_EMPTY;
         app->file_menu_pos = rclick_pos;
         app->file_menu_target[0] = '\0';
-        app->file_menu_is_dir = true;
         if (rclick_ev_idx >= 0) ui->events[rclick_ev_idx].kind = PR_EV_NONE;
     }
 
@@ -2319,7 +2316,6 @@ static const PrViewRule *find_view_rule(PrViewerMode mode) {
 
 static void draw_view_file_viewer(PrApp *app, PrRect r, PrRect clip) {
     PrUi *ui = &app->ui;
-    app->editor_drop_rect = r;
     if (app->file_drag_active && !app->file_drag_is_dir &&
         pr_rect_contains(r, ui->mouse) && pr_rect_contains(clip, ui->mouse)) {
         app->file_drag_target = PR_FDROP_EDITOR;
@@ -4070,7 +4066,6 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
     app->file_drag_target = PR_FDROP_NONE;
     app->files_drop_rect  = pr_rect(0, 0, 0, 0);
     app->conv_drop_rect   = pr_rect(0, 0, 0, 0);
-    app->editor_drop_rect = pr_rect(0, 0, 0, 0);
     app->peek_seen_this_frame = false;
     app->hover_url[0] = '\0';
 

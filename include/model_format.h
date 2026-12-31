@@ -93,7 +93,6 @@ typedef struct {
     int8_t   gdp_idx;        /* 0..31 or -1 */
     int8_t   mqa_idx;        /* 0..7  or -1 */
     int8_t   moe_idx;        /* 0..27 or -1 (indexes into experts.bin!) */
-    int8_t   dense_idx;      /* 0..3  or -1 */
     uint8_t  _pad;
 } PrBlockDesc;
 

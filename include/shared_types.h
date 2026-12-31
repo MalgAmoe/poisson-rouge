@@ -31,10 +31,6 @@ using namespace metal;
 
 #define PR_PAGE_16K               16384u
 #define PR_PAGE_64K               65536u
-#define PR_PAGE_256K              262144u
-
-#define PR_EXPERT_TILES_16K       (PR_EXPERT_BYTES / PR_PAGE_16K) /* 204 exact */
-#define PR_EXPERT_TILES_64K       (PR_EXPERT_BYTES / PR_PAGE_64K) /* 51 exact  */
 
 /* Exact 255.0 MiB chunk = 80 experts (zero leftover bytes at 16K or 64K!) */
 #define PR_SLOTS_PER_CHUNK        80u
@@ -100,7 +96,6 @@ PR_STATIC_ASSERT(sizeof(PrMixerArgs) == 8, "PrMixerArgs must be 8 bytes");
 #define PR_EXPERT_LATENT_DIM      768u
 #define PR_EXPERT_HIDDEN_DIM      4096u
 #define PR_SHARED_HIDDEN_DIM      4096u
-#define PR_MXFP4_BLOCK_SIZE       32u
 #define PR_WIDE_STREAMS           3u
 
 /* Gated DeltaProduct (GDP, 32 layers) */
@@ -108,11 +103,9 @@ PR_STATIC_ASSERT(sizeof(PrMixerArgs) == 8, "PrMixerArgs must be 8 bytes");
 #define PR_GDP_QK_DIM             128u
 #define PR_GDP_V_DIM              64u
 #define PR_GDP_HOUSEHOLDER_P      3u
-#define PR_GDP_CONV_K             4u
 
 /* SparseMQA + DSA Lightning Indexer (8 layers) */
 #define PR_MQA_Q_HEADS            16u
-#define PR_MQA_KV_HEADS           1u
 #define PR_MQA_HEAD_DIM           256u
 #define PR_DSA_IDX_HEADS          4u
 #define PR_DSA_IDX_DIM            128u

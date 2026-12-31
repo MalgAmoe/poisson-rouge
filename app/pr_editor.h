@@ -73,7 +73,6 @@ typedef struct {
 
 typedef struct {
     bool   saved;
-    bool   modified;
     char   clicked_wikilink[160];  /* non-empty when user clicks a [[Wiki Link]] in Preview */
     char   hovered_wikilink[160];  /* non-empty when user hovers a [[Wiki Link]] in Preview */
     PrRect hovered_wikilink_rect;

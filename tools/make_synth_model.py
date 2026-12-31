@@ -9,7 +9,6 @@ trunk.bin so the entire synthetic model is ~400 MiB on disk and generates in <1s
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 import random
 import struct

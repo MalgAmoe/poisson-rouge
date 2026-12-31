@@ -49,7 +49,6 @@ typedef struct {
     char        rel_path[256]; /* e.g. "ideas/local-memory.md" */
     char        stem[128];     /* e.g. "local-memory" */
     char        title[160];    /* first # Heading, or stem */
-    time_t      mtime;
     PrWikiLink *links;
     int         n_links;
     int         cap_links;

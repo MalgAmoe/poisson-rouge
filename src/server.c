@@ -537,13 +537,10 @@ typedef struct {
     double    min_p;
     bool      has_min_p;
     bool      bos;
-    bool      has_bos;
     bool      reset;
-    bool      has_reset;
     bool      smart_prefix;
     bool      has_smart_prefix;
     bool      gc_think;
-    bool      has_gc_think;
 } JsonCmd;
 
 static void jcmd_free(JsonCmd *c) {
@@ -654,13 +651,13 @@ static bool jcmd_parse(const char *line, size_t len, JsonCmd *c) {
         } else if (strcmp(key, "min_p") == 0) {
             ok = j_parse_double(&j, &c->min_p); c->has_min_p = ok;
         } else if (strcmp(key, "bos") == 0) {
-            ok = j_parse_bool(&j, &c->bos); c->has_bos = ok;
+            ok = j_parse_bool(&j, &c->bos);
         } else if (strcmp(key, "reset") == 0) {
-            ok = j_parse_bool(&j, &c->reset); c->has_reset = ok;
+            ok = j_parse_bool(&j, &c->reset);
         } else if (strcmp(key, "smart_prefix") == 0) {
             ok = j_parse_bool(&j, &c->smart_prefix); c->has_smart_prefix = ok;
         } else if (strcmp(key, "gc_think") == 0) {
-            ok = j_parse_bool(&j, &c->gc_think); c->has_gc_think = ok;
+            ok = j_parse_bool(&j, &c->gc_think);
         } else {
             ok = j_skip_value(&j);
         }

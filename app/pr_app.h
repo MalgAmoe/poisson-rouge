@@ -123,7 +123,6 @@ typedef struct {
     PrFileMenuKind   file_menu_kind;
     PrVec2           file_menu_pos;
     char             file_menu_target[512];
-    bool             file_menu_is_dir;
     bool             file_drag_armed;
     bool             file_drag_active;
     PrVec2           file_drag_start;
@@ -133,7 +132,6 @@ typedef struct {
     char             file_drag_hover_dir[512];
     PrRect           files_drop_rect;
     PrRect           conv_drop_rect;
-    PrRect           editor_drop_rect;
 
     /* Hover Quick-Peek overlay (RAD hover_eval pattern for [[Wiki Links]] & Chat citations) */
     char             peek_cand_rel[512];

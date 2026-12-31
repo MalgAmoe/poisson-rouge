@@ -17,26 +17,14 @@ bool pr_vm_slab_alloc(PrVmSlab *slab, uint64_t length, PrVmAllocKind kind) {
     memset(slab, 0, sizeof(*slab));
     /* Round up to 16 KiB Apple Silicon page boundary */
     uint64_t aligned = (length + 16383ULL) & ~16383ULL;
-
-    if (kind == PR_VM_ALLOC_VM_ALLOCATE) {
-        vm_address_t addr = 0;
-        kern_return_t kr = vm_allocate(mach_task_self(), &addr, (vm_size_t)aligned, VM_FLAGS_ANYWHERE);
-        if (kr != KERN_SUCCESS) {
-            fprintf(stderr, "[vm_slab] vm_allocate(%llu) failed: %d\n",
-                    (unsigned long long)aligned, kr);
-            return false;
-        }
-        slab->ptr = (void *)addr;
-    } else {
-        void *p = mmap(NULL, (size_t)aligned, PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (p == MAP_FAILED) {
-            fprintf(stderr, "[vm_slab] mmap(%llu) failed: %s\n",
-                    (unsigned long long)aligned, strerror(errno));
-            return false;
-        }
-        slab->ptr = p;
+    vm_address_t addr = 0;
+    kern_return_t kr = vm_allocate(mach_task_self(), &addr, (vm_size_t)aligned, VM_FLAGS_ANYWHERE);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "[vm_slab] vm_allocate(%llu) failed: %d\n",
+                (unsigned long long)aligned, kr);
+        return false;
     }
+    slab->ptr = (void *)addr;
     slab->length = aligned;
     slab->kind = kind;
     return true;
@@ -44,11 +32,7 @@ bool pr_vm_slab_alloc(PrVmSlab *slab, uint64_t length, PrVmAllocKind kind) {
 
 void pr_vm_slab_free(PrVmSlab *slab) {
     if (!slab || !slab->ptr) return;
-    if (slab->kind == PR_VM_ALLOC_VM_ALLOCATE) {
-        vm_deallocate(mach_task_self(), (vm_address_t)slab->ptr, (vm_size_t)slab->length);
-    } else {
-        munmap(slab->ptr, (size_t)slab->length);
-    }
+    vm_deallocate(mach_task_self(), (vm_address_t)slab->ptr, (vm_size_t)slab->length);
     slab->ptr = NULL;
     slab->length = 0;
 }

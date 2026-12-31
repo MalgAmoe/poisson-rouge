@@ -18,7 +18,6 @@ typedef struct PrMetalIO    PrMetalIO;
 typedef struct PrMetalEvent PrMetalEvent;
 
 typedef enum {
-    PR_IO_PRIO_HIGH   = 0,
     PR_IO_PRIO_NORMAL = 1,
     PR_IO_PRIO_LOW    = 2,
 } PrIOPriority;
@@ -32,7 +31,6 @@ typedef enum {
 typedef enum {
     PR_SPARSE_16K  = 16384,
     PR_SPARSE_64K  = 65536,
-    PR_SPARSE_256K = 262144,
 } PrSparsePageSize;
 
 typedef enum {

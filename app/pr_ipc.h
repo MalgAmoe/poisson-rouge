@@ -110,7 +110,6 @@ typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t  rpc_cv;
     pthread_t       reader_th;
-    bool            reader_running;
     bool            reader_joinable;
     pthread_t       spawn_th;
     bool            spawn_joinable;

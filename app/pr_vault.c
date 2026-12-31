@@ -409,7 +409,6 @@ static void walk_vault_md(PrVaultIndex *idx, const char *rel, int depth) {
             snprintf(note->rel_path, sizeof(note->rel_path), "%s", sub_rel);
             extract_stem(sub_rel, note->stem, sizeof(note->stem));
             snprintf(note->title, sizeof(note->title), "%s", note->stem);
-            note->mtime = st.st_mtime;
             parse_markdown_note(full, note);
         }
     }

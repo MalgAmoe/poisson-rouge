@@ -26,7 +26,6 @@ typedef struct {
 typedef struct {
     char    *str;
     uint32_t id;
-    bool     is_control;
 } SpecialTok;
 
 struct PrTokenizer {
@@ -243,18 +242,6 @@ static int64_t j_read_int(JsonScan *j) {
     return v;
 }
 
-static bool j_read_bool(JsonScan *j) {
-    j_skip_ws(j);
-    if (j->pos + 4 <= j->len && memcmp(j->s + j->pos, "true", 4) == 0) {
-        j->pos += 4; return true;
-    }
-    if (j->pos + 5 <= j->len && memcmp(j->s + j->pos, "false", 5) == 0) {
-        j->pos += 5; return false;
-    }
-    j_skip_value(j);
-    return false;
-}
-
 static bool j_expect(JsonScan *j, char ch) {
     j_skip_ws(j);
     if (j->pos < j->len && j->s[j->pos] == ch) { j->pos++; return true; }
@@ -297,7 +284,6 @@ static void parse_specials(JsonScan *j, PrTokenizer *tok) {
         if (!j_expect(j, '{')) { j_skip_value(j); continue; }
         uint32_t rank = 0;
         char *tstr = NULL;
-        bool is_ctrl = false;
         while (j->pos < j->len) {
             j_skip_ws(j);
             if (j->s[j->pos] == '}') { j->pos++; break; }
@@ -306,7 +292,6 @@ static void parse_specials(JsonScan *j, PrTokenizer *tok) {
             j_expect(j, ':');
             if (strcmp(k, "rank") == 0) rank = (uint32_t)j_read_int(j);
             else if (strcmp(k, "token_str") == 0) { free(tstr); tstr = j_read_string(j, NULL); }
-            else if (strcmp(k, "is_control") == 0) is_ctrl = j_read_bool(j);
             else j_skip_value(j);
             free(k);
             j_skip_ws(j);
@@ -321,7 +306,6 @@ static void parse_specials(JsonScan *j, PrTokenizer *tok) {
         free(tok->specials[rank].str);
         tok->specials[rank].str = tstr;
         tok->specials[rank].id = rank;
-        tok->specials[rank].is_control = is_ctrl;
         if (rank + 1 > max_id) max_id = rank + 1;
         j_skip_ws(j);
         if (j->pos < j->len && j->s[j->pos] == ',') j->pos++;

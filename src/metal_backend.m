@@ -158,7 +158,6 @@ static MTLSparsePageSize to_mtl_sparse_page(PrSparsePageSize ps) {
     switch (ps) {
         case PR_SPARSE_16K:  return MTLSparsePageSize16;
         case PR_SPARSE_64K:  return MTLSparsePageSize64;
-        case PR_SPARSE_256K: return MTLSparsePageSize256;
     }
     return MTLSparsePageSize16;
 }
@@ -565,7 +564,6 @@ PrMetalIO *pr_metal_io_open(
         MTLIOCommandQueueDescriptor *desc = [MTLIOCommandQueueDescriptor new];
         desc.type = concurrent ? MTLIOCommandQueueTypeConcurrent : MTLIOCommandQueueTypeSerial;
         switch (prio) {
-            case PR_IO_PRIO_HIGH:   desc.priority = MTLIOPriorityHigh;   break;
             case PR_IO_PRIO_NORMAL: desc.priority = MTLIOPriorityNormal; break;
             case PR_IO_PRIO_LOW:    desc.priority = MTLIOPriorityLow;    break;
         }

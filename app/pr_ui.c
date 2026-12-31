@@ -79,18 +79,15 @@ void pr_ui_begin_frame(PrUi *ui, float dt) {
     ui->viewport = pr_rect(0.0f, 0.0f, vp.x, vp.y);
     ui->mouse = pr_plat_mouse_pos(ui->plat);
     ui->mouse_down = pr_plat_mouse_down(ui->plat, 0);
-    ui->mouse_pressed = false;
     ui->mouse_released = false;
     ui->scroll_delta = (PrVec2){0.0f, 0.0f};
     ui->blacklist_rect = pr_rect(0.0f, 0.0f, 0.0f, 0.0f);
-    ui->hot_key = 0;
 
     ui->n_events = pr_plat_pop_events(ui->plat, ui->events, 64);
     memset(ui->events_taken, 0, sizeof(ui->events_taken));
     for (size_t i = 0; i < ui->n_events; i++) {
         PrEvent *e = &ui->events[i];
         if (e->kind == PR_EV_MOUSE_DOWN && e->button == 0) {
-            ui->mouse_pressed = true;
             ui->mouse_clicks = (e->clicks > 0) ? e->clicks : 1;
             ui->mouse_mods = e->mods;
         }
@@ -141,7 +138,6 @@ PrUiSignal pr_ui_interact(PrUi *ui, uint64_t key, PrRect r, PrRect clip) {
     bool can_hover = (ui->active_key == 0 || ui->active_key == key);
     if (can_hover && point_in_ui_rect(ui, hit, ui->mouse)) {
         sig.hovered = true;
-        ui->hot_key = key;
     }
 
     for (size_t i = 0; i < ui->n_events; i++) {
@@ -149,7 +145,6 @@ PrUiSignal pr_ui_interact(PrUi *ui, uint64_t key, PrRect r, PrRect clip) {
         PrEvent *e = &ui->events[i];
         if (e->kind == PR_EV_MOUSE_DOWN && e->button == 0) {
             if (ui->active_key == 0 && point_in_ui_rect(ui, hit, e->pos)) {
-                ui->hot_key = key;
                 ui->active_key = key;
                 sig.pressed = true;
                 sig.hovered = true;
@@ -158,7 +153,6 @@ PrUiSignal pr_ui_interact(PrUi *ui, uint64_t key, PrRect r, PrRect clip) {
         } else if (e->kind == PR_EV_MOUSE_UP && e->button == 0) {
             if (ui->active_key == key) {
                 ui->active_key = 0;
-                sig.released = true;
                 if (point_in_ui_rect(ui, hit, e->pos)) {
                     sig.clicked = true;
                 }

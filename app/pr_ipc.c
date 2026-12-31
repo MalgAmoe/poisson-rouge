@@ -1431,7 +1431,6 @@ static void *ipc_reader_main(void *arg) {
         close(fd);
         ipc->sock_fd = -1;
     }
-    ipc->reader_running = false;
     ipc->restore_in_flight = false;
     ipc->state = PR_CONN_OFFLINE;
     ipc->rpc_done = true;
@@ -2911,13 +2910,10 @@ bool pr_ipc_connect(PrIpc *ipc) {
     pthread_mutex_lock(&ipc->mu);
     ipc->sock_fd = fd;
     ipc->state = PR_CONN_READY;
-    ipc->reader_running = true;
     ipc->restore_in_flight = false;
     snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Connected to %s", ipc->sock_path);
     if (pthread_create(&ipc->reader_th, NULL, ipc_reader_main, ipc) == 0) {
         ipc->reader_joinable = true;
-    } else {
-        ipc->reader_running = false;
     }
     pthread_mutex_unlock(&ipc->mu);
 
