@@ -48,13 +48,12 @@ void pr_sessions_refresh(PrSessionStore *st);
 void pr_sessions_new_thread(PrSessionStore *st, const char *title);
 void pr_sessions_enter_quick_ask(PrSessionStore *st);
 
-/* Save active thread's turns + trace to JSON (and return its .prckpt path for engine checkpointing) */
+/* Save active thread's turns + trace to JSON (and return its .prckpt path) */
 bool pr_sessions_save_active(PrSessionStore *st, PrIpc *ipc, char *out_ckpt_path, size_t ckpt_cap);
 
 /* Load a saved thread's turns + trace into PrIpc (works offline even when Nano is asleep!).
- * Writes its .prckpt path into out_ckpt_path if a checkpoint file exists on disk. */
-bool pr_sessions_load(PrSessionStore *st, const char *id, PrIpc *ipc,
-                      char *out_ckpt_path, size_t ckpt_cap);
+ * The engine is not touched: the worker restores or replays the chat with the next message. */
+bool pr_sessions_load(PrSessionStore *st, const char *id, PrIpc *ipc);
 
 /* Fork current active thread (.json + .prckpt) into a new branch thread */
 bool pr_sessions_fork_active(PrSessionStore *st, PrIpc *ipc, char *out_new_id, size_t id_cap);

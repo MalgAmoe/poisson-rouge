@@ -134,8 +134,6 @@ typedef struct {
     PrTools         tools;
     bool            tools_enabled;
     bool            gc_tools;
-    bool            base_initialized;
-    char            base_ckpt_path[640];
     char            last_tool_receipt[768];
     bool            has_pending_gc;
     bool            pending_gc_heavy;
@@ -151,11 +149,12 @@ typedef struct {
     int             n_workspace_reveal_rels;
     bool            compact_capturing;    /* true while capturing internal compaction summary */
     PrStr           compact_buf;          /* captured compaction summary (isolated from UI turns) */
-    bool            kv_needs_sync;        /* true after loading a saved thread until KV is synced */
-    bool            restore_in_flight;    /* true while async pr_ipc_restore awaits engine ok/err */
-    char            pending_restore_ckpt[1024]; /* .prckpt to restore when Nano wakes / syncs */
-    char            active_ckpt_path[1024];     /* active thread .prckpt committed synchronously by worker */
-    bool            last_ckpt_ok;               /* true if worker committed active_ckpt_path before turn_finished */
+    /* Does the engine hold this chat? Only the ctx_ functions in pr_ipc.c change these two. */
+    bool            ctx_ready;                  /* yes, exactly this chat */
+    char            ctx_ckpt[1024];             /* if not: saved state that restores it ("" = replay the text) */
+    bool            ctx_read_only;              /* settings the context's system prompt was built with */
+    bool            ctx_with_tools;
+    char            active_ckpt_path[1024];     /* where the worker saves the context after each reply */
 
     char            sock_path[256];
     char            effort[16]; /* "low" | "high" | "max" */
@@ -221,8 +220,10 @@ void pr_ipc_cancel(PrIpc *ipc);
 bool pr_ipc_reset(PrIpc *ipc);
 void pr_ipc_request_status(PrIpc *ipc);
 void pr_ipc_request_history(PrIpc *ipc);
-bool pr_ipc_checkpoint(PrIpc *ipc, const char *path);
-bool pr_ipc_restore(PrIpc *ipc, const char *path);
+/* The chat was replaced (call with ipc->mu held). ckpt: saved state holding its `pos` tokens, or NULL. */
+void pr_ipc_ctx_open_locked(PrIpc *ipc, const char *ckpt, uint32_t pos);
+/* Token count in a .prckpt header; false if it is missing or not a checkpoint */
+bool pr_ipc_ckpt_tokens(const char *path, uint32_t *out_n_tokens);
 void pr_ipc_set_session_ckpt(PrIpc *ipc, const char *path);
 bool pr_ipc_sleep_engine(PrIpc *ipc);
 void pr_ipc_set_active_note(PrIpc *ipc, const char *rel_path);

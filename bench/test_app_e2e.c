@@ -88,7 +88,7 @@ int main(int argc, char **argv) {
             return 1;
         }
         pthread_mutex_lock(&ipc.mu);
-        bool lost_after_ov = ipc.kv_needs_sync;
+        bool lost_after_ov = !ipc.ctx_ready;
         char ov_msg[256];
         snprintf(ov_msg, sizeof(ov_msg), "%s", ipc.status_msg);
         pthread_mutex_unlock(&ipc.mu);

@@ -23,19 +23,6 @@ static void sess_json_path(const PrSessionStore *st, const char *id, char *out, 
 }
 
 /* Read the 12-byte prefix of a .prckpt header: magic ("CKPT"), version (1), n_tokens. */
-static bool prckpt_read_n_tokens(const char *path, uint32_t *out_n_tokens) {
-    if (out_n_tokens) *out_n_tokens = 0;
-    if (!path || !path[0]) return false;
-    FILE *f = fopen(path, "rb");
-    if (!f) return false;
-    uint32_t hdr[3] = {0, 0, 0};
-    size_t nr = fread(hdr, sizeof(uint32_t), 3, f);
-    fclose(f);
-    if (nr != 3 || hdr[0] != 0x54504B43U || hdr[1] != 1u) return false;
-    if (out_n_tokens) *out_n_tokens = hdr[2];
-    return true;
-}
-
 static int cmp_session_meta(const void *a, const void *b) {
     const PrSessionMeta *sa = (const PrSessionMeta *)a;
     const PrSessionMeta *sb = (const PrSessionMeta *)b;
@@ -128,7 +115,7 @@ void pr_sessions_refresh(PrSessionStore *st) {
         char ckpt[1024];
         pr_sessions_ckpt_path(st, m->id, ckpt, sizeof(ckpt));
         uint32_t ckpt_toks = 0;
-        m->has_ckpt = (m->pos > 0 && prckpt_read_n_tokens(ckpt, &ckpt_toks) && ckpt_toks == m->pos);
+        m->has_ckpt = (m->pos > 0 && pr_ipc_ckpt_tokens(ckpt, &ckpt_toks) && ckpt_toks == m->pos);
         free(buf);
     }
     closedir(d);
@@ -272,8 +259,10 @@ bool pr_sessions_save_active(PrSessionStore *st, PrIpc *ipc, char *out_ckpt_path
     pr_buf_json_str(&sb, st->active_id, strlen(st->active_id));
     pr_buf_puts(&sb, ",\n  \"title\": ");
     pr_buf_json_str(&sb, st->active_title, strlen(st->active_title));
-    pr_buf_printf(&sb, ",\n  \"updated_at\": %lld,\n  \"pos\": %u,\n  \"n_turns\": %d,\n  \"turns\": [\n",
-                  (long long)now_s, ipc->pos, ipc->n_turns);
+    pr_buf_printf(&sb, ",\n  \"updated_at\": %lld,\n  \"pos\": %u,\n  \"n_turns\": %d,\n"
+                       "  \"ctx_read_only\": %s,\n  \"ctx_with_tools\": %s,\n  \"turns\": [\n",
+                  (long long)now_s, ipc->pos, ipc->n_turns,
+                  ipc->ctx_read_only ? "true" : "false", ipc->ctx_with_tools ? "true" : "false");
 
     for (int i = 0; i < ipc->n_turns; i++) {
         const PrTurn *t = &ipc->turns[i];
@@ -321,6 +310,17 @@ bool pr_sessions_save_active(PrSessionStore *st, PrIpc *ipc, char *out_ckpt_path
                       mm->kv_start, mm->kv_end, mm->tokens,
                       (long long)mm->mtime_sec, mm->size, mm->mounted ? "true" : "false");
     }
+    pr_buf_puts(&sb, "],\n  \"mounted_pins\": [");
+    bool first_pin = true;
+    for (int i = 0; i < ipc->tools.n_pins; i++) {
+        const PrPinnedFile *pf = &ipc->tools.pins[i];
+        if (!pf->mounted) continue;
+        pr_buf_printf(&sb, "%s{\"path\": ", first_pin ? "" : ", ");
+        pr_buf_json_str(&sb, pf->rel_path, strlen(pf->rel_path));
+        pr_buf_printf(&sb, ", \"kv_start\": %u, \"kv_end\": %u, \"mtime\": %lld, \"size\": %zu}",
+                      pf->kv_start, pf->kv_end, (long long)pf->mtime_sec, pf->size);
+        first_pin = false;
+    }
     pr_buf_puts(&sb, "]\n}\n");
     pthread_mutex_unlock(&ipc->mu);
 
@@ -367,9 +367,41 @@ static const char *next_json_obj(const char *p, char **out_obj) {
     return p;
 }
 
-bool pr_sessions_load(PrSessionStore *st, const char *id, PrIpc *ipc,
-                      char *out_ckpt_path, size_t ckpt_cap) {
-    if (out_ckpt_path && ckpt_cap > 0) out_ckpt_path[0] = '\0';
+/* Where the pinned files sit in the saved state. A file unpinned since then is removed from it. */
+static void restore_pin_mounts(PrTools *t, const char *json) {
+    const char *arr = pr_json_find_key(json, "mounted_pins");
+    if (!arr || *arr != '[') return;
+    const char *p = arr + 1;
+    char *obj = NULL;
+    while ((p = next_json_obj(p, &obj)) != NULL) {
+        PrBuf path = {0};
+        int ks = 0, ke = 0, size = 0;
+        pr_json_get_int(obj, "kv_start", &ks);
+        pr_json_get_int(obj, "kv_end", &ke);
+        pr_json_get_int(obj, "size", &size);
+        const char *mt = pr_json_find_key(obj, "mtime");
+        if (pr_json_get_str(obj, "path", &path) && path.data && ks > 0 && ke > ks) {
+            int idx = pr_tools_find_pin(t, path.data);
+            if (idx >= 0) {
+                PrPinnedFile *pf = &t->pins[idx];
+                pf->kv_start = (uint32_t)ks;
+                pf->kv_end = (uint32_t)ke;
+                pf->tokens = (uint32_t)(ke - ks);
+                pf->mtime_sec = mt ? (int64_t)strtoll(mt, NULL, 10) : 0;
+                pf->size = (size_t)size;
+                pf->mounted = true;
+            } else if (t->n_pending_unmounts < PR_MAX_PENDING_UNMOUNTS) {
+                t->pending_unmount_start[t->n_pending_unmounts] = (uint32_t)ks;
+                t->pending_unmount_end[t->n_pending_unmounts] = (uint32_t)ke;
+                t->n_pending_unmounts++;
+            }
+        }
+        pr_buf_free(&path);
+        free(obj);
+    }
+}
+
+bool pr_sessions_load(PrSessionStore *st, const char *id, PrIpc *ipc) {
     if (!st || !id || !id[0] || !ipc) return false;
 
     char jpath[1024];
@@ -396,11 +428,10 @@ bool pr_sessions_load(PrSessionStore *st, const char *id, PrIpc *ipc,
         memset(&ipc->turns[i], 0, sizeof(ipc->turns[i]));
     }
     ipc->n_turns = 0;
-    ipc->has_pending_gc = false;
-    ipc->last_tool_receipt[0] = '\0';
 
+    uint32_t saved_pos = 0;
     int pos_i = 0;
-    if (pr_json_get_int(buf, "pos", &pos_i) && pos_i >= 0) ipc->pos = (uint32_t)pos_i;
+    if (pr_json_get_int(buf, "pos", &pos_i) && pos_i >= 0) saved_pos = (uint32_t)pos_i;
 
     const char *tp = pr_json_find_key(buf, "turns");
     if (tp && *tp == '[') {
@@ -490,21 +521,16 @@ bool pr_sessions_load(PrSessionStore *st, const char *id, PrIpc *ipc,
     }
     pr_tools_clear_read_stamps(&ipc->tools);
     pr_tools_clear_memory_mounts(&ipc->tools, true);
-    ipc->kv_needs_sync = true;
-    ipc->restore_in_flight = false;
-    ipc->base_initialized = false;
-    ipc->pending_restore_ckpt[0] = '\0';
-    bool has_ckpt = false;
-    {
-        char ckpt[1024];
-        pr_sessions_ckpt_path(st, id, ckpt, sizeof(ckpt));
-        uint32_t ckpt_toks = 0;
-        if (ipc->pos > 0 && prckpt_read_n_tokens(ckpt, &ckpt_toks) && ckpt_toks == ipc->pos) {
-            has_ckpt = true;
-            snprintf(ipc->pending_restore_ckpt, sizeof(ipc->pending_restore_ckpt), "%s", ckpt);
-            if (out_ckpt_path && ckpt_cap > 0) snprintf(out_ckpt_path, ckpt_cap, "%s", ckpt);
-        }
-    }
+    char ckpt[1024];
+    uint32_t ckpt_toks = 0;
+    pr_sessions_ckpt_path(st, id, ckpt, sizeof(ckpt));
+    bool has_ckpt = saved_pos > 0 && pr_ipc_ckpt_tokens(ckpt, &ckpt_toks) && ckpt_toks == saved_pos;
+    pr_ipc_ctx_open_locked(ipc, has_ckpt ? ckpt : NULL, saved_pos);
+    ipc->ctx_read_only = ipc->tools.read_only_mode; /* chats saved before these were recorded */
+    ipc->ctx_with_tools = ipc->tools_enabled;
+    pr_json_get_bool(buf, "ctx_read_only", &ipc->ctx_read_only);
+    pr_json_get_bool(buf, "ctx_with_tools", &ipc->ctx_with_tools);
+    if (has_ckpt) restore_pin_mounts(&ipc->tools, buf);
     /* Restore thread's active mounted memories (preserving exact KV slots when .prckpt exists) */
     const char *mm_arr = pr_json_find_key(buf, "mounted_memories");
     if (mm_arr && *mm_arr == '[') {

@@ -622,8 +622,8 @@ int main(void) {
 
         pr_ipc_reset(&mock_ipc);
         assert(mock_ipc.n_turns == 0 && mock_ipc.tools.n_mounted_memories == 0);
-        assert(pr_sessions_load(&ss, saved_id, &mock_ipc, ckpt_p, sizeof(ckpt_p)));
-        assert(mock_ipc.kv_needs_sync && !mock_ipc.base_initialized);
+        assert(pr_sessions_load(&ss, saved_id, &mock_ipc));
+        assert(!mock_ipc.ctx_ready);
         assert(mock_ipc.tools.n_mounted_memories == 1 &&
                strcmp(mock_ipc.tools.mounted_memories[0].slug, "plan") == 0);
         assert(mock_ipc.n_turns == 3 &&
@@ -909,11 +909,9 @@ int main(void) {
         pr_sessions_refresh(&st);
         assert(st.count >= 1 && !st.list[0].has_ckpt);
 
-        char loaded_ckpt[1024] = {0};
-        assert(pr_sessions_load(&st, saved_id, ipc, loaded_ckpt, sizeof(loaded_ckpt)));
-        assert(loaded_ckpt[0] == '\0');
-        assert(ipc->pending_restore_ckpt[0] == '\0');
-        assert(ipc->kv_needs_sync);
+        assert(pr_sessions_load(&st, saved_id, ipc));
+        assert(ipc->ctx_ckpt[0] == '\0');
+        assert(!ipc->ctx_ready);
         /* Memory remains queued for clean .prkv remount, NOT keeping stale KV offsets */
         assert(ipc->tools.n_mounted_memories == 1);
         assert(!ipc->tools.mounted_memories[0].mounted);
@@ -924,8 +922,8 @@ int main(void) {
         uint32_t bad_hdr[3] = { 0xDEADBEEFU, 1u, 3632u };
         assert(fwrite(bad_hdr, sizeof(uint32_t), 3, cf) == 3);
         fclose(cf);
-        assert(pr_sessions_load(&st, saved_id, ipc, loaded_ckpt, sizeof(loaded_ckpt)));
-        assert(loaded_ckpt[0] == '\0');
+        assert(pr_sessions_load(&st, saved_id, ipc));
+        assert(ipc->ctx_ckpt[0] == '\0');
 
         /* Case C: Valid matching .prckpt (n_tokens=3632 == json pos=3632) is accepted + mounts preserved */
         cf = fopen(ckpt_path, "wb");
@@ -937,9 +935,8 @@ int main(void) {
         pr_sessions_refresh(&st);
         assert(st.count >= 1 && st.list[0].has_ckpt);
 
-        assert(pr_sessions_load(&st, saved_id, ipc, loaded_ckpt, sizeof(loaded_ckpt)));
-        assert(strcmp(loaded_ckpt, ckpt_path) == 0);
-        assert(strcmp(ipc->pending_restore_ckpt, ckpt_path) == 0);
+        assert(pr_sessions_load(&st, saved_id, ipc));
+        assert(strcmp(ipc->ctx_ckpt, ckpt_path) == 0);
         assert(ipc->tools.n_mounted_memories == 1);
         assert(ipc->tools.mounted_memories[0].mounted);
         assert(ipc->tools.mounted_memories[0].kv_start == 2900);
@@ -1231,7 +1228,7 @@ int main(void) {
 
         /* Pretend base state + a previous turn's deferred pending_gc exist at stale positions */
         pthread_mutex_lock(&ipc3->mu);
-        ipc3->base_initialized = true;
+        ipc3->ctx_ready = true;
         ipc3->sys_tokens = 2500;
         ipc3->pos = 15000;
         ipc3->has_pending_gc = true;
@@ -1252,9 +1249,8 @@ int main(void) {
 
         pthread_mutex_lock(&ipc3->mu);
         assert(!ipc3->agent_busy);
-        assert(ipc3->kv_needs_sync);
+        assert(!ipc3->ctx_ready);
         assert(!ipc3->has_pending_gc);
-        assert(!ipc3->last_ckpt_ok);
         pthread_mutex_unlock(&ipc3->mu);
 
         pr_ipc_destroy(ipc3);
@@ -1347,7 +1343,7 @@ int main(void) {
         printf("[OK] save_memory Rule 1 (unread/concurrent edit) & Rule 2 (>64 KiB append) guards\n");
     }
 
-    /* 27. Compaction rollback restore failure sets kv_needs_sync=true & honest warning (Rule 3) */
+    /* 27. Compaction rollback restore failure marks the context lost & honest warning (Rule 3) */
     {
         char sock_p[104];
         snprintf(sock_p, sizeof(sock_p), "/tmp/pr_mock_cmp_%d.sock", (int)getpid());
@@ -1374,8 +1370,7 @@ int main(void) {
         assert(pr_ipc_connect(ipc4));
 
         pthread_mutex_lock(&ipc4->mu);
-        ipc4->base_initialized = true;
-        ipc4->kv_needs_sync = false;
+        ipc4->ctx_ready = true;
         ipc4->sys_tokens = 2500;
         ipc4->pos = 15000;
         ipc4->n_turns = 2;
@@ -1396,8 +1391,7 @@ int main(void) {
 
         pthread_mutex_lock(&ipc4->mu);
         assert(!ipc4->agent_busy);
-        assert(ipc4->kv_needs_sync);
-        assert(!ipc4->base_initialized);
+        assert(!ipc4->ctx_ready);
         assert(strstr(ipc4->status_msg, "rollback failed") != NULL);
         pthread_mutex_unlock(&ipc4->mu);
 
@@ -1407,7 +1401,7 @@ int main(void) {
         close(lfd);
         unlink(sock_p);
         assert(mctx.saw_restore_fail == 1);
-        printf("[OK] compaction rollback restore failure marks kv_needs_sync=true with honest warning\n");
+        printf("[OK] compaction rollback restore failure marks the context lost with honest warning\n");
     }
 
     /* 28. Rule 4 PrIpc ownership guards: busy & turn_finished_flag block reset/workspace/sleep/mounts */
@@ -1487,7 +1481,7 @@ int main(void) {
         pr_ipc_init(ipc6, NULL, sock_p, tmp_dir);
         assert(pr_ipc_connect(ipc6));
         pthread_mutex_lock(&ipc6->mu);
-        ipc6->base_initialized = true;
+        ipc6->ctx_ready = true;
         ipc6->sys_tokens = 120;
         ipc6->pos = 120;
         pthread_mutex_unlock(&ipc6->mu);
@@ -1550,7 +1544,7 @@ int main(void) {
         exec_helper(&ipc7->tools, "read_file", "{\"path\":\"sub/demo.txt\"}", &r);
         assert(r.ok);
         pr_tool_result_free(&r);
-        assert(pr_sessions_load(&ss7, tid_a, ipc7, NULL, 0));
+        assert(pr_sessions_load(&ss7, tid_a, ipc7));
         exec_helper(&ipc7->tools, "write_file", "{\"path\":\"sub/demo.txt\",\"content\":\"clobber2\"}", &r);
         assert(!r.ok && strstr(r.output.data, "has not been read yet") != NULL);
         pr_tool_result_free(&r);
@@ -1582,7 +1576,7 @@ int main(void) {
         pr_ipc_init(ipc8, NULL, sock_p, tmp_dir);
         assert(pr_ipc_connect(ipc8));
         pthread_mutex_lock(&ipc8->mu);
-        ipc8->base_initialized = true;
+        ipc8->ctx_ready = true;
         ipc8->sys_tokens = 2500;
         ipc8->pos = 10000;
         ipc8->max_seq = 65536;
@@ -1599,7 +1593,7 @@ int main(void) {
 
         pthread_mutex_lock(&ipc8->mu);
         assert(!ipc8->agent_busy);
-        assert(ipc8->kv_needs_sync);
+        assert(!ipc8->ctx_ready);
         pthread_mutex_unlock(&ipc8->mu);
 
         pr_ipc_destroy(ipc8);
@@ -1614,7 +1608,7 @@ int main(void) {
         printf("[OK] reset/load clear read_stamps & mid-turn compaction KV loss halts tool loop\n");
     }
 
-    /* 31. Engine done(reason:"error") marks kv_needs_sync=true, skips tool_gc & session ckpt */
+    /* 31. Engine done(reason:"error") marks the context lost, skips tool_gc & session ckpt */
     {
         char sock_p[104];
         snprintf(sock_p, sizeof(sock_p), "/tmp/pr_mock_gerr_%d.sock", (int)getpid());
@@ -1641,7 +1635,7 @@ int main(void) {
         pr_ipc_init(ipc9, NULL, sock_p, tmp_dir);
         assert(pr_ipc_connect(ipc9));
         pthread_mutex_lock(&ipc9->mu);
-        ipc9->base_initialized = true;
+        ipc9->ctx_ready = true;
         ipc9->sys_tokens = 2500;
         ipc9->pos = 10000;
         ipc9->has_pending_gc = true;
@@ -1661,10 +1655,8 @@ int main(void) {
 
         pthread_mutex_lock(&ipc9->mu);
         assert(!ipc9->agent_busy);
-        assert(ipc9->kv_needs_sync);
-        assert(!ipc9->base_initialized);
+        assert(!ipc9->ctx_ready);
         assert(!ipc9->has_pending_gc);
-        assert(!ipc9->last_ckpt_ok);
         assert(strstr(ipc9->status_msg, "Engine error") != NULL);
         pthread_mutex_unlock(&ipc9->mu);
 
@@ -1676,10 +1668,10 @@ int main(void) {
 
         assert(mctx.saw_kv_evict == 0);
         assert(mctx.saw_session_ckpt == 0);
-        printf("[OK] done(reason=error) marks kv_needs_sync=true and skips tool_gc/checkpoint\n");
+        printf("[OK] done(reason=error) marks the context lost and skips tool_gc/checkpoint\n");
     }
 
-    /* 32. context_overflow keeps KV intact; prefill_image_failed marks kv_needs_sync & stops turn */
+    /* 32. context_overflow keeps KV intact; prefill_image_failed marks the context lost & stops turn */
     {
         char sock_p[104];
         snprintf(sock_p, sizeof(sock_p), "/tmp/pr_mock_ov_%d.sock", (int)getpid());
@@ -1705,12 +1697,12 @@ int main(void) {
         pr_ipc_init(ipc10, NULL, sock_p, tmp_dir);
         assert(pr_ipc_connect(ipc10));
         pthread_mutex_lock(&ipc10->mu);
-        ipc10->base_initialized = true;
+        ipc10->ctx_ready = true;
         ipc10->sys_tokens = 120;
         ipc10->pos = 120;
         pthread_mutex_unlock(&ipc10->mu);
 
-        /* Case A: append returns context_overflow -> KV stays valid (kv_needs_sync == false) */
+        /* Case A: append returns context_overflow -> the context stays valid */
         assert(pr_ipc_send_user_message(ipc10, "too long message"));
         for (int wait_i = 0; wait_i < 200; wait_i++) {
             pthread_mutex_lock(&ipc10->mu);
@@ -1721,13 +1713,12 @@ int main(void) {
         }
         pthread_mutex_lock(&ipc10->mu);
         assert(!ipc10->agent_busy);
-        assert(!ipc10->kv_needs_sync);
-        assert(ipc10->base_initialized);
+        assert(ipc10->ctx_ready);
         assert(strstr(ipc10->status_msg, "context_overflow") != NULL);
         ipc10->turn_finished_flag = false;
         pthread_mutex_unlock(&ipc10->mu);
 
-        /* Case B: append_image returns prefill_image_failed -> kv_needs_sync == true and no generate runs */
+        /* Case B: append_image returns prefill_image_failed -> context lost and no generate runs */
         char img_p[512];
         snprintf(img_p, sizeof(img_p), "%s/chart.png", tmp_dir);
         assert(pr_ipc_send_user_message_ex(ipc10, "describe image", img_p, 0));
@@ -1740,8 +1731,7 @@ int main(void) {
         }
         pthread_mutex_lock(&ipc10->mu);
         assert(!ipc10->agent_busy);
-        assert(ipc10->kv_needs_sync);
-        assert(!ipc10->base_initialized);
+        assert(!ipc10->ctx_ready);
         assert(strstr(ipc10->status_msg, "image prefill") != NULL);
         pthread_mutex_unlock(&ipc10->mu);
 
@@ -1751,7 +1741,7 @@ int main(void) {
         close(lfd);
         unlink(sock_p);
         assert(mctx.saw_gen_calls == 0);
-        printf("[OK] context_overflow preserves KV & prefill_image_failed marks kv_needs_sync and halts\n");
+        printf("[OK] context_overflow preserves KV & prefill_image_failed marks the context lost and halts\n");
     }
 
     /* 33. sync_session_kv skips oversized turn without dropping Turn 1; session .prckpt LRU caps at 3 */
@@ -1787,8 +1777,6 @@ int main(void) {
          *   Turn 3: diagnostic reply paired with skipped Turn 2 -> skipped cleanly. */
         pthread_mutex_lock(&ipc11->mu);
         ipc11->max_seq = 8192;
-        ipc11->kv_needs_sync = true;
-        ipc11->base_initialized = false;
         ipc11->n_turns = 4;
         ipc11->turns[0].role = PR_TURN_USER;
         pr_str_append(&ipc11->turns[0].text, "KEEP_TURN_ONE_MARKER ", 21);
@@ -1861,7 +1849,7 @@ int main(void) {
         printf("[OK] sync_session_kv skips oversized turns & .prckpt LRU prunes oldest beyond 3\n");
     }
 
-    /* 34. Engine flush_pending_failed error marks kv_needs_sync=true & clears mounts (Rule 6) */
+    /* 34. Engine flush_pending_failed error marks the context lost & clears mounts (Rule 6) */
     {
         char sock_p[104];
         snprintf(sock_p, sizeof(sock_p), "/tmp/pr_mock_fpf_%d.sock", (int)getpid());
@@ -1886,22 +1874,21 @@ int main(void) {
         pr_ipc_init(ipc13, NULL, sock_p, tmp_dir);
         assert(pr_ipc_connect(ipc13));
         pthread_mutex_lock(&ipc13->mu);
-        ipc13->base_initialized = true;
-        ipc13->kv_needs_sync = false;
+        ipc13->ctx_ready = true;
         ipc13->pos = 500;
         pthread_mutex_unlock(&ipc13->mu);
 
-        assert(pr_ipc_checkpoint(ipc13, "/tmp/unused_fpf.prckpt"));
+        pr_ipc_set_session_ckpt(ipc13, "/tmp/unused_fpf.prckpt");
+        assert(pr_ipc_send_user_message(ipc13, "flush fails"));
         for (int wait_i = 0; wait_i < 100; wait_i++) {
             pthread_mutex_lock(&ipc13->mu);
-            bool lost = ipc13->kv_needs_sync;
+            bool lost = !ipc13->agent_busy;
             pthread_mutex_unlock(&ipc13->mu);
             if (lost) break;
             usleep(10000);
         }
         pthread_mutex_lock(&ipc13->mu);
-        assert(ipc13->kv_needs_sync);
-        assert(!ipc13->base_initialized);
+        assert(!ipc13->ctx_ready);
         assert(strstr(ipc13->status_msg, "flushing pending token") != NULL);
         pthread_mutex_unlock(&ipc13->mu);
 
@@ -1910,7 +1897,7 @@ int main(void) {
         pthread_join(sth, NULL);
         close(lfd);
         unlink(sock_p);
-        printf("[OK] flush_pending_failed marks kv_needs_sync=true & invalidates damaged KV\n");
+        printf("[OK] flush_pending_failed marks the context lost & invalidates damaged KV\n");
     }
 
     /* 35. sync_session_kv token-budget overflow keeps NEWEST turns and drops OLDEST turns;
@@ -1946,8 +1933,6 @@ int main(void) {
          *             budget it used is given back so both OLD turns fit again. */
         pthread_mutex_lock(&ipc14->mu);
         ipc14->max_seq = 1200;
-        ipc14->kv_needs_sync = true;
-        ipc14->base_initialized = false;
         ipc14->n_turns = 4;
         ipc14->turns[0].role = PR_TURN_USER;
         pr_str_append(&ipc14->turns[0].text, "OLD_TURN_USER", 13);
@@ -2020,7 +2005,7 @@ int main(void) {
 
         pthread_mutex_lock(&ipc15->mu);
         ipc15->pos = 500;
-        ipc15->base_initialized = true;
+        ipc15->ctx_ready = true;
         ipc15->n_turns = 2;
         ipc15->turns[0].role = PR_TURN_USER;
         pr_str_append(&ipc15->turns[0].text, "KEEP_TURN_ONE_MARKER", 20);
@@ -2042,7 +2027,7 @@ int main(void) {
             }
             assert(offline);
             /* The saved state on disk is still good: nothing may overwrite it with the new engine's */
-            assert(ipc15->kv_needs_sync);
+            assert(!ipc15->ctx_ready);
             assert(pthread_create(&sth, NULL, mock_restore_fail_server, &mctx) == 0);
             assert(pr_ipc_connect(ipc15));
         } else if (cause == 1) {

@@ -419,13 +419,198 @@ static bool rpc_tokenize(PrIpc *ipc, const char *text, size_t text_len, TokVec *
     return true;
 }
 
-static void mark_kv_lost_locked(PrIpc *ipc, const char *msg) {
-    ipc->base_initialized = false;
-    ipc->kv_needs_sync = true;
-    ipc->pending_restore_ckpt[0] = '\0';
+static uint32_t ipc_get_pos(PrIpc *ipc) {
+    pthread_mutex_lock(&ipc->mu);
+    uint32_t p = ipc->pos;
+    pthread_mutex_unlock(&ipc->mu);
+    return p;
+}
+
+bool pr_ipc_ckpt_tokens(const char *path, uint32_t *out_n_tokens) {
+    if (out_n_tokens) *out_n_tokens = 0;
+    if (!path || !path[0]) return false;
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    uint32_t hdr[3] = {0, 0, 0};
+    size_t nr = fread(hdr, sizeof(uint32_t), 3, f);
+    fclose(f);
+    if (nr != 3 || hdr[0] != 0x54504B43U || hdr[1] != 1u) return false;
+    if (out_n_tokens) *out_n_tokens = hdr[2];
+    return true;
+}
+
+static bool rpc_checkpoint(PrIpc *ipc, const char *path) {
+    PrStr cmd = {0};
+    pr_str_append(&cmd, "{\"op\":\"checkpoint\",\"path\":", 26);
+    json_append_escaped(&cmd, path, strlen(path));
+    pr_str_append(&cmd, "}\n", 2);
+    PrStr resp = {0};
+    bool ok = ipc_rpc_call(ipc, cmd.data, cmd.len, "ok", "checkpoint", &resp);
+    pr_str_free(&cmd);
+    pr_str_free(&resp);
+    return ok;
+}
+
+static bool rpc_restore(PrIpc *ipc, const char *path) {
+    PrStr cmd = {0};
+    pr_str_append(&cmd, "{\"op\":\"restore\",\"path\":", 23);
+    json_append_escaped(&cmd, path, strlen(path));
+    pr_str_append(&cmd, "}\n", 2);
+    PrStr resp = {0};
+    bool ok = ipc_rpc_call(ipc, cmd.data, cmd.len, "ok", "restore", &resp);
+    pr_str_free(&cmd);
+    pr_str_free(&resp);
+    return ok;
+}
+
+/* ---------- Context State ----------
+ *
+ * ctx_ready: the engine holds exactly this chat. When it is false, ctx_ckpt names the saved state that
+ * restores it; if that is empty too, the chat is replayed from its text. Everything sent to the engine
+ * that changes its context runs on the worker thread, and only the functions below change this state. */
+
+/* The engine holds something else, or nothing usable */
+static void ctx_lost_locked(PrIpc *ipc, const char *msg) {
+    ipc->ctx_ready = false;
+    ipc->ctx_ckpt[0] = '\0';
+    ipc->pos = 0;
+    ipc->sys_tokens = 0;
+    ipc->has_pending_gc = false;
+    ipc->pending_gc_heavy = false;
+    ipc->pending_gc_receipt[0] = '\0';
     pr_tools_clear_pin_mounts(&ipc->tools);
     pr_tools_clear_memory_mounts(&ipc->tools, false);
     if (msg && msg[0]) snprintf(ipc->status_msg, sizeof(ipc->status_msg), "%s", msg);
+}
+
+static void ctx_lost(PrIpc *ipc, const char *msg) {
+    pthread_mutex_lock(&ipc->mu);
+    ctx_lost_locked(ipc, msg);
+    pthread_mutex_unlock(&ipc->mu);
+    pr_plat_wakeup(ipc->plat);
+}
+
+static void ctx_ready_locked(PrIpc *ipc) {
+    if (ipc->sock_fd < 0) return; /* the engine went away in the meantime */
+    ipc->ctx_ready = true;
+    ipc->ctx_ckpt[0] = '\0';
+}
+
+/* The engine is gone. Between replies the saved state holds the same context, mounts included. */
+static void ctx_engine_gone_locked(PrIpc *ipc) {
+    if (!ipc->ctx_ready && ipc->ctx_ckpt[0] && !ipc->agent_busy) return; /* it was not loaded yet */
+    uint32_t saved = 0;
+    if (ipc->ctx_ready && !ipc->agent_busy && ipc->pos > 0 &&
+        pr_ipc_ckpt_tokens(ipc->active_ckpt_path, &saved) && saved == ipc->pos) {
+        ipc->ctx_ready = false;
+        snprintf(ipc->ctx_ckpt, sizeof(ipc->ctx_ckpt), "%s", ipc->active_ckpt_path);
+        return;
+    }
+    ctx_lost_locked(ipc, NULL);
+}
+
+void pr_ipc_ctx_open_locked(PrIpc *ipc, const char *ckpt, uint32_t pos) {
+    ctx_lost_locked(ipc, NULL);
+    ipc->last_tool_receipt[0] = '\0';
+    if (!ckpt) return;
+    snprintf(ipc->ctx_ckpt, sizeof(ipc->ctx_ckpt), "%s", ckpt);
+    ipc->pos = pos;
+}
+
+static bool ctx_is_lost(PrIpc *ipc) {
+    pthread_mutex_lock(&ipc->mu);
+    bool lost = !ipc->ctx_ready;
+    pthread_mutex_unlock(&ipc->mu);
+    return lost;
+}
+
+/* The live context, set aside while the engine is used for something else */
+typedef struct {
+    char            path[640];
+    bool            ready;
+    bool            read_only;
+    bool            with_tools;
+    uint32_t        sys_tokens;
+    PrPinnedFile    pins[PR_MAX_PINNED_FILES];
+    int             n_pins;
+    PrMountedMemory memories[PR_MAX_MOUNTED_MEMORIES];
+    int             n_memories;
+    uint32_t        unmount_start[PR_MAX_PENDING_UNMOUNTS];
+    uint32_t        unmount_end[PR_MAX_PENDING_UNMOUNTS];
+    int             n_unmounts;
+    bool            has_gc;
+    bool            gc_heavy;
+    uint32_t        gc_start;
+    uint32_t        gc_end;
+    int             gc_turn_idx;
+    char            gc_receipt[768];
+} CtxBackup;
+
+static CtxBackup *ctx_backup(PrIpc *ipc, const char *name) {
+    CtxBackup *b = calloc(1, sizeof(*b));
+    if (!b) return NULL;
+    pthread_mutex_lock(&ipc->mu);
+    bool have_dir = ipc->tools.scratch_dir[0] != '\0';
+    snprintf(b->path, sizeof(b->path), "%s/%s", ipc->tools.scratch_dir, name);
+    b->ready = ipc->ctx_ready;
+    b->read_only = ipc->ctx_read_only;
+    b->with_tools = ipc->ctx_with_tools;
+    b->sys_tokens = ipc->sys_tokens;
+    memcpy(b->pins, ipc->tools.pins, sizeof(b->pins));
+    b->n_pins = ipc->tools.n_pins;
+    memcpy(b->memories, ipc->tools.mounted_memories, sizeof(b->memories));
+    b->n_memories = ipc->tools.n_mounted_memories;
+    memcpy(b->unmount_start, ipc->tools.pending_unmount_start, sizeof(b->unmount_start));
+    memcpy(b->unmount_end, ipc->tools.pending_unmount_end, sizeof(b->unmount_end));
+    b->n_unmounts = ipc->tools.n_pending_unmounts;
+    b->has_gc = ipc->has_pending_gc;
+    b->gc_heavy = ipc->pending_gc_heavy;
+    b->gc_start = ipc->pending_gc_start;
+    b->gc_end = ipc->pending_gc_end;
+    b->gc_turn_idx = ipc->pending_gc_turn_idx;
+    memcpy(b->gc_receipt, ipc->pending_gc_receipt, sizeof(b->gc_receipt));
+    pthread_mutex_unlock(&ipc->mu);
+    if (have_dir && rpc_checkpoint(ipc, b->path)) return b;
+    free(b);
+    return NULL;
+}
+
+static void ctx_backup_drop(CtxBackup *b) {
+    if (!b) return;
+    unlink(b->path);
+    free(b);
+}
+
+/* Puts the context back. Without a backup, or if restoring fails, it is lost. */
+static bool ctx_rollback(PrIpc *ipc, CtxBackup *b, const char *ok_msg, const char *lost_msg) {
+    if (!b || !rpc_restore(ipc, b->path)) {
+        ctx_lost(ipc, lost_msg);
+        ctx_backup_drop(b);
+        return false;
+    }
+    pthread_mutex_lock(&ipc->mu);
+    if (b->ready) ctx_ready_locked(ipc);
+    ipc->ctx_read_only = b->read_only;
+    ipc->ctx_with_tools = b->with_tools;
+    ipc->sys_tokens = b->sys_tokens;
+    memcpy(ipc->tools.pins, b->pins, sizeof(b->pins));
+    ipc->tools.n_pins = b->n_pins;
+    memcpy(ipc->tools.mounted_memories, b->memories, sizeof(b->memories));
+    ipc->tools.n_mounted_memories = b->n_memories;
+    memcpy(ipc->tools.pending_unmount_start, b->unmount_start, sizeof(b->unmount_start));
+    memcpy(ipc->tools.pending_unmount_end, b->unmount_end, sizeof(b->unmount_end));
+    ipc->tools.n_pending_unmounts = b->n_unmounts;
+    ipc->has_pending_gc = b->has_gc;
+    ipc->pending_gc_heavy = b->gc_heavy;
+    ipc->pending_gc_start = b->gc_start;
+    ipc->pending_gc_end = b->gc_end;
+    ipc->pending_gc_turn_idx = b->gc_turn_idx;
+    memcpy(ipc->pending_gc_receipt, b->gc_receipt, sizeof(b->gc_receipt));
+    if (ok_msg) snprintf(ipc->status_msg, sizeof(ipc->status_msg), "%s", ok_msg);
+    pthread_mutex_unlock(&ipc->mu);
+    pr_plat_wakeup(ipc->plat);
+    ctx_backup_drop(b);
+    return true;
 }
 
 /* Stop during an append: the engine answers ok, but only part of the text went in */
@@ -459,11 +644,8 @@ static bool rpc_append_ids(PrIpc *ipc, const uint32_t *ids, size_t n_ids, bool r
     pr_str_free(&resp);
     if (partial) ok = false;
     if (!ok && !rejected) {
-        pthread_mutex_lock(&ipc->mu);
-        mark_kv_lost_locked(ipc, partial ? "Stopped while reading — context will resync"
-                                         : "Engine error during prefill — context will resync");
-        pthread_mutex_unlock(&ipc->mu);
-        pr_plat_wakeup(ipc->plat);
+        ctx_lost(ipc, partial ? "Stopped while reading — context will resync"
+                              : "Engine error during prefill — context will resync");
     }
     return ok;
 }
@@ -538,8 +720,6 @@ static bool rpc_kv_mount(PrIpc *ipc, const char *path, uint32_t *out_mounted) {
     return ok;
 }
 
-static bool rpc_checkpoint(PrIpc *ipc, const char *path);
-static bool rpc_restore(PrIpc *ipc, const char *path);
 
 static void prune_old_prkvs(const char *kv_dir, const char *prefix, const char *keep_path) {
     DIR *d = opendir(kv_dir);
@@ -556,16 +736,43 @@ static void prune_old_prkvs(const char *kv_dir, const char *prefix, const char *
     closedir(d);
 }
 
+/* Encode `doc` on its own into prkv_path. The live context is set aside and put back. */
+static bool encode_prkv(PrIpc *ipc, const PrBuf *doc, const char *label, const char *kv_dir,
+                        const char *prefix, const char *prkv_path) {
+    TokVec ids = {0};
+    tokvec_push(&ids, TOK_BOS);
+    bool ok = rpc_tokenize(ipc, doc->data, doc->len, &ids);
+
+    pthread_mutex_lock(&ipc->mu);
+    uint32_t mseq = ipc->max_seq ? ipc->max_seq : 65536u;
+    if (ok) snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Caching %s (%zu tok)...", label, ids.len - 1);
+    pthread_mutex_unlock(&ipc->mu);
+    pr_plat_wakeup(ipc->plat);
+
+    CtxBackup *live = NULL;
+    if (!ok || ids.len < 2 || ids.len + 256u >= mseq || !(live = ctx_backup(ipc, "encode_tmp.prckpt"))) {
+        tokvec_free(&ids);
+        return false;
+    }
+    ok = rpc_append_ids(ipc, ids.data, ids.len, true);
+    tokvec_free(&ids);
+    if (ok) {
+        uint32_t end_pos = ipc_get_pos(ipc);
+        ok = end_pos > 1u && rpc_kv_save(ipc, 1u, end_pos, prkv_path);
+        if (ok) prune_old_prkvs(kv_dir, prefix, prkv_path);
+    }
+    return ctx_rollback(ipc, live, NULL, "Warning: could not restore the context after caching a file — resyncing") && ok;
+}
+
 /* Build or reuse a bare-BOS .prkv cartridge for pinned reference file `idx`.
  * Filename encodes (sha12(rel_path), mtime_sec, size) so edits auto-refresh cleanly. */
 static bool ensure_pin_prkv_encoded(PrIpc *ipc, int idx) {
-    char rel[512], abs_p[1024], kv_dir[512], scratch_dir[512];
+    char rel[512], abs_p[1024], kv_dir[512];
     pthread_mutex_lock(&ipc->mu);
     if (idx < 0 || idx >= ipc->tools.n_pins) { pthread_mutex_unlock(&ipc->mu); return false; }
     snprintf(rel, sizeof(rel), "%s", ipc->tools.pins[idx].rel_path);
     snprintf(abs_p, sizeof(abs_p), "%s", ipc->tools.pins[idx].abs_path);
     snprintf(kv_dir, sizeof(kv_dir), "%s", ipc->tools.kv_dir);
-    snprintf(scratch_dir, sizeof(scratch_dir), "%s", ipc->tools.scratch_dir);
     pthread_mutex_unlock(&ipc->mu);
 
     struct stat st;
@@ -599,74 +806,22 @@ static bool ensure_pin_prkv_encoded(PrIpc *ipc, int idx) {
     pr_buf_printf(&doc, "\n[End of %s]\n", rel);
     free(txt);
 
-    TokVec ids = {0};
-    tokvec_push(&ids, TOK_BOS);
-    bool tok_ok = rpc_tokenize(ipc, doc.data, doc.len, &ids);
+    char label[640];
+    snprintf(label, sizeof(label), "pinned ref %s", rel);
+    bool ok = encode_prkv(ipc, &doc, label, kv_dir, prefix, prkv_path);
     pr_buf_free(&doc);
-    if (!tok_ok || ids.len < 2) { tokvec_free(&ids); return false; }
-
-    pthread_mutex_lock(&ipc->mu);
-    uint32_t live_pos = ipc->pos;
-    uint32_t mseq = ipc->max_seq ? ipc->max_seq : 65536u;
-    snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Caching pinned ref %s (%zu tok)...", rel, ids.len - 1);
-    pthread_mutex_unlock(&ipc->mu);
-    pr_plat_wakeup(ipc->plat);
-
-    if (ids.len + 256u >= mseq) { tokvec_free(&ids); return false; }
-
-    /* Snapshot live KV if non-empty, bare-BOS encode into .prkv, then restore live KV cleanly */
-    char tmp_ckpt[640] = {0};
-    bool saved_live = false;
-    if (live_pos > 0 && scratch_dir[0]) {
-        snprintf(tmp_ckpt, sizeof(tmp_ckpt), "%s/pin_encode_tmp.prckpt", scratch_dir);
-        saved_live = rpc_checkpoint(ipc, tmp_ckpt);
-        if (!saved_live) { tokvec_free(&ids); return false; }
-    }
-
-    bool ok = rpc_append_ids(ipc, ids.data, ids.len, true);
-    tokvec_free(&ids);
-    if (ok) {
-        pthread_mutex_lock(&ipc->mu);
-        uint32_t end_pos = ipc->pos;
-        pthread_mutex_unlock(&ipc->mu);
-        if (end_pos > 1u) {
-            ok = rpc_kv_save(ipc, 1u, end_pos, prkv_path);
-            if (ok) prune_old_prkvs(kv_dir, prefix, prkv_path);
-        } else {
-            ok = false;
-        }
-    }
-
-    if (saved_live) {
-        bool restored = rpc_restore(ipc, tmp_ckpt);
-        unlink(tmp_ckpt);
-        if (!restored) {
-            pthread_mutex_lock(&ipc->mu);
-            ipc->base_initialized = false;
-            ipc->kv_needs_sync = true;
-            ipc->pending_restore_ckpt[0] = '\0';
-            pr_tools_clear_pin_mounts(&ipc->tools);
-            pr_tools_clear_memory_mounts(&ipc->tools, false);
-            snprintf(ipc->status_msg, sizeof(ipc->status_msg),
-                     "Warning: live KV restore failed after caching pin — resyncing context");
-            pthread_mutex_unlock(&ipc->mu);
-            pr_plat_wakeup(ipc->plat);
-            return false;
-        }
-    }
     return ok;
 }
 
 /* Build or reuse a bare-BOS .prkv cartridge for mounted workspace memory `idx`.
  * Filename encodes (sha12(slug), mtime_sec, size) so edits auto-refresh cleanly. */
 static bool ensure_memory_prkv_encoded(PrIpc *ipc, int idx) {
-    char slug[96], abs_p[640], kv_dir[512], scratch_dir[512];
+    char slug[96], abs_p[640], kv_dir[512];
     pthread_mutex_lock(&ipc->mu);
     if (idx < 0 || idx >= ipc->tools.n_mounted_memories) { pthread_mutex_unlock(&ipc->mu); return false; }
     snprintf(slug, sizeof(slug), "%s", ipc->tools.mounted_memories[idx].slug);
     snprintf(abs_p, sizeof(abs_p), "%s", ipc->tools.mounted_memories[idx].abs_path);
     snprintf(kv_dir, sizeof(kv_dir), "%s", ipc->tools.kv_dir);
-    snprintf(scratch_dir, sizeof(scratch_dir), "%s", ipc->tools.scratch_dir);
     pthread_mutex_unlock(&ipc->mu);
 
     struct stat st;
@@ -701,60 +856,10 @@ static bool ensure_memory_prkv_encoded(PrIpc *ipc, int idx) {
     pr_buf_printf(&doc, "\n[End of memory: %s]\n", slug);
     free(txt);
 
-    TokVec ids = {0};
-    tokvec_push(&ids, TOK_BOS);
-    bool tok_ok = rpc_tokenize(ipc, doc.data, doc.len, &ids);
+    char label[640];
+    snprintf(label, sizeof(label), "memory '%s'", slug);
+    bool ok = encode_prkv(ipc, &doc, label, kv_dir, prefix, prkv_path);
     pr_buf_free(&doc);
-    if (!tok_ok || ids.len < 2) { tokvec_free(&ids); return false; }
-
-    pthread_mutex_lock(&ipc->mu);
-    uint32_t live_pos = ipc->pos;
-    uint32_t mseq = ipc->max_seq ? ipc->max_seq : 65536u;
-    snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Caching memory '%s' (%zu tok)...", slug, ids.len - 1);
-    pthread_mutex_unlock(&ipc->mu);
-    pr_plat_wakeup(ipc->plat);
-
-    if (ids.len + 256u >= mseq) { tokvec_free(&ids); return false; }
-
-    char tmp_ckpt[640] = {0};
-    bool saved_live = false;
-    if (live_pos > 0 && scratch_dir[0]) {
-        snprintf(tmp_ckpt, sizeof(tmp_ckpt), "%s/memory_encode_tmp.prckpt", scratch_dir);
-        saved_live = rpc_checkpoint(ipc, tmp_ckpt);
-        if (!saved_live) { tokvec_free(&ids); return false; }
-    }
-
-    bool ok = rpc_append_ids(ipc, ids.data, ids.len, true);
-    tokvec_free(&ids);
-    if (ok) {
-        pthread_mutex_lock(&ipc->mu);
-        uint32_t end_pos = ipc->pos;
-        pthread_mutex_unlock(&ipc->mu);
-        if (end_pos > 1u) {
-            ok = rpc_kv_save(ipc, 1u, end_pos, prkv_path);
-            if (ok) prune_old_prkvs(kv_dir, prefix, prkv_path);
-        } else {
-            ok = false;
-        }
-    }
-
-    if (saved_live) {
-        bool restored = rpc_restore(ipc, tmp_ckpt);
-        unlink(tmp_ckpt);
-        if (!restored) {
-            pthread_mutex_lock(&ipc->mu);
-            ipc->base_initialized = false;
-            ipc->kv_needs_sync = true;
-            ipc->pending_restore_ckpt[0] = '\0';
-            pr_tools_clear_pin_mounts(&ipc->tools);
-            pr_tools_clear_memory_mounts(&ipc->tools, false);
-            snprintf(ipc->status_msg, sizeof(ipc->status_msg),
-                     "Warning: live KV restore failed after caching memory — resyncing context");
-            pthread_mutex_unlock(&ipc->mu);
-            pr_plat_wakeup(ipc->plat);
-            return false;
-        }
-    }
     return ok;
 }
 
@@ -870,7 +975,7 @@ static void sync_pinned_files_kv(PrIpc *ipc, bool update_sys_tokens) {
         mseq = ipc->max_seq ? ipc->max_seq : 65536u;
         pthread_mutex_unlock(&ipc->mu);
         if (!need_mount) continue;
-        if (cur_pos >= (mseq * 65u / 100u)) break;
+        if (cur_pos == 0 || cur_pos >= (mseq * 65u / 100u)) break; /* 0: context lost */
 
         if (!ensure_pin_prkv_encoded(ipc, i)) continue;
 
@@ -973,7 +1078,7 @@ static void sync_mounted_memories_kv(PrIpc *ipc, bool update_sys_tokens) {
         mseq = ipc->max_seq ? ipc->max_seq : 65536u;
         pthread_mutex_unlock(&ipc->mu);
         if (!need_mount) continue;
-        if (cur_pos + 1024u >= mseq) break;
+        if (cur_pos == 0 || cur_pos + 1024u >= mseq) break; /* 0: context lost */
 
         if (!ensure_memory_prkv_encoded(ipc, i)) continue;
 
@@ -1007,37 +1112,27 @@ static void sync_mounted_memories_kv(PrIpc *ipc, bool update_sys_tokens) {
     pthread_mutex_unlock(&ipc->mu);
 }
 
-static bool rpc_checkpoint(PrIpc *ipc, const char *path) {
-    PrStr cmd = {0};
-    pr_str_append(&cmd, "{\"op\":\"checkpoint\",\"path\":", 26);
-    json_append_escaped(&cmd, path, strlen(path));
-    pr_str_append(&cmd, "}\n", 2);
-    PrStr resp = {0};
-    bool ok = ipc_rpc_call(ipc, cmd.data, cmd.len, "ok", "checkpoint", &resp);
-    pr_str_free(&cmd);
-    pr_str_free(&resp);
-    return ok;
-}
-
-static bool rpc_restore(PrIpc *ipc, const char *path) {
-    PrStr cmd = {0};
-    pr_str_append(&cmd, "{\"op\":\"restore\",\"path\":", 23);
-    json_append_escaped(&cmd, path, strlen(path));
-    pr_str_append(&cmd, "}\n", 2);
-    PrStr resp = {0};
-    bool ok = ipc_rpc_call(ipc, cmd.data, cmd.len, "ok", "restore", &resp);
-    pr_str_free(&cmd);
-    pr_str_free(&resp);
-    return ok;
-}
-
 /* ---------- Base Context Init with Full GDN+MQA `.prckpt` Caching ---------- */
 
+static bool mount_after_base(PrIpc *ipc) {
+    pthread_mutex_lock(&ipc->mu);
+    ipc->sys_tokens = ipc->pos;
+    pthread_mutex_unlock(&ipc->mu);
+    sync_pinned_files_kv(ipc, true);
+    sync_mounted_memories_kv(ipc, true);
+    pr_plat_wakeup(ipc->plat);
+    return ipc_get_pos(ipc) > 0; /* 0: context lost while caching a file */
+}
+
+/* Leaves the engine with the system prompt, tools and mounted files, but without the chat */
 static bool rebuild_base_context(PrIpc *ipc) {
     pthread_mutex_lock(&ipc->mu);
+    ctx_lost_locked(ipc, NULL);
+    ipc->ctx_read_only = ipc->tools.read_only_mode;
+    ipc->ctx_with_tools = ipc->tools_enabled;
     char eff[16];
     snprintf(eff, sizeof(eff), "%s", ipc->effort);
-    bool use_tools = ipc->tools_enabled;
+    bool use_tools = ipc->ctx_with_tools;
     pthread_mutex_unlock(&ipc->mu);
 
     PrBuf sys_p = {0}, tools_j = {0};
@@ -1059,24 +1154,14 @@ static bool rebuild_base_context(PrIpc *ipc) {
     snprintf(ckpt_path, sizeof(ckpt_path), "%s/base_state.%.16s.prckpt", ipc->tools.kv_dir, hex);
 
     /* Fast path: restore full 40-GDN + 8-SparseMQA state in ~25 ms! */
-    if (access(ckpt_path, R_OK) == 0) {
-        if (rpc_restore(ipc, ckpt_path)) {
-            pthread_mutex_lock(&ipc->mu);
-            ipc->base_initialized = true;
-            ipc->sys_tokens = ipc->pos;
-            pr_tools_clear_pin_mounts(&ipc->tools);
-            pr_tools_clear_memory_mounts(&ipc->tools, false);
-            snprintf(ipc->base_ckpt_path, sizeof(ipc->base_ckpt_path), "%s", ckpt_path);
-            snprintf(ipc->status_msg, sizeof(ipc->status_msg),
-                     "Restored cached base state (%u tok, GDN+MQA)", ipc->pos);
-            pthread_mutex_unlock(&ipc->mu);
-            sync_pinned_files_kv(ipc, true);
-            sync_mounted_memories_kv(ipc, true);
-            pr_plat_wakeup(ipc->plat);
-            pr_buf_free(&sys_p);
-            pr_buf_free(&tools_j);
-            return true;
-        }
+    if (access(ckpt_path, R_OK) == 0 && rpc_restore(ipc, ckpt_path)) {
+        pr_buf_free(&sys_p);
+        pr_buf_free(&tools_j);
+        pthread_mutex_lock(&ipc->mu);
+        snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+                 "Restored cached base state (%u tok, GDN+MQA)", ipc->pos);
+        pthread_mutex_unlock(&ipc->mu);
+        return mount_after_base(ipc);
     }
 
     /* Full native prefill once: [BOS][SYS]...[SYS_END][MODEL_SETTINGS]...[TOOLS]... */
@@ -1122,16 +1207,7 @@ static bool rebuild_base_context(PrIpc *ipc) {
         fprintf(stderr, "[pr_ipc] warning: failed to save base_state cache checkpoint %s\n", ckpt_path);
     }
 
-    pthread_mutex_lock(&ipc->mu);
-    ipc->base_initialized = true;
-    ipc->sys_tokens = ipc->pos;
-    pr_tools_clear_pin_mounts(&ipc->tools);
-    pr_tools_clear_memory_mounts(&ipc->tools, false);
-    snprintf(ipc->base_ckpt_path, sizeof(ipc->base_ckpt_path), "%s", ckpt_path);
-    pthread_mutex_unlock(&ipc->mu);
-    sync_pinned_files_kv(ipc, true);
-    sync_mounted_memories_kv(ipc, true);
-    return true;
+    return mount_after_base(ipc);
 }
 
 /* ---------- Event Handling (called on reader thread under mutex) ---------- */
@@ -1264,7 +1340,7 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
         pr_str_free(&reason);
 
         if (done_err) {
-            mark_kv_lost_locked(ipc, "Engine error during generation — context will resync");
+            ctx_lost_locked(ipc, "Engine error during generation — context will resync");
         } else {
             snprintf(ipc->status_msg, sizeof(ipc->status_msg),
                      "Ready | %.1f tok/s | hit %.0f%% | pos %u/%u",
@@ -1279,9 +1355,8 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
             pthread_cond_broadcast(&ipc->rpc_cv);
         }
     } else if (strcmp(ev.data, "status") == 0 || strcmp(ev.data, "ready") == 0) {
-        uint32_t pos = 0, mseq = 0;
+        uint32_t mseq = 0;
         double phys = 0.0, press = 0.0;
-        if (json_get_u32(line, "pos", &pos)) ipc->pos = pos;
         if (json_get_u32(line, "max_seq", &mseq) && mseq > 0) ipc->max_seq = mseq;
         if (json_get_double(line, "phys_mib", &phys)) ipc->phys_mib = (float)phys;
         if (json_get_double(line, "pressure", &press)) ipc->os_pressure = (int)press;
@@ -1304,7 +1379,7 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
         json_get_str(line, "op", &op);
         uint32_t pos = 0;
         double ms = 0.0;
-        if (json_get_u32(line, "pos", &pos)) ipc->pos = pos;
+        if (ipc->rpc_waiting && json_get_u32(line, "pos", &pos)) ipc->pos = pos;
         if (op.data && strcmp(op.data, "append") == 0) {
             uint32_t added = 0;
             json_get_u32(line, "added", &added);
@@ -1317,26 +1392,9 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
                     }
                 }
             }
-        } else if (op.data && strcmp(op.data, "reset") == 0) {
-            ipc->pos = 0;
-            ipc->sys_tokens = 0;
-            ipc->base_initialized = false;
-            pr_tools_clear_pin_mounts(&ipc->tools);
-            pr_tools_clear_memory_mounts(&ipc->tools, false);
-            ipc->active_think_tokens = 0;
-            ipc->total_think_gc = 0;
-            ipc->total_tool_gc = 0;
-            snprintf(ipc->status_msg, sizeof(ipc->status_msg), "KV context reset (pos=0)");
         } else if (op.data && strcmp(op.data, "checkpoint") == 0) {
             snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Saved checkpoint at pos=%u", ipc->pos);
         } else if (op.data && strcmp(op.data, "restore") == 0) {
-            if (ipc->restore_in_flight) {
-                ipc->restore_in_flight = false;
-                ipc->base_initialized = true;
-                ipc->kv_needs_sync = false;
-                ipc->pending_restore_ckpt[0] = '\0';
-                pthread_cond_broadcast(&ipc->rpc_cv);
-            }
             snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Restored checkpoint at pos=%u", ipc->pos);
         }
 
@@ -1358,7 +1416,7 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
         if (!ipc->agent_busy) ipc->state = PR_CONN_READY;
         json_get_str(line, "msg", &msg);
         if (msg.data && strcmp(msg.data, "flush_pending_failed") == 0) {
-            mark_kv_lost_locked(ipc, "Engine error flushing pending token — context will resync");
+            ctx_lost_locked(ipc, "Engine error flushing pending token — context will resync");
         } else {
             snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Engine error: %s", msg.data ? msg.data : "unknown");
         }
@@ -1367,14 +1425,6 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
             pr_str_append(&ipc->rpc_last_line, line, strlen(line));
             ipc->rpc_done = true;
             ipc->rpc_ok = false;
-            pthread_cond_broadcast(&ipc->rpc_cv);
-        } else if (ipc->restore_in_flight) {
-            /* Async restore failed (corrupt/mismatched checkpoint) — fall back to clean KV replay */
-            ipc->restore_in_flight = false;
-            ipc->base_initialized = false;
-            ipc->kv_needs_sync = true;
-            ipc->pending_restore_ckpt[0] = '\0';
-            pr_tools_clear_memory_mounts(&ipc->tools, false);
             pthread_cond_broadcast(&ipc->rpc_cv);
         }
     }
@@ -1436,12 +1486,8 @@ static void *ipc_reader_main(void *arg) {
         close(fd);
         ipc->sock_fd = -1;
     }
-    ipc->restore_in_flight = false;
     ipc->state = PR_CONN_OFFLINE;
-    /* The engine may be gone together with the chat's context. Until it is replayed, nothing may
-     * save the new engine's empty state over the chat's checkpoint. */
-    ipc->base_initialized = false;
-    if (ipc->n_turns > 0) ipc->kv_needs_sync = true;
+    ctx_engine_gone_locked(ipc);
     ipc->rpc_done = true;
     ipc->rpc_ok = false;
     pthread_cond_broadcast(&ipc->rpc_cv);
@@ -1461,20 +1507,6 @@ typedef struct {
     bool   is_compact;
 } AgentJob;
 
-static uint32_t ipc_get_pos(PrIpc *ipc) {
-    pthread_mutex_lock(&ipc->mu);
-    uint32_t p = ipc->pos;
-    pthread_mutex_unlock(&ipc->mu);
-    return p;
-}
-
-static bool ipc_kv_lost(PrIpc *ipc) {
-    pthread_mutex_lock(&ipc->mu);
-    bool lost = ipc->kv_needs_sync;
-    pthread_mutex_unlock(&ipc->mu);
-    return lost;
-}
-
 static bool is_mount_tool_name(const char *name) {
     if (!name || !name[0]) return false;
     return strcmp(name, "pin_file") == 0 ||
@@ -1482,25 +1514,6 @@ static bool is_mount_tool_name(const char *name) {
            strcmp(name, "load_memory") == 0 ||
            strcmp(name, "unload_memory") == 0 ||
            strcmp(name, "save_memory") == 0;
-}
-
-static void rollback_compaction_kv(PrIpc *ipc, const char *rollback_ckpt, const char *ok_msg) {
-    bool restored = rpc_restore(ipc, rollback_ckpt);
-    unlink(rollback_ckpt);
-    pthread_mutex_lock(&ipc->mu);
-    if (!restored) {
-        ipc->base_initialized = false;
-        ipc->kv_needs_sync = true;
-        ipc->pending_restore_ckpt[0] = '\0';
-        pr_tools_clear_pin_mounts(&ipc->tools);
-        pr_tools_clear_memory_mounts(&ipc->tools, false);
-        snprintf(ipc->status_msg, sizeof(ipc->status_msg),
-                 "Warning: compaction aborted and KV rollback failed — will resync context");
-    } else if (ok_msg) {
-        snprintf(ipc->status_msg, sizeof(ipc->status_msg), "%s", ok_msg);
-    }
-    pthread_mutex_unlock(&ipc->mu);
-    pr_plat_wakeup(ipc->plat);
 }
 
 static bool rpc_append_image(PrIpc *ipc, const char *path, int page, uint32_t max_dim) {
@@ -1524,10 +1537,7 @@ static bool rpc_append_image(PrIpc *ipc, const char *path, int page, uint32_t ma
     pr_str_free(&cmd);
     if (resp_is_partial(&resp)) {
         ok = false;
-        pthread_mutex_lock(&ipc->mu);
-        mark_kv_lost_locked(ipc, "Stopped while reading the image — context will resync");
-        pthread_mutex_unlock(&ipc->mu);
-        pr_plat_wakeup(ipc->plat);
+        ctx_lost(ipc, "Stopped while reading the image — context will resync");
     } else if (ok && resp.data) {
         uint32_t added = 0, iw = 0, ih = 0;
         double ems = 0.0;
@@ -1551,10 +1561,7 @@ static bool rpc_append_image(PrIpc *ipc, const char *path, int page, uint32_t ma
         pthread_mutex_unlock(&ipc->mu);
         pr_plat_wakeup(ipc->plat);
     } else if (!ok && resp.data && strstr(resp.data, "\"prefill_image_failed\"") != NULL) {
-        pthread_mutex_lock(&ipc->mu);
-        mark_kv_lost_locked(ipc, "Engine error during image prefill — context will resync");
-        pthread_mutex_unlock(&ipc->mu);
-        pr_plat_wakeup(ipc->plat);
+        ctx_lost(ipc, "Engine error during image prefill — context will resync");
     }
     pr_str_free(&resp);
     return ok;
@@ -1579,37 +1586,61 @@ static bool str_has_nonspace(const char *s, size_t len) {
     return false;
 }
 
+/* One turn from its text, as it looks in the context after a normal reply */
+static bool push_turn_tokens(PrIpc *ipc, PrTurnRole role, const char *text, size_t len, TokVec *out) {
+    if (role == PR_TURN_ASSISTANT) {
+        bool ok = rpc_tokenize(ipc, text, len, out);
+        tokvec_push(out, TOK_EOS);
+        return ok;
+    }
+    tokvec_push(out, TOK_INST);
+    bool ok = rpc_tokenize(ipc, text, len, out);
+    tokvec_push(out, TOK_INST_END);
+    if (role == PR_TURN_SYSTEM_NOTE) {
+        ok = ok && rpc_tokenize(ipc, "Understood.", 11, out);
+        tokvec_push(out, TOK_EOS);
+    }
+    return ok;
+}
+
+/* The next message starts with [EOS] itself, so the last turn goes in without one */
+static bool append_turns(PrIpc *ipc, TokVec *ids) {
+    if (ids->len > 0 && ids->data[ids->len - 1] == TOK_EOS) ids->len--;
+    return rpc_append_ids(ipc, ids->data, ids->len, false);
+}
+
 /* Sync loaded saved-session turns into live KV (either ~25ms .prckpt restore OR JSON transcript replay) */
 static bool sync_session_kv(PrIpc *ipc, int replay_limit) {
     pthread_mutex_lock(&ipc->mu);
-    while (ipc->restore_in_flight && ipc->sock_fd >= 0) {
-        pthread_cond_wait(&ipc->rpc_cv, &ipc->mu);
-    }
-    /* Rebuilding the base prompt wipes the engine's context, so the chat must be replayed too */
-    bool needs = ipc->kv_needs_sync || !ipc->base_initialized || ipc->pos == 0;
+    /* Read-only or tools was switched: the system prompt in the context no longer matches */
+    bool old_prompt = ipc->ctx_read_only != ipc->tools.read_only_mode ||
+                      ipc->ctx_with_tools != ipc->tools_enabled;
+    bool ready = ipc->ctx_ready && !old_prompt;
     char ckpt[1024] = {0};
-    if (ipc->pending_restore_ckpt[0]) {
-        snprintf(ckpt, sizeof(ckpt), "%s", ipc->pending_restore_ckpt);
-    }
+    if (!old_prompt) snprintf(ckpt, sizeof(ckpt), "%s", ipc->ctx_ckpt);
     pthread_mutex_unlock(&ipc->mu);
-
-    if (!needs) return true;
+    if (ready) return true;
 
     /* Fast path: hot restore exact 40-GDN + 8-SparseMQA .prckpt in ~25ms */
-    if (ckpt[0] && access(ckpt, R_OK) == 0 && rpc_restore(ipc, ckpt)) {
+    if (ckpt[0] && access(ckpt, R_OK) == 0) {
+        bool restored = rpc_restore(ipc, ckpt);
         pthread_mutex_lock(&ipc->mu);
-        ipc->base_initialized = true;
-        ipc->kv_needs_sync = false;
-        ipc->pending_restore_ckpt[0] = '\0';
-        snprintf(ipc->status_msg, sizeof(ipc->status_msg),
-                 "Restored session KV (%u / %u tok)", ipc->pos, ipc->max_seq);
+        bool offline = ipc->sock_fd < 0;
+        if (restored) {
+            ctx_ready_locked(ipc);
+            snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+                     "Restored session KV (%u / %u tok)", ipc->pos, ipc->max_seq);
+        }
         pthread_mutex_unlock(&ipc->mu);
         pr_plat_wakeup(ipc->plat);
-        return true;
+        if (restored || offline) return restored && !offline;
     }
 
-    /* Fallback path: .prckpt missing -> restore base_state and replay recent JSON turns into KV */
-    if (!rebuild_base_context(ipc)) return false;
+    /* Otherwise rebuild the system prompt and replay the recent turns from their text */
+    if (!rebuild_base_context(ipc)) {
+        ctx_lost(ipc, NULL);
+        return false;
+    }
 
     TailTurnSnap *snaps = NULL;
     int n_snaps = 0;
@@ -1687,18 +1718,7 @@ static bool sync_session_kv(PrIpc *ipc, int replay_limit) {
         bool tok_ok = (per_turn != NULL && keep_tok != NULL);
         for (int i = 0; i < n_snaps && tok_ok; i++) {
             TokVec *tid = &per_turn[i];
-            if (snaps[i].role == PR_TURN_USER || snaps[i].role == PR_TURN_SYSTEM_NOTE) {
-                tokvec_push(tid, TOK_INST);
-                tok_ok = rpc_tokenize(ipc, snaps[i].text, snaps[i].len, tid);
-                tokvec_push(tid, TOK_INST_END);
-                if (tok_ok && snaps[i].role == PR_TURN_SYSTEM_NOTE) {
-                    tok_ok = rpc_tokenize(ipc, "Understood.", 11, tid);
-                    tokvec_push(tid, TOK_EOS);
-                }
-            } else if (snaps[i].role == PR_TURN_ASSISTANT) {
-                tok_ok = rpc_tokenize(ipc, snaps[i].text, snaps[i].len, tid);
-                tokvec_push(tid, TOK_EOS);
-            }
+            tok_ok = push_turn_tokens(ipc, snaps[i].role, snaps[i].text, snaps[i].len, tid);
         }
         /* Keep the NEWEST turns that fit within max_replay_toks (skipping oversized ones) */
         TokVec rids = {0};
@@ -1748,20 +1768,18 @@ static bool sync_session_kv(PrIpc *ipc, int replay_limit) {
         }
         free(keep_tok);
 
-        bool app_ok = tok_ok && (rids.len == 0 || rpc_append_ids(ipc, rids.data, rids.len, false));
+        bool app_ok = tok_ok && (rids.len == 0 || append_turns(ipc, &rids));
         tokvec_free(&rids);
         if (!app_ok) {
             free_tail_snaps(snaps, n_snaps);
+            ctx_lost(ipc, NULL);
             return false;
         }
     }
     free_tail_snaps(snaps, n_snaps);
 
     pthread_mutex_lock(&ipc->mu);
-    ipc->kv_needs_sync = false;
-    ipc->restore_in_flight = false;
-    ipc->last_ckpt_ok = false;
-    ipc->pending_restore_ckpt[0] = '\0';
+    ctx_ready_locked(ipc);
     if (skipped_oversized > 0) {
         snprintf(ipc->status_msg, sizeof(ipc->status_msg),
                  "Replayed %d turn%s (skipped %d message%s that didn't fit)",
@@ -1820,12 +1838,7 @@ static bool perform_compaction(PrIpc *ipc, const char *reason, bool is_manual, i
     pr_buf_puts(&compact_prompt, "Do NOT call tools, do NOT solve unfinished tasks, and stop right after the summary.");
 
     /* 1. Snapshot live KV for safe rollback if compaction is cancelled or fails */
-    char rollback_ckpt[640] = {0};
-    bool has_rollback = false;
-    if (ipc->tools.scratch_dir[0]) {
-        snprintf(rollback_ckpt, sizeof(rollback_ckpt), "%s/compact_rollback.prckpt", ipc->tools.scratch_dir);
-        has_rollback = rpc_checkpoint(ipc, rollback_ckpt);
-    }
+    CtxBackup *backup = ctx_backup(ipc, "compact_rollback.prckpt");
 
     /* 2. Capture up to 2 recent completed exchanges verbatim (<= 5500 chars) */
     TailTurnSnap *tail = NULL;
@@ -1924,17 +1937,7 @@ static bool perform_compaction(PrIpc *ipc, const char *reason, bool is_manual, i
         pthread_mutex_unlock(&ipc->mu);
         const char *msg = cancelled ? "Compaction cancelled — kept previous KV"
                                     : "Compaction skipped (empty summary)";
-        if (has_rollback) {
-            rollback_compaction_kv(ipc, rollback_ckpt, msg);
-        } else {
-            pthread_mutex_lock(&ipc->mu);
-            ipc->base_initialized = false;
-            ipc->kv_needs_sync = true;
-            snprintf(ipc->status_msg, sizeof(ipc->status_msg),
-                     "Warning: compaction aborted without rollback checkpoint — will resync context");
-            pthread_mutex_unlock(&ipc->mu);
-            pr_plat_wakeup(ipc->plat);
-        }
+        ctx_rollback(ipc, backup, msg, "Warning: compaction aborted and KV rollback failed — will resync context");
         free_tail_snaps(tail, n_tail);
         pr_str_free(&summary);
         return false;
@@ -2025,47 +2028,27 @@ static bool perform_compaction(PrIpc *ipc, const char *reason, bool is_manual, i
             : "[End summary. Continue from here.]");
 
         TokVec hids = {0};
-        tokvec_push(&hids, TOK_INST);
-        bool tok_ok = rpc_tokenize(ipc, handoff.data, handoff.len, &hids);
-        tokvec_push(&hids, TOK_INST_END);
-        if (tok_ok) tok_ok = rpc_tokenize(ipc, "Understood. Continuing from the compacted handoff.", 49, &hids);
-        tokvec_push(&hids, TOK_EOS);
+        bool tok_ok = push_turn_tokens(ipc, PR_TURN_SYSTEM_NOTE, handoff.data, handoff.len, &hids);
         pr_buf_free(&handoff);
-
         for (int i = 0; i < n_tail && tok_ok; i++) {
-            if (tail[i].role == PR_TURN_USER) {
-                tokvec_push(&hids, TOK_INST);
-                tok_ok = rpc_tokenize(ipc, tail[i].text, tail[i].len, &hids);
-                tokvec_push(&hids, TOK_INST_END);
-            } else if (tail[i].role == PR_TURN_ASSISTANT) {
-                tok_ok = rpc_tokenize(ipc, tail[i].text, tail[i].len, &hids);
-                tokvec_push(&hids, TOK_EOS);
-            }
+            tok_ok = push_turn_tokens(ipc, tail[i].role, tail[i].text, tail[i].len, &hids);
         }
-        rebuilt = tok_ok && rpc_append_ids(ipc, hids.data, hids.len, false);
+        rebuilt = tok_ok && append_turns(ipc, &hids);
         tokvec_free(&hids);
     }
 
     if (!rebuilt) {
-        if (has_rollback) {
-            rollback_compaction_kv(ipc, rollback_ckpt, "Compaction rebuild failed — kept previous KV");
-        } else {
-            pthread_mutex_lock(&ipc->mu);
-            ipc->base_initialized = false;
-            ipc->kv_needs_sync = true;
-            snprintf(ipc->status_msg, sizeof(ipc->status_msg),
-                     "Warning: compaction rebuild failed — will resync context");
-            pthread_mutex_unlock(&ipc->mu);
-            pr_plat_wakeup(ipc->plat);
-        }
+        ctx_rollback(ipc, backup, "Compaction rebuild failed — kept previous KV",
+                     "Warning: compaction and KV rollback failed — will resync context");
         free_tail_snaps(tail, n_tail);
         pr_str_free(&summary);
         return false;
     }
-    if (has_rollback) unlink(rollback_ckpt);
+    ctx_backup_drop(backup);
 
     /* 6. Update UI turns cleanly: NEVER wipe visible chat history — insert an inline compaction divider! */
     pthread_mutex_lock(&ipc->mu);
+    ctx_ready_locked(ipc);
     if (ipc->n_turns < PR_MAX_TURNS) {
         int insert_at = is_manual ? ipc->n_turns : (ipc->n_turns - skip_tail_turns);
         if (insert_at < 0) insert_at = 0;
@@ -2108,19 +2091,16 @@ static bool perform_compaction(PrIpc *ipc, const char *reason, bool is_manual, i
     return true;
 }
 
-static bool commit_session_ckpt_sync(PrIpc *ipc) {
+/* Save the chat's context, only if the engine really holds it. If this fails, the old file no longer
+ * matches the saved chat's token count and the chat is replayed from its text instead. */
+static void commit_session_ckpt_sync(PrIpc *ipc) {
     char ckpt[1024] = {0};
     pthread_mutex_lock(&ipc->mu);
-    if (!ipc->ephemeral_session && !ipc->kv_needs_sync &&
-        ipc->active_ckpt_path[0] && ipc->pos > 0 && ipc->sock_fd >= 0) {
+    if (!ipc->ephemeral_session && ipc->ctx_ready && ipc->pos > 0) {
         snprintf(ckpt, sizeof(ckpt), "%s", ipc->active_ckpt_path);
     }
     pthread_mutex_unlock(&ipc->mu);
-    bool ok = (ckpt[0] != '\0') ? rpc_checkpoint(ipc, ckpt) : false;
-    pthread_mutex_lock(&ipc->mu);
-    ipc->last_ckpt_ok = ok;
-    pthread_mutex_unlock(&ipc->mu);
-    return ok;
+    if (ckpt[0]) (void)rpc_checkpoint(ipc, ckpt); /* the reader thread shows the engine's error */
 }
 
 static void *agent_worker_main(void *arg) {
@@ -2133,11 +2113,9 @@ static void *agent_worker_main(void *arg) {
     free(job);
 
     if (is_compact) {
-        (void)sync_session_kv(ipc, -1);
-        bool compacted = perform_compaction(ipc, "manual /compact", true, 0);
-        if (compacted) {
-            (void)commit_session_ckpt_sync(ipc);
-        }
+        bool compacted = sync_session_kv(ipc, -1) &&
+                         perform_compaction(ipc, "manual /compact", true, 0);
+        if (compacted) commit_session_ckpt_sync(ipc);
         pthread_mutex_lock(&ipc->mu);
         if (compacted) ipc->turn_finished_flag = true;
         ipc->agent_busy = false;
@@ -2182,10 +2160,7 @@ static void *agent_worker_main(void *arg) {
     sync_pinned_files_kv(ipc, false);
     sync_mounted_memories_kv(ipc, false);
     /* If a .prkv encode failed to restore live KV, resync from transcript before continuing */
-    pthread_mutex_lock(&ipc->mu);
-    bool lost_kv = ipc->kv_needs_sync;
-    pthread_mutex_unlock(&ipc->mu);
-    if (lost_kv && !sync_session_kv(ipc, hist_before_turn)) {
+    if (ctx_is_lost(ipc) && !sync_session_kv(ipc, hist_before_turn)) {
         free(user_msg);
         free(image_path);
         goto finish;
@@ -2262,7 +2237,7 @@ static void *agent_worker_main(void *arg) {
         if (ok) {
             bool img_ok = rpc_append_image(ipc, image_path, image_page, 896u);
             if (!img_ok) {
-                if (ipc_kv_lost(ipc)) {
+                if (ctx_is_lost(ipc)) {
                     ok = false;
                 } else {
                     /* Graceful fallback note if vision.bin isn't present on engine */
@@ -2330,7 +2305,7 @@ static void *agent_worker_main(void *arg) {
                     tool_trace_start = ipc_get_pos(ipc);
                     last_step_end = tool_trace_start;
                     kv_warn_sent = false;
-                } else if (ipc_kv_lost(ipc)) {
+                } else if (ctx_is_lost(ipc)) {
                     break;
                 }
             }
@@ -2532,7 +2507,7 @@ static void *agent_worker_main(void *arg) {
                     res_ids.len = 0;
                 }
                 if (!rpc_append_image(ipc, tres.attach_image_path, tres.attach_image_page, 896u)) {
-                    if (ipc_kv_lost(ipc)) {
+                    if (ctx_is_lost(ipc)) {
                         tool_tok_failed = true;
                         pr_buf_free(&body);
                         pr_tool_result_free(&tres);
@@ -2603,7 +2578,7 @@ static void *agent_worker_main(void *arg) {
                     last_step_end = tool_trace_start;
                     kv_warn_sent = false;
                     continue;
-                } else if (ipc_kv_lost(ipc)) {
+                } else if (ctx_is_lost(ipc)) {
                     tokvec_free(&res_ids);
                     break;
                 }
@@ -2651,7 +2626,7 @@ static void *agent_worker_main(void *arg) {
             if (do_pins_sync) sync_pinned_files_kv(ipc, false);
             if (do_mems_sync) sync_mounted_memories_kv(ipc, false);
             pthread_mutex_lock(&ipc->mu);
-            bool lost_mid = ipc->kv_needs_sync;
+            bool lost_mid = !ipc->ctx_ready;
             uint32_t post_sync_pos = ipc->pos;
             pthread_mutex_unlock(&ipc->mu);
             if (lost_mid) break;
@@ -2664,16 +2639,8 @@ static void *agent_worker_main(void *arg) {
      *   1. First evict the PREVIOUS turn's deferred tool trace (which stayed live in KV during
      *      this turn so immediate follow-up questions saw exact verbatim stdout/file lines!).
      *   2. Keep the CURRENT turn's tool trace hot for the next turn unless KV >= 14K tokens.
-     *   Skip completely if live KV was lost mid-turn (kv_needs_sync) so stale positions are never evicted! */
-    bool kv_lost = false;
-    pthread_mutex_lock(&ipc->mu);
-    kv_lost = ipc->kv_needs_sync;
-    if (kv_lost) {
-        ipc->has_pending_gc = false;
-        ipc->pending_gc_heavy = false;
-        ipc->pending_gc_receipt[0] = '\0';
-    }
-    pthread_mutex_unlock(&ipc->mu);
+     *   Skip completely if the context was lost mid-turn so stale positions are never evicted! */
+    bool kv_lost = ctx_is_lost(ipc);
 
     if (gc_tools && !kv_lost && !ipc_is_cancelled_cb(ipc)) {
         bool do_prev_gc = false;
@@ -2771,7 +2738,7 @@ static void *agent_worker_main(void *arg) {
 
 finish:
     /* Commit session .prckpt synchronously BEFORE signaling UI to write session .json */
-    (void)commit_session_ckpt_sync(ipc);
+    commit_session_ckpt_sync(ipc);
 
     pthread_mutex_lock(&ipc->mu);
     if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
@@ -2822,6 +2789,7 @@ void pr_ipc_init(PrIpc *ipc, PrPlatform *plat, const char *sock_path, const char
     ipc->gc_think = true;
     ipc->gc_tools = true;
     ipc->tools_enabled = true;
+    ipc->ctx_with_tools = true;
     ipc->think_budget = 512;
     ipc->max_tokens = 2560;
     ipc->temp = 0.25f;
@@ -2868,27 +2836,21 @@ bool pr_ipc_set_workspace(PrIpc *ipc, const char *workspace_root) {
         return false;
     }
     pr_tools_set_workspace(&ipc->tools, workspace_root);
-    ipc->base_initialized = false;
+    ctx_lost_locked(ipc, NULL);
     pthread_mutex_unlock(&ipc->mu);
     return true;
 }
 
 void pr_ipc_set_read_only(PrIpc *ipc, bool read_only) {
     pthread_mutex_lock(&ipc->mu);
-    if (ipc->tools.read_only_mode != read_only) {
-        ipc->tools.read_only_mode = read_only;
-        ipc->base_initialized = false;
-    }
+    ipc->tools.read_only_mode = read_only; /* sync_session_kv notices the old prompt */
     pthread_mutex_unlock(&ipc->mu);
 }
 
 void pr_ipc_set_tools_enabled(PrIpc *ipc, bool enabled) {
     pthread_mutex_lock(&ipc->mu);
-    if (ipc->tools_enabled != enabled) {
-        ipc->tools_enabled = enabled;
-        ipc->tools.tools_enabled = enabled;
-        ipc->base_initialized = false;
-    }
+    ipc->tools_enabled = enabled; /* sync_session_kv notices the old prompt */
+    ipc->tools.tools_enabled = enabled;
     pthread_mutex_unlock(&ipc->mu);
 }
 
@@ -2933,7 +2895,6 @@ bool pr_ipc_connect(PrIpc *ipc) {
     pthread_mutex_lock(&ipc->mu);
     ipc->sock_fd = fd;
     ipc->state = PR_CONN_READY;
-    ipc->restore_in_flight = false;
     snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Connected to %s", ipc->sock_path);
     if (pthread_create(&ipc->reader_th, NULL, ipc_reader_main, ipc) == 0) {
         ipc->reader_joinable = true;
@@ -3166,7 +3127,7 @@ bool pr_ipc_send_user_message_ex(PrIpc *ipc, const char *text, const char *image
     /* Handle `/compact` slash command natively */
     if (strcmp(text, "/compact") == 0) {
         pthread_mutex_lock(&ipc->mu);
-        bool can = (ipc->sock_fd >= 0 && !ipc->agent_busy && ipc->pos > 0);
+        bool can = (ipc->sock_fd >= 0 && !ipc->agent_busy && ipc->n_turns > 0);
         if (!can) {
             snprintf(ipc->status_msg, sizeof(ipc->status_msg),
                      ipc->sock_fd < 0 ? "Nano is asleep — click Wake Nano first"
@@ -3276,7 +3237,7 @@ bool pr_ipc_send_user_message(PrIpc *ipc, const char *text) {
 
 void pr_ipc_compact(PrIpc *ipc) {
     pthread_mutex_lock(&ipc->mu);
-    if (ipc->sock_fd < 0 || ipc->agent_busy || ipc->pos == 0) {
+    if (ipc->sock_fd < 0 || ipc->agent_busy || ipc->n_turns == 0) {
         pthread_mutex_unlock(&ipc->mu);
         return;
     }
@@ -3341,28 +3302,16 @@ bool pr_ipc_reset(PrIpc *ipc) {
         pr_plat_wakeup(ipc->plat);
         return false;
     }
-    if (ipc->sock_fd >= 0) {
-        const char *c = "{\"op\":\"reset\"}\n";
-        send_raw_line(ipc, c, strlen(c));
-    }
     for (int i = 0; i < ipc->n_turns; i++) turn_free(&ipc->turns[i]);
     ipc->n_turns = 0;
-    ipc->pos = 0;
-    ipc->sys_tokens = 0;
-    ipc->base_initialized = false;
+    pr_ipc_ctx_open_locked(ipc, NULL, 0);
     pr_tools_clear_read_stamps(&ipc->tools);
     pr_tools_clear_memory_mounts(&ipc->tools, true);
-    ipc->kv_needs_sync = false;
-    ipc->restore_in_flight = false;
-    ipc->last_ckpt_ok = false;
-    ipc->pending_restore_ckpt[0] = '\0';
     ipc->active_think_tokens = 0;
     ipc->total_think_gc = 0;
     ipc->total_tool_gc = 0;
-    ipc->last_tool_receipt[0] = '\0';
-    ipc->has_pending_gc = false;
-    ipc->pending_gc_receipt[0] = '\0';
     pr_str_clear(&ipc->kv_history_dump);
+    snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Started an empty context");
     pthread_mutex_unlock(&ipc->mu);
     pr_plat_wakeup(ipc->plat);
     return true;
@@ -3379,59 +3328,16 @@ void pr_ipc_request_status(PrIpc *ipc) {
 
 void pr_ipc_request_history(PrIpc *ipc) {
     pthread_mutex_lock(&ipc->mu);
-    if (ipc->sock_fd >= 0) {
+    if (!ipc->ctx_ready && !ipc->agent_busy) {
+        /* The engine may still hold another chat: never show that one here */
+        const char *m = "This chat is not in the engine right now. It is loaded with your next message.";
+        pr_str_clear(&ipc->kv_history_dump);
+        pr_str_append(&ipc->kv_history_dump, m, strlen(m));
+    } else if (ipc->sock_fd >= 0) {
         const char *c = "{\"op\":\"history\"}\n";
         send_raw_line(ipc, c, strlen(c));
     }
     pthread_mutex_unlock(&ipc->mu);
-}
-
-bool pr_ipc_checkpoint(PrIpc *ipc, const char *path) {
-    if (!ipc || !path || !path[0]) return false;
-    bool sent = false;
-    pthread_mutex_lock(&ipc->mu);
-    if (ipc->sock_fd >= 0) {
-        PrStr cmd = {0};
-        pr_str_append(&cmd, "{\"op\":\"checkpoint\",\"path\":", 26);
-        json_append_escaped(&cmd, path, strlen(path));
-        pr_str_append(&cmd, "}\n", 2);
-        sent = send_raw_line(ipc, cmd.data, cmd.len);
-        pr_str_free(&cmd);
-        if (!sent) {
-            snprintf(ipc->status_msg, sizeof(ipc->status_msg),
-                     "Warning: failed to send checkpoint request to engine");
-        }
-    }
-    pthread_mutex_unlock(&ipc->mu);
-    if (!sent) pr_plat_wakeup(ipc->plat);
-    return sent;
-}
-
-bool pr_ipc_restore(PrIpc *ipc, const char *path) {
-    if (!ipc || !path || !path[0]) return false;
-    bool sent = false;
-    pthread_mutex_lock(&ipc->mu);
-    if (ipc->sock_fd >= 0 && !ipc->agent_busy && !ipc->turn_finished_flag) {
-        PrStr cmd = {0};
-        pr_str_append(&cmd, "{\"op\":\"restore\",\"path\":", 23);
-        json_append_escaped(&cmd, path, strlen(path));
-        pr_str_append(&cmd, "}\n", 2);
-        sent = send_raw_line(ipc, cmd.data, cmd.len);
-        pr_str_free(&cmd);
-        if (sent) {
-            /* Do NOT clear kv_needs_sync optimistically — wait for engine ok/err */
-            ipc->restore_in_flight = true;
-            ipc->pending_restore_ckpt[0] = '\0';
-            snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Restoring session KV...");
-        } else {
-            ipc->kv_needs_sync = true;
-            snprintf(ipc->status_msg, sizeof(ipc->status_msg),
-                     "Warning: failed to send restore request — will resync context");
-        }
-    }
-    pthread_mutex_unlock(&ipc->mu);
-    pr_plat_wakeup(ipc->plat);
-    return sent;
 }
 
 void pr_ipc_set_session_ckpt(PrIpc *ipc, const char *path) {
@@ -3460,10 +3366,7 @@ bool pr_ipc_sleep_engine(PrIpc *ipc) {
         send_raw_line(ipc, c, strlen(c));
         snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Nano asleep (0 MiB) — click Wake Nano when needed");
     }
-    ipc->base_initialized = false;
-    pr_tools_clear_pin_mounts(&ipc->tools);
-    pr_tools_clear_memory_mounts(&ipc->tools, false);
-    if (ipc->n_turns > 0) ipc->kv_needs_sync = true;
+    ctx_engine_gone_locked(ipc);
     pthread_mutex_unlock(&ipc->mu);
     pr_ipc_disconnect(ipc, true);
     return true;
@@ -3502,7 +3405,7 @@ bool pr_ipc_toggle_pin(PrIpc *ipc, const char *rel_path, char *err, size_t err_c
             snprintf(ipc->status_msg, sizeof(ipc->status_msg), "%s", err);
         }
     }
-    if (ok && ipc->pos <= ipc->sys_tokens) ipc->base_initialized = false;
+    if (ok && ipc->ctx_ready && ipc->pos <= ipc->sys_tokens) ctx_lost_locked(ipc, NULL); /* no chat yet: put it in the base */
     pthread_mutex_unlock(&ipc->mu);
     pr_plat_wakeup(ipc->plat);
     return ok;

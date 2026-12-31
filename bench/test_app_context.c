@@ -52,6 +52,9 @@ typedef struct {
     char            saw[512];    /* messages in the context at the last reply, in order */
     bool            saw_base;    /* complete system prompt */
     bool            saw_tools;
+    bool            saw_write;   /* a tool that read-only mode hides */
+    bool            saw_image;
+    int             saw_pinned;  /* how often the pinned file is in there */
     bool            saw_question; /* context ended with a complete user message */
 } Fake;
 
@@ -196,7 +199,7 @@ static bool handle(char *line, FILE *rf, size_t cap) {
         reply_line(out);
     } else if (strcmp(op, "append_image") == 0) {
         if (fault == F_WAIT_FOR_STOP && !wait_for_stop(rf, line, cap)) return false;
-        if (fault != F_WAIT_FOR_STOP) F.ctx[F.n++] = intern("image");
+        if (fault != F_WAIT_FOR_STOP) F.ctx[F.n++] = intern("<pixels>");
         snprintf(out, sizeof(out), "{\"ev\":\"ok\",\"op\":\"append_image\",\"added\":%u,\"cancelled\":%s,\"pos\":%u}\n",
                  fault == F_WAIT_FOR_STOP ? 0u : 1u, fault == F_WAIT_FOR_STOP ? "true" : "false", F.n);
         reply_line(out);
@@ -210,6 +213,10 @@ static bool handle(char *line, FILE *rf, size_t cap) {
             F.saw_base = F.n > 6 && F.ctx[0] == T_BOS && strstr(text_of(F.ctx[2]), "You are Poisson Rouge") &&
                          strstr(text_of(F.ctx[5]), "reasoning_effort");
             F.saw_tools = ctx_has("List immediate subdirectories");
+            F.saw_write = ctx_has("write_file\\\"");
+            F.saw_image = ctx_has("<pixels>");
+            F.saw_pinned = 0;
+            for (uint32_t i = 0; i < F.n; i++) F.saw_pinned += strstr(text_of(F.ctx[i]), "pinned text") != NULL;
             F.saw_question = F.n > 0 && F.ctx[F.n - 1] == T_INST_END;
         }
         char text[640] = { 0 };
@@ -328,7 +335,7 @@ static void fail(const char *what, const char *got, const char *want) {
 static void wait_idle(void) {
     for (int i = 0; i < 5000; i++) {
         pthread_mutex_lock(&g_ipc->mu);
-        bool busy = g_ipc->agent_busy || g_ipc->restore_in_flight;
+        bool busy = g_ipc->agent_busy;
         pthread_mutex_unlock(&g_ipc->mu);
         if (!busy) return;
         usleep(1000);
@@ -358,24 +365,11 @@ static void sync_ckpt_path(void) {
 /* One UI frame after something happened */
 static void frame(void) {
     wait_idle();
-    char wake[1024] = { 0 }, ckpt[1024] = { 0 };
     pthread_mutex_lock(&g_ipc->mu);
     bool finished = g_ipc->turn_finished_flag;
     g_ipc->turn_finished_flag = false;
-    if (g_ipc->state == PR_CONN_READY && g_ipc->kv_needs_sync && g_ipc->pending_restore_ckpt[0]) {
-        snprintf(wake, sizeof(wake), "%s", g_ipc->pending_restore_ckpt);
-        g_ipc->pending_restore_ckpt[0] = '\0';
-    }
     pthread_mutex_unlock(&g_ipc->mu);
-    if (wake[0]) pr_ipc_restore(g_ipc, wake);
-    if (finished) {
-        pthread_mutex_lock(&g_ipc->mu);
-        bool fallback = !g_ipc->last_ckpt_ok && !g_ipc->kv_needs_sync;
-        g_ipc->last_ckpt_ok = false;
-        pthread_mutex_unlock(&g_ipc->mu);
-        if (!pr_sessions_save_active(&g_store, g_ipc, ckpt, sizeof(ckpt))) fail("save chat", "failed", "saved");
-        else if (ckpt[0] && fallback) (void)pr_ipc_checkpoint(g_ipc, ckpt);
-    }
+    if (finished && !pr_sessions_save_active(&g_store, g_ipc, NULL, 0)) fail("save chat", "failed", "saved");
     pr_ipc_request_status(g_ipc);
     usleep(5000);
     wait_idle();
@@ -406,6 +400,9 @@ static void expect(const char *text, const char *messages) {
     if (strcmp(F.saw, messages) != 0) fail("messages in context", F.saw, messages);
     if (F.saw[0] && !F.saw_base) fail("system prompt", "missing", "complete");
     if (F.saw[0] && F.saw_tools != g_ipc->tools_enabled) fail("tools in prompt", F.saw_tools ? "yes" : "no", F.saw_tools ? "no" : "yes");
+    if (F.saw[0] && g_ipc->tools_enabled && F.saw_write == g_ipc->tools.read_only_mode)
+        fail("prompt mode", F.saw_write ? "read-write" : "read-only", F.saw_write ? "read-only" : "read-write");
+    if (F.saw[0] && F.saw_pinned != g_ipc->tools.n_pins) fail("copies of the pinned file", F.saw_pinned ? "too many" : "0", g_ipc->tools.n_pins ? "1" : "0");
     if (F.saw[0] && !F.saw_question) fail("end of context", "something else", "the user's message");
     pthread_mutex_unlock(&F.mu);
 }
@@ -440,10 +437,8 @@ static void new_chat(const char *title, char *id_out) {
 }
 
 static void open_chat(const char *id) {
-    char ckpt[1024] = { 0 };
-    if (!pr_sessions_load(&g_store, id, g_ipc, ckpt, sizeof(ckpt))) fail("open chat", "failed", "opened");
+    if (!pr_sessions_load(&g_store, id, g_ipc)) fail("open chat", "failed", "opened");
     sync_ckpt_path();
-    if (ckpt[0]) pr_ipc_restore(g_ipc, ckpt);
     frame();
 }
 
@@ -489,7 +484,7 @@ static void s_switch_chats(void) {
 }
 static void s_damaged_file(void)     { new_chat("B", NULL); ask("msg-B1"); damage_ckpt(A); open_chat(A); expect("msg-A3", "A1 A2 A3"); reopen(A); expect("msg-A4", "A1 A2 A3 A4"); }
 static void s_restore_breaks(void)   { new_chat("B", NULL); ask("msg-B1"); break_next("restore", 0, F_BREAK); open_chat(A); expect("msg-A3", "A1 A2 A3"); }
-static void s_restore_crashes(void)  { new_chat("B", NULL); ask("msg-B1"); break_next("restore", 0, F_CRASH); open_chat(A); wait_offline(); wake_nano(); expect("msg-A3", "A1 A2 A3"); }
+static void s_restore_crashes(void)  { new_chat("B", NULL); ask("msg-B1"); break_next("restore", 0, F_CRASH); open_chat(A); ask("msg-A3"); wait_offline(); wake_nano(); expect("msg-A4", "A1 A2 A3 A4"); }
 static void s_open_while_asleep(void) {
     new_chat("B", NULL); ask("msg-B1");
     if (!pr_ipc_sleep_engine(g_ipc)) fail("sleep", "refused", "accepted");
@@ -540,8 +535,63 @@ static void pin(void) {
     if (!pr_ipc_toggle_pin(g_ipc, "note.md", err, sizeof(err))) fail("pin", err, "pinned");
 }
 static void s_pin(void)              { pin(); expect("msg-A3", "A1 A2 A3"); expect("msg-A4", "A1 A2 A3 A4"); }
-static void s_pin_breaks(void)       { pin(); break_next("append", 0, F_BREAK); expect("msg-A3", "A1 A2 A3"); }
+static void s_pin_breaks(void)       { pin(); break_next("append", 0, F_BREAK); ask("msg-A3"); expect("msg-A4", "A1 A2 A3 A4"); }
 static void s_pin_no_undo(void)      { pin(); break_next("restore", 0, F_BREAK); expect("msg-A3", "A1 A2 A3"); }
+
+static void s_pin_other_chat(void) {
+    /* A chat only has the file if it was pinned in there, and at its own place */
+    char B[48];
+    expect("msg-A3", "A1 A2 A3");
+    new_chat("B", B); expect("msg-B1", "B1"); pin(); expect("msg-B2", "B1 B2");
+    open_chat(A); expect("msg-A4", "A1 A2 A3 A4");
+    open_chat(B); expect("msg-B3", "B1 B2 B3");
+    open_chat(A); pin(); expect("msg-A5", "A1 A2 A3 A4 A5"); /* unpin */
+    open_chat(B); expect("msg-B4", "B1 B2 B3 B4");
+}
+static void s_pin_compact_undone(void) {
+    pin(); expect("msg-A3", "A1 A2 A3"); expect("msg-A4", "A1 A2 A3 A4");
+    break_next("append", 1, F_BREAK); compact(); /* fails after the prompt was rebuilt */
+    pin(); expect("msg-A5", "A1 A2 A3 A4 A5"); /* unpin: removes the file, not a message */
+}
+static void s_sleep_keeps_image(void) {
+    if (!pr_ipc_send_user_message_ex(g_ipc, "msg-A3", "/tmp/picture.png", 0)) fail("send", "refused", "accepted");
+    frame();
+    if (!pr_ipc_sleep_engine(g_ipc)) fail("sleep", "refused", "accepted");
+    wake_nano(); expect("msg-A4", "A1 A2 A3 A4");
+    if (!F.saw_image) fail("image after sleep", "gone", "still there");
+    kill_engine(); frame(); wake_nano(); expect("msg-A5", "A1 A2 A3 A4 A5");
+    if (!F.saw_image) fail("image after a crash", "gone", "still there");
+}
+static void s_mode_then_open(void) {
+    new_chat("B", NULL); expect("msg-B1", "B1");
+    pr_ipc_set_read_only(g_ipc, true);
+    open_chat(A); expect("msg-A3", "A1 A2 A3");
+    reopen(A); /* starts read-write again */ expect("msg-A4", "A1 A2 A3 A4");
+}
+static void s_mode_during_reply(void) {
+    break_next("generate", 0, F_WAIT_FOR_STOP); send_msg("msg-A3");
+    for (int i = 0; i < 5000 && !atomic_load(&F.waiting_for_stop); i++) usleep(1000);
+    pr_ipc_set_read_only(g_ipc, true);
+    stop_when_engine_waits();
+    expect("msg-A4", "A1 A2 A3 A4");
+}
+static void s_fork_after_stop(void) {
+    char id[48];
+    break_next("append", 0, F_WAIT_FOR_STOP); send_msg("msg-A3"); stop_when_engine_waits();
+    if (!pr_sessions_fork_active(&g_store, g_ipc, id, sizeof(id))) fail("fork", "failed", "forked");
+    sync_ckpt_path();
+    reopen(id); expect("msg-A4", "A1 A2 A3 A4");
+}
+static void s_fork_not_loaded(void) {
+    char id[48];
+    new_chat("B", NULL); expect("msg-B1", "B1");
+    open_chat(A);
+    if (!pr_sessions_fork_active(&g_store, g_ipc, id, sizeof(id))) fail("fork", "failed", "forked");
+    sync_ckpt_path();
+    expect("msg-C1", "A1 A2 C1");
+    open_chat(A); expect("msg-A3", "A1 A2 A3");
+    open_chat(id); expect("msg-C2", "A1 A2 C1 C2");
+}
 
 static const struct { const char *name; void (*run)(void); } SCENARIOS[] = {
     { "plain chat", s_plain },
@@ -578,6 +628,13 @@ static const struct { const char *name; void (*run)(void); } SCENARIOS[] = {
     { "pin a file", s_pin },
     { "engine error while caching a pinned file", s_pin_breaks },
     { "restore fails after caching a pinned file", s_pin_no_undo },
+    { "pinned file and several chats", s_pin_other_chat },
+    { "unpin after a compaction was undone", s_pin_compact_undone },
+    { "images survive sleep and an idle crash", s_sleep_keeps_image },
+    { "read-only switched, then another chat opened", s_mode_then_open },
+    { "read-only switched during a reply", s_mode_during_reply },
+    { "fork after stop while reading", s_fork_after_stop },
+    { "fork a chat that is not loaded yet", s_fork_not_loaded },
 };
 
 int main(int argc, char **argv) {

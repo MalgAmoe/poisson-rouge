@@ -508,15 +508,13 @@ static void app_set_workspace(PrApp *app, const char *new_path) {
     int cur_turns = app->ipc.n_turns;
     pthread_mutex_unlock(&app->ipc.mu);
     if (!app->sessions.is_quick_ask && cur_turns > 0) {
-        char old_ckpt[1024] = {0};
-        if (!pr_sessions_save_active(&app->sessions, &app->ipc, old_ckpt, sizeof(old_ckpt))) {
+        if (!pr_sessions_save_active(&app->sessions, &app->ipc, NULL, 0)) {
             pthread_mutex_lock(&app->ipc.mu);
             snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg),
                      "Error: failed to save current thread — workspace switch cancelled");
             pthread_mutex_unlock(&app->ipc.mu);
             return;
         }
-        if (old_ckpt[0]) (void)pr_ipc_checkpoint(&app->ipc, old_ckpt);
     }
     if (!pr_ipc_reset(&app->ipc)) return;
     strncpy(app->workspace_root, new_path, sizeof(app->workspace_root) - 1);
@@ -2962,10 +2960,7 @@ static void draw_view_sessions(PrApp *app, PrRect r, PrRect clip) {
         if (!app_block_if_busy(app, "forking thread")) {
             char nid[48] = {0};
             if (pr_sessions_fork_active(&app->sessions, &app->ipc, nid, sizeof(nid))) {
-                char ckpt[1024];
-                pr_sessions_ckpt_path(&app->sessions, nid, ckpt, sizeof(ckpt));
                 app_sync_session_ckpt(app, false);
-                (void)pr_ipc_checkpoint(&app->ipc, ckpt);
             } else {
                 pthread_mutex_lock(&app->ipc.mu);
                 snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg),
@@ -3047,10 +3042,8 @@ static void draw_view_sessions(PrApp *app, PrRect r, PrRect clip) {
         }
     } else if (load_id[0]) {
         if (!app_block_if_busy(app, "switching threads")) {
-            char ckpt[1024] = {0};
-            if (pr_sessions_load(&app->sessions, load_id, &app->ipc, ckpt, sizeof(ckpt))) {
+            if (pr_sessions_load(&app->sessions, load_id, &app->ipc)) {
                 app_sync_session_ckpt(app, false);
-                if (ckpt[0]) pr_ipc_restore(&app->ipc, ckpt);
                 app->chat_scroll_to_bottom = true;
                 app_focus_view(app, VIEW_CONVERSATION);
             }
@@ -3917,14 +3910,12 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
         pr_vault_index_rebuild(&app->vault_idx, app->workspace_root);
     }
 
-    /* Auto-save active persistent thread (.json + .prckpt) right after Nano finishes a turn,
-     * live-refresh the vault tree on Nano file/folder mutations or macOS FSEvents,
-     * and auto-restore any pending session checkpoint as soon as Nano wakes up! */
+    /* Auto-save the active thread's .json right after Nano finishes a turn (the worker already saved the
+     * .prckpt), and live-refresh the vault tree on Nano file/folder mutations or macOS FSEvents. */
     bool just_finished = false;
     bool workspace_dirty = pr_plat_take_fs_dirty(plat);
     char reveal_rels[8][512];
     int  n_reveal_rels = 0;
-    char wake_ckpt[1024] = {0};
     pthread_mutex_lock(&app->ipc.mu);
     app->ipc.ephemeral_session = app->sessions.is_quick_ask;
     if (app->ipc.turn_finished_flag) {
@@ -3944,15 +3935,7 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
         }
         app->ipc.n_workspace_reveal_rels = 0;
     }
-    if (app->ipc.state == PR_CONN_READY && !app->ipc.agent_busy && !app->ipc.restore_in_flight &&
-        app->ipc.kv_needs_sync && app->ipc.pending_restore_ckpt[0]) {
-        snprintf(wake_ckpt, sizeof(wake_ckpt), "%s", app->ipc.pending_restore_ckpt);
-        app->ipc.pending_restore_ckpt[0] = '\0';
-    }
     pthread_mutex_unlock(&app->ipc.mu);
-    if (wake_ckpt[0]) {
-        pr_ipc_restore(&app->ipc, wake_ckpt);
-    }
     if (workspace_dirty) {
         for (int ri = 0; ri < n_reveal_rels; ri++) {
             app_expand_ancestors(app, reveal_rels[ri]);
@@ -3965,19 +3948,11 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
     if (just_finished) {
         app->vault_idx.dirty = true;
         if (!app->sessions.is_quick_ask) {
-            char ckpt[1024] = {0};
-            bool need_fallback_ckpt = false;
-            pthread_mutex_lock(&app->ipc.mu);
-            need_fallback_ckpt = (!app->ipc.last_ckpt_ok && !app->ipc.kv_needs_sync);
-            app->ipc.last_ckpt_ok = false;
-            pthread_mutex_unlock(&app->ipc.mu);
-            if (!pr_sessions_save_active(&app->sessions, &app->ipc, ckpt, sizeof(ckpt))) {
+            if (!pr_sessions_save_active(&app->sessions, &app->ipc, NULL, 0)) {
                 pthread_mutex_lock(&app->ipc.mu);
                 snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg),
                          "Warning: failed to save thread to disk");
                 pthread_mutex_unlock(&app->ipc.mu);
-            } else if (ckpt[0] && need_fallback_ckpt) {
-                (void)pr_ipc_checkpoint(&app->ipc, ckpt);
             }
         }
     }
