@@ -2100,6 +2100,17 @@ done:
     pr_buf_free(&glob_arg);
 }
 
+void pr_tools_clear_read_stamps(PrTools *t) {
+    if (!t) return;
+    memset(t->read_stamps, 0, sizeof(t->read_stamps));
+    t->read_stamp_next = 0;
+    t->last_read_rel[0] = '\0';
+    t->last_read_next_line = 0;
+    t->last_read_total_lines = 0;
+    t->last_read_byte_offset = 0;
+    t->last_read_mid_line = false;
+}
+
 static void record_read_stamp(PrTools *t, const char *abs_p) {
     if (!t || !abs_p || !abs_p[0]) return;
     struct stat st;

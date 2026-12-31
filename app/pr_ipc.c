@@ -1431,6 +1431,13 @@ static uint32_t ipc_get_pos(PrIpc *ipc) {
     return p;
 }
 
+static bool ipc_kv_lost(PrIpc *ipc) {
+    pthread_mutex_lock(&ipc->mu);
+    bool lost = ipc->kv_needs_sync;
+    pthread_mutex_unlock(&ipc->mu);
+    return lost;
+}
+
 static bool is_mount_tool_name(const char *name) {
     if (!name || !name[0]) return false;
     return strcmp(name, "pin_file") == 0 ||
@@ -2180,6 +2187,8 @@ static void *agent_worker_main(void *arg) {
                     tool_trace_start = ipc_get_pos(ipc);
                     last_step_end = tool_trace_start;
                     kv_warn_sent = false;
+                } else if (ipc_kv_lost(ipc)) {
+                    break;
                 }
             }
         }
@@ -2445,6 +2454,9 @@ static void *agent_worker_main(void *arg) {
                     last_step_end = tool_trace_start;
                     kv_warn_sent = false;
                     continue;
+                } else if (ipc_kv_lost(ipc)) {
+                    tokvec_free(&res_ids);
+                    break;
                 }
             }
 
@@ -3192,6 +3204,7 @@ bool pr_ipc_reset(PrIpc *ipc) {
     ipc->pos = 0;
     ipc->sys_tokens = 0;
     ipc->base_initialized = false;
+    pr_tools_clear_read_stamps(&ipc->tools);
     pr_tools_clear_memory_mounts(&ipc->tools, true);
     ipc->kv_needs_sync = false;
     ipc->restore_in_flight = false;

@@ -425,6 +425,7 @@ bool pr_sessions_load(PrSessionStore *st, const char *id, PrIpc *ipc,
         }
     }
     st->last_saved_n_turns = ipc->n_turns;
+    pr_tools_clear_read_stamps(&ipc->tools);
     pr_tools_clear_memory_mounts(&ipc->tools, true);
     ipc->kv_needs_sync = true;
     ipc->restore_in_flight = false;

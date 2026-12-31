@@ -36,8 +36,10 @@ typedef struct {
     int  saw_utf8_repl;
     int  saw_raw_latin1;
     int  saw_empty_tool_append;
+    int  saw_gen_calls;
     bool mode_compact_rollback_fail;
     bool mode_utf8_and_tok_fail;
+    bool mode_midturn_compact_lost;
 } MockRestoreFailCtx;
 
 static void mock_write_all(int fd, const char *s) {
@@ -86,6 +88,7 @@ static void *mock_restore_fail_server(void *arg) {
             snprintf(resp, sizeof(resp), "{\"ev\":\"ok\",\"op\":\"append\",\"added\":30,\"pos\":%u,\"ms\":1.0}\n", pos);
             mock_write_all(cfd, resp);
         } else if (strstr(line, "\"op\":\"generate\"")) {
+            ctx->saw_gen_calls++;
             if (ctx->mode_compact_rollback_fail) {
                 /* Return empty content so perform_compaction aborts and tries to rollback via restore */
                 pos += 5;
@@ -94,6 +97,26 @@ static void *mock_restore_fail_server(void *arg) {
                          "{\"ev\":\"done\",\"reason\":\"eos\",\"pos\":%u,\"generated\":5,\"think_toks\":0,\"think_gc_evicted\":0,\"tok_s\":20.0,\"hits\":10,\"misses\":0,\"spec_proposed\":0,\"spec_accepted\":0,\"phys_mib\":100.0,\"pressure\":1}\n",
                          pos);
                 mock_write_all(cfd, resp);
+            } else if (ctx->mode_midturn_compact_lost) {
+                if (ctx->saw_gen_calls == 1) {
+                    /* Step 0: emit a tool call, and bump pos near 88% of max_seq so step 1 triggers mid-loop compaction */
+                    mock_write_all(cfd,
+                        "{\"ev\":\"tok\",\"id\":9,\"cls\":\"tool\",\"s\":\"[TOOL_CALLS]list_dir[ARGS]{\\\"path\\\":\\\".\\\"}\"}\n");
+                    pos = 58000;
+                    char resp[256];
+                    snprintf(resp, sizeof(resp),
+                             "{\"ev\":\"done\",\"reason\":\"eos\",\"pos\":%u,\"generated\":10,\"think_toks\":0,\"think_gc_evicted\":0,\"tok_s\":20.0,\"hits\":10,\"misses\":0,\"spec_proposed\":0,\"spec_accepted\":0,\"phys_mib\":100.0,\"pressure\":1}\n",
+                             pos);
+                    mock_write_all(cfd, resp);
+                } else {
+                    /* Step 1 compaction summary call: return empty so compaction aborts & rollback restore fails! */
+                    pos += 5;
+                    char resp[256];
+                    snprintf(resp, sizeof(resp),
+                             "{\"ev\":\"done\",\"reason\":\"eos\",\"pos\":%u,\"generated\":5,\"think_toks\":0,\"think_gc_evicted\":0,\"tok_s\":20.0,\"hits\":10,\"misses\":0,\"spec_proposed\":0,\"spec_accepted\":0,\"phys_mib\":100.0,\"pressure\":1}\n",
+                             pos);
+                    mock_write_all(cfd, resp);
+                }
             } else if (ctx->mode_utf8_and_tok_fail) {
                 mock_write_all(cfd,
                     "{\"ev\":\"tok\",\"id\":9,\"cls\":\"tool\",\"s\":\"[TOOL_CALLS]read_file[ARGS]{\\\"path\\\":\\\"latin1.txt\\\"}\"}\n");
@@ -1429,6 +1452,102 @@ int main(void) {
         assert(mctx.saw_raw_latin1 == 0);
         assert(mctx.saw_empty_tool_append == 0);
         printf("[OK] Latin-1 sanitized to U+FFFD in NDJSON & rpc_tokenize failure halts cleanly\n");
+    }
+
+    /* 30. Chat reset & thread load clear read_stamps; mid-turn compaction KV loss breaks tool loop */
+    {
+        PrIpc *ipc7 = calloc(1, sizeof(PrIpc));
+        assert(ipc7 != NULL);
+        pr_ipc_init(ipc7, NULL, "/tmp/pr_test_unused7.sock", tmp_dir);
+
+        /* Chat 1 reads sub/demo.txt -> write_file allowed in chat 1, refused after pr_ipc_reset */
+        exec_helper(&ipc7->tools, "read_file", "{\"path\":\"sub/demo.txt\"}", &r);
+        assert(r.ok);
+        pr_tool_result_free(&r);
+        assert(pr_ipc_reset(ipc7));
+        exec_helper(&ipc7->tools, "write_file", "{\"path\":\"sub/demo.txt\",\"content\":\"clobber\"}", &r);
+        assert(!r.ok && strstr(r.output.data, "has not been read yet") != NULL);
+        pr_tool_result_free(&r);
+        exec_helper(&ipc7->tools, "edit_file", "{\"path\":\"sub/demo.txt\",\"old\":\"alpha\",\"new\":\"BETA\"}", &r);
+        assert(!r.ok && strstr(r.output.data, "has not been read yet") != NULL);
+        pr_tool_result_free(&r);
+
+        /* Opening another saved thread via pr_sessions_load ALSO clears read_stamps */
+        PrSessionStore ss7;
+        pr_sessions_init(&ss7, ipc7->tools.workspace_real);
+        pr_sessions_new_thread(&ss7, "Thread A");
+        ipc7->n_turns = 1;
+        ipc7->turns[0].role = PR_TURN_USER;
+        pr_str_append(&ipc7->turns[0].text, "hi", 2);
+        assert(pr_sessions_save_active(&ss7, ipc7, NULL, 0));
+        char tid_a[48];
+        snprintf(tid_a, sizeof(tid_a), "%s", ss7.active_id);
+
+        exec_helper(&ipc7->tools, "read_file", "{\"path\":\"sub/demo.txt\"}", &r);
+        assert(r.ok);
+        pr_tool_result_free(&r);
+        assert(pr_sessions_load(&ss7, tid_a, ipc7, NULL, 0));
+        exec_helper(&ipc7->tools, "write_file", "{\"path\":\"sub/demo.txt\",\"content\":\"clobber2\"}", &r);
+        assert(!r.ok && strstr(r.output.data, "has not been read yet") != NULL);
+        pr_tool_result_free(&r);
+        pr_ipc_destroy(ipc7);
+        free(ipc7);
+
+        /* Mid-turn compaction rollback failure MUST break the tool loop (no 3rd generate on broken KV!) */
+        char sock_p[104];
+        snprintf(sock_p, sizeof(sock_p), "/tmp/pr_mock_midc_%d.sock", (int)getpid());
+        unlink(sock_p);
+        int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        assert(lfd >= 0);
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_p);
+        assert(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+        assert(listen(lfd, 1) == 0);
+
+        MockRestoreFailCtx mctx = {0};
+        mctx.listen_fd = lfd;
+        mctx.mode_midturn_compact_lost = true;
+
+        pthread_t sth;
+        assert(pthread_create(&sth, NULL, mock_restore_fail_server, &mctx) == 0);
+
+        PrIpc *ipc8 = calloc(1, sizeof(PrIpc));
+        assert(ipc8 != NULL);
+        pr_ipc_init(ipc8, NULL, sock_p, tmp_dir);
+        assert(pr_ipc_connect(ipc8));
+        pthread_mutex_lock(&ipc8->mu);
+        ipc8->base_initialized = true;
+        ipc8->sys_tokens = 2500;
+        ipc8->pos = 10000;
+        ipc8->max_seq = 65536;
+        pthread_mutex_unlock(&ipc8->mu);
+
+        assert(pr_ipc_send_user_message(ipc8, "list dir and hit mid-turn compact failure"));
+        for (int wait_i = 0; wait_i < 200; wait_i++) {
+            pthread_mutex_lock(&ipc8->mu);
+            bool busy = ipc8->agent_busy;
+            pthread_mutex_unlock(&ipc8->mu);
+            if (!busy) break;
+            usleep(10000);
+        }
+
+        pthread_mutex_lock(&ipc8->mu);
+        assert(!ipc8->agent_busy);
+        assert(ipc8->kv_needs_sync);
+        pthread_mutex_unlock(&ipc8->mu);
+
+        pr_ipc_destroy(ipc8);
+        free(ipc8);
+        pthread_join(sth, NULL);
+        close(lfd);
+        unlink(sock_p);
+
+        /* Exactly 2 generate calls: step 0 tool call + step 1 compaction summary (NOT a 3rd broken-KV step!) */
+        assert(mctx.saw_restore_fail == 1);
+        assert(mctx.saw_gen_calls == 2);
+        printf("[OK] reset/load clear read_stamps & mid-turn compaction KV loss halts tool loop\n");
     }
 
     pr_tools_destroy(&tools);

@@ -2492,8 +2492,10 @@ static void draw_view_telemetry(PrApp *app, PrRect r, PrRect clip) {
 
 static void app_set_context_size(PrApp *app, uint32_t new_ctx) {
     if (!app || new_ctx < 4096u || new_ctx > 131072u) return;
+    uint32_t old_ctx = app->vault_cfg.context_size;
     app->vault_cfg.context_size = new_ctx;
     if (!pr_vault_config_save(&app->vault_cfg)) {
+        app->vault_cfg.context_size = old_ctx;
         pthread_mutex_lock(&app->ipc.mu);
         snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg),
                  "Error: failed to save context size to config");
