@@ -2103,672 +2103,593 @@ static void commit_session_ckpt_sync(PrIpc *ipc) {
     if (ckpt[0]) (void)rpc_checkpoint(ipc, ckpt); /* the reader thread shows the engine's error */
 }
 
-static void *agent_worker_main(void *arg) {
-    AgentJob *job = (AgentJob *)arg;
-    PrIpc *ipc = job->ipc;
-    char *user_msg = job->user_msg;
-    char *image_path = job->image_path;
-    int image_page = job->image_page;
-    bool is_compact = job->is_compact;
-    free(job);
+/* ---------- One Turn: context, message, reply with tools, clean-up ---------- */
 
-    if (is_compact) {
-        bool compacted = sync_session_kv(ipc, -1) &&
-                         perform_compaction(ipc, "manual /compact", true, 0);
-        if (compacted) commit_session_ckpt_sync(ipc);
-        pthread_mutex_lock(&ipc->mu);
-        if (compacted) ipc->turn_finished_flag = true;
-        ipc->agent_busy = false;
-        ipc->cancel_requested = false;
-        if (ipc->sock_fd >= 0) ipc->state = PR_CONN_READY;
-        pthread_mutex_unlock(&ipc->mu);
-        pr_plat_wakeup(ipc->plat);
-        return NULL;
-    }
+typedef enum { STEP_OK, STEP_RESTART, STEP_STOP } StepResult;
 
-    /* Normal user turn: sync loaded session KV (or base_state) first */
-    int hist_before_turn = 0;
+typedef struct {
+    /* Settings, fixed when the message is sent */
+    uint32_t max_toks;
+    uint32_t think_budget;
+    float    temp;
+    bool     gc_think;
+    bool     use_tools;
+    bool     gc_tools;
+    /* Where this turn's tool calls and results sit in the context */
+    uint32_t trace_start;
+    uint32_t trace_end;
+    int      tool_steps;
+    bool     warned_full;  /* told Nano that the context is filling up */
+    bool     saved_memory;
+    PrBuf    receipt;      /* one short entry per tool call, shown once the outputs are evicted */
+} AgentTurn;
+
+static PrTurn *reply_turn_locked(PrIpc *ipc) {
+    if (ipc->n_turns <= 0 || ipc->turns[ipc->n_turns - 1].role != PR_TURN_ASSISTANT) return NULL;
+    return &ipc->turns[ipc->n_turns - 1];
+}
+
+static void set_status(PrIpc *ipc, const char *msg) {
     pthread_mutex_lock(&ipc->mu);
-    hist_before_turn = (ipc->n_turns >= 2) ? (ipc->n_turns - 2) : 0;
+    snprintf(ipc->status_msg, sizeof(ipc->status_msg), "%s", msg);
     pthread_mutex_unlock(&ipc->mu);
+    pr_plat_wakeup(ipc->plat);
+}
 
-    if (!sync_session_kv(ipc, hist_before_turn)) {
-        pthread_mutex_lock(&ipc->mu);
-        ipc->agent_busy = false;
-        if (ipc->sock_fd >= 0) ipc->state = PR_CONN_READY;
-        pthread_mutex_unlock(&ipc->mu);
-        pr_plat_wakeup(ipc->plat);
-        free(user_msg);
-        free(image_path);
-        return NULL;
-    }
+static bool context_above(PrIpc *ipc, uint32_t pct) {
+    pthread_mutex_lock(&ipc->mu);
+    uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
+    bool above = ipc->pos >= (mseq * pct / 100u) && ipc->pos > ipc->sys_tokens + 2048u;
+    pthread_mutex_unlock(&ipc->mu);
+    return above;
+}
 
+/* After compaction the earlier tool outputs are gone: start counting again */
+static void restart_tool_trace(PrIpc *ipc, AgentTurn *t) {
+    t->trace_start = ipc_get_pos(ipc);
+    t->trace_end = t->trace_start;
+    t->warned_full = false;
+}
+
+/* The chat is in the engine: make room for the message and mount pinned files and memories */
+static bool prepare_context(PrIpc *ipc, int hist_before_turn) {
     /* Automatic compaction before appending new user turn when KV >= 80% (never silently evicts loaded memories) */
-    {
-        pthread_mutex_lock(&ipc->mu);
-        uint32_t cpos = ipc->pos;
-        uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
-        uint32_t st = ipc->sys_tokens;
-        pthread_mutex_unlock(&ipc->mu);
-        uint32_t soft_lim = (mseq * PR_COMPACT_SOFT_PCT / 100u);
-        if (cpos >= soft_lim && cpos > st + 2048u) {
-            (void)perform_compaction(ipc, "soft limit before user turn", false, 2);
-        }
+    if (context_above(ipc, PR_COMPACT_SOFT_PCT)) {
+        (void)perform_compaction(ipc, "soft limit before user turn", false, 2);
     }
-
     /* Mount any newly pinned files or loaded memories (~15ms .prkv) or evict stale ones (<1ms) */
     sync_pinned_files_kv(ipc, false);
     sync_mounted_memories_kv(ipc, false);
     /* If a .prkv encode failed to restore live KV, resync from transcript before continuing */
-    if (ctx_is_lost(ipc) && !sync_session_kv(ipc, hist_before_turn)) {
-        free(user_msg);
-        free(image_path);
-        goto finish;
-    }
+    return !ctx_is_lost(ipc) || sync_session_kv(ipc, hist_before_turn);
+}
 
-    /* Build user prompt (prepending active editor hint, live loaded-memories manifest, & evicted-tool receipt) */
-    PrBuf full_user = {0};
-    pthread_mutex_lock(&ipc->mu);
+/* What Nano is told ahead of the message: open file, loaded memories, evicted tool outputs */
+static void push_message_notes_locked(PrIpc *ipc, PrBuf *out) {
     if (ipc->active_note_rel[0]) {
         if (strncmp(ipc->active_note_rel, "memory:", 7) == 0 && ipc->active_note_rel[7]) {
             const char *ms = ipc->active_note_rel + 7;
-            pr_buf_printf(&full_user,
+            pr_buf_printf(out,
                           "[Currently open in editor: saved memory '%s' (stored in app data, NOT a workspace file — use load_memory('%s'), not read_file)]\n",
                           ms, ms);
         } else {
-            pr_buf_printf(&full_user, "[Currently open in editor: %s]\n", ipc->active_note_rel);
+            pr_buf_printf(out, "[Currently open in editor: %s]\n", ipc->active_note_rel);
         }
     }
-    if (ipc->tools.n_mounted_memories > 0) {
-        int shown = 0;
-        for (int i = 0; i < ipc->tools.n_mounted_memories; i++) {
-            if (!ipc->tools.mounted_memories[i].mounted) continue;
-            if (shown == 0) {
-                pr_buf_puts(&full_user,
-                            "[Active memories currently loaded in KV (directly readable; trust completed/verified items recorded here unless files changed): ");
-            } else {
-                pr_buf_puts(&full_user, ", ");
-            }
-            pr_buf_puts(&full_user, ipc->tools.mounted_memories[i].slug);
-            shown++;
-        }
-        if (shown > 0) pr_buf_puts(&full_user, "]\n");
+    int shown = 0;
+    for (int i = 0; i < ipc->tools.n_mounted_memories; i++) {
+        if (!ipc->tools.mounted_memories[i].mounted) continue;
+        pr_buf_puts(out, shown == 0
+            ? "[Active memories currently loaded in KV (directly readable; trust completed/verified items recorded here unless files changed): "
+            : ", ");
+        pr_buf_puts(out, ipc->tools.mounted_memories[i].slug);
+        shown++;
     }
+    if (shown > 0) pr_buf_puts(out, "]\n");
     if (ipc->last_tool_receipt[0]) {
-        pr_buf_printf(&full_user,
+        pr_buf_printf(out,
                       "[Evicted earlier raw tool outputs from KV (NOT directly visible; do not cite unrecorded stdout/lines from evicted tool logs"
                       "—anything saved in your active loaded memories remains visible; otherwise call read_tool_output(id) or re-run to verify): %s]\n\n",
                       ipc->last_tool_receipt);
         ipc->last_tool_receipt[0] = '\0';
     }
+}
+
+/* Ends the previous reply, repeats the effort setting and opens the user message */
+static bool push_message_start(PrIpc *ipc, bool first_after_base, const char *effort, TokVec *ids) {
+    bool ok = true;
+    if (!first_after_base) {
+        tokvec_push(ids, TOK_EOS);
+        if (effort[0]) {
+            char ms[64];
+            int ml = snprintf(ms, sizeof(ms), "{\"reasoning_effort\": \"%s\"}", effort);
+            tokvec_push(ids, TOK_MODEL_SETTINGS);
+            ok = rpc_tokenize(ipc, ms, (size_t)ml, ids);
+            tokvec_push(ids, TOK_MODEL_SETTINGS_END);
+        }
+    }
+    tokvec_push(ids, TOK_INST);
+    return ok;
+}
+
+static bool send_user_message(PrIpc *ipc, AgentTurn *t, const char *user_msg,
+                              const char *image_path, int image_page) {
+    PrBuf text = {0};
+    pthread_mutex_lock(&ipc->mu);
+    push_message_notes_locked(ipc, &text);
     bool first_after_base = (ipc->pos == ipc->sys_tokens);
-    char eff[16];
-    snprintf(eff, sizeof(eff), "%s", ipc->effort);
-    uint32_t max_toks = ipc->max_tokens;
-    uint32_t th_budget = ipc->think_budget;
-    float temp = ipc->temp;
-    bool gc_think = ipc->gc_think;
-    bool use_tools = ipc->tools_enabled;
-    bool gc_tools = ipc->gc_tools;
+    char effort[16];
+    snprintf(effort, sizeof(effort), "%s", ipc->effort);
+    t->max_toks = ipc->max_tokens;
+    t->think_budget = ipc->think_budget;
+    t->temp = ipc->temp;
+    t->gc_think = ipc->gc_think;
+    t->use_tools = ipc->tools_enabled;
+    t->gc_tools = ipc->gc_tools;
+    pthread_mutex_unlock(&ipc->mu);
+    pr_buf_puts(&text, user_msg);
+
+    TokVec ids = {0};
+    bool ok = push_message_start(ipc, first_after_base, effort, &ids);
+    if (ok && image_path) {
+        /* Multimodal turn: [prefix + INST] -> append_image([IMG]..[IMG_END]) -> [\n + text + /INST] */
+        ok = rpc_append_ids(ipc, ids.data, ids.len, false);
+        ids.len = 0;
+        if (ok && !rpc_append_image(ipc, image_path, image_page, 896u)) {
+            ok = !ctx_is_lost(ipc);
+            /* Graceful fallback note if vision.bin isn't present on engine */
+            pr_buf_printf(&text, "\n[Image attachment failed to encode: %s]", image_path);
+        }
+        ok = ok && rpc_tokenize(ipc, "\n", 1, &ids);
+    }
+    ok = ok && rpc_tokenize(ipc, text.data, text.len, &ids);
+    tokvec_push(&ids, TOK_INST_END);
+    ok = ok && rpc_append_ids(ipc, ids.data, ids.len, false);
+    tokvec_free(&ids);
+    pr_buf_free(&text);
+    return ok;
+}
+
+/* Record honest compact receipt entry with artifact #id, truncation flag & observed tail */
+static void add_receipt_entry(PrBuf *receipt, const char *name, const PrToolResult *res) {
+    char entry[320];
+    bool show_tail = (res->tail_line[0] != '\0') &&
+                     (strcmp(name, "bash") == 0 || strcmp(name, "run_python") == 0 || strcmp(name, "grep") == 0);
+    if (res->output_id > 0 && show_tail) {
+        snprintf(entry, sizeof(entry), "#%d %s(%s%s | tail: \"%.64s\")", res->output_id, name,
+                 res->summary, res->truncated ? " TRUNC" : "", res->tail_line);
+    } else if (res->output_id > 0) {
+        snprintf(entry, sizeof(entry), "#%d %s(%s%s)", res->output_id, name,
+                 res->summary, res->truncated ? " TRUNC" : "");
+    } else {
+        snprintf(entry, sizeof(entry), "%s(%s)", name, res->summary);
+    }
+    if (receipt->len + strlen(entry) + 4 < 680) {
+        if (receipt->len > 0) pr_buf_puts(receipt, "; ");
+        pr_buf_puts(receipt, entry);
+    }
+}
+
+/* Adds the running tool to the chat. Returns its index, or -1 */
+static int show_tool_running(PrIpc *ipc, const PrToolCall *call, int step) {
+    int exec_idx = -1;
+    pthread_mutex_lock(&ipc->mu);
+    PrTurn *at = reply_turn_locked(ipc);
+    PrToolExec *te = at ? turn_add_tool_exec(at) : NULL;
+    if (te) {
+        exec_idx = at->n_tool_execs - 1;
+        snprintf(te->name, sizeof(te->name), "%s", call->name);
+        snprintf(te->summary, sizeof(te->summary), "running %s...", call->name);
+        te->status = PR_TOOL_RUNNING;
+        if (call->args_json.data && call->args_json.len > 0) {
+            format_compact_args(call->args_json.data, call->args_json.len, &te->args_preview);
+        }
+        PrTraceItem *ti = turn_add_trace_item(at, PR_TRACE_TOOL, step + 1);
+        if (ti) ti->tool_idx = exec_idx;
+    }
+    pthread_mutex_unlock(&ipc->mu);
+    pr_plat_wakeup(ipc->plat);
+    return exec_idx;
+}
+
+static void show_tool_result(PrIpc *ipc, int exec_idx, const PrToolResult *res) {
+    pthread_mutex_lock(&ipc->mu);
+    PrTurn *at = reply_turn_locked(ipc);
+    if (at && exec_idx >= 0 && exec_idx < at->n_tool_execs) {
+        PrToolExec *te = &at->tool_execs[exec_idx];
+        snprintf(te->summary, sizeof(te->summary), "%s", res->summary);
+        snprintf(te->jump_path, sizeof(te->jump_path), "%s", res->jump_path);
+        te->jump_line = res->jump_line;
+        te->status = res->ok ? PR_TOOL_DONE : PR_TOOL_ERROR;
+        te->is_diff = res->is_diff;
+        te->elapsed_ms = res->elapsed_ms;
+        te->expanded = res->is_diff; /* Auto-expand diffs inside Trace panel */
+        if (res->output.data && res->output.len > 0) {
+            size_t plen = res->output.len < 2400 ? res->output.len : 2400;
+            pr_str_append(&te->preview, res->output.data, plen);
+        }
+    }
+    pthread_mutex_unlock(&ipc->mu);
+    pr_plat_wakeup(ipc->plat);
+}
+
+/* Once per compaction cycle, add a gentle context-pressure hint when KV >= 70%
+ * INSIDE the tool result content so [TOOL_RESULTS] JSON stays strictly valid. */
+static void warn_context_filling(PrIpc *ipc, AgentTurn *t, PrToolResult *res) {
+    pthread_mutex_lock(&ipc->mu);
+    uint32_t pos = ipc->pos;
+    uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
+    bool has_memories = (ipc->tools.n_mounted_memories > 0);
+    pthread_mutex_unlock(&ipc->mu);
+    if (pos < (mseq * PR_WARN_CTX_PCT / 100u)) return;
+    pr_buf_printf(&res->output,
+                  "\n\n[Context notice: %u / %u tokens (%u%%). Before auto-compaction (~84%%), "
+                  "save any key findings you'll need with save_memory (append=true for running entries)%s.]",
+                  pos, mseq, (uint32_t)((pos * 100u) / mseq),
+                  has_memories ? ", or call unload_memory on finished memories to free space" : "");
+    t->warned_full = true;
+}
+
+/* Encode [TOOL_RESULTS] ... [/TOOL_RESULTS] into batched TokVec */
+static bool push_tool_result(PrIpc *ipc, const char *call_id, const PrToolResult *res, TokVec *ids) {
+    PrBuf body = {0};
+    const char *output = res->output.data ? res->output.data : "";
+    if (call_id[0]) {
+        pr_buf_printf(&body, "{\"call_id\":\"%s\",\"content\":", call_id);
+        pr_buf_json_str(&body, output, res->output.len);
+        pr_buf_puts(&body, "}");
+    } else {
+        pr_buf_append(&body, output, res->output.len);
+    }
+    tokvec_push(ids, TOK_TOOL_RES);
+    bool ok = rpc_tokenize(ipc, body.data, body.len, ids);
+    pr_buf_free(&body);
+    if (ok && res->attach_image_path[0]) {
+        /* Flush accumulated tokens, inject native Pixtral visual tokens, then close [/TOOL_RESULTS] */
+        if (!rpc_append_ids(ipc, ids->data, ids->len, false)) return false;
+        ids->len = 0;
+        if (!rpc_append_image(ipc, res->attach_image_path, res->attach_image_page, 896u)) {
+            if (ctx_is_lost(ipc)) return false;
+            const char *vfail = "\n[Error: vision encoder unavailable on engine (run make repack-vision)]";
+            ok = rpc_tokenize(ipc, vfail, strlen(vfail), ids);
+        }
+    }
+    if (ok) tokvec_push(ids, TOK_TOOL_RES_END);
+    return ok;
+}
+
+static bool run_tool_call(PrIpc *ipc, AgentTurn *t, const PrToolCall *call, int step, bool last_call,
+                          size_t *batch_chars, TokVec *ids) {
+    int exec_idx = show_tool_running(ipc, call, step);
+
+    PrToolResult res;
+    if (is_mount_tool_name(call->name)) {
+        pthread_mutex_lock(&ipc->mu);
+        pr_tools_execute(&ipc->tools, call, &res);
+        pthread_mutex_unlock(&ipc->mu);
+    } else {
+        pr_tools_execute(&ipc->tools, call, &res);
+    }
+    if (strcmp(call->name, "save_memory") == 0 && res.ok) t->saved_memory = true;
+    pr_ipc_note_tool_mutation(ipc, call->name, &res);
+
+    /* Line-boundary batch pacing so parallel tool bursts stay lean */
+    if (*batch_chars + res.output.len > PR_MAX_BATCH_CHARS && res.output.len > 600) {
+        size_t allow = (PR_MAX_BATCH_CHARS > *batch_chars + 600) ? (PR_MAX_BATCH_CHARS - *batch_chars) : 600;
+        res.truncated = true;
+        pr_trim_line_boundary_id(&res.output, allow, res.output_id, res.raw_bytes);
+    }
+    *batch_chars += res.output.len;
+
+    add_receipt_entry(&t->receipt, call->name, &res);
+    show_tool_result(ipc, exec_idx, &res);
+    if (last_call && !t->warned_full) warn_context_filling(ipc, t, &res);
+    bool ok = push_tool_result(ipc, call->call_id, &res, ids);
+    pr_tool_result_free(&res);
+    return ok;
+}
+
+/* Execute each tool call and batch all [TOOL_RESULTS] into ONE prefill */
+static bool run_tool_calls(PrIpc *ipc, AgentTurn *t, const PrToolCall *calls, int n_calls, int step, TokVec *ids) {
+    pthread_mutex_lock(&ipc->mu);
+    ipc->state = PR_CONN_TOOL_EXEC;
+    snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+             "Running %d tool%s (step %d)...", n_calls, n_calls > 1 ? "s" : "", t->tool_steps);
+    pthread_mutex_unlock(&ipc->mu);
+    pr_plat_wakeup(ipc->plat);
+
+    size_t batch_chars = 0;
+    for (int i = 0; i < n_calls && !ipc_is_cancelled_cb(ipc); i++) {
+        if (!run_tool_call(ipc, t, &calls[i], step, i == n_calls - 1, &batch_chars, ids)) {
+            set_status(ipc, "Error: failed to tokenize tool result — turn stopped");
+            return false;
+        }
+    }
+    return !ipc_is_cancelled_cb(ipc);
+}
+
+/* Remove this turn's tool outputs from the context. Returns the number of tokens removed. */
+static uint32_t evict_tool_trace(PrIpc *ipc, const AgentTurn *t) {
+    uint32_t evicted = 0;
+    if (!rpc_kv_evict(ipc, t->trace_start, t->trace_end, &evicted) || evicted == 0) return 0;
+    pthread_mutex_lock(&ipc->mu);
+    shift_kv_slots_after_evict(ipc, t->trace_start, evicted);
+    ipc->total_tool_gc += evicted;
+    PrTurn *at = reply_turn_locked(ipc);
+    if (at) {
+        at->tool_gc_evicted += evicted;
+        at->kv_end = ipc->pos;
+    }
+    pthread_mutex_unlock(&ipc->mu);
+    return evicted;
+}
+
+static void show_context_full(PrIpc *ipc, uint32_t pos, uint32_t mseq) {
+    pthread_mutex_lock(&ipc->mu);
+    PrTurn *at = reply_turn_locked(ipc);
+    if (at) {
+        char warn[320];
+        snprintf(warn, sizeof(warn),
+                 "\n[Context window full (%u / %u tokens) — cannot feed tool results back to Nano. "
+                 "Click Compact Now below (or type /compact) to free space and continue.]",
+                 pos, mseq);
+        pr_str_append(&at->text, warn, strlen(warn));
+    }
+    snprintf(ipc->status_msg, sizeof(ipc->status_msg),
+             "Context full (%u/%u) — click Compact Now", pos, mseq);
+    pthread_mutex_unlock(&ipc->mu);
+    pr_plat_wakeup(ipc->plat);
+}
+
+/* Feed the results to Nano, making room first if they don't fit
+ * (NEVER emit an orphan [/TOOL_RESULTS] when pos is high!). */
+static StepResult append_tool_results(PrIpc *ipc, AgentTurn *t, TokVec *ids) {
+    if (ids->len == 0) return STEP_OK;
+    pthread_mutex_lock(&ipc->mu);
+    uint32_t pos = ipc->pos;
+    uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
+    pthread_mutex_unlock(&ipc->mu);
+    uint32_t limit = (mseq > 1536u) ? (mseq - 1536u) : mseq;
+
+    /* If earlier tool steps in THIS turn fill KV, evict them mid-turn to make room! */
+    if (pos + ids->len > limit && t->gc_tools && t->tool_steps > 1 && t->trace_end > t->trace_start &&
+        evict_tool_trace(ipc, t) > 0) {
+        pos = ipc_get_pos(ipc);
+        t->trace_end = t->trace_start;
+    }
+    /* If still tight after mid-turn tool_gc, auto-compact and continue from fresh KV
+     * (never append a dangling [TOOL_RESULTS] after compaction removes [TOOL_CALLS]!). */
+    if (pos + ids->len > limit) {
+        if (perform_compaction(ipc, "tool result would exceed context", false, 1)) {
+            restart_tool_trace(ipc, t);
+            return STEP_RESTART;
+        }
+        if (ctx_is_lost(ipc)) return STEP_STOP;
+
+        size_t allow = (limit > pos + 32u) ? (limit - pos - 32u) : 0;
+        if (allow < 96u) {
+            show_context_full(ipc, pos, mseq);
+            return STEP_STOP;
+        }
+        /* Keep opening TOK_TOOL_RES + prefix intact and close cleanly with TOK_TOOL_RES_END */
+        ids->len = allow;
+        tokvec_push(ids, TOK_TOOL_RES_END);
+    }
+    return rpc_append_ids(ipc, ids->data, ids->len, false) ? STEP_OK : STEP_STOP;
+}
+
+/* If Nano called pin_file/unpin_file or load_memory/unload_memory/save_memory in this step,
+ * sync .prkv immediately and protect mounted slices from tool_gc */
+static bool sync_mounts_after_tools(PrIpc *ipc, AgentTurn *t) {
+    pthread_mutex_lock(&ipc->mu);
+    bool pins = ipc->tools.pins_dirty;
+    bool memories = ipc->tools.memory_mounts_dirty;
+    pthread_mutex_unlock(&ipc->mu);
+    if (!pins && !memories) return true;
+    if (pins) sync_pinned_files_kv(ipc, false);
+    if (memories) sync_mounted_memories_kv(ipc, false);
+    if (ctx_is_lost(ipc)) return false;
+    t->trace_start = ipc_get_pos(ipc);
+    return true;
+}
+
+/* Generate once. Returns the number of tool calls Nano made; 0 ends the turn. */
+static int generate_step(PrIpc *ipc, const AgentTurn *t, int step, PrToolCall *calls) {
+    pthread_mutex_lock(&ipc->mu);
+    /* Reserve headroom so final answer / save_memory never truncates at 32K */
+    uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
+    uint32_t room = (mseq > ipc->pos + 64u) ? (mseq - ipc->pos - 64u) : 64u;
+    PrTurn *at = reply_turn_locked(ipc);
+    if (at) {
+        pr_str_clear(&at->streaming_tools);
+        at->cur_step = step + 1;
+        at->active_think_idx = -1;
+        if (step > 0 && at->text.len > 0) at->need_step_sep = true;
+    }
     pthread_mutex_unlock(&ipc->mu);
 
-    pr_buf_puts(&full_user, user_msg);
-    free(user_msg);
+    if (!rpc_generate(ipc, t->max_toks < room ? t->max_toks : room, t->think_budget, t->temp, t->gc_think)) return 0;
+    if (ipc_is_cancelled_cb(ipc) || !t->use_tools) return 0;
 
-    bool ok = false;
-    if (image_path && image_path[0]) {
-        /* Multimodal turn: [prefix + INST] -> append_image([IMG]..[IMG_END]) -> [\n + text + /INST] */
-        TokVec pre_ids = {0};
-        bool pre_ok = true;
-        if (!first_after_base) {
-            tokvec_push(&pre_ids, TOK_EOS);
-            if (eff[0]) {
-                char ms[64];
-                int ml = snprintf(ms, sizeof(ms), "{\"reasoning_effort\": \"%s\"}", eff);
-                tokvec_push(&pre_ids, TOK_MODEL_SETTINGS);
-                pre_ok = rpc_tokenize(ipc, ms, (size_t)ml, &pre_ids);
-                tokvec_push(&pre_ids, TOK_MODEL_SETTINGS_END);
-            }
-        }
-        tokvec_push(&pre_ids, TOK_INST);
-        ok = pre_ok && rpc_append_ids(ipc, pre_ids.data, pre_ids.len, false);
-        tokvec_free(&pre_ids);
+    /* Check if model emitted [TOOL_CALLS] */
+    PrStr raw = {0};
+    pthread_mutex_lock(&ipc->mu);
+    at = reply_turn_locked(ipc);
+    if (at && at->streaming_tools.len > 0) pr_str_append(&raw, at->streaming_tools.data, at->streaming_tools.len);
+    pthread_mutex_unlock(&ipc->mu);
+    int n_calls = raw.len > 0 ? pr_parse_tool_calls(raw.data, calls, PR_MAX_PARSED_CALLS) : 0;
+    pr_str_free(&raw);
+    return n_calls;
+}
 
-        if (ok) {
-            bool img_ok = rpc_append_image(ipc, image_path, image_page, 896u);
-            if (!img_ok) {
-                if (ctx_is_lost(ipc)) {
-                    ok = false;
-                } else {
-                    /* Graceful fallback note if vision.bin isn't present on engine */
-                    pr_buf_printf(&full_user, "\n[Image attachment failed to encode: %s]", image_path);
-                }
-            }
-        }
-        free(image_path);
-        image_path = NULL;
-
-        if (ok) {
-            TokVec post_ids = {0};
-            bool tok_ok = rpc_tokenize(ipc, "\n", 1, &post_ids) &&
-                          rpc_tokenize(ipc, full_user.data, full_user.len, &post_ids);
-            tokvec_push(&post_ids, TOK_INST_END);
-            ok = tok_ok && rpc_append_ids(ipc, post_ids.data, post_ids.len, false);
-            tokvec_free(&post_ids);
-        }
-        pr_buf_free(&full_user);
-    } else {
-        free(image_path);
-        image_path = NULL;
-        TokVec uids = {0};
-        bool tok_ok = true;
-        if (!first_after_base) {
-            tokvec_push(&uids, TOK_EOS);
-            if (eff[0]) {
-                char ms[64];
-                int ml = snprintf(ms, sizeof(ms), "{\"reasoning_effort\": \"%s\"}", eff);
-                tokvec_push(&uids, TOK_MODEL_SETTINGS);
-                tok_ok = rpc_tokenize(ipc, ms, (size_t)ml, &uids);
-                tokvec_push(&uids, TOK_MODEL_SETTINGS_END);
-            }
-        }
-        tokvec_push(&uids, TOK_INST);
-        if (tok_ok) tok_ok = rpc_tokenize(ipc, full_user.data, full_user.len, &uids);
-        tokvec_push(&uids, TOK_INST_END);
-        pr_buf_free(&full_user);
-
-        ok = tok_ok && rpc_append_ids(ipc, uids.data, uids.len, false);
-        tokvec_free(&uids);
-    }
-    if (!ok) goto finish;
-
-    uint32_t tool_trace_start = ipc_get_pos(ipc);
-    uint32_t last_step_end = tool_trace_start;
-    int tool_steps = 0;
-    bool kv_warn_sent = false;
-    bool saved_mem_this_turn = false;
-    PrBuf receipt = {0};
-
+/* Generate, run the tools Nano asks for, feed back the results; repeat until it answers */
+static void run_agent_steps(PrIpc *ipc, AgentTurn *t) {
+    restart_tool_trace(ipc, t);
     for (int step = 0; step < PR_MAX_AGENT_STEPS; step++) {
-        if (ipc_is_cancelled_cb(ipc)) break;
+        if (ipc_is_cancelled_cb(ipc)) return;
 
         /* Auto-compact mid-loop before next step if KV >= 84% (loaded memories stay mounted across compaction) */
-        if (step > 0) {
-            pthread_mutex_lock(&ipc->mu);
-            uint32_t cpos = ipc->pos;
-            uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
-            uint32_t st = ipc->sys_tokens;
-            pthread_mutex_unlock(&ipc->mu);
-            uint32_t loop_lim = (mseq * 84u / 100u);
-            if (cpos >= loop_lim && cpos > st + 2048u) {
-                if (perform_compaction(ipc, "soft limit during tool loop", false, 1)) {
-                    tool_trace_start = ipc_get_pos(ipc);
-                    last_step_end = tool_trace_start;
-                    kv_warn_sent = false;
-                } else if (ctx_is_lost(ipc)) {
-                    break;
-                }
-            }
-        }
-
-        /* Reserve headroom so final answer / save_memory never truncates at 32K */
-        pthread_mutex_lock(&ipc->mu);
-        uint32_t cur_pos = ipc->pos;
-        uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
-        uint32_t rem = (mseq > cur_pos + 64u) ? (mseq - cur_pos - 64u) : 64u;
-        uint32_t step_max = (max_toks < rem) ? max_toks : rem;
-        if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
-            PrTurn *at = &ipc->turns[ipc->n_turns - 1];
-            pr_str_clear(&at->streaming_tools);
-            at->cur_step = step + 1;
-            at->active_think_idx = -1;
-            if (step > 0 && at->text.len > 0) at->need_step_sep = true;
-        }
-        pthread_mutex_unlock(&ipc->mu);
-
-        if (!rpc_generate(ipc, step_max, th_budget, temp, gc_think)) break;
-        if (ipc_is_cancelled_cb(ipc)) break;
-
-        /* Check if model emitted [TOOL_CALLS] */
-        PrStr raw_tools = {0};
-        pthread_mutex_lock(&ipc->mu);
-        if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
-            PrTurn *at = &ipc->turns[ipc->n_turns - 1];
-            if (at->streaming_tools.len > 0) {
-                pr_str_append(&raw_tools, at->streaming_tools.data, at->streaming_tools.len);
-            }
-        }
-        pthread_mutex_unlock(&ipc->mu);
-
-        if (!use_tools || raw_tools.len == 0) {
-            pr_str_free(&raw_tools);
-            break; /* Final answer complete! */
+        if (step > 0 && context_above(ipc, 84u)) {
+            if (perform_compaction(ipc, "soft limit during tool loop", false, 1)) restart_tool_trace(ipc, t);
+            else if (ctx_is_lost(ipc)) return;
         }
 
         PrToolCall calls[PR_MAX_PARSED_CALLS];
-        int n_calls = pr_parse_tool_calls(raw_tools.data, calls, PR_MAX_PARSED_CALLS);
-        pr_str_free(&raw_tools);
-        if (n_calls <= 0) break;
+        int n_calls = generate_step(ipc, t, step, calls);
+        if (n_calls <= 0) return;
 
-        tool_steps++;
-        pthread_mutex_lock(&ipc->mu);
-        ipc->state = PR_CONN_TOOL_EXEC;
-        snprintf(ipc->status_msg, sizeof(ipc->status_msg),
-                 "Running %d tool%s (step %d)...", n_calls, n_calls > 1 ? "s" : "", tool_steps);
-        pthread_mutex_unlock(&ipc->mu);
-        pr_plat_wakeup(ipc->plat);
-
-        /* Execute each tool call and batch all [TOOL_RESULTS] into ONE prefill */
-        TokVec res_ids = {0};
-        size_t batch_chars = 0;
-        bool tool_tok_failed = false;
-
-        for (int ci = 0; ci < n_calls; ci++) {
-            if (ipc_is_cancelled_cb(ipc)) break;
-
-            int exec_idx = -1;
-            pthread_mutex_lock(&ipc->mu);
-            if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
-                PrTurn *at = &ipc->turns[ipc->n_turns - 1];
-                PrToolExec *te = turn_add_tool_exec(at);
-                if (te) {
-                    exec_idx = at->n_tool_execs - 1;
-                    snprintf(te->name, sizeof(te->name), "%s", calls[ci].name);
-                    snprintf(te->summary, sizeof(te->summary), "running %s...", calls[ci].name);
-                    te->status = PR_TOOL_RUNNING;
-                    if (calls[ci].args_json.data && calls[ci].args_json.len > 0) {
-                        format_compact_args(calls[ci].args_json.data, calls[ci].args_json.len, &te->args_preview);
-                    }
-                    PrTraceItem *ti = turn_add_trace_item(at, PR_TRACE_TOOL, step + 1);
-                    if (ti) ti->tool_idx = exec_idx;
-                }
-            }
-            pthread_mutex_unlock(&ipc->mu);
-            pr_plat_wakeup(ipc->plat);
-
-            PrToolResult tres;
-            if (is_mount_tool_name(calls[ci].name)) {
-                pthread_mutex_lock(&ipc->mu);
-                pr_tools_execute(&ipc->tools, &calls[ci], &tres);
-                pthread_mutex_unlock(&ipc->mu);
-            } else {
-                pr_tools_execute(&ipc->tools, &calls[ci], &tres);
-            }
-            if (strcmp(calls[ci].name, "save_memory") == 0 && tres.ok) saved_mem_this_turn = true;
-            pr_ipc_note_tool_mutation(ipc, calls[ci].name, &tres);
-
-            /* Line-boundary batch pacing so parallel tool bursts stay lean */
-            if (batch_chars + tres.output.len > PR_MAX_BATCH_CHARS && tres.output.len > 600) {
-                size_t allow = (PR_MAX_BATCH_CHARS > batch_chars + 600)
-                                   ? (PR_MAX_BATCH_CHARS - batch_chars)
-                                   : 600;
-                tres.truncated = true;
-                pr_trim_line_boundary_id(&tres.output, allow, tres.output_id, tres.raw_bytes);
-            }
-            batch_chars += tres.output.len;
-
-            /* Record honest compact receipt entry with artifact #id, truncation flag & observed tail */
-            {
-                char entry[320];
-                bool show_tail = (tres.tail_line[0] != '\0') &&
-                                 (strcmp(calls[ci].name, "bash") == 0 ||
-                                  strcmp(calls[ci].name, "run_python") == 0 ||
-                                  strcmp(calls[ci].name, "grep") == 0);
-                if (tres.output_id > 0 && show_tail) {
-                    snprintf(entry, sizeof(entry), "#%d %s(%s%s | tail: \"%.64s\")",
-                             tres.output_id, calls[ci].name, tres.summary,
-                             tres.truncated ? " TRUNC" : "", tres.tail_line);
-                } else if (tres.output_id > 0) {
-                    snprintf(entry, sizeof(entry), "#%d %s(%s%s)",
-                             tres.output_id, calls[ci].name, tres.summary,
-                             tres.truncated ? " TRUNC" : "");
-                } else {
-                    snprintf(entry, sizeof(entry), "%s(%s)", calls[ci].name, tres.summary);
-                }
-                if (receipt.len + strlen(entry) + 4 < 680) {
-                    if (receipt.len > 0) pr_buf_puts(&receipt, "; ");
-                    pr_buf_puts(&receipt, entry);
-                }
-            }
-
-            /* Update live UI tool card */
-            pthread_mutex_lock(&ipc->mu);
-            if (exec_idx >= 0 && ipc->n_turns > 0 &&
-                ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT &&
-                exec_idx < ipc->turns[ipc->n_turns - 1].n_tool_execs) {
-                PrToolExec *te = &ipc->turns[ipc->n_turns - 1].tool_execs[exec_idx];
-                snprintf(te->summary, sizeof(te->summary), "%s", tres.summary);
-                snprintf(te->jump_path, sizeof(te->jump_path), "%s", tres.jump_path);
-                te->jump_line = tres.jump_line;
-                te->status = tres.ok ? PR_TOOL_DONE : PR_TOOL_ERROR;
-                te->is_diff = tres.is_diff;
-                te->elapsed_ms = tres.elapsed_ms;
-                te->expanded = tres.is_diff; /* Auto-expand diffs inside Trace panel */
-                if (tres.output.data && tres.output.len > 0) {
-                    size_t plen = tres.output.len < 2400 ? tres.output.len : 2400;
-                    pr_str_append(&te->preview, tres.output.data, plen);
-                }
-            }
-            pthread_mutex_unlock(&ipc->mu);
-            pr_plat_wakeup(ipc->plat);
-
-            /* Encode [TOOL_RESULTS] ... [/TOOL_RESULTS] into batched TokVec */
-            PrBuf body = {0};
-            /* Once per compaction cycle, add a gentle context-pressure hint when KV >= 70%
-             * INSIDE the tool result content so [TOOL_RESULTS] JSON stays strictly valid. */
-            if (ci == n_calls - 1 && !kv_warn_sent) {
-                pthread_mutex_lock(&ipc->mu);
-                uint32_t wpos = ipc->pos;
-                uint32_t wmseq = ipc->max_seq ? ipc->max_seq : 32768u;
-                bool has_memories = (ipc->tools.n_mounted_memories > 0);
-                pthread_mutex_unlock(&ipc->mu);
-                if (wpos >= (wmseq * PR_WARN_CTX_PCT / 100u)) {
-                    uint32_t pct = (uint32_t)((wpos * 100u) / wmseq);
-                    if (has_memories) {
-                        pr_buf_printf(&tres.output,
-                                      "\n\n[Context notice: %u / %u tokens (%u%%). Before auto-compaction (~84%%), "
-                                      "save any key findings you'll need with save_memory (append=true for running entries), "
-                                      "or call unload_memory on finished memories to free space.]",
-                                      wpos, wmseq, pct);
-                    } else {
-                        pr_buf_printf(&tres.output,
-                                      "\n\n[Context notice: %u / %u tokens (%u%%). Before auto-compaction (~84%%), "
-                                      "save any key findings you'll need with save_memory (append=true for running entries).]",
-                                      wpos, wmseq, pct);
-                    }
-                    kv_warn_sent = true;
-                }
-            }
-
-            if (calls[ci].call_id[0]) {
-                pr_buf_printf(&body, "{\"call_id\":\"%s\",\"content\":", calls[ci].call_id);
-                pr_buf_json_str(&body, tres.output.data ? tres.output.data : "", tres.output.len);
-                pr_buf_puts(&body, "}");
-            } else {
-                pr_buf_append(&body, tres.output.data ? tres.output.data : "", tres.output.len);
-            }
-
-            tokvec_push(&res_ids, TOK_TOOL_RES);
-            if (!rpc_tokenize(ipc, body.data, body.len, &res_ids)) {
-                tool_tok_failed = true;
-                pr_buf_free(&body);
-                pr_tool_result_free(&tres);
-                break;
-            }
-            if (tres.attach_image_path[0]) {
-                /* Flush accumulated tokens, inject native Pixtral visual tokens, then close [/TOOL_RESULTS] */
-                if (res_ids.len > 0) {
-                    if (!rpc_append_ids(ipc, res_ids.data, res_ids.len, false)) {
-                        tool_tok_failed = true;
-                        pr_buf_free(&body);
-                        pr_tool_result_free(&tres);
-                        break;
-                    }
-                    res_ids.len = 0;
-                }
-                if (!rpc_append_image(ipc, tres.attach_image_path, tres.attach_image_page, 896u)) {
-                    if (ctx_is_lost(ipc)) {
-                        tool_tok_failed = true;
-                        pr_buf_free(&body);
-                        pr_tool_result_free(&tres);
-                        break;
-                    }
-                    const char *vfail = "\n[Error: vision encoder unavailable on engine (run make repack-vision)]";
-                    if (!rpc_tokenize(ipc, vfail, strlen(vfail), &res_ids)) {
-                        tool_tok_failed = true;
-                        pr_buf_free(&body);
-                        pr_tool_result_free(&tres);
-                        break;
-                    }
-                }
-            }
-            tokvec_push(&res_ids, TOK_TOOL_RES_END);
-            pr_buf_free(&body);
-            pr_tool_result_free(&tres);
-        }
-
-        for (int ci = 0; ci < n_calls; ci++) pr_tool_call_free(&calls[ci]);
-
-        if (tool_tok_failed) {
-            tokvec_free(&res_ids);
-            pthread_mutex_lock(&ipc->mu);
-            snprintf(ipc->status_msg, sizeof(ipc->status_msg),
-                     "Error: failed to tokenize tool result — turn stopped");
-            pthread_mutex_unlock(&ipc->mu);
-            pr_plat_wakeup(ipc->plat);
-            break;
-        }
-
-        if (ipc_is_cancelled_cb(ipc)) {
-            tokvec_free(&res_ids);
-            break;
-        }
-
-        /* Dynamic KV headroom check (NEVER emit an orphan [/TOOL_RESULTS] when pos is high!) */
-        if (res_ids.len > 0) {
-            pthread_mutex_lock(&ipc->mu);
-            uint32_t cur_pos = ipc->pos;
-            uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
-            pthread_mutex_unlock(&ipc->mu);
-            uint32_t safe_prefill = (mseq > 1536u) ? (mseq - 1536u) : mseq;
-
-            /* If earlier tool steps in THIS turn fill KV, evict them mid-turn to make room! */
-            if (cur_pos + res_ids.len > safe_prefill && gc_tools && tool_steps > 1 && last_step_end > tool_trace_start) {
-                uint32_t evicted = 0;
-                if (rpc_kv_evict(ipc, tool_trace_start, last_step_end, &evicted) && evicted > 0) {
-                    pthread_mutex_lock(&ipc->mu);
-                    shift_kv_slots_after_evict(ipc, tool_trace_start, evicted);
-                    ipc->total_tool_gc += evicted;
-                    cur_pos = ipc->pos;
-                    if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
-                        ipc->turns[ipc->n_turns - 1].tool_gc_evicted += evicted;
-                        ipc->turns[ipc->n_turns - 1].kv_end = ipc->pos;
-                    }
-                    pthread_mutex_unlock(&ipc->mu);
-                    last_step_end = tool_trace_start;
-                }
-            }
-
-            /* If still tight after mid-turn tool_gc, auto-compact and continue from fresh KV
-             * (never append a dangling [TOOL_RESULTS] after compaction removes [TOOL_CALLS]!). */
-            if (cur_pos + res_ids.len > safe_prefill) {
-                if (perform_compaction(ipc, "tool result would exceed context", false, 1)) {
-                    tokvec_free(&res_ids);
-                    tool_trace_start = ipc_get_pos(ipc);
-                    last_step_end = tool_trace_start;
-                    kv_warn_sent = false;
-                    continue;
-                } else if (ctx_is_lost(ipc)) {
-                    tokvec_free(&res_ids);
-                    break;
-                }
-            }
-
-            if (cur_pos + res_ids.len > safe_prefill) {
-                size_t allow = (safe_prefill > cur_pos + 32u) ? (safe_prefill - cur_pos - 32u) : 0;
-                if (allow >= 96u) {
-                    /* Keep opening TOK_TOOL_RES + prefix intact and close cleanly with TOK_TOOL_RES_END */
-                    res_ids.len = allow;
-                    tokvec_push(&res_ids, TOK_TOOL_RES_END);
-                } else {
-                    /* KV window is genuinely full — do NOT append corrupt orphan [/TOOL_RESULTS]! */
-                    tokvec_free(&res_ids);
-                    pthread_mutex_lock(&ipc->mu);
-                    if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
-                        PrTurn *at = &ipc->turns[ipc->n_turns - 1];
-                        char warn[320];
-                        snprintf(warn, sizeof(warn),
-                                 "\n[Context window full (%u / %u tokens) — cannot feed tool results back to Nano. "
-                                 "Click Compact Now below (or type /compact) to free space and continue.]",
-                                 cur_pos, mseq);
-                        pr_str_append(&at->text, warn, strlen(warn));
-                    }
-                    snprintf(ipc->status_msg, sizeof(ipc->status_msg),
-                             "Context full (%u/%u) — click Compact Now", cur_pos, mseq);
-                    pthread_mutex_unlock(&ipc->mu);
-                    pr_plat_wakeup(ipc->plat);
-                    break;
-                }
-            }
-            bool app_ok = rpc_append_ids(ipc, res_ids.data, res_ids.len, false);
-            tokvec_free(&res_ids);
-            if (!app_ok) break;
-        } else {
-            tokvec_free(&res_ids);
-        }
-        /* If Nano called pin_file/unpin_file or load_memory/unload_memory/save_memory in this step,
-         * sync .prkv immediately and protect mounted slices from tool_gc */
-        pthread_mutex_lock(&ipc->mu);
-        bool do_pins_sync = ipc->tools.pins_dirty;
-        bool do_mems_sync = ipc->tools.memory_mounts_dirty;
-        pthread_mutex_unlock(&ipc->mu);
-        if (do_pins_sync || do_mems_sync) {
-            if (do_pins_sync) sync_pinned_files_kv(ipc, false);
-            if (do_mems_sync) sync_mounted_memories_kv(ipc, false);
-            pthread_mutex_lock(&ipc->mu);
-            bool lost_mid = !ipc->ctx_ready;
-            uint32_t post_sync_pos = ipc->pos;
-            pthread_mutex_unlock(&ipc->mu);
-            if (lost_mid) break;
-            tool_trace_start = post_sync_pos;
-        }
-        last_step_end = ipc_get_pos(ipc);
+        t->tool_steps++;
+        TokVec ids = {0};
+        bool ran = run_tool_calls(ipc, t, calls, n_calls, step, &ids);
+        for (int i = 0; i < n_calls; i++) pr_tool_call_free(&calls[i]);
+        StepResult fed = ran ? append_tool_results(ipc, t, &ids) : STEP_STOP;
+        tokvec_free(&ids);
+        if (fed == STEP_STOP) return;
+        if (fed == STEP_RESTART) continue;
+        if (!sync_mounts_after_tools(ipc, t)) return;
+        t->trace_end = ipc_get_pos(ipc);
     }
+}
 
-    /* 1-Turn-Lag sub-5ms tool_gc:
-     *   1. First evict the PREVIOUS turn's deferred tool trace (which stayed live in KV during
-     *      this turn so immediate follow-up questions saw exact verbatim stdout/file lines!).
-     *   2. Keep the CURRENT turn's tool trace hot for the next turn unless KV >= 14K tokens.
-     *   Skip completely if the context was lost mid-turn so stale positions are never evicted! */
-    bool kv_lost = ctx_is_lost(ipc);
-
-    if (gc_tools && !kv_lost && !ipc_is_cancelled_cb(ipc)) {
-        bool do_prev_gc = false;
-        bool pg_heavy = false;
-        uint32_t pg_start = 0, pg_end = 0;
-        int pg_turn = -1;
-        char pg_receipt[768] = {0};
-
-        pthread_mutex_lock(&ipc->mu);
-        if (ipc->has_pending_gc && ipc->pending_gc_end > ipc->pending_gc_start &&
-            ipc->pending_gc_end <= ipc->pos) {
-            do_prev_gc = true;
-            pg_heavy = ipc->pending_gc_heavy;
-            pg_start = ipc->pending_gc_start;
-            pg_end = ipc->pending_gc_end;
-            pg_turn = ipc->pending_gc_turn_idx;
-            strncpy(pg_receipt, ipc->pending_gc_receipt, sizeof(pg_receipt) - 1);
-            ipc->has_pending_gc = false;
-            ipc->pending_gc_heavy = false;
-            ipc->pending_gc_receipt[0] = '\0';
-        }
-        pthread_mutex_unlock(&ipc->mu);
-
-        if (do_prev_gc) {
-            uint32_t evicted = 0;
-            if (rpc_kv_evict(ipc, pg_start, pg_end, &evicted) && evicted > 0) {
-                if (tool_trace_start >= pg_end) tool_trace_start -= evicted;
-                if (last_step_end >= pg_end)    last_step_end -= evicted;
-                pthread_mutex_lock(&ipc->mu);
-                shift_kv_slots_after_evict(ipc, pg_start, evicted);
-                ipc->total_tool_gc += evicted;
-                if (pg_turn >= 0 && pg_turn < ipc->n_turns && ipc->turns[pg_turn].role == PR_TURN_ASSISTANT) {
-                    ipc->turns[pg_turn].tool_gc_evicted += evicted;
-                }
-                if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
-                    PrTurn *ct = &ipc->turns[ipc->n_turns - 1];
-                    if (ct->kv_start >= pg_end) ct->kv_start -= evicted;
-                    ct->kv_end = ipc->pos;
-                }
-                if (pg_receipt[0]) {
-                    if (pg_heavy && evicted >= 6000u && !saved_mem_this_turn) {
-                        snprintf(ipc->last_tool_receipt, sizeof(ipc->last_tool_receipt),
-                                 "%.580s (Heavy exploration outputs evicted — if you discovered a reusable workspace map or rules, call save_memory.)",
-                                 pg_receipt);
-                    } else {
-                        snprintf(ipc->last_tool_receipt, sizeof(ipc->last_tool_receipt), "%s", pg_receipt);
-                    }
-                }
-                pthread_mutex_unlock(&ipc->mu);
-            }
-        }
-
-        if (tool_steps > 0 && last_step_end > tool_trace_start) {
-            bool heavy_unrecorded = (tool_steps >= 4 && !saved_mem_this_turn && !kv_warn_sent);
-            if (ipc_get_pos(ipc) >= 14000u) {
-                /* High KV pressure: evict current turn immediately to preserve headroom */
-                uint32_t evicted = 0;
-                if (rpc_kv_evict(ipc, tool_trace_start, last_step_end, &evicted) && evicted > 0) {
-                    pthread_mutex_lock(&ipc->mu);
-                    shift_kv_slots_after_evict(ipc, tool_trace_start, evicted);
-                    ipc->total_tool_gc += evicted;
-                    if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
-                        ipc->turns[ipc->n_turns - 1].tool_gc_evicted += evicted;
-                        ipc->turns[ipc->n_turns - 1].kv_end = ipc->pos;
-                    }
-                    if (receipt.data && receipt.len > 0) {
-                        if (heavy_unrecorded && evicted >= 6000u) {
-                            snprintf(ipc->last_tool_receipt, sizeof(ipc->last_tool_receipt),
-                                     "%.580s (Heavy exploration outputs evicted — if you discovered a reusable workspace map or rules, call save_memory.)",
-                                     receipt.data);
-                        } else {
-                            snprintf(ipc->last_tool_receipt, sizeof(ipc->last_tool_receipt), "%s", receipt.data);
-                        }
-                    }
-                    pthread_mutex_unlock(&ipc->mu);
-                }
-            } else {
-                /* Keep current turn's verbatim tool outputs live in KV for the next follow-up turn */
-                pthread_mutex_lock(&ipc->mu);
-                ipc->has_pending_gc = true;
-                ipc->pending_gc_heavy = heavy_unrecorded;
-                ipc->pending_gc_start = tool_trace_start;
-                ipc->pending_gc_end = last_step_end;
-                ipc->pending_gc_turn_idx = ipc->n_turns - 1;
-                if (receipt.data && receipt.len > 0) {
-                    snprintf(ipc->pending_gc_receipt, sizeof(ipc->pending_gc_receipt), "%s", receipt.data);
-                } else {
-                    ipc->pending_gc_receipt[0] = '\0';
-                }
-                pthread_mutex_unlock(&ipc->mu);
-            }
-        }
+static void set_tool_receipt_locked(PrIpc *ipc, const char *receipt, bool suggest_saving) {
+    if (!receipt || !receipt[0]) return;
+    if (suggest_saving) {
+        snprintf(ipc->last_tool_receipt, sizeof(ipc->last_tool_receipt),
+                 "%.580s (Heavy exploration outputs evicted — if you discovered a reusable workspace map or rules, call save_memory.)",
+                 receipt);
+    } else {
+        snprintf(ipc->last_tool_receipt, sizeof(ipc->last_tool_receipt), "%s", receipt);
     }
-    pr_buf_free(&receipt);
+}
 
-finish:
+/* Evict the tool outputs that the previous turn left in the context */
+static void evict_previous_tool_trace(PrIpc *ipc, AgentTurn *t) {
+    char receipt[768];
+    pthread_mutex_lock(&ipc->mu);
+    uint32_t start = ipc->pending_gc_start, end = ipc->pending_gc_end;
+    int turn_idx = ipc->pending_gc_turn_idx;
+    bool heavy = ipc->pending_gc_heavy;
+    snprintf(receipt, sizeof(receipt), "%s", ipc->pending_gc_receipt);
+    bool pending = ipc->has_pending_gc && end > start && end <= ipc->pos;
+    if (pending) {
+        ipc->has_pending_gc = false;
+        ipc->pending_gc_heavy = false;
+        ipc->pending_gc_receipt[0] = '\0';
+    }
+    pthread_mutex_unlock(&ipc->mu);
+
+    uint32_t evicted = 0;
+    if (!pending || !rpc_kv_evict(ipc, start, end, &evicted) || evicted == 0) return;
+    if (t->trace_start >= end) t->trace_start -= evicted;
+    if (t->trace_end >= end)   t->trace_end -= evicted;
+    pthread_mutex_lock(&ipc->mu);
+    shift_kv_slots_after_evict(ipc, start, evicted);
+    ipc->total_tool_gc += evicted;
+    if (turn_idx >= 0 && turn_idx < ipc->n_turns && ipc->turns[turn_idx].role == PR_TURN_ASSISTANT) {
+        ipc->turns[turn_idx].tool_gc_evicted += evicted;
+    }
+    PrTurn *at = reply_turn_locked(ipc);
+    if (at) {
+        if (at->kv_start >= end) at->kv_start -= evicted;
+        at->kv_end = ipc->pos;
+    }
+    set_tool_receipt_locked(ipc, receipt, heavy && evicted >= 6000u && !t->saved_memory);
+    pthread_mutex_unlock(&ipc->mu);
+}
+
+/* 1-Turn-Lag sub-5ms tool_gc:
+ *   1. First evict the PREVIOUS turn's deferred tool trace (which stayed live in KV during
+ *      this turn so immediate follow-up questions saw exact verbatim stdout/file lines!).
+ *   2. Keep the CURRENT turn's tool trace hot for the next turn unless KV >= 14K tokens.
+ *   Skip completely if the context was lost mid-turn so stale positions are never evicted! */
+static void clean_up_tool_outputs(PrIpc *ipc, AgentTurn *t) {
+    if (!t->gc_tools || ctx_is_lost(ipc) || ipc_is_cancelled_cb(ipc)) return;
+    evict_previous_tool_trace(ipc, t);
+    if (t->tool_steps == 0 || t->trace_end <= t->trace_start) return;
+
+    bool heavy = (t->tool_steps >= 4 && !t->saved_memory && !t->warned_full);
+    if (ipc_get_pos(ipc) >= 14000u) {
+        /* High KV pressure: evict current turn immediately to preserve headroom */
+        uint32_t evicted = evict_tool_trace(ipc, t);
+        if (evicted == 0) return;
+        pthread_mutex_lock(&ipc->mu);
+        set_tool_receipt_locked(ipc, t->receipt.data, heavy && evicted >= 6000u);
+        pthread_mutex_unlock(&ipc->mu);
+        return;
+    }
+    /* Keep current turn's verbatim tool outputs live in KV for the next follow-up turn */
+    pthread_mutex_lock(&ipc->mu);
+    ipc->has_pending_gc = true;
+    ipc->pending_gc_heavy = heavy;
+    ipc->pending_gc_start = t->trace_start;
+    ipc->pending_gc_end = t->trace_end;
+    ipc->pending_gc_turn_idx = ipc->n_turns - 1;
+    snprintf(ipc->pending_gc_receipt, sizeof(ipc->pending_gc_receipt), "%s", t->receipt.data ? t->receipt.data : "");
+    pthread_mutex_unlock(&ipc->mu);
+}
+
+/* Never leave an empty reply without saying why */
+static void explain_empty_reply_locked(PrIpc *ipc) {
+    PrTurn *at = reply_turn_locked(ipc);
+    if (!at) return;
+    pr_str_clear(&at->streaming_tools);
+    if (at->text.len > 0 || ipc->cancel_requested) return;
+    uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
+    char diag[320];
+    if (ipc->pos >= (mseq > 3072u ? mseq - 3072u : mseq)) {
+        snprintf(diag, sizeof(diag),
+                 "[Turn stopped with no output — KV context is nearly full (%u / %u tokens). "
+                 "Click Compact Now (or type /compact) to free space and continue.]",
+                 ipc->pos, mseq);
+    } else if (ipc->sock_fd < 0) {
+        snprintf(diag, sizeof(diag), "[Turn stopped: disconnected from engine.]");
+    } else {
+        snprintf(diag, sizeof(diag),
+                 "[Model ended turn without a text reply (pos %u / %u; status: %s). "
+                 "Inspect Trace or run /compact.]",
+                 ipc->pos, mseq, ipc->status_msg);
+    }
+    pr_str_append(&at->text, diag, strlen(diag));
+}
+
+/* Returns false if the message never reached the engine because the chat could not be loaded */
+static bool run_user_turn(PrIpc *ipc, const AgentJob *job) {
+    pthread_mutex_lock(&ipc->mu);
+    int hist_before_turn = (ipc->n_turns >= 2) ? (ipc->n_turns - 2) : 0;
+    pthread_mutex_unlock(&ipc->mu);
+    if (!sync_session_kv(ipc, hist_before_turn)) return false;
+
+    AgentTurn t = {0};
+    if (prepare_context(ipc, hist_before_turn) &&
+        send_user_message(ipc, &t, job->user_msg, job->image_path, job->image_page)) {
+        run_agent_steps(ipc, &t);
+        clean_up_tool_outputs(ipc, &t);
+    }
+    pr_buf_free(&t.receipt);
+    return true;
+}
+
+static void *agent_worker_main(void *arg) {
+    AgentJob *job = (AgentJob *)arg;
+    PrIpc *ipc = job->ipc;
+    bool finished = job->is_compact
+        ? sync_session_kv(ipc, -1) && perform_compaction(ipc, "manual /compact", true, 0)
+        : run_user_turn(ipc, job);
     /* Commit session .prckpt synchronously BEFORE signaling UI to write session .json */
-    commit_session_ckpt_sync(ipc);
+    if (finished) commit_session_ckpt_sync(ipc);
 
     pthread_mutex_lock(&ipc->mu);
-    if (ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
-        PrTurn *at = &ipc->turns[ipc->n_turns - 1];
-        pr_str_clear(&at->streaming_tools);
-        if (at->text.len == 0 && !ipc->cancel_requested) {
-            uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
-            char diag[320];
-            if (ipc->pos >= (mseq > 3072u ? mseq - 3072u : mseq)) {
-                snprintf(diag, sizeof(diag),
-                         "[Turn stopped with no output — KV context is nearly full (%u / %u tokens). "
-                         "Click Compact Now (or type /compact) to free space and continue.]",
-                         ipc->pos, mseq);
-            } else if (ipc->sock_fd < 0) {
-                snprintf(diag, sizeof(diag), "[Turn stopped: disconnected from engine.]");
-            } else {
-                snprintf(diag, sizeof(diag),
-                         "[Model ended turn without a text reply (pos %u / %u; status: %s). "
-                         "Inspect Trace or run /compact.]",
-                         ipc->pos, mseq, ipc->status_msg);
-            }
-            pr_str_append(&at->text, diag, strlen(diag));
-        }
-    }
+    if (finished && !job->is_compact) explain_empty_reply_locked(ipc);
+    if (finished) ipc->turn_finished_flag = true;
     ipc->agent_busy = false;
     ipc->cancel_requested = false;
-    ipc->turn_finished_flag = true;
     if (ipc->sock_fd >= 0) ipc->state = PR_CONN_READY;
     pthread_mutex_unlock(&ipc->mu);
     pr_plat_wakeup(ipc->plat);
+
+    free(job->user_msg);
+    free(job->image_path);
+    free(job);
     return NULL;
 }
 
