@@ -10,6 +10,7 @@ make app build/inspect_ui build/test_app_tools build/test_app_e2e build/test_vis
 
 echo "=== 2. C11 Tool, Parser, Notes, Seatbelt, Vision-Tool & Browser-Gate Unit Tests ==="
 ./build/test_app_tools
+make test-app-context
 
 echo "=== 3. Native NDJSON Server Suite ==="
 make test-server
