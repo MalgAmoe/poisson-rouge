@@ -449,8 +449,9 @@ static bool rpc_append_ids(PrIpc *ipc, const uint32_t *ids, size_t n_ids, bool r
     PrStr resp = {0};
     bool ok = ipc_rpc_call(ipc, cmd.data, cmd.len, "ok", "append", &resp);
     pr_str_free(&cmd);
+    bool rejected = resp.data && strstr(resp.data, "\"context_overflow\"") != NULL;
     pr_str_free(&resp);
-    if (!ok) {
+    if (!ok && !rejected) {
         pthread_mutex_lock(&ipc->mu);
         mark_kv_lost_locked(ipc, "Engine error during prefill — context will resync");
         pthread_mutex_unlock(&ipc->mu);
@@ -1531,6 +1532,11 @@ static bool rpc_append_image(PrIpc *ipc, const char *path, int page, uint32_t ma
         }
         pthread_mutex_unlock(&ipc->mu);
         pr_plat_wakeup(ipc->plat);
+    } else if (!ok && resp.data && strstr(resp.data, "\"prefill_image_failed\"") != NULL) {
+        pthread_mutex_lock(&ipc->mu);
+        mark_kv_lost_locked(ipc, "Engine error during image prefill — context will resync");
+        pthread_mutex_unlock(&ipc->mu);
+        pr_plat_wakeup(ipc->plat);
     }
     pr_str_free(&resp);
     return ok;
@@ -2147,8 +2153,12 @@ static void *agent_worker_main(void *arg) {
         if (ok) {
             bool img_ok = rpc_append_image(ipc, image_path, image_page, 896u);
             if (!img_ok) {
-                /* Graceful fallback note if vision.bin isn't present on engine */
-                pr_buf_printf(&full_user, "\n[Image attachment failed to encode: %s]", image_path);
+                if (ipc_kv_lost(ipc)) {
+                    ok = false;
+                } else {
+                    /* Graceful fallback note if vision.bin isn't present on engine */
+                    pr_buf_printf(&full_user, "\n[Image attachment failed to encode: %s]", image_path);
+                }
             }
         }
         free(image_path);
@@ -2413,6 +2423,12 @@ static void *agent_worker_main(void *arg) {
                     res_ids.len = 0;
                 }
                 if (!rpc_append_image(ipc, tres.attach_image_path, tres.attach_image_page, 896u)) {
+                    if (ipc_kv_lost(ipc)) {
+                        tool_tok_failed = true;
+                        pr_buf_free(&body);
+                        pr_tool_result_free(&tres);
+                        break;
+                    }
                     const char *vfail = "\n[Error: vision encoder unavailable on engine (run make repack-vision)]";
                     if (!rpc_tokenize(ipc, vfail, strlen(vfail), &res_ids)) {
                         tool_tok_failed = true;

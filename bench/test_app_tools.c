@@ -37,10 +37,12 @@ typedef struct {
     int  saw_raw_latin1;
     int  saw_empty_tool_append;
     int  saw_gen_calls;
+    int  saw_append_calls;
     bool mode_compact_rollback_fail;
     bool mode_utf8_and_tok_fail;
     bool mode_midturn_compact_lost;
     bool mode_gen_reason_error;
+    bool mode_overflow_and_img_fail;
 } MockRestoreFailCtx;
 
 static void mock_write_all(int fd, const char *s) {
@@ -79,7 +81,18 @@ static void *mock_restore_fail_server(void *arg) {
             } else {
                 mock_write_all(cfd, "{\"ev\":\"ok\",\"op\":\"tokenize\",\"ids\":[10,11,12]}\n");
             }
+        } else if (strstr(line, "\"op\":\"append_image\"")) {
+            if (ctx->mode_overflow_and_img_fail) {
+                mock_write_all(cfd, "{\"ev\":\"err\",\"msg\":\"prefill_image_failed\"}\n");
+            } else {
+                mock_write_all(cfd, "{\"ev\":\"ok\",\"op\":\"append_image\",\"added\":10,\"img_w\":56,\"img_h\":56,\"encode_ms\":1.0,\"pos\":130}\n");
+            }
         } else if (strstr(line, "\"op\":\"append\"")) {
+            ctx->saw_append_calls++;
+            if (ctx->mode_overflow_and_img_fail && ctx->saw_append_calls == 1) {
+                mock_write_all(cfd, "{\"ev\":\"err\",\"msg\":\"context_overflow\"}\n");
+                continue;
+            }
             if (ctx->mode_utf8_and_tok_fail && strstr(line, "[11,12]")) {
                 ctx->saw_empty_tool_append++;
             }
@@ -1620,6 +1633,81 @@ int main(void) {
         assert(mctx.saw_kv_evict == 0);
         assert(mctx.saw_session_ckpt == 0);
         printf("[OK] done(reason=error) marks kv_needs_sync=true and skips tool_gc/checkpoint\n");
+    }
+
+    /* 32. context_overflow keeps KV intact; prefill_image_failed marks kv_needs_sync & stops turn */
+    {
+        char sock_p[104];
+        snprintf(sock_p, sizeof(sock_p), "/tmp/pr_mock_ov_%d.sock", (int)getpid());
+        unlink(sock_p);
+        int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        assert(lfd >= 0);
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_p);
+        assert(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+        assert(listen(lfd, 1) == 0);
+
+        MockRestoreFailCtx mctx = {0};
+        mctx.listen_fd = lfd;
+        mctx.mode_overflow_and_img_fail = true;
+
+        pthread_t sth;
+        assert(pthread_create(&sth, NULL, mock_restore_fail_server, &mctx) == 0);
+
+        PrIpc *ipc10 = calloc(1, sizeof(PrIpc));
+        assert(ipc10 != NULL);
+        pr_ipc_init(ipc10, NULL, sock_p, tmp_dir);
+        assert(pr_ipc_connect(ipc10));
+        pthread_mutex_lock(&ipc10->mu);
+        ipc10->base_initialized = true;
+        ipc10->sys_tokens = 120;
+        ipc10->pos = 120;
+        pthread_mutex_unlock(&ipc10->mu);
+
+        /* Case A: append returns context_overflow -> KV stays valid (kv_needs_sync == false) */
+        assert(pr_ipc_send_user_message(ipc10, "too long message"));
+        for (int wait_i = 0; wait_i < 200; wait_i++) {
+            pthread_mutex_lock(&ipc10->mu);
+            bool busy = ipc10->agent_busy;
+            pthread_mutex_unlock(&ipc10->mu);
+            if (!busy) break;
+            usleep(10000);
+        }
+        pthread_mutex_lock(&ipc10->mu);
+        assert(!ipc10->agent_busy);
+        assert(!ipc10->kv_needs_sync);
+        assert(ipc10->base_initialized);
+        assert(strstr(ipc10->status_msg, "context_overflow") != NULL);
+        ipc10->turn_finished_flag = false;
+        pthread_mutex_unlock(&ipc10->mu);
+
+        /* Case B: append_image returns prefill_image_failed -> kv_needs_sync == true and no generate runs */
+        char img_p[512];
+        snprintf(img_p, sizeof(img_p), "%s/chart.png", tmp_dir);
+        assert(pr_ipc_send_user_message_ex(ipc10, "describe image", img_p, 0));
+        for (int wait_i = 0; wait_i < 200; wait_i++) {
+            pthread_mutex_lock(&ipc10->mu);
+            bool busy = ipc10->agent_busy;
+            pthread_mutex_unlock(&ipc10->mu);
+            if (!busy) break;
+            usleep(10000);
+        }
+        pthread_mutex_lock(&ipc10->mu);
+        assert(!ipc10->agent_busy);
+        assert(ipc10->kv_needs_sync);
+        assert(!ipc10->base_initialized);
+        assert(strstr(ipc10->status_msg, "image prefill") != NULL);
+        pthread_mutex_unlock(&ipc10->mu);
+
+        pr_ipc_destroy(ipc10);
+        free(ipc10);
+        pthread_join(sth, NULL);
+        close(lfd);
+        unlink(sock_p);
+        assert(mctx.saw_gen_calls == 0);
+        printf("[OK] context_overflow preserves KV & prefill_image_failed marks kv_needs_sync and halts\n");
     }
 
     pr_tools_destroy(&tools);
