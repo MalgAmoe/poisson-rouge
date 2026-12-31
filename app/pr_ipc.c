@@ -2797,7 +2797,7 @@ bool pr_ipc_send_user_message_ex(PrIpc *ipc, const char *text, const char *image
     }
     if (ipc->n_turns + 2 >= PR_MAX_TURNS) {
         snprintf(ipc->status_msg, sizeof(ipc->status_msg),
-                 "Thread reached %d-turn limit — click + Thread or Fork to continue", PR_MAX_TURNS);
+                 "Thread reached %d-turn limit — click + Thread to continue", PR_MAX_TURNS);
         pthread_mutex_unlock(&ipc->mu);
         pr_plat_wakeup(ipc->plat);
         return false;

@@ -86,6 +86,8 @@ void pr_editor_free(PrEditor *ed);
 bool pr_editor_load_file(PrEditor *ed, const char *abs_path, const char *rel_path, int jump_line);
 bool pr_editor_save(PrEditor *ed);
 bool pr_editor_save_force(PrEditor *ed);
+bool pr_editor_save_conflict_copy(PrEditor *ed, char *out_path, size_t out_cap);
+bool pr_editor_reload_from_disk(PrEditor *ed);
 void pr_editor_insert_text(PrEditor *ed, const char *utf8, size_t len);
 
 /* Poll disk mtime (~1 Hz) and auto-save dirty buffers after idle; returns true if disk changed */

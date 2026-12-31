@@ -184,6 +184,51 @@ bool pr_editor_save_force(PrEditor *ed) {
     return pr_editor_save_impl(ed, true);
 }
 
+bool pr_editor_save_conflict_copy(PrEditor *ed, char *out_path, size_t out_cap) {
+    if (out_path && out_cap > 0) out_path[0] = '\0';
+    if (!ed || !ed->abs_path[0] || !ed->buf || ed->read_only) return false;
+
+    const char *slash = strrchr(ed->abs_path, '/');
+    const char *dot = strrchr(ed->abs_path, '.');
+    if (dot && slash && dot < slash) dot = NULL;
+
+    char dst[1120];
+    for (int attempt = 0; attempt < 100; attempt++) {
+        char suf[24];
+        if (attempt == 0) snprintf(suf, sizeof(suf), ".conflict");
+        else              snprintf(suf, sizeof(suf), ".conflict-%d", attempt);
+        if (dot) {
+            size_t stem_len = (size_t)(dot - ed->abs_path);
+            snprintf(dst, sizeof(dst), "%.*s%s%s", (int)stem_len, ed->abs_path, suf, dot);
+        } else {
+            snprintf(dst, sizeof(dst), "%s%s", ed->abs_path, suf);
+        }
+        if (access(dst, F_OK) != 0) break;
+    }
+
+    char tmp[1160];
+    snprintf(tmp, sizeof(tmp), "%s.prtmp.%d", dst, (int)getpid());
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return false;
+    bool ok = (ed->len == 0 || fwrite(ed->buf, 1, ed->len, f) == ed->len);
+    if (fclose(f) != 0) ok = false;
+    if (!ok) { unlink(tmp); return false; }
+    if (rename(tmp, dst) != 0) { unlink(tmp); return false; }
+    ed->dirty = false;
+    if (out_path && out_cap > 0) snprintf(out_path, out_cap, "%s", dst);
+    return true;
+}
+
+bool pr_editor_reload_from_disk(PrEditor *ed) {
+    if (!ed || !ed->abs_path[0]) return false;
+    char abs_copy[1024], rel_copy[256];
+    snprintf(abs_copy, sizeof(abs_copy), "%s", ed->abs_path);
+    snprintf(rel_copy, sizeof(rel_copy), "%s", ed->rel_path);
+    ed->dirty = false;
+    ed->conflict_on_disk = false;
+    return pr_editor_load_file(ed, abs_copy, rel_copy, 0);
+}
+
 bool pr_editor_tick(PrEditor *ed, double now_sec) {
     if (!ed || !ed->abs_path[0]) return false;
     /* Auto-save after 1.5s idle when user modified the note (refuses if disk changed concurrently) */
@@ -336,7 +381,10 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
                 bool alt   = (e->mods & PR_MOD_ALT) != 0;
                 bool ctrl  = (e->mods & PR_MOD_CTRL) != 0;
                 if (e->key == PR_KEY_S && cmd) {
-                    if (!ed->read_only && pr_editor_save_force(ed)) ev_out->saved = true;
+                    if (!ed->read_only) {
+                        bool saved = ed->conflict_on_disk ? pr_editor_save_force(ed) : pr_editor_save(ed);
+                        if (saved) ev_out->saved = true;
+                    }
                     ui->events_taken[i] = true;
                 } else if (e->key == PR_KEY_Z && cmd) {
                     if (!ed->read_only && ed->n_undo > 0) {

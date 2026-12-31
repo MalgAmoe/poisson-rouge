@@ -469,7 +469,7 @@ void pr_app_open_file(PrApp *app, const char *abs_path, const char *display_titl
 
 static bool app_block_if_busy(PrApp *app, const char *action) {
     pthread_mutex_lock(&app->ipc.mu);
-    bool busy = app->ipc.agent_busy;
+    bool busy = app->ipc.agent_busy || app->ipc.turn_finished_flag;
     if (busy && action) {
         snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg), "Stop Nano before %s", action);
     }
@@ -494,6 +494,14 @@ static void app_set_workspace(PrApp *app, const char *new_path) {
     if (!app || !new_path || !new_path[0]) return;
     if (app_block_if_busy(app, "switching workspace")) return;
     if (app->editor.dirty && !pr_editor_save(&app->editor)) return;
+    /* Persist and clear the outgoing vault's thread before switching so chats never cross vaults */
+    if (!app->sessions.is_quick_ask && app->ipc.n_turns > 0) {
+        char old_ckpt[1024] = {0};
+        if (pr_sessions_save_active(&app->sessions, &app->ipc, old_ckpt, sizeof(old_ckpt)) && old_ckpt[0]) {
+            pr_ipc_checkpoint(&app->ipc, old_ckpt);
+        }
+    }
+    pr_ipc_reset(&app->ipc);
     strncpy(app->workspace_root, new_path, sizeof(app->workspace_root) - 1);
     app->workspace_root[sizeof(app->workspace_root) - 1] = '\0';
     app->n_expanded_dirs = 0;
@@ -2017,9 +2025,19 @@ static void vrule_text_toolbar(PrApp *app, PrRect hdr, PrRect clip, float *io_rx
     float save_w = (app->editor.read_only || app->editor.conflict_on_disk) ? 58.0f : 48.0f;
     if (pr_ui_button(ui, pr_ui_hash("fv_save"), pr_rect(rx - save_w, by0, rx, by1), clip,
                      save_lbl, app->editor.dirty || app->editor.conflict_on_disk)) {
-        if (!app->editor.read_only && pr_editor_save_force(&app->editor)) app->vault_idx.dirty = true;
+        if (!app->editor.read_only) {
+            bool ok = app->editor.conflict_on_disk ? pr_editor_save_force(&app->editor)
+                                                   : pr_editor_save(&app->editor);
+            if (ok) app->vault_idx.dirty = true;
+        }
     }
-    rx -= (save_w + 8.0f);
+    rx -= (save_w + 6.0f);
+    if (app->editor.conflict_on_disk) {
+        if (pr_ui_button(ui, pr_ui_hash("fv_reload"), pr_rect(rx - 54.0f, by0, rx, by1), clip, "Reload", false)) {
+            if (pr_editor_reload_from_disk(&app->editor)) app->vault_idx.dirty = true;
+        }
+        rx -= 60.0f;
+    }
     if (app->editor.is_markdown) {
         static const char *MODE_LBLS[3] = { "Edit", "Split", "Preview" };
         static const PrEditMode MODE_VALS[3] = { PR_EDIT_SOURCE, PR_EDIT_SPLIT, PR_EDIT_PREVIEW };
@@ -3791,7 +3809,12 @@ static void draw_file_modal(PrApp *app) {
                 snprintf(app->file_modal_err, sizeof(app->file_modal_err), "Could not create folder (check path)");
             }
         } else if (app->file_modal_kind == PR_FMODAL_RENAME && val[0]) {
-            if (app->editor.dirty) (void)pr_editor_save(&app->editor);
+            if (app->editor.dirty && !pr_editor_save(&app->editor)) {
+        char cpath[1120] = {0};
+        if (pr_editor_save_conflict_copy(&app->editor, cpath, sizeof(cpath))) {
+            fprintf(stderr, "[pr_app] saved conflicted editor buffer to %s\n", cpath);
+        }
+    }
             const char *sl = strrchr(app->file_modal_target, '/');
             char dst_rel[768];
             if (sl) {
@@ -4333,7 +4356,12 @@ void pr_app_destroy(PrApp *app) {
     if (flush_sess && !app->sessions.is_quick_ask) {
         (void)pr_sessions_save_active(&app->sessions, &app->ipc, NULL, 0);
     }
-    if (app->editor.dirty) (void)pr_editor_save(&app->editor);
+    if (app->editor.dirty && !pr_editor_save(&app->editor)) {
+        char cpath[1120] = {0};
+        if (pr_editor_save_conflict_copy(&app->editor, cpath, sizeof(cpath))) {
+            fprintf(stderr, "[pr_app] saved conflicted editor buffer to %s\n", cpath);
+        }
+    }
     pr_editor_free(&app->editor);
     pr_vault_index_free(&app->vault_idx);
     pr_ipc_destroy(&app->ipc);

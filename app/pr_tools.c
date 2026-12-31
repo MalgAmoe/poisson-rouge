@@ -2120,18 +2120,24 @@ static void record_read_stamp(PrTools *t, const char *abs_p) {
     t->read_stamps[slot].size       = (size_t)st.st_size;
 }
 
-static bool check_read_stamp_fresh(const PrTools *t, const char *abs_p) {
-    if (!t || !abs_p || !abs_p[0]) return true;
+/* Return 1 if fresh read stamp exists, 0 if no stamp, -1 if file changed since stamp */
+static int inspect_read_stamp(const PrTools *t, const char *abs_p) {
+    if (!t || !abs_p || !abs_p[0]) return 0;
     for (int i = 0; i < PR_MAX_READ_STAMPS; i++) {
         if (t->read_stamps[i].abs_path[0] && strcmp(t->read_stamps[i].abs_path, abs_p) == 0) {
             struct stat st;
-            if (stat(abs_p, &st) != 0) return false;
-            return ((int64_t)st.st_mtimespec.tv_sec  == t->read_stamps[i].mtime_sec &&
-                    (int64_t)st.st_mtimespec.tv_nsec == t->read_stamps[i].mtime_nsec &&
-                    (size_t)st.st_size               == t->read_stamps[i].size);
+            if (stat(abs_p, &st) != 0) return -1;
+            bool match = ((int64_t)st.st_mtimespec.tv_sec  == t->read_stamps[i].mtime_sec &&
+                          (int64_t)st.st_mtimespec.tv_nsec == t->read_stamps[i].mtime_nsec &&
+                          (size_t)st.st_size               == t->read_stamps[i].size);
+            return match ? 1 : -1;
         }
     }
-    return true;
+    return 0;
+}
+
+static bool check_read_stamp_fresh(const PrTools *t, const char *abs_p) {
+    return inspect_read_stamp(t, abs_p) >= 0;
 }
 
 static void read_file_range(PrTools *t, const char *rel, int start_line, int end_line,
@@ -2601,16 +2607,29 @@ static void exec_write_file(PrTools *t, const char *args_json, PrToolResult *res
         goto done;
     }
 
-    /* Optimistic concurrent-edit guard on existing files: refuse to clobber edits made since last read */
+    /* Guard existing files: require Nano to have read (or created) the file in this session,
+     * and refuse to clobber if it changed on disk since then. */
     struct stat ex_st;
-    if (stat(abs_p, &ex_st) == 0 && S_ISREG(ex_st.st_mode) && !check_read_stamp_fresh(t, abs_p)) {
-        res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "write(%s) -> changed on disk", norm_rel);
-        pr_buf_printf(&res->output,
-                      "Error: '%s' was modified on disk since you last read it. "
-                      "Call read_file(\"%s\") to inspect the latest contents before overwriting.",
-                      norm_rel, norm_rel);
-        goto done;
+    if (stat(abs_p, &ex_st) == 0 && S_ISREG(ex_st.st_mode)) {
+        int rs = inspect_read_stamp(t, abs_p);
+        if (rs == 0) {
+            res->ok = false;
+            snprintf(res->summary, sizeof(res->summary), "write(%s) -> unread file", norm_rel);
+            pr_buf_printf(&res->output,
+                          "Error: '%s' already exists on disk and has not been read yet. "
+                          "Call read_file(\"%s\") first before overwriting.",
+                          norm_rel, norm_rel);
+            goto done;
+        }
+        if (rs < 0) {
+            res->ok = false;
+            snprintf(res->summary, sizeof(res->summary), "write(%s) -> changed on disk", norm_rel);
+            pr_buf_printf(&res->output,
+                          "Error: '%s' was modified on disk since you last read it. "
+                          "Call read_file(\"%s\") to inspect the latest contents before overwriting.",
+                          norm_rel, norm_rel);
+            goto done;
+        }
     }
 
     if (!write_atomic_file(abs_p, content_arg.data ? content_arg.data : "", content_arg.len)) {

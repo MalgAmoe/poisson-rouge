@@ -864,6 +864,24 @@ int main(void) {
         assert(!r.ok && strstr(r.output.data, "modified on disk") != NULL);
         pr_tool_result_free(&r);
 
+        /* #4b write_file refuses to overwrite an existing file Nano has NEVER read */
+        char unread_p[512];
+        snprintf(unread_p, sizeof(unread_p), "%s/unread_existing.txt", tmp_dir);
+        FILE *uf = fopen(unread_p, "wb");
+        assert(uf != NULL);
+        fprintf(uf, "precious user content\n");
+        fclose(uf);
+        exec_helper(&tools, "write_file", "{\"path\":\"unread_existing.txt\",\"content\":\"wiped\"}", &r);
+        assert(!r.ok && strstr(r.output.data, "has not been read yet") != NULL);
+        pr_tool_result_free(&r);
+        /* After read_file, write_file succeeds */
+        exec_helper(&tools, "read_file", "{\"path\":\"unread_existing.txt\"}", &r);
+        assert(r.ok && strstr(r.output.data, "precious user content") != NULL);
+        pr_tool_result_free(&r);
+        exec_helper(&tools, "write_file", "{\"path\":\"unread_existing.txt\",\"content\":\"updated\\n\"}", &r);
+        assert(r.ok);
+        pr_tool_result_free(&r);
+
         /* #7 write_file through symlinked folder escaping workspace MUST be blocked */
         char outside_dir[512], link_dir[512], escaped_f[512];
         snprintf(outside_dir, sizeof(outside_dir), "/tmp/pr_outside_%d", (int)getpid());

@@ -887,6 +887,56 @@ int main(int argc, char **argv) {
         if (!run_scenario(plat, out_dir, SCENARIOS[i], scale)) failed++;
     }
 
+    /* Editor conflict, reload, conflict-copy, and >2 MiB read-only unit assertions */
+    if (strcmp(only, "all") == 0) {
+        char ed_dir[512], ed_note[600], ed_big[600], conflict_out[1120];
+        snprintf(ed_dir, sizeof(ed_dir), "%s/ed_conflict_check", out_dir);
+        mkdir(ed_dir, 0755);
+        snprintf(ed_note, sizeof(ed_note), "%s/note.md", ed_dir);
+        FILE *ef = fopen(ed_note, "wb");
+        if (ef) { fprintf(ef, "initial\n"); fclose(ef); }
+
+        PrEditor ed;
+        pr_editor_init(&ed);
+        if (!pr_editor_load_file(&ed, ed_note, "note.md", 0)) failed++;
+        pr_editor_insert_text(&ed, "user ", 5);
+        /* Simulate Nano modifying the file on disk while user buffer is dirty */
+        ef = fopen(ed_note, "wb");
+        if (ef) { fprintf(ef, "nano edit on disk\n"); fclose(ef); }
+        /* First save MUST refuse & flag conflict_on_disk without overwriting disk */
+        if (pr_editor_save(&ed) || !ed.conflict_on_disk) {
+            fprintf(stderr, "[inspect_ui] FAIL editor conflict guard: expected save refusal + conflict flag\n");
+            failed++;
+        }
+        /* Conflict copy preserves user's edits safely on quit */
+        if (!pr_editor_save_conflict_copy(&ed, conflict_out, sizeof(conflict_out)) ||
+            strstr(conflict_out, "note.conflict.md") == NULL || access(conflict_out, R_OK) != 0) {
+            fprintf(stderr, "[inspect_ui] FAIL editor conflict copy: '%s'\n", conflict_out);
+            failed++;
+        }
+        /* Reload from disk clears conflict and restores Nano's disk content */
+        if (!pr_editor_reload_from_disk(&ed) || ed.conflict_on_disk || ed.dirty ||
+            strstr(ed.buf, "nano edit on disk") == NULL) {
+            fprintf(stderr, "[inspect_ui] FAIL editor reload_from_disk\n");
+            failed++;
+        }
+        /* >2 MiB file opens read-only and refuses edits & saves */
+        snprintf(ed_big, sizeof(ed_big), "%s/big_3m.txt", ed_dir);
+        ef = fopen(ed_big, "wb");
+        if (ef) {
+            char blk[4096];
+            memset(blk, 'x', sizeof(blk));
+            for (int k = 0; k < 600; k++) fwrite(blk, 1, sizeof(blk), ef); /* ~2.4 MiB */
+            fclose(ef);
+        }
+        if (!pr_editor_load_file(&ed, ed_big, "big_3m.txt", 0) || !ed.read_only || !ed.truncated_on_load ||
+            pr_editor_save(&ed) || pr_editor_save_force(&ed)) {
+            fprintf(stderr, "[inspect_ui] FAIL editor >2 MiB read-only guard\n");
+            failed++;
+        }
+        pr_editor_free(&ed);
+    }
+
     pr_plat_destroy(plat);
     if (ran == 0) {
         fprintf(stderr, "[inspect_ui] Unknown scenario: %s\n", only);
