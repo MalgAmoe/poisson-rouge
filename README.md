@@ -15,7 +15,7 @@ Both are written in C and Objective-C with Metal, with no third-party libraries.
 
 ## Requirements
 
-- An Apple M5 Mac with 32 GB of memory. This is the only machine it has been tuned and measured on.
+- An Apple M5 Mac with 32 GB of memory. This is the only machine it has been tuned and measured on. It doesn't use the extra memory of a bigger Mac yet: the app keeps at most about 14 GB of the model's experts in memory.
 - macOS 26 and Xcode.
 - About 115 GB of free disk space: 59 GB for the original model and 54 GB for the converted one. The engine only needs the converted model and `tekken.json` from the original.
 - To get the model: Python 3, [`uv`](https://docs.astral.sh/uv/) and the Hugging Face `hf` command.
