@@ -1,6 +1,7 @@
 // Poisson Rouge — Native Metal + CoreText Markdown Editor & Live Preview
 
 #include "pr_editor.h"
+#include "pr_fs.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -146,32 +147,26 @@ bool pr_editor_load_file(PrEditor *ed, const char *abs_path, const char *rel_pat
 
 static bool pr_editor_save_impl(PrEditor *ed, bool force) {
     if (!ed || !ed->abs_path[0] || !ed->buf || ed->read_only) return false;
-    struct stat cur_st;
-    bool has_cur = (stat(ed->abs_path, &cur_st) == 0 && S_ISREG(cur_st.st_mode));
-    if (!force && has_cur && ed->disk_mtime != 0 &&
-        (cur_st.st_mtime != ed->disk_mtime ||
-         (int64_t)cur_st.st_mtimespec.tv_nsec != ed->disk_mtime_nsec ||
-         (size_t)cur_st.st_size != ed->disk_size)) {
+    PrFileStamp exp = {
+        .valid = (!force && ed->disk_mtime != 0),
+        .mtime_sec = ed->disk_mtime,
+        .mtime_nsec = ed->disk_mtime_nsec,
+        .size = ed->disk_size,
+    };
+    PrFileStamp new_st = {0};
+    PrWriteStatus wst = pr_fs_write_atomic(ed->abs_path, ed->buf, ed->len, false,
+                                           exp.valid ? &exp : NULL, &new_st);
+    if (wst == PR_WRITE_CONFLICT) {
         ed->conflict_on_disk = true;
         return false;
     }
-
-    char tmp[1120];
-    snprintf(tmp, sizeof(tmp), "%s.prtmp.%d", ed->abs_path, (int)getpid());
-    FILE *f = fopen(tmp, "wb");
-    if (!f) return false;
-    bool ok = (ed->len == 0 || fwrite(ed->buf, 1, ed->len, f) == ed->len);
-    if (fclose(f) != 0) ok = false;
-    if (!ok) { unlink(tmp); return false; }
-    if (has_cur) (void)chmod(tmp, cur_st.st_mode & 0777);
-    if (rename(tmp, ed->abs_path) != 0) { unlink(tmp); return false; }
+    if (wst != PR_WRITE_OK) return false;
     ed->dirty = false;
     ed->conflict_on_disk = false;
-    struct stat st;
-    if (stat(ed->abs_path, &st) == 0) {
-        ed->disk_mtime = st.st_mtime;
-        ed->disk_mtime_nsec = (int64_t)st.st_mtimespec.tv_nsec;
-        ed->disk_size = (size_t)st.st_size;
+    if (new_st.valid) {
+        ed->disk_mtime = new_st.mtime_sec;
+        ed->disk_mtime_nsec = new_st.mtime_nsec;
+        ed->disk_size = new_st.size;
     }
     return true;
 }
@@ -206,14 +201,9 @@ bool pr_editor_save_conflict_copy(PrEditor *ed, char *out_path, size_t out_cap) 
         if (access(dst, F_OK) != 0) break;
     }
 
-    char tmp[1160];
-    snprintf(tmp, sizeof(tmp), "%s.prtmp.%d", dst, (int)getpid());
-    FILE *f = fopen(tmp, "wb");
-    if (!f) return false;
-    bool ok = (ed->len == 0 || fwrite(ed->buf, 1, ed->len, f) == ed->len);
-    if (fclose(f) != 0) ok = false;
-    if (!ok) { unlink(tmp); return false; }
-    if (rename(tmp, dst) != 0) { unlink(tmp); return false; }
+    if (pr_fs_write_atomic(dst, ed->buf, ed->len, false, NULL, NULL) != PR_WRITE_OK) {
+        return false;
+    }
     ed->dirty = false;
     if (out_path && out_cap > 0) snprintf(out_path, out_cap, "%s", dst);
     return true;

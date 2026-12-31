@@ -1848,7 +1848,8 @@ static bool perform_compaction(PrIpc *ipc, const char *reason, bool is_manual, i
 static bool commit_session_ckpt_sync(PrIpc *ipc) {
     char ckpt[1024] = {0};
     pthread_mutex_lock(&ipc->mu);
-    if (!ipc->ephemeral_session && ipc->active_ckpt_path[0] && ipc->pos > 0 && ipc->sock_fd >= 0) {
+    if (!ipc->ephemeral_session && !ipc->kv_needs_sync &&
+        ipc->active_ckpt_path[0] && ipc->pos > 0 && ipc->sock_fd >= 0) {
         snprintf(ckpt, sizeof(ckpt), "%s", ipc->active_ckpt_path);
     }
     pthread_mutex_unlock(&ipc->mu);
@@ -2345,8 +2346,19 @@ static void *agent_worker_main(void *arg) {
     /* 1-Turn-Lag sub-5ms tool_gc:
      *   1. First evict the PREVIOUS turn's deferred tool trace (which stayed live in KV during
      *      this turn so immediate follow-up questions saw exact verbatim stdout/file lines!).
-     *   2. Keep the CURRENT turn's tool trace hot for the next turn unless KV >= 14K tokens. */
-    if (gc_tools && !ipc_is_cancelled_cb(ipc)) {
+     *   2. Keep the CURRENT turn's tool trace hot for the next turn unless KV >= 14K tokens.
+     *   Skip completely if live KV was lost mid-turn (kv_needs_sync) so stale positions are never evicted! */
+    bool kv_lost = false;
+    pthread_mutex_lock(&ipc->mu);
+    kv_lost = ipc->kv_needs_sync;
+    if (kv_lost) {
+        ipc->has_pending_gc = false;
+        ipc->pending_gc_heavy = false;
+        ipc->pending_gc_receipt[0] = '\0';
+    }
+    pthread_mutex_unlock(&ipc->mu);
+
+    if (gc_tools && !kv_lost && !ipc_is_cancelled_cb(ipc)) {
         bool do_prev_gc = false;
         bool pg_heavy = false;
         uint32_t pg_start = 0, pg_end = 0;

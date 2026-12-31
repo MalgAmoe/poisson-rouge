@@ -1,10 +1,14 @@
 #include <assert.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
+#include "pr_fs.h"
 #include "pr_tools.h"
 #include "pr_vault.h"
 #include "pr_sessions.h"
@@ -21,6 +25,75 @@ static void exec_helper(PrTools *t, const char *name, const char *args_json, PrT
     tc.complete = true;
     pr_tools_execute(t, &tc, out);
     pr_tool_call_free(&tc);
+}
+
+typedef struct {
+    int  listen_fd;
+    char sess_ckpt_path[512];
+    int  saw_kv_evict;
+    int  saw_session_ckpt;
+    int  saw_restore_fail;
+} MockRestoreFailCtx;
+
+static void mock_write_all(int fd, const char *s) {
+    size_t n = strlen(s), off = 0;
+    while (off < n) {
+        ssize_t w = write(fd, s + off, n - off);
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+}
+
+static void *mock_restore_fail_server(void *arg) {
+    MockRestoreFailCtx *ctx = (MockRestoreFailCtx *)arg;
+    int cfd = accept(ctx->listen_fd, NULL, NULL);
+    if (cfd < 0) return NULL;
+
+    FILE *rf = fdopen(cfd, "r");
+    if (!rf) { close(cfd); return NULL; }
+    char line[8192];
+    uint32_t pos = 15000;
+    while (fgets(line, sizeof(line), rf)) {
+        if (strstr(line, "\"op\":\"status\"")) {
+            char resp[256];
+            snprintf(resp, sizeof(resp), "{\"ev\":\"status\",\"pos\":%u,\"max_seq\":65536,\"phys_mib\":100.0,\"pressure\":1}\n", pos);
+            mock_write_all(cfd, resp);
+        } else if (strstr(line, "\"op\":\"tokenize\"")) {
+            mock_write_all(cfd, "{\"ev\":\"ok\",\"op\":\"tokenize\",\"ids\":[10,11,12]}\n");
+        } else if (strstr(line, "\"op\":\"append\"")) {
+            if (strstr(line, "\"reset\":true")) pos = 120;
+            else pos += 30;
+            char resp[160];
+            snprintf(resp, sizeof(resp), "{\"ev\":\"ok\",\"op\":\"append\",\"added\":30,\"pos\":%u,\"ms\":1.0}\n", pos);
+            mock_write_all(cfd, resp);
+        } else if (strstr(line, "\"op\":\"generate\"")) {
+            mock_write_all(cfd,
+                "{\"ev\":\"tok\",\"id\":9,\"cls\":\"tool\",\"s\":\"[TOOL_CALLS]save_memory[ARGS]{\\\"name\\\":\\\"fail-mem\\\",\\\"content\\\":\\\"durable body\\\",\\\"load\\\":true}\"}\n");
+            pos += 20;
+            char resp[256];
+            snprintf(resp, sizeof(resp),
+                     "{\"ev\":\"done\",\"reason\":\"eos\",\"pos\":%u,\"generated\":20,\"think_toks\":0,\"think_gc_evicted\":0,\"tok_s\":20.0,\"hits\":10,\"misses\":0,\"spec_proposed\":0,\"spec_accepted\":0,\"phys_mib\":100.0,\"pressure\":1}\n",
+                     pos);
+            mock_write_all(cfd, resp);
+        } else if (strstr(line, "\"op\":\"checkpoint\"")) {
+            if (ctx->sess_ckpt_path[0] && strstr(line, ctx->sess_ckpt_path)) {
+                ctx->saw_session_ckpt++;
+            }
+            char resp[160];
+            snprintf(resp, sizeof(resp), "{\"ev\":\"ok\",\"op\":\"checkpoint\",\"pos\":%u}\n", pos);
+            mock_write_all(cfd, resp);
+        } else if (strstr(line, "\"op\":\"kv_save\"")) {
+            mock_write_all(cfd, "{\"ev\":\"ok\",\"op\":\"kv_save\",\"tokens\":119,\"ms\":1.0}\n");
+        } else if (strstr(line, "\"op\":\"restore\"")) {
+            ctx->saw_restore_fail++;
+            mock_write_all(cfd, "{\"ev\":\"err\",\"msg\":\"simulated_restore_fail\"}\n");
+        } else if (strstr(line, "\"op\":\"kv_evict\"")) {
+            ctx->saw_kv_evict++;
+            mock_write_all(cfd, "{\"ev\":\"ok\",\"op\":\"kv_evict\",\"evicted\":10,\"pos\":110}\n");
+        }
+    }
+    fclose(rf);
+    return NULL;
 }
 
 int main(void) {
@@ -964,6 +1037,105 @@ int main(void) {
         pr_tools_destroy(&tools_reinit);
 
         printf("[OK] data-loss, security & functional regression suite (#1,#3,#4,#7,#9,#10,#11,#12)\n");
+    }
+
+    /* 23. Shared pr_fs_write_atomic (mode preservation, conflict refusal, clean temp removal on failure) */
+    {
+        char fp[512];
+        snprintf(fp, sizeof(fp), "%s/atomic_shared.sh", tmp_dir);
+        PrFileStamp st1 = {0}, st2 = {0};
+        assert(pr_fs_write_atomic(fp, "#!/bin/sh\necho v1\n", 18, true, NULL, &st1) == PR_WRITE_OK);
+        assert(st1.valid && st1.size == 18);
+        assert(chmod(fp, 0751) == 0);
+        assert(pr_fs_stat_stamp(fp, &st1));
+
+        /* Overwrite with matching stamp succeeds and preserves 0751 permissions */
+        assert(pr_fs_write_atomic(fp, "#!/bin/sh\necho v2!\n", 19, false, &st1, &st2) == PR_WRITE_OK);
+        assert(st2.valid && st2.size == 19);
+        struct stat ast;
+        assert(stat(fp, &ast) == 0 && (ast.st_mode & 0777) == 0751);
+
+        /* Overwrite with stale stamp st1 MUST return PR_WRITE_CONFLICT and leave v2 intact */
+        assert(pr_fs_write_atomic(fp, "CLOBBER", 7, false, &st1, NULL) == PR_WRITE_CONFLICT);
+        FILE *cf = fopen(fp, "rb");
+        assert(cf != NULL);
+        char verify[64] = {0};
+        size_t nr = fread(verify, 1, sizeof(verify) - 1, cf);
+        fclose(cf);
+        assert(nr == 19 && strcmp(verify, "#!/bin/sh\necho v2!\n") == 0);
+
+        /* Writing to a non-existent directory with create_parents=false fails cleanly with PR_WRITE_IO_ERR */
+        char bad_fp[512];
+        snprintf(bad_fp, sizeof(bad_fp), "%s/no_such_dir/file.txt", tmp_dir);
+        assert(pr_fs_write_atomic(bad_fp, "x", 1, false, NULL, NULL) == PR_WRITE_IO_ERR);
+
+        printf("[OK] shared pr_fs_write_atomic (mode bits, conflict refusal, error handling)\n");
+    }
+
+    /* 24. Mid-turn .prkv restore failure skips stale tool_gc evictions and session checkpoint overwrite */
+    {
+        char sock_p[104];
+        snprintf(sock_p, sizeof(sock_p), "/tmp/pr_mock_rf_%d.sock", (int)getpid());
+        unlink(sock_p);
+        int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        assert(lfd >= 0);
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_p);
+        assert(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+        assert(listen(lfd, 1) == 0);
+
+        MockRestoreFailCtx mctx = {0};
+        mctx.listen_fd = lfd;
+        snprintf(mctx.sess_ckpt_path, sizeof(mctx.sess_ckpt_path), "%s/sess_guard_test.prckpt", tmp_dir);
+
+        pthread_t sth;
+        assert(pthread_create(&sth, NULL, mock_restore_fail_server, &mctx) == 0);
+
+        PrIpc *ipc3 = calloc(1, sizeof(PrIpc));
+        assert(ipc3 != NULL);
+        pr_ipc_init(ipc3, NULL, sock_p, tmp_dir);
+        assert(pr_ipc_connect(ipc3));
+
+        /* Pretend base state + a previous turn's deferred pending_gc exist at stale positions */
+        pthread_mutex_lock(&ipc3->mu);
+        ipc3->base_initialized = true;
+        ipc3->sys_tokens = 2500;
+        ipc3->pos = 15000;
+        ipc3->has_pending_gc = true;
+        ipc3->pending_gc_start = 40;
+        ipc3->pending_gc_end = 90; /* <= 120 so stale tool_gc WOULD fire if unguarded! */
+        ipc3->pending_gc_turn_idx = 0;
+        pthread_mutex_unlock(&ipc3->mu);
+        pr_ipc_set_session_ckpt(ipc3, mctx.sess_ckpt_path);
+
+        assert(pr_ipc_send_user_message(ipc3, "save memory and trigger restore fail"));
+        for (int wait_i = 0; wait_i < 200; wait_i++) {
+            pthread_mutex_lock(&ipc3->mu);
+            bool busy = ipc3->agent_busy;
+            pthread_mutex_unlock(&ipc3->mu);
+            if (!busy) break;
+            usleep(10000);
+        }
+
+        pthread_mutex_lock(&ipc3->mu);
+        assert(!ipc3->agent_busy);
+        assert(ipc3->kv_needs_sync);
+        assert(!ipc3->has_pending_gc);
+        assert(!ipc3->last_ckpt_ok);
+        pthread_mutex_unlock(&ipc3->mu);
+
+        pr_ipc_destroy(ipc3);
+        free(ipc3);
+        pthread_join(sth, NULL);
+        close(lfd);
+        unlink(sock_p);
+
+        assert(mctx.saw_restore_fail == 1);
+        assert(mctx.saw_kv_evict == 0);
+        assert(mctx.saw_session_ckpt == 0);
+        printf("[OK] mid-turn .prkv restore failure skips stale tool_gc and session ckpt overwrite\n");
     }
 
     pr_tools_destroy(&tools);

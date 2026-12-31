@@ -1,6 +1,7 @@
 // Poisson Rouge — Persistent Project Threads + Ephemeral Quick Ask Store
 
 #include "pr_sessions.h"
+#include "pr_fs.h"
 #include "pr_vault.h"
 
 #include <ctype.h>
@@ -260,16 +261,11 @@ bool pr_sessions_save_active(PrSessionStore *st, PrIpc *ipc, char *out_ckpt_path
     st->last_saved_n_turns = ipc->n_turns;
     pthread_mutex_unlock(&ipc->mu);
 
-    char jpath[1024], tmp[1040];
+    char jpath[1024];
     sess_json_path(st, st->active_id, jpath, sizeof(jpath));
-    snprintf(tmp, sizeof(tmp), "%s.tmp", jpath);
-    FILE *f = fopen(tmp, "wb");
-    if (!f) { pr_buf_free(&sb); return false; }
-    bool ok = (fwrite(sb.data, 1, sb.len, f) == sb.len);
-    fclose(f);
+    PrWriteStatus wst = pr_fs_write_atomic(jpath, sb.data ? sb.data : "", sb.len, false, NULL, NULL);
     pr_buf_free(&sb);
-    if (!ok) { unlink(tmp); return false; }
-    if (rename(tmp, jpath) != 0) return false;
+    if (wst != PR_WRITE_OK) return false;
 
     if (out_ckpt_path && ckpt_cap > 0) {
         pr_sessions_ckpt_path(st, st->active_id, out_ckpt_path, ckpt_cap);

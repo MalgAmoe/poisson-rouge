@@ -3920,7 +3920,7 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
             char ckpt[1024] = {0};
             bool need_fallback_ckpt = false;
             pthread_mutex_lock(&app->ipc.mu);
-            need_fallback_ckpt = !app->ipc.last_ckpt_ok;
+            need_fallback_ckpt = (!app->ipc.last_ckpt_ok && !app->ipc.kv_needs_sync);
             app->ipc.last_ckpt_ok = false;
             pthread_mutex_unlock(&app->ipc.mu);
             if (pr_sessions_save_active(&app->sessions, &app->ipc, ckpt, sizeof(ckpt)) &&

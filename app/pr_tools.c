@@ -1,6 +1,7 @@
 #define _DARWIN_C_SOURCE 1
 
 #include "pr_tools.h"
+#include "pr_fs.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -2314,28 +2315,7 @@ static void exec_more(PrTools *t, PrToolResult *res) {
 }
 
 static bool write_atomic_file(const char *abs_path, const char *data, size_t len) {
-    /* Ensure parent directory exists */
-    char parent[1024];
-    snprintf(parent, sizeof(parent), "%s", abs_path);
-    char *sl = strrchr(parent, '/');
-    if (sl && sl != parent) {
-        *sl = '\0';
-        mkdir_p(parent);
-    }
-
-    struct stat orig_st;
-    bool has_orig = (stat(abs_path, &orig_st) == 0 && S_ISREG(orig_st.st_mode));
-
-    char tmp[1100];
-    snprintf(tmp, sizeof(tmp), "%s.prtmp.%d", abs_path, (int)getpid());
-    FILE *fp = fopen(tmp, "wb");
-    if (!fp) return false;
-    bool ok = (len == 0) || (fwrite(data, 1, len, fp) == len);
-    if (fclose(fp) != 0) ok = false;
-    if (!ok) { unlink(tmp); return false; }
-    if (has_orig) (void)chmod(tmp, orig_st.st_mode & 0777);
-    if (rename(tmp, abs_path) != 0) { unlink(tmp); return false; }
-    return true;
+    return pr_fs_write_atomic(abs_path, data, len, true, NULL, NULL) == PR_WRITE_OK;
 }
 
 static void build_simple_diff(const char *rel, int start_line, const char *old_s, const char *new_s, PrBuf *out) {
@@ -2420,6 +2400,13 @@ static void exec_edit_file(PrTools *t, const char *args_json, PrToolResult *res)
                       norm_rel, (double)est.st_size / (1024.0 * 1024.0));
         goto done;
     }
+
+    PrFileStamp before_edit = {
+        .valid = true,
+        .mtime_sec = est.st_mtime,
+        .mtime_nsec = (int64_t)est.st_mtimespec.tv_nsec,
+        .size = (size_t)est.st_size,
+    };
 
     size_t flen = 0;
     char *content = read_entire_file(abs_p, 8 * 1024 * 1024, &flen);
@@ -2524,10 +2511,22 @@ static void exec_edit_file(PrTools *t, const char *args_json, PrToolResult *res)
     pr_buf_append(&updated, new_s, new_arg.len);
     pr_buf_append(&updated, match_start + match_len, flen - prefix_len - match_len);
 
-    bool wrote = write_atomic_file(abs_p, updated.data ? updated.data : "", updated.len);
+    PrWriteStatus wst = pr_fs_write_atomic(abs_p, updated.data ? updated.data : "", updated.len,
+                                           true, &before_edit, NULL);
     free(content);
 
-    if (!wrote) {
+    if (wst == PR_WRITE_CONFLICT) {
+        free(old_span);
+        pr_buf_free(&updated);
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "edit(%s) -> changed on disk", norm_rel);
+        pr_buf_printf(&res->output,
+                      "Error: '%s' was modified on disk while editing. "
+                      "Call read_file(\"%s\") to inspect the latest contents before retrying.",
+                      norm_rel, norm_rel);
+        goto done;
+    }
+    if (wst != PR_WRITE_OK) {
         free(old_span);
         pr_buf_free(&updated);
         res->ok = false;
@@ -2609,6 +2608,7 @@ static void exec_write_file(PrTools *t, const char *args_json, PrToolResult *res
 
     /* Guard existing files: require Nano to have read (or created) the file in this session,
      * and refuse to clobber if it changed on disk since then. */
+    PrFileStamp exp_stamp = {0};
     struct stat ex_st;
     if (stat(abs_p, &ex_st) == 0 && S_ISREG(ex_st.st_mode)) {
         int rs = inspect_read_stamp(t, abs_p);
@@ -2630,9 +2630,24 @@ static void exec_write_file(PrTools *t, const char *args_json, PrToolResult *res
                           norm_rel, norm_rel);
             goto done;
         }
+        exp_stamp.valid = true;
+        exp_stamp.mtime_sec = ex_st.st_mtime;
+        exp_stamp.mtime_nsec = (int64_t)ex_st.st_mtimespec.tv_nsec;
+        exp_stamp.size = (size_t)ex_st.st_size;
     }
 
-    if (!write_atomic_file(abs_p, content_arg.data ? content_arg.data : "", content_arg.len)) {
+    PrWriteStatus wst = pr_fs_write_atomic(abs_p, content_arg.data ? content_arg.data : "", content_arg.len,
+                                           true, exp_stamp.valid ? &exp_stamp : NULL, NULL);
+    if (wst == PR_WRITE_CONFLICT) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "write(%s) -> changed on disk", norm_rel);
+        pr_buf_printf(&res->output,
+                      "Error: '%s' was modified on disk since you last read it. "
+                      "Call read_file(\"%s\") to inspect the latest contents before overwriting.",
+                      norm_rel, norm_rel);
+        goto done;
+    }
+    if (wst != PR_WRITE_OK) {
         res->ok = false;
         snprintf(res->summary, sizeof(res->summary), "write(%s) -> failed", norm_rel);
         pr_buf_printf(&res->output, "Error: could not write '%s': %s", norm_rel, strerror(errno));
