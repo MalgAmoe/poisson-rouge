@@ -568,6 +568,14 @@ static void s_mode_then_open(void) {
     open_chat(A); expect("msg-A3", "A1 A2 A3");
     reopen(A); /* starts read-write again */ expect("msg-A4", "A1 A2 A3 A4");
 }
+static void s_open_then_mode(void) {
+    new_chat("B", NULL); expect("msg-B1", "B1");
+    open_chat(A); pr_ipc_set_read_only(g_ipc, true);
+    expect("msg-A3", "A1 A2 A3");
+    if (!pr_ipc_sleep_engine(g_ipc)) fail("sleep", "refused", "accepted");
+    open_chat(A); pr_ipc_set_tools_enabled(g_ipc, false); wake_nano();
+    expect("msg-A4", "A1 A2 A3 A4");
+}
 static void s_mode_during_reply(void) {
     break_next("generate", 0, F_WAIT_FOR_STOP); send_msg("msg-A3");
     for (int i = 0; i < 5000 && !atomic_load(&F.waiting_for_stop); i++) usleep(1000);
@@ -632,6 +640,7 @@ static const struct { const char *name; void (*run)(void); } SCENARIOS[] = {
     { "unpin after a compaction was undone", s_pin_compact_undone },
     { "images survive sleep and an idle crash", s_sleep_keeps_image },
     { "read-only switched, then another chat opened", s_mode_then_open },
+    { "chat opened, then read-only or tools switched", s_open_then_mode },
     { "read-only switched during a reply", s_mode_during_reply },
     { "fork after stop while reading", s_fork_after_stop },
     { "fork a chat that is not loaded yet", s_fork_not_loaded },
