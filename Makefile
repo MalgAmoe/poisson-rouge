@@ -2,8 +2,8 @@
 # Always uses Apple Clang (`xcrun clang`) so macOS 26.2 SDK / Metal 4 / ARC work cleanly.
 
 CC       := xcrun clang
-METAL    := xcrun -sdk macosx metal
-METALLIB := xcrun -sdk macosx metallib
+METAL    := xcrun metal
+METALLIB := xcrun metallib
 
 BUILD     := build
 RUN_BIN    = $(if $(filter /%,$(1)),$(1),./$(1))

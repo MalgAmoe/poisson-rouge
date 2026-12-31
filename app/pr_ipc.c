@@ -1352,7 +1352,11 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
     } else if (strcmp(ev.data, "err") == 0) {
         if (!ipc->agent_busy) ipc->state = PR_CONN_READY;
         json_get_str(line, "msg", &msg);
-        snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Engine error: %s", msg.data ? msg.data : "unknown");
+        if (msg.data && strcmp(msg.data, "flush_pending_failed") == 0) {
+            mark_kv_lost_locked(ipc, "Engine error flushing pending token — context will resync");
+        } else {
+            snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Engine error: %s", msg.data ? msg.data : "unknown");
+        }
         if (ipc->rpc_waiting) {
             pr_str_clear(&ipc->rpc_last_line);
             pr_str_append(&ipc->rpc_last_line, line, strlen(line));

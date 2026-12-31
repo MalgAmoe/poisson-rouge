@@ -46,6 +46,7 @@ typedef struct {
     bool mode_gen_reason_error;
     bool mode_overflow_and_img_fail;
     bool mode_replay_skip_oversized;
+    bool mode_flush_pending_fail;
 } MockRestoreFailCtx;
 
 static void mock_write_all(int fd, const char *s) {
@@ -170,6 +171,10 @@ static void *mock_restore_fail_server(void *arg) {
                 mock_write_all(cfd, resp);
             }
         } else if (strstr(line, "\"op\":\"checkpoint\"")) {
+            if (ctx->mode_flush_pending_fail) {
+                mock_write_all(cfd, "{\"ev\":\"err\",\"msg\":\"flush_pending_failed\"}\n");
+                continue;
+            }
             if (ctx->sess_ckpt_path[0] && strstr(line, ctx->sess_ckpt_path)) {
                 ctx->saw_session_ckpt++;
             }
@@ -1822,6 +1827,58 @@ int main(void) {
         pr_ipc_destroy(ipc12);
         free(ipc12);
         printf("[OK] sync_session_kv skips oversized turns & .prckpt LRU prunes oldest beyond 3\n");
+    }
+
+    /* 34. Engine flush_pending_failed error marks kv_needs_sync=true & clears mounts (Rule 6) */
+    {
+        char sock_p[104];
+        snprintf(sock_p, sizeof(sock_p), "/tmp/pr_mock_fpf_%d.sock", (int)getpid());
+        unlink(sock_p);
+        int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        assert(lfd >= 0);
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_p);
+        assert(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+        assert(listen(lfd, 1) == 0);
+
+        MockRestoreFailCtx mctx = {0};
+        mctx.listen_fd = lfd;
+        mctx.mode_flush_pending_fail = true;
+        pthread_t sth;
+        assert(pthread_create(&sth, NULL, mock_restore_fail_server, &mctx) == 0);
+
+        PrIpc *ipc13 = calloc(1, sizeof(PrIpc));
+        assert(ipc13 != NULL);
+        pr_ipc_init(ipc13, NULL, sock_p, tmp_dir);
+        assert(pr_ipc_connect(ipc13));
+        pthread_mutex_lock(&ipc13->mu);
+        ipc13->base_initialized = true;
+        ipc13->kv_needs_sync = false;
+        ipc13->pos = 500;
+        pthread_mutex_unlock(&ipc13->mu);
+
+        assert(pr_ipc_checkpoint(ipc13, "/tmp/unused_fpf.prckpt"));
+        for (int wait_i = 0; wait_i < 100; wait_i++) {
+            pthread_mutex_lock(&ipc13->mu);
+            bool lost = ipc13->kv_needs_sync;
+            pthread_mutex_unlock(&ipc13->mu);
+            if (lost) break;
+            usleep(10000);
+        }
+        pthread_mutex_lock(&ipc13->mu);
+        assert(ipc13->kv_needs_sync);
+        assert(!ipc13->base_initialized);
+        assert(strstr(ipc13->status_msg, "flushing pending token") != NULL);
+        pthread_mutex_unlock(&ipc13->mu);
+
+        pr_ipc_destroy(ipc13);
+        free(ipc13);
+        pthread_join(sth, NULL);
+        close(lfd);
+        unlink(sock_p);
+        printf("[OK] flush_pending_failed marks kv_needs_sync=true & invalidates damaged KV\n");
     }
 
     pr_tools_destroy(&tools);

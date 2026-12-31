@@ -95,7 +95,7 @@ Zero-dependency **C11 + ARC Objective-C + Metal + CoreText** desktop application
 - **Companion Tools & Context Hygiene (`pr_tools.c`, `pr_ipc.c`)**:
   - Workspace-scoped core: `list_dir`, universal `file_map` (code symbols, CSV headers/samples, JSON/YAML/TOML keys, Markdown headings + evenly sampled landmarks), bounded `grep` (single-file POSIX `<regex.h>` Match Density Map + directory line-trimmed per-file/global caps + `glob` filter), leaner `read_file` + byte-offset mid-line `more()`, `[upto]` `edit_file` (with sub-second `mtime` concurrent-edit guard + post-edit line-shift context), `write_file`, foreground/background `bash`, macOS Seatbelt-sandboxed `run_python`, native `view_image`, dynamic workspace memory (`save_memory`, `load_memory`, `unload_memory`, `list_memories`), `pin_file`/`unpin_file`, and `read_tool_output(id)` spill reader.
   - Automatic & manual `/compact` (`80%` / `84%` / overflow trigger) with `.prckpt` rollback safety, `[TOOL_CALLS]` stop guard, verbatim recent tail, visible inline `COMPACTED HANDOFF` card (never wipes chat UI), and pre-compaction transcript spill retrievable via `read_tool_output(id)`.
-- **Headless 6-Gate Verification (`verify_app.sh`, `tools/inspect_ui.c`)**: Builds with 0 warnings, runs 30 C11 unit tests (`bench/test_app_tools.c`), NDJSON server suite, live Metal AF_UNIX E2E (`bench/test_app_e2e.c`), 24 headless offscreen Metal Retina UI scenarios with geometry assertions, and Pixtral vision parity (`tools/test_vision_parity.py`).
+- **Headless 6-Gate Verification (`verify_app.sh`, `tools/inspect_ui.c`)**: Builds with 0 warnings, runs C11 unit & concurrency tests (`bench/test_app_tools.c`), NDJSON server suite, live Metal AF_UNIX E2E (`bench/test_app_e2e.c`), 24 headless offscreen Metal Retina UI scenarios with geometry assertions, and Pixtral vision parity (`tools/test_vision_parity.py`).
 
 ---
 
@@ -139,14 +139,6 @@ poisson-rouge/
 
 ---
 
-## 8. Engineering Invariants (Rules 1–7)
+## 8. Engineering Invariants
 
-All code in `app/` and `src/` must preserve these seven invariants:
-
-1. **Never overwrite a file that changed since it was read.** Use `pr_fs_write_atomic` with an expected `PrFileStamp` and require a fresh read/load stamp in the current chat before modifying existing files or memories (`read_stamps` reset on new chat and thread load).
-2. **Never save partial data as if it were complete.** Write/copy through `pr_fs_write_atomic` / `pr_fs_copy_file_atomic` (temp file + checked `fwrite`/`fclose`/`chmod`/`rename`, preserving mode bits), check `fclose != 0` on binary `.prckpt`/`.prkv`/`.prstate` saves, and reject oversized inputs before truncating.
-3. **Never ignore a failed save or restore.** Check every save, copy, checkpoint, and restore; abort destructive actions (switch vault, rename, send, restart) or mark `kv_needs_sync = true` and surface the error.
-4. **Only one thread may change conversation state at a time.** Hold `ipc->mu` around `turns[]`, `pos`, `sock_fd`, and `tools` mounts; block UI resets, workspace switches, sleeps, and mount toggles while `agent_busy` (and `turn_finished_flag` for state transitions); wake `ipc_reader_main` with `shutdown(SHUT_RDWR)` before closing `sock_fd` after `pthread_join`.
-5. **Quitting mid-reply drops the running turn, never user edits.** `applicationWillTerminate:` runs idempotent `pr_app_destroy`, saving dirty editor buffers or writing a `.conflict` copy if the disk changed.
-6. **Separate "rejected cleanly" from "damaged state" on errors.** Pre-mutation rejections (e.g. `context_overflow`, missing `vision.bin`) leave live KV intact and show the original error; mid-mutation failures (partial checkpoint restore, `prefill_failed`, `prefill_image_failed`, `generate` `reason:"error"`, async Metal IO error) reset/invalidate damaged state immediately and signal resync.
-7. **Validate and normalize strictly at boundaries.** Reject truncated/corrupt model files (`experts.bin`, `.prckpt`) at load time unless an explicit test flag (`--allow-missing-experts`) is passed; sanitize invalid UTF-8 to U+FFFD (`\xEF\xBF\xBD`), apply EXIF/PDF orientation with full-canvas scaling, and never ignore `rpc_tokenize` failures.
+All seven engineering invariants (file safety, atomic persistence, checked saves/restores, single-writer conversation locking, quit preservation, clean-rejection vs. damaged-state recovery, and strict boundary validation) and verification commands are maintained in [AGENTS.md](AGENTS.md).

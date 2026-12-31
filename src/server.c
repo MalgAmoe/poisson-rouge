@@ -867,14 +867,22 @@ static void server_reset_on_error(PrServer *s) {
     s->has_pending_tok = false;
 }
 
-static bool flush_pending_tok(PrServer *s) {
+static bool flush_pending_tok(PrServer *s, const char **out_err) {
+    if (out_err) *out_err = NULL;
     if (!s->has_pending_tok) return true;
-    if (pr_model_pos(s->m) >= pr_model_max_seq(s->m)) return false;
-    if (!pr_model_forward_token(s->m, s->pending_tok, NULL, NULL)) {
-        server_reset_on_error(s);
+    if (pr_model_pos(s->m) >= pr_model_max_seq(s->m)) {
+        if (out_err) *out_err = "context_overflow";
         return false;
     }
-    if (!hist_push(s, s->pending_tok)) return false;
+    if (!pr_model_forward_token(s->m, s->pending_tok, NULL, NULL)) {
+        server_reset_on_error(s);
+        if (out_err) *out_err = "flush_pending_failed";
+        return false;
+    }
+    if (!hist_push(s, s->pending_tok)) {
+        if (out_err) *out_err = "oom";
+        return false;
+    }
     s->has_pending_tok = false;
     return true;
 }
@@ -1568,9 +1576,10 @@ static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
     } else {
         /* Stateful mode: flush any pending token from previous generate() first */
         if (s->has_pending_tok) {
-            if (!flush_pending_tok(s)) {
+            const char *ferr = NULL;
+            if (!flush_pending_tok(s, &ferr)) {
                 s->active_client = NULL;
-                send_err(s, c, cmd->req_id_raw, "context_overflow");
+                send_err(s, c, cmd->req_id_raw, ferr ? ferr : "flush_pending_failed");
                 return;
             }
         }
@@ -1630,7 +1639,11 @@ static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
         /* Native think_budget enforcement: inject [/THINK] cleanly inside the decode loop */
         if (cmd->has_think_budget && chan == CHAN_THINK && !tt.think_closed &&
             tt.think_toks >= cmd->think_budget) {
-            if (!flush_pending_tok(s)) { reason = "context_limit"; break; }
+            const char *ferr = NULL;
+            if (!flush_pending_tok(s, &ferr)) {
+                reason = (ferr && strcmp(ferr, "flush_pending_failed") == 0) ? "error" : "context_limit";
+                break;
+            }
             uint32_t close_tid = (uint32_t)s->think_close_id;
             emit_token_event(s, c, cmd->req_id_raw, close_tid, &chan, &u8);
             s->pending_tok     = close_tid;
@@ -1801,7 +1814,7 @@ static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
     if (!gen_error && cmd->gc_think && tt.think_start_pos != UINT32_MAX && tt.think_end_pos != UINT32_MAX &&
         tt.think_end_pos > tt.think_start_pos) {
         if (pr_model_pos(s->m) < tt.think_end_pos && s->has_pending_tok) {
-            (void)flush_pending_tok(s);
+            (void)flush_pending_tok(s, NULL);
         }
         if (tt.think_end_pos <= pr_model_pos(s->m) &&
             pr_model_kv_evict_range(s->m, tt.think_start_pos, tt.think_end_pos)) {
@@ -1874,8 +1887,9 @@ static void handle_checkpoint(PrServer *s, Client *c, const JsonCmd *cmd) {
         send_err(s, c, cmd->req_id_raw, "checkpoint_requires_path_or_name");
         return;
     }
-    if (!flush_pending_tok(s)) {
-        send_err(s, c, cmd->req_id_raw, "flush_pending_failed");
+    const char *ferr = NULL;
+    if (!flush_pending_tok(s, &ferr)) {
+        send_err(s, c, cmd->req_id_raw, ferr ? ferr : "flush_pending_failed");
         return;
     }
     double t0 = now_ms();
@@ -1943,9 +1957,12 @@ static void handle_kv_evict(PrServer *s, Client *c, const JsonCmd *cmd) {
         if (cur_pos >= pr_model_max_seq(s->m) && cmd->end <= cur_pos) {
             /* Context is full: evict first to free slots, then flush pending_tok. */
             defer_flush = true;
-        } else if (!flush_pending_tok(s)) {
-            send_err(s, c, cmd->req_id_raw, "flush_pending_failed");
-            return;
+        } else {
+            const char *ferr = NULL;
+            if (!flush_pending_tok(s, &ferr)) {
+                send_err(s, c, cmd->req_id_raw, ferr ? ferr : "flush_pending_failed");
+                return;
+            }
         }
     }
     double t0 = now_ms();
@@ -1961,7 +1978,7 @@ static void handle_kv_evict(PrServer *s, Client *c, const JsonCmd *cmd) {
         s->hist_len -= evicted;
     }
     if (defer_flush && s->has_pending_tok) {
-        (void)flush_pending_tok(s);
+        (void)flush_pending_tok(s, NULL);
     }
 
     StrBuf sb;
@@ -1979,8 +1996,9 @@ static void handle_kv_save(PrServer *s, Client *c, const JsonCmd *cmd) {
         send_err(s, c, cmd->req_id_raw, "kv_save_requires_start_end_path");
         return;
     }
-    if (!flush_pending_tok(s)) {
-        send_err(s, c, cmd->req_id_raw, "flush_pending_failed");
+    const char *ferr = NULL;
+    if (!flush_pending_tok(s, &ferr)) {
+        send_err(s, c, cmd->req_id_raw, ferr ? ferr : "flush_pending_failed");
         return;
     }
     double t0 = now_ms();
@@ -2006,8 +2024,9 @@ static void handle_kv_mount(PrServer *s, Client *c, const JsonCmd *cmd) {
         send_err(s, c, cmd->req_id_raw, "kv_mount_requires_path");
         return;
     }
-    if (!flush_pending_tok(s)) {
-        send_err(s, c, cmd->req_id_raw, "flush_pending_failed");
+    const char *ferr = NULL;
+    if (!flush_pending_tok(s, &ferr)) {
+        send_err(s, c, cmd->req_id_raw, ferr ? ferr : "flush_pending_failed");
         return;
     }
     double t0 = now_ms();
@@ -2055,7 +2074,12 @@ static void handle_top(PrServer *s, Client *c, const JsonCmd *cmd) {
             s->hist_len = cmd->n_ids;
         }
     } else {
-        if (!flush_pending_tok(s) || !pr_model_has_logits(s->m)) {
+        const char *ferr = NULL;
+        if (!flush_pending_tok(s, &ferr)) {
+            send_err(s, c, cmd->req_id_raw, ferr ? ferr : "flush_pending_failed");
+            return;
+        }
+        if (!pr_model_has_logits(s->m)) {
             send_err(s, c, cmd->req_id_raw, "no_logits_append_first");
             return;
         }
