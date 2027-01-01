@@ -41,7 +41,7 @@ Verified from upstream [docs/params.json](docs/params.json) (`60,861` tensors; o
 | Tier | Contents | Daily-Driver Size (`128K`, `chunks=48`) | Strategy |
 | --- | --- | --- | --- |
 | **Tier 1: Pinned Trunk** | `trunk.bin` (surgical FP4-F16 `ffn,gdp` + MXFP8 `lm_head` + BF16/MXFP8 SparseMQA/indexer/routers/norms) | **`2.85 GiB`** (`4.77 GiB` MXFP8 / `7.85 GiB` BF16) | Single Mach VM zero-copy `MTLBuffer` (`newBufferWithBytesNoCopy`), never evicted |
-| **Tier 2: Dynamic Expert Cache** | Hot subset of `14,336` native MXFP4 experts (`44.625 GiB` on SSD) | **`11.95 GiB`** (`48` × `255 MiB` = `3,840` slots, elastic up to `56`) | Path A (`vm_allocate` + `MTLIOCommandQueue` + Clock-LFU `freq >>= 1` + `57 KiB` `gpuAddress` table); shrinks in `5 ms` on `MEMORYPRESSURE` |
+| **Tier 2: Dynamic Expert Cache** | Hot subset of `14,336` native MXFP4 experts (`44.625 GiB` on SSD) | **`11.95 GiB`** (`48` × `255 MiB` = `3,840` slots, elastic up to `56`) | Path A (`vm_allocate` + `MTLIOCommandQueue` + fewest recent uses evicted first, uses halve every `96` tokens and are remembered after eviction + `57 KiB` `gpuAddress` table); shrinks in `5 ms` on `MEMORYPRESSURE` |
 | **Tier 3: Scratch & Prefill Ring** | Ephemeral activations + `2×48`-slot double-buffered prefill ring (`306 MiB`) + `28.1 MiB` WY-GDP scratch | **`~0.45 GiB`** | Isolates large prompt scans from Tier 2 (`0` decode evictions); independent `MTLSharedEvent` per ring half |
 | **Tier 4: Recurrent & KV State** | 32 GDP FP32 states (`30.2 MiB`) + 8 SparseMQA FP16 KV caches (`10 KiB/tok`) | **`1.28 GiB`** at `128K` | Persisted on demand to content-addressed `.prstate` v3 files (`trunk_fingerprint`-validated) |
 

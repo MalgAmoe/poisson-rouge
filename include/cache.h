@@ -13,7 +13,6 @@ typedef struct {
     uint32_t     initial_chunks;      /* Each chunk = 80 slots = 255 MiB */
     uint32_t     max_chunks;
     uint32_t     min_chunks;
-    uint32_t     age_interval_tokens; /* Clock-LFU freq >>= 1 interval */
     uint64_t     io_scratch_cap_bytes;
     PrIOPriority io_priority;
     const char  *experts_path;
@@ -60,7 +59,7 @@ bool pr_cache_acquire_layer(
 
 void pr_cache_release_layer(PrExpertCache *cache, const PrLayerAcquire *acq);
 
-/* Advance token counter (triggers Clock-LFU periodic aging) */
+/* Call after each token: recent uses fade with every token */
 void pr_cache_on_token_done(PrExpertCache *cache);
 
 /* Acquire up to PR_ACTIVE_EXPERTS_PER_TOK experts into the Tier 3 prefill ring buffer
@@ -82,7 +81,7 @@ bool pr_cache_acquire_prefill_layer(
 bool pr_cache_pin_if_resident(
     PrExpertCache *cache,
     uint32_t       expert_id,
-    bool           touch_lfu,
+    bool           count_use, /* false when reading a prompt: only writing decides what stays */
     uint64_t      *out_gpu_addr,
     PrMetalBuf   **out_chunk_buf,
     int32_t       *out_packed

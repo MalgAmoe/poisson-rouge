@@ -1,4 +1,4 @@
-/* Loads experts on one thread while another shrinks and grows the cache, and checks that
+/* Checks which experts the cache keeps, then loads experts on one thread while another shrinks and grows the cache, and checks that
  * every slot returned by pr_cache_acquire_layer holds the expert that was asked for. */
 #include "cache.h"
 
@@ -58,6 +58,57 @@ static bool expert_is_right(const PrLayerAcquire *acq, uint32_t i, uint32_t expe
     return false;
 }
 
+static bool use(PrExpertCache *c, uint32_t expert, uint32_t times) {
+    bool ok = true;
+    for (uint32_t i = 0; i < times; i++) {
+        PrLayerAcquire acq;
+        ok &= pr_cache_acquire_layer(c, &expert, 1, false, &acq);
+        if (ok) pr_cache_release_layer(c, &acq);
+    }
+    return ok;
+}
+
+static bool is_cached(PrExpertCache *c, uint32_t expert) {
+    int32_t packed;
+    if (!pr_cache_pin_if_resident(c, expert, false, NULL, NULL, &packed)) return false;
+    pr_cache_unpin_packed(c, packed);
+    return true;
+}
+
+/* One chunk, no file: only the choice of what to evict */
+static bool keeps_the_right_experts(PrMetalCtx *mctx) {
+    enum { SLOTS = PR_SLOTS_PER_CHUNK, X = 1000, NEW = 2000 };
+    PrCacheConfig cfg = { .initial_chunks = 1, .max_chunks = 1, .min_chunks = 1 };
+
+    /* X is evicted after 5 uses. Back for 4 more it has 9, and the others have 8. */
+    PrExpertCache *c = pr_cache_create(mctx, &cfg);
+    if (!c) return false;
+    bool ok = use(c, X, 5);
+    for (uint32_t e = 0; e < SLOTS - 1; e++) ok &= use(c, e, 8);
+    ok &= use(c, NEW, 8);
+    ok &= use(c, NEW + 1, 8);
+    bool evicted = !is_cached(c, X);
+    ok &= use(c, X, 4);
+    ok &= use(c, NEW + 2, 8);
+    bool remembered = is_cached(c, X);
+    pr_cache_destroy(c);
+
+    /* 10 uses long ago are worth less than 2 recent ones */
+    c = pr_cache_create(mctx, &cfg);
+    if (!c) return false;
+    ok &= use(c, X, 10);
+    for (int t = 0; t < 400; t++) pr_cache_on_token_done(c);
+    for (uint32_t e = 0; e < SLOTS - 1; e++) ok &= use(c, e, 2);
+    ok &= use(c, NEW, 1);
+    bool faded = !is_cached(c, X);
+    pr_cache_destroy(c);
+
+    ok = ok && evicted && remembered && faded;
+    printf("[%s] cache choice: evicted %d, remembered after eviction %d, old uses fade %d\n",
+           ok ? "PASS" : "FAIL", evicted, remembered, faded);
+    return ok;
+}
+
 int main(int argc, char **argv) {
     if (argc != 4) {
         fprintf(stderr, "Usage: %s <kernels.metallib> <temp experts file> <seconds>\n", argv[0]);
@@ -65,18 +116,22 @@ int main(int argc, char **argv) {
     }
     const char *path = argv[2];
     int seconds = atoi(argv[3]);
+    PrMetalCtx *mctx = pr_metal_init(argv[1]);
+    if (!mctx || !keeps_the_right_experts(mctx)) {
+        pr_metal_destroy(mctx);
+        return 1;
+    }
     if (!write_experts(path)) {
         perror(path);
         remove(path);
         return 1;
     }
 
-    PrMetalCtx *mctx = pr_metal_init(argv[1]);
     PrCacheConfig cfg = {
         .initial_chunks = CHUNKS, .max_chunks = CHUNKS, .min_chunks = 1,
-        .age_interval_tokens = 128, .io_scratch_cap_bytes = 64u << 20, .experts_path = path,
+        .io_scratch_cap_bytes = 64u << 20, .experts_path = path,
     };
-    g_cache = mctx ? pr_cache_create(mctx, &cfg) : NULL;
+    g_cache = pr_cache_create(mctx, &cfg);
     pthread_t thread;
     if (!g_cache || pthread_create(&thread, NULL, pressure_main, NULL) != 0) {
         fprintf(stderr, "[FAIL] cache stress: setup failed\n");

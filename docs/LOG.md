@@ -343,3 +343,18 @@ When several tokens were processed together, the experts were added up as they f
 | Reading | `5.0–5.7 s` | `5.1–5.9 s` |
 
 The times after the change vary too much to rule out a small slowdown. Reading takes up to `189 MB` more for the slots (`30 KB` per token, at most `6,144` tokens at once), freed afterwards. `make test-server` checks the same thing on the small synthetic model.
+
+### M14 — The Cache Remembers Experts It Evicted (Real 95.2B)
+
+Clock-LFU forgot an expert's use count when it evicted it, so a returning expert started at `1` and was soon evicted again. The count now survives eviction and halves every `96` tokens.
+
+The first two rows are two questions about a folder of notes, asked one after the other with the normal settings (`48–56` chunks, drafting on), one run per rule. Both rules wrote the same answers. The last two rows are `300` tokens of Redis `t_zset.c` fed one at a time, without drafting, after reading `1,000`:
+
+| | Clock-LFU | Recent uses remembered |
+| --- | --- | --- |
+| Question 1, `901` tokens | `14.1 tok/s`, `64%` in RAM | `15.4 tok/s`, `78%` in RAM |
+| Question 2, `632` tokens | `12.6 tok/s`, `58%` in RAM | `13.9 tok/s`, `68%` in RAM |
+| Redis, run 1 | `65.2 ms/token`, `83.3%` in RAM | `66.0 ms/token`, `87.3%` in RAM |
+| Redis, run 2 | `63.1 ms/token`, `85.2%` in RAM | `63.2 ms/token`, `87.4%` in RAM |
+
+About `10%` faster when answering with tools, no gain on one continuous text where most experts were already in RAM. Logits over `150` scored tokens are byte-identical to M13. `make test-cache-stress` checks that evicted experts are remembered and that old uses fade.

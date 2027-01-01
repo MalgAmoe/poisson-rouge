@@ -776,7 +776,7 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         a->kv_end = 2560;
         const char *md_ans =
             "## Tier-2 Expert Cache Summary\n\n"
-            "Poisson Rouge uses **Mach VM slabs** (`255 MiB` chunks) with *Clock-LFU* eviction:\n\n"
+            "Poisson Rouge uses **Mach VM slabs** (`255 MiB` chunks) with *least-used* eviction:\n\n"
             "- **Zero-copy mapping:** `vm_allocate` + `newBufferWithBytesNoCopy`\n"
             "  - Async SSD loads via `MTLIOCommandQueue` (`7.54 GB/s`)\n"
             "- **Memory politeness:** shrinks in `5 ms` on macOS pressure\n\n"
@@ -786,7 +786,7 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
             "| Tier | Size | Strategy |\n"
             "| --- | --- | --- |\n"
             "| **Tier 1** | `2.85 GiB` | Pinned FP4-F16 trunk |\n"
-            "| **Tier 2** | `11.95 GiB` | 48 chunks, Clock-LFU |\n"
+            "| **Tier 2** | `11.95 GiB` | 48 chunks, least used out first |\n"
             "| **Tier 4** | `1.28 GiB` | GDP FP32 + FP16 KV |\n\n"
             "```c\n"
             "typedef struct {\n"

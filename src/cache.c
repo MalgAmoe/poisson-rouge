@@ -1,5 +1,6 @@
 #include "cache.h"
 
+#include <math.h>
 #include <mach/mach_time.h>
 #include <os/lock.h>
 #include <stdio.h>
@@ -35,7 +36,6 @@ typedef enum {
 typedef struct {
     int32_t  expert_id;
     uint8_t  state;
-    uint8_t  freq;      /* Saturating 8-bit aging LFU counter */
     uint16_t pin_count;
     uint64_t last_tick;
 } SlotMeta;
@@ -73,6 +73,7 @@ struct PrExpertCache {
     SlabChunk      chunks[PR_MAX_CHUNKS];
     int32_t        expert_to_slot[PR_TOTAL_EXPERTS]; /* 57 KiB flat table */
     uint32_t       lifetime_hits[PR_TOTAL_EXPERTS];  /* Warm-start frequency table (57 KiB) */
+    double         use_score[PR_TOTAL_EXPERTS];      /* See count_use_locked; kept after eviction */
 
     uint32_t       live_chunks;
     uint32_t       target_chunks;
@@ -83,6 +84,20 @@ struct PrExpertCache {
 
     PrCacheStats   stats;
 };
+
+/* An expert's recent uses count half as much after this many tokens */
+#define PR_USE_HALF_LIFE 96.0
+
+static double recent_uses_locked(const PrExpertCache *c, uint32_t eid) {
+    return exp2(c->use_score[eid] - (double)c->token_count / PR_USE_HALF_LIFE);
+}
+
+/* The score is log2(recent uses) + now / half-life. All experts fade at the same rate, so
+ * scores keep their order as time passes and only change when an expert is used. */
+static void count_use_locked(PrExpertCache *c, uint32_t eid) {
+    c->use_score[eid] = log2(recent_uses_locked(c, eid) + 1.0) +
+                        (double)c->token_count / PR_USE_HALF_LIFE;
+}
 
 static bool alloc_chunk_locked(PrExpertCache *c, uint32_t cid) {
     SlabChunk *ch = &c->chunks[cid];
@@ -130,7 +145,6 @@ static void finalize_chunk_release(PrExpertCache *c, uint32_t cid) {
         }
         ch->slots[i].expert_id = -1;
         ch->slots[i].state = SLOT_DEAD;
-        ch->slots[i].freq = 0;
     }
     ch->live_slots = 0;
 
@@ -168,10 +182,10 @@ PrExpertCache *pr_cache_create(PrMetalCtx *mctx, const PrCacheConfig *cfg) {
         c->cfg.initial_chunks = c->cfg.max_chunks;
     }
     if (c->cfg.min_chunks == 0) c->cfg.min_chunks = 1;
-    if (c->cfg.age_interval_tokens == 0) c->cfg.age_interval_tokens = 256;
 
     for (uint32_t i = 0; i < PR_TOTAL_EXPERTS; i++) {
         c->expert_to_slot[i] = -1;
+        c->use_score[i] = -INFINITY; /* never used */
     }
 
     c->io_event            = pr_metal_event_create(mctx);
@@ -228,7 +242,7 @@ void pr_cache_destroy(PrExpertCache *c) {
 static bool pick_victim_locked(PrExpertCache *c, uint32_t *out_cid, uint32_t *out_sid) {
     bool found = false;
     uint32_t best_cid = 0, best_sid = 0;
-    uint8_t  best_freq = 255;
+    double   best_score = INFINITY;
     uint64_t best_tick = UINT64_MAX;
 
     /* First pass: prefer any SLOT_EMPTY across live chunks starting from clock hand */
@@ -250,21 +264,22 @@ static bool pick_victim_locked(PrExpertCache *c, uint32_t *out_cid, uint32_t *ou
         }
     }
 
-    /* Second pass: scan for lowest (freq, last_tick) (Clock-LFU with aging) */
+    /* Second pass: the expert with the fewest recent uses, then the oldest */
     for (uint32_t cid = 0; cid < PR_MAX_CHUNKS; cid++) {
         SlabChunk *ch = &c->chunks[cid];
         if (!ch->allocated || ch->draining) continue;
         for (uint32_t sid = 0; sid < PR_SLOTS_PER_CHUNK; sid++) {
             SlotMeta *sm = &ch->slots[sid];
             if (sm->pin_count > 0 || sm->state != SLOT_RESIDENT) continue;
+            double score = c->use_score[sm->expert_id];
             bool better = !found ||
-                          (sm->freq < best_freq) ||
-                          (sm->freq == best_freq && sm->last_tick < best_tick);
+                          (score < best_score) ||
+                          (score == best_score && sm->last_tick < best_tick);
             if (better) {
                 found = true;
                 best_cid = cid;
                 best_sid = sid;
-                best_freq = sm->freq;
+                best_score = score;
                 best_tick = sm->last_tick;
             }
         }
@@ -311,6 +326,7 @@ bool pr_cache_acquire_layer(
         out->expert_ids[i] = eid;
         c->stats.total_lookups++;
         if (c->lifetime_hits[eid] < UINT32_MAX) c->lifetime_hits[eid]++;
+        count_use_locked(c, eid);
 
         int32_t packed = c->expert_to_slot[eid];
         bool hit = false;
@@ -324,7 +340,6 @@ bool pr_cache_acquire_layer(
                 SlotMeta *sm = &ch->slots[sid];
                 sm->pin_count++;
                 ch->pinned_refs++;
-                if (sm->freq < 255) sm->freq++;
                 sm->last_tick = c->tick;
                 out->packed_slots[i] = packed;
                 out->gpu_addrs[i] = ch->gpu_base + (uint64_t)sid * PR_EXPERT_BYTES;
@@ -360,7 +375,6 @@ bool pr_cache_acquire_layer(
             }
             sm->expert_id = (int32_t)eid;
             sm->state = SLOT_LOADING;
-            sm->freq = 1;
             sm->pin_count = 1;
             sm->last_tick = c->tick;
             ch->pinned_refs++;
@@ -478,15 +492,6 @@ void pr_cache_on_token_done(PrExpertCache *c) {
     if (!c) return;
     os_unfair_lock_lock(&c->lock);
     c->token_count++;
-    if ((c->token_count % c->cfg.age_interval_tokens) == 0) {
-        for (uint32_t cid = 0; cid < PR_MAX_CHUNKS; cid++) {
-            SlabChunk *ch = &c->chunks[cid];
-            if (!ch->allocated) continue;
-            for (uint32_t s = 0; s < PR_SLOTS_PER_CHUNK; s++) {
-                ch->slots[s].freq >>= 1;
-            }
-        }
-    }
     os_unfair_lock_unlock(&c->lock);
 }
 
@@ -578,12 +583,13 @@ bool pr_cache_acquire_prefill_layer(
     return true;
 }
 
-bool pr_cache_pin_if_resident(PrExpertCache *c, uint32_t expert_id, bool touch_lfu,
+bool pr_cache_pin_if_resident(PrExpertCache *c, uint32_t expert_id, bool count_use,
                               uint64_t *out_gpu_addr, PrMetalBuf **out_chunk_buf,
                               int32_t *out_packed) {
     if (!c || expert_id >= PR_TOTAL_EXPERTS) return false;
     os_unfair_lock_lock(&c->lock);
     if (c->lifetime_hits[expert_id] < UINT32_MAX) c->lifetime_hits[expert_id]++;
+    if (count_use) count_use_locked(c, expert_id);
     c->stats.total_lookups++;
     int32_t packed = c->expert_to_slot[expert_id];
     if (packed >= 0) {
@@ -593,10 +599,7 @@ bool pr_cache_pin_if_resident(PrExpertCache *c, uint32_t expert_id, bool touch_l
         if (ch->allocated && !ch->draining &&
             ch->slots[sid].expert_id == (int32_t)expert_id &&
             ch->slots[sid].state == SLOT_RESIDENT) {
-            if (touch_lfu) {
-                if (ch->slots[sid].freq < 255u) ch->slots[sid].freq++;
-                ch->slots[sid].last_tick = ++c->tick;
-            }
+            if (count_use) ch->slots[sid].last_tick = ++c->tick;
             ch->slots[sid].pin_count++;
             ch->pinned_refs++;
             if (out_gpu_addr)  *out_gpu_addr  = ch->gpu_base + (uint64_t)sid * PR_EXPERT_BYTES;
@@ -727,7 +730,6 @@ bool pr_cache_admit_and_load_batch(PrExpertCache *c, const uint32_t *expert_ids,
 
         s->expert_id = (int32_t)eid;
         s->state     = SLOT_RESIDENT;
-        s->freq      = 1;
         s->pin_count = 1;
         s->last_tick = ++c->tick;
         ch->pinned_refs++;
@@ -794,7 +796,6 @@ fail_rollback:
         } else {
             s->expert_id = -1;
             s->state     = SLOT_EMPTY;
-            s->freq      = 0;
             if (ch->live_slots > 0) ch->live_slots--;
         }
     }
@@ -897,7 +898,7 @@ static void salvage_hot_slots(PrExpertCache *c, uint32_t drain_cid) {
     for (uint32_t s = 0; s < PR_SLOTS_PER_CHUNK; s++) {
         os_unfair_lock_lock(&c->lock);
         SlotMeta *sm = &src_ch->slots[s];
-        if (sm->state != SLOT_RESIDENT || sm->pin_count > 0 || sm->freq < 4 || sm->expert_id < 0) {
+        if (sm->state != SLOT_RESIDENT || sm->pin_count > 0 || sm->expert_id < 0) {
             os_unfair_lock_unlock(&c->lock);
             continue;
         }
@@ -908,15 +909,14 @@ static void salvage_hot_slots(PrExpertCache *c, uint32_t drain_cid) {
         }
         SlabChunk *dst_ch = &c->chunks[dst_cid];
         SlotMeta *dm = &dst_ch->slots[dst_sid];
-        if (dm->state == SLOT_RESIDENT && dm->freq >= sm->freq) {
+        if (dm->state == SLOT_RESIDENT && c->use_score[dm->expert_id] >= c->use_score[sm->expert_id]) {
             os_unfair_lock_unlock(&c->lock);
-            continue; /* Surviving chunk is already hotter */
+            continue; /* What is kept is used more */
         }
 
         /* Unmap old destination expert and mark SLOT_LOADING BEFORE unlocking for memcpy
          * so concurrent lookups can NEVER read half-overwritten weights! */
         int32_t eid = sm->expert_id;
-        uint8_t freq = sm->freq;
         uint64_t last_tick = sm->last_tick;
         int32_t old_dst_eid = dm->expert_id;
         if (old_dst_eid >= 0 && c->expert_to_slot[old_dst_eid] == pack_slot(dst_cid, dst_sid)) {
@@ -939,7 +939,6 @@ static void salvage_hot_slots(PrExpertCache *c, uint32_t drain_cid) {
         os_unfair_lock_lock(&c->lock);
         dm->expert_id = eid;
         dm->state = SLOT_RESIDENT;
-        dm->freq = freq;
         dm->last_tick = last_tick;
         dm->pin_count--;
         dst_ch->pinned_refs--;
@@ -975,13 +974,15 @@ void pr_cache_handle_pressure(PrExpertCache *c, PrPressureLevel level) {
     while (c->live_chunks > c->target_chunks) {
         /* Pick coldest non-draining allocated chunk */
         int best_cid = -1;
-        uint64_t best_heat = UINT64_MAX;
+        double best_heat = INFINITY;
         for (uint32_t cid = 0; cid < PR_MAX_CHUNKS; cid++) {
             SlabChunk *ch = &c->chunks[cid];
             if (!ch->allocated || ch->draining) continue;
-            uint64_t heat = 0;
+            double heat = 0;
             for (uint32_t s = 0; s < PR_SLOTS_PER_CHUNK; s++) {
-                if (ch->slots[s].state == SLOT_RESIDENT) heat += ch->slots[s].freq;
+                if (ch->slots[s].state == SLOT_RESIDENT) {
+                    heat += recent_uses_locked(c, (uint32_t)ch->slots[s].expert_id);
+                }
             }
             if (ch->pinned_refs > 0) heat += 100000; /* Bias toward immediately releasable */
             if (heat < best_heat) {
@@ -1066,7 +1067,6 @@ bool pr_cache_consume_io_error(PrExpertCache *c) {
             if (sm->state != SLOT_EMPTY && sm->pin_count == 0) {
                 sm->expert_id = -1;
                 sm->state = SLOT_EMPTY;
-                sm->freq = 0;
                 if (ch->live_slots > 0) ch->live_slots--;
             }
         }

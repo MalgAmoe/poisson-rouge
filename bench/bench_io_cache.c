@@ -5,7 +5,7 @@
  *   create <path> [num_experts]   Create synthetic experts.bin (real NVMe blocks + head/tail sentinels)
  *   e1     <path>                 NVMe I/O: MTLIOCommandQueue (Normal/Low, Shared/Private)
  *   e2     <path>                 Path A (Mach VM Shared slabs + MTLIO) end-to-end GPU verify
- *   e3     [path]                 Clock-LFU (Zipfian) + Prefill Ring Isolation check
+ *   e3     <path>                 Prefill Ring Isolation check
  *   e4     <path>                 Memory pressure shrink/regrow: Path A Hard Release + salvage + phys_footprint
  *   e5     <path>                 Shortcut-MoE overlap: Sequential vs Overlapped (MTLIO || GPU mixer)
  *   e6     <path>                 Concurrent MTLIO per-ring-half race & forced-saturation rollback test
@@ -15,7 +15,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
-#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -208,7 +207,6 @@ static void run_e2(PrMetalCtx *mctx, const char *path) {
         .initial_chunks       = 4, /* 4 × 255 MiB = 1.02 GiB (320 expert slots) */
         .max_chunks           = 4,
         .min_chunks           = 1,
-        .age_interval_tokens  = 256,
         .io_scratch_cap_bytes = 64ULL << 20,
         .io_priority          = PR_IO_PRIO_NORMAL,
         .experts_path         = path,
@@ -284,115 +282,10 @@ static void run_e2(PrMetalCtx *mctx, const char *path) {
     pr_cache_destroy(cache);
 }
 
-/* ---------- Experiment E3: Clock-LFU Eviction + Prefill Ring Isolation ---------- */
-
-static void build_zipf_cdf(double *cdf, uint32_t n, double alpha) {
-    double sum = 0.0;
-    for (uint32_t i = 0; i < n; i++) {
-        sum += 1.0 / pow((double)(i + 1), alpha);
-        cdf[i] = sum;
-    }
-    for (uint32_t i = 0; i < n; i++) cdf[i] /= sum;
-}
-
-static uint32_t sample_zipf(const double *cdf, uint32_t n, uint64_t *rng) {
-    double u = (double)(xorshift64(rng) >> 11) * (1.0 / 9007199254740992.0);
-    uint32_t lo = 0, hi = n - 1;
-    while (lo < hi) {
-        uint32_t mid = (lo + hi) / 2;
-        if (cdf[mid] < u) lo = mid + 1; else hi = mid;
-    }
-    return lo;
-}
-
-static void run_e3_policy(PrMetalCtx *mctx, double alpha, uint32_t chunks, uint32_t tokens) {
-    /* Metadata-only run (experts_path = NULL -> zero disk I/O, tests exact hit rate) */
-    PrCacheConfig cfg = {
-        .initial_chunks      = chunks,
-        .max_chunks          = chunks,
-        .min_chunks          = 1,
-        .age_interval_tokens = 256,
-        .experts_path        = NULL,
-    };
-    /* Note: for fast pure-policy simulation without allocating 17 GiB, we scale chunks to 10 (800 slots)
-     * across 4 layers (2048 experts -> 39% capacity, matching 5300/14336 = 37% on full 32 GiB Mac!). */
-    PrExpertCache *cache = pr_cache_create(mctx, &cfg);
-    if (!cache) return;
-
-    double cdf[PR_EXPERTS_PER_LAYER];
-    build_zipf_cdf(cdf, PR_EXPERTS_PER_LAYER, alpha);
-    uint64_t rng = 0xDEADBEEF42424242ULL;
-    const uint32_t sim_layers = 4; /* 4 × 512 = 2048 experts, 10 chunks = 800 slots = 39.1% capacity */
-
-    /* Warmup 100 tokens */
-    for (uint32_t t = 0; t < 100; t++) {
-        for (uint32_t l = 0; l < sim_layers; l++) {
-            uint32_t eids[PR_ACTIVE_EXPERTS_PER_TOK];
-            for (uint32_t k = 0; k < PR_ACTIVE_EXPERTS_PER_TOK; k++) {
-                uint32_t cand;
-                bool dup;
-                do {
-                    cand = l * PR_EXPERTS_PER_LAYER + sample_zipf(cdf, PR_EXPERTS_PER_LAYER, &rng);
-                    dup = false;
-                    for (uint32_t j = 0; j < k; j++) if (eids[j] == cand) { dup = true; break; }
-                } while (dup);
-                eids[k] = cand;
-            }
-            PrLayerAcquire acq;
-            pr_cache_acquire_layer(cache, eids, PR_ACTIVE_EXPERTS_PER_TOK, false, &acq);
-            pr_cache_release_layer(cache, &acq);
-        }
-        pr_cache_on_token_done(cache);
-    }
-
-    pr_cache_reset_stats(cache);
-    for (uint32_t t = 0; t < tokens; t++) {
-        for (uint32_t l = 0; l < sim_layers; l++) {
-            uint32_t eids[PR_ACTIVE_EXPERTS_PER_TOK];
-            for (uint32_t k = 0; k < PR_ACTIVE_EXPERTS_PER_TOK; k++) {
-                uint32_t cand;
-                bool dup;
-                do {
-                    cand = l * PR_EXPERTS_PER_LAYER + sample_zipf(cdf, PR_EXPERTS_PER_LAYER, &rng);
-                    dup = false;
-                    for (uint32_t j = 0; j < k; j++) if (eids[j] == cand) { dup = true; break; }
-                } while (dup);
-                eids[k] = cand;
-            }
-            PrLayerAcquire acq;
-            pr_cache_acquire_layer(cache, eids, PR_ACTIVE_EXPERTS_PER_TOK, false, &acq);
-            pr_cache_release_layer(cache, &acq);
-        }
-        pr_cache_on_token_done(cache);
-    }
-    PrCacheStats st;
-    pr_cache_get_stats(cache, &st);
-
-    /* Simulate a 48-expert prefill scan through the isolated prefill ring (verifies 0 Tier-2 evictions) */
-    uint32_t prefill_ids[PR_PREFILL_RING_HALF];
-    for (uint32_t i = 0; i < PR_PREFILL_RING_HALF; i++) prefill_ids[i] = i;
-    uint32_t res_before = pr_cache_resident_experts(cache);
-    pr_cache_load_prefill_ring_batch(cache, prefill_ids, PR_PREFILL_RING_HALF, 0u, false, NULL, NULL, NULL);
-    uint32_t res_after = pr_cache_resident_experts(cache);
-
-    printf("  %-18s (Zipf a=%.2f, 39%% cap) | hit=%5.2f%% | evictions=%6llu | prefill_evicted=%u\n",
-           "Clock-LFU", alpha,
-           100.0 * (double)st.hits / (double)st.total_lookups,
-           (unsigned long long)st.evictions,
-           (res_before > res_after) ? (res_before - res_after) : 0u);
-
-    pr_cache_destroy(cache);
-}
+/* ---------- Experiment E3: Prefill Ring Isolation ---------- */
 
 static int run_e3(PrMetalCtx *mctx, const char *path) {
-    printf("\n=== E3: Clock-LFU Aging + Real-I/O Prefill Ring Isolation ===\n");
-    printf("  (Scaled 39%% cache capacity = 800/2048 experts, matching ~17 GiB / 44.6 GiB on M5)\n");
-    double alphas[] = {0.85, 1.05, 1.25};
-    for (int i = 0; i < 3; i++) {
-        run_e3_policy(mctx, alphas[i], 10, 400);
-    }
-    if (!path) return 0;
-
+    printf("\n=== E3: Real-I/O Prefill Ring Isolation ===\n");
     /* Real-I/O 64-expert prefill ring isolation regression test (two ring halves with MTLIO!) */
     uint32_t n = file_expert_count(path);
     if (n < 80) return 0;
@@ -751,11 +644,7 @@ int main(int argc, char **argv) {
            info.supports_metal4 ? "YES" : "NO",
            (int)pr_os_pressure_level());
 
-    if (strcmp(cmd, "e3") == 0) {
-        int rc = run_e3(mctx, (argc >= 3) ? argv[2] : NULL);
-        pr_metal_destroy(mctx);
-        return rc;
-    } else if (argc < 3) {
+    if (argc < 3) {
         fprintf(stderr, "Command '%s' requires <experts.bin> path\n", cmd);
         pr_metal_destroy(mctx);
         return 1;
@@ -763,6 +652,10 @@ int main(int argc, char **argv) {
         run_e1(mctx, argv[2]);
     } else if (strcmp(cmd, "e2") == 0) {
         run_e2(mctx, argv[2]);
+    } else if (strcmp(cmd, "e3") == 0) {
+        int rc = run_e3(mctx, argv[2]);
+        pr_metal_destroy(mctx);
+        return rc;
     } else if (strcmp(cmd, "e4") == 0) {
         run_e4(mctx, argv[2]);
     } else if (strcmp(cmd, "e5") == 0) {

@@ -4,7 +4,7 @@
  * Ties together:
  *   - Tier 1: Pinned BF16 trunk (trunk.bin loaded zero-copy into one Metal buffer)
  *             + disk-offloaded tok_embeddings.bin (6 KiB pread per token, saves 1.50 GiB RAM)
- *   - Tier 2: Dynamic Clock-LFU expert cache (Mach VM + MTLIO + MEMORYPRESSURE hook)
+ *   - Tier 2: Dynamic expert cache, fewest recent uses evicted first (Mach VM + MTLIO + MEMORYPRESSURE hook)
  *   - Tier 3: Scratch activation buffers
  *   - Tier 4: 32 GDP recurrent + conv1d states (~30 MiB) + 8 SparseMQA KV caches
  *   - Exact pre-mixer Shortcut-MoE overlap via MTLSharedEvent
@@ -485,7 +485,6 @@ static bool load_mtp_sidecars(PrModel *m, const PrModelConfig *cfg) {
         .initial_chunks       = 2, /* 510 MiB = 160/512 hot MTP experts (31.3%) */
         .max_chunks           = 3,
         .min_chunks           = 1,
-        .age_interval_tokens  = 256,
         .io_scratch_cap_bytes = 32ULL << 20,
         .io_priority          = PR_IO_PRIO_NORMAL,
         .experts_path         = mtp_exp_path,
@@ -756,7 +755,6 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
         .initial_chunks       = cfg->cache_chunks ? cfg->cache_chunks : 4,
         .max_chunks           = cfg->cache_max_chunks ? cfg->cache_max_chunks : (cfg->cache_chunks ? cfg->cache_chunks : 4),
         .min_chunks           = cfg->cache_min_chunks ? cfg->cache_min_chunks : 1,
-        .age_interval_tokens  = 256,
         .io_scratch_cap_bytes = 64ULL << 20,
         .io_priority          = PR_IO_PRIO_NORMAL,
         .experts_path         = (exp_size > 0) ? experts_path : NULL,
@@ -2179,7 +2177,7 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
 
         /* Step C: Pre-Mixer NVMe Prefetch —
          *   - During speculative verification (verify_all_logits, miss_n <= 48), admit ONLY
-         *     token-0 (guaranteed committed) misses into Tier 2 via Clock-LFU (event 0), and
+         *     token-0 (guaranteed committed) misses into Tier 2 (event 0), and
          *     stream draft-only (t >= 1) misses into Tier-3 prefill ring half 1 (event 1) so
          *     rejected speculative drafts NEVER evict hot experts from Tier 2!
          *   - During prompt prefill (or fallback if Tier 2 is saturated), stream into the
