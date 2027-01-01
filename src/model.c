@@ -91,6 +91,7 @@ static inline void enc_trunk_matmul_batch(PrCmdBatch *b, PrMetalBuf *trunk, PrMa
 #define PR_PREFILL_OUTER_CAP 6144u
 #define PR_PREFILL_MOE_TILE  4096u
 #define PR_PREFILL_SUB_MAX   256u
+#define PR_EXPERT_OUT_KEEP   32u /* tokens of expert_out kept between calls; more is freed after use */
 
 /* Lazily allocated Tier 3 batched prefill scratch (outer buffers grow dynamically up to 6144 tokens) */
 typedef struct {
@@ -106,7 +107,10 @@ typedef struct {
     PrMetalBuf *router_ids;     /* [outer_cap, 10] U32 Shared */
     PrMetalBuf *router_weights; /* [outer_cap, 10] FP32 Shared */
     PrMetalBuf *task_tok_ids;   /* [outer_cap * 10] U32 Shared */
+    PrMetalBuf *task_slots;     /* [outer_cap * 10] U32 Shared: token * 10 + rank */
     PrMetalBuf *task_weights;   /* [outer_cap * 10] FP32 Shared */
+    PrMetalBuf *expert_out;     /* [expert_out_cap * 10, 768] FP32, 30 KB per token */
+    uint32_t    expert_out_cap;
     PrMetalBuf *moe_hid;        /* [PR_PREFILL_MOE_TILE=1024, 4096] FP32 (16 MiB fixed!) */
     /* Sub-chunk [S=128] buffers */
     PrMetalBuf *x_norm, *sub_out, *sc_norm;
@@ -1008,7 +1012,9 @@ static void free_prefill_scratch(PrPrefillScratch *pf) {
     pr_metal_buf_destroy(pf->sub_out);
     pr_metal_buf_destroy(pf->x_norm);
     pr_metal_buf_destroy(pf->moe_hid);
+    pr_metal_buf_destroy(pf->expert_out);
     pr_metal_buf_destroy(pf->task_weights);
+    pr_metal_buf_destroy(pf->task_slots);
     pr_metal_buf_destroy(pf->task_tok_ids);
     pr_metal_buf_destroy(pf->router_weights);
     pr_metal_buf_destroy(pf->router_ids);
@@ -1023,6 +1029,7 @@ static void free_prefill_scratch(PrPrefillScratch *pf) {
 
 static void free_prefill_outer_bufs(PrPrefillScratch *pf) {
     pr_metal_buf_destroy(pf->task_weights);   pf->task_weights   = NULL;
+    pr_metal_buf_destroy(pf->task_slots);     pf->task_slots     = NULL;
     pr_metal_buf_destroy(pf->task_tok_ids);   pf->task_tok_ids   = NULL;
     pr_metal_buf_destroy(pf->router_weights); pf->router_weights = NULL;
     pr_metal_buf_destroy(pf->router_ids);     pf->router_ids     = NULL;
@@ -1033,6 +1040,12 @@ static void free_prefill_outer_bufs(PrPrefillScratch *pf) {
     pr_metal_buf_destroy(pf->streams);        pf->streams        = NULL;
     pr_metal_buf_destroy(pf->embed_rows);     pf->embed_rows     = NULL;
     pf->outer_cap = 0;
+}
+
+static void free_expert_out(PrPrefillScratch *pf) {
+    pr_metal_buf_destroy(pf->expert_out);
+    pf->expert_out = NULL;
+    pf->expert_out_cap = 0;
 }
 
 static bool ensure_prefill_scratch(PrModel *m, uint32_t need_outer) {
@@ -1100,14 +1113,22 @@ static bool ensure_prefill_scratch(PrModel *m, uint32_t need_outer) {
         pf->router_ids     = pr_metal_alloc_buffer(m->mctx, BO * PR_ACTIVE_EXPERTS_PER_TOK * sizeof(uint32_t), false);
         pf->router_weights = pr_metal_alloc_buffer(m->mctx, BO * PR_ACTIVE_EXPERTS_PER_TOK * sizeof(float), false);
         pf->task_tok_ids   = pr_metal_alloc_buffer(m->mctx, BO * PR_ACTIVE_EXPERTS_PER_TOK * sizeof(uint32_t), false);
+        pf->task_slots     = pr_metal_alloc_buffer(m->mctx, BO * PR_ACTIVE_EXPERTS_PER_TOK * sizeof(uint32_t), false);
         pf->task_weights   = pr_metal_alloc_buffer(m->mctx, BO * PR_ACTIVE_EXPERTS_PER_TOK * sizeof(float), false);
         if (!pf->embed_rows || !pf->streams || !pf->shared_out || !pf->latent_in ||
             !pf->latent_out || !pf->latent_norm || !pf->router_ids || !pf->router_weights ||
-            !pf->task_tok_ids || !pf->task_weights) {
+            !pf->task_tok_ids || !pf->task_slots || !pf->task_weights) {
             free_prefill_outer_bufs(pf);
             return false;
         }
         pf->outer_cap = target_outer;
+    }
+    if (pf->expert_out_cap < need_outer) {
+        free_expert_out(pf);
+        uint32_t cap = need_outer > PR_EXPERT_OUT_KEEP ? need_outer : PR_EXPERT_OUT_KEEP;
+        pf->expert_out = pr_metal_alloc_buffer(m->mctx, (uint64_t)cap * PR_ACTIVE_EXPERTS_PER_TOK * PR_EXPERT_LATENT_DIM * sizeof(float), true);
+        if (!pf->expert_out) return false;
+        pf->expert_out_cap = cap;
     }
     return true;
 }
@@ -1792,7 +1813,7 @@ typedef struct {
 /* Pack a wave of experts side-by-side into pf->moe_hid (up to PR_PREFILL_MOE_TILE=4096 rows = 64 MiB):
  *   1. All W1 dispatches execute CONCURRENTLY with ZERO barriers between them
  *   2. ONE single GPU barrier
- *   3. All W2 dispatches execute CONCURRENTLY via native Metal atomic<float> add (ZERO barriers!)
+ *   3. All W2 dispatches execute CONCURRENTLY, each into its own slots of pf->expert_out (ZERO barriers!)
  *   4. ONE single GPU barrier before reusing pf->moe_hid for the next wave.
  * Cuts ~14,000 per-expert GPU pipeline flushes down to ~150! */
 typedef struct {
@@ -1829,7 +1850,7 @@ static void enc_grouped_moe_wave(PrCmdBatch *b, PrPrefillScratch *pf,
             .clamp_scale     = 16.0f,
         };
         pr_enc_grouped_moe_w2(b, pf->moe_hid, (uint64_t)slices[i].hid_row_off * row_bytes,
-                              pf->task_tok_ids, pf->task_weights, pf->latent_out, &ga);
+                              pf->task_slots, pf->task_weights, pf->expert_out, &ga);
     }
     pr_batch_barrier(b);
 }
@@ -2110,10 +2131,9 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
         for (uint32_t t = 0; t < B; t++) {
             for (uint32_t k = 0; k < PR_ACTIVE_EXPERTS_PER_TOK; k++) {
                 uint32_t e = rids[t * PR_ACTIVE_EXPERTS_PER_TOK + k];
-                if (e < PR_EXPERTS_PER_LAYER) {
-                    exp_cnt[e]++;
-                    if (t == 0) tok0_uses[e] = true;
-                }
+                if (e >= PR_EXPERTS_PER_LAYER) return false;
+                exp_cnt[e]++;
+                if (t == 0) tok0_uses[e] = true;
             }
         }
         uint32_t total_tasks = 0;
@@ -2123,15 +2143,15 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
             total_tasks += exp_cnt[e];
         }
         uint32_t *task_toks = (uint32_t *)pr_metal_buf_contents(pf->task_tok_ids);
+        uint32_t *task_slots = (uint32_t *)pr_metal_buf_contents(pf->task_slots);
         float    *task_wts  = (float    *)pr_metal_buf_contents(pf->task_weights);
         for (uint32_t t = 0; t < B; t++) {
             for (uint32_t k = 0; k < PR_ACTIVE_EXPERTS_PER_TOK; k++) {
                 uint32_t e = rids[t * PR_ACTIVE_EXPERTS_PER_TOK + k];
-                if (e < PR_EXPERTS_PER_LAYER) {
-                    uint32_t dst = exp_cur[e]++;
-                    task_toks[dst] = t;
-                    task_wts[dst]  = rwts[t * PR_ACTIVE_EXPERTS_PER_TOK + k];
-                }
+                uint32_t dst = exp_cur[e]++;
+                task_toks[dst]  = t;
+                task_slots[dst] = t * PR_ACTIVE_EXPERTS_PER_TOK + k;
+                task_wts[dst]   = rwts[t * PR_ACTIVE_EXPERTS_PER_TOK + k];
             }
         }
 
@@ -2259,9 +2279,6 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
                     return false;
                 }
             }
-            pr_enc_zero_f32(b, pf->latent_out, 0, B * PR_EXPERT_LATENT_DIM);
-            pr_batch_barrier(b);
-
             /* Mark unique resident Tier-2 chunk buffers and compute ALL resident experts in packed waves! */
             PrMetalBuf *seen_bufs[PR_MAX_CHUNKS];
             uint32_t seen_n = 0;
@@ -2355,6 +2372,8 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
                     }
                 }
 
+                pr_enc_moe_sum_experts(b, pf->expert_out, B, pf->latent_out);
+                pr_batch_barrier(b);
                 encode_moe_up_write_batch(m, b, mo, 0, 0, B, &wargs, pf->sub_out, 0);
                 if (fuse_cb) {
                     /* Leave CB2(L) open so standalone blocks + CB1(L+1) (or lm_head) fuse into ONE CB!
@@ -2491,6 +2510,8 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
         {
             PrCmdBatch *b = pr_batch_begin(m->kctx);
             if (!b) return false;
+            pr_enc_moe_sum_experts(b, pf->expert_out, B, pf->latent_out);
+            pr_batch_barrier(b);
             for (uint32_t sub_i = 0, sub0 = 0; sub0 < B; sub_i++, sub0 += PR_PREFILL_SUB_MAX) {
                 uint32_t S = (B - sub0 < PR_PREFILL_SUB_MAX) ? (B - sub0) : PR_PREFILL_SUB_MAX;
                 uint64_t st_off  = (uint64_t)sub0 * PR_WIDE_STREAMS * D * sizeof(float);
@@ -2577,6 +2598,7 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
         if (!ok_lm || pr_cache_consume_io_error(m->cache)) return false;
     }
     tel.lm_head_ms = now_ms() - t_lm0;
+    if (pf->expert_out_cap > PR_EXPERT_OUT_KEEP) free_expert_out(pf);
 
     m->pos += B;
     if (verify_all_logits) {

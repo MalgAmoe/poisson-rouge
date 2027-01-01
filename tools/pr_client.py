@@ -430,6 +430,19 @@ def run_server_test(
             sc = c2.score(prompt, len(prompt), score_bin)
             assert sc["n_vecs"] == 1 and sc["vocab"] == vocab and score_bin.stat().st_size == vocab * 4
 
+            # Same text, other experts in RAM: every number must stay the same (reading and writing)
+            text = [(i * 37 + 5) % vocab for i in range(60)]
+            other = [(i * 101 + 3000) % vocab for i in range(60)]
+            loads = []
+            for run in range(4):
+                before = c2.status()
+                c2.score(text, 30, tdir / f"same{run}.f32")
+                loads.append(c2.status()["misses"] - before["misses"])
+                c2.score(other[run * 5:], 30, score_bin)
+            assert len(set(loads)) > 1, f"the cache held the same experts every time: {loads}"
+            same = [(tdir / f"same{run}.f32").read_bytes() for run in range(4)]
+            assert all(x == same[0] for x in same), "scores depend on which experts are in RAM"
+
             # 5b. KV slice evict
             c2.restore(name="base")
             ke = c2.kv_evict(1, 3)

@@ -259,7 +259,7 @@ typedef struct {
 /* Single-expert grouped-token MXFP4 GEMM (reads W1/W2 once per 8 tokens routed to this expert) */
 typedef struct {
     uint64_t expert_gpu_addr;
-    uint32_t tok_offset;  /* offset in task_tok_ids[] / task_weights[] */
+    uint32_t tok_offset;  /* offset in task_tok_ids[] / task_slots[] / task_weights[] */
     uint32_t tok_count;   /* number of tokens in this batch routed to this expert */
     uint32_t latent_dim;  /* 768 */
     uint32_t hidden_dim;  /* 4096 */

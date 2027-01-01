@@ -326,3 +326,20 @@ With Nano: 20 Markdown files (`152 KB`), 12 questions, new chat each, `T=0`, eff
 | Tool calls | `95` | `95` |
 
 The time difference is small enough to be chance. "List all machines" used the limit of 48 tool calls both times. After the change `12,170` of the `18,870` tokens Nano wrote were thinking, so writing, not searching, takes most of the time.
+
+### M13 — Same Result Whatever Is in RAM (Real 95.2B)
+
+When several tokens were processed together, the experts were added up as they finished: first those in RAM, then those from the SSD. Another order means another rounding, so the same text gave different numbers depending on the cache. Each expert now writes to its own slot and `moe_sum_experts` adds the slots in the router's order.
+
+`1,000` tokens of Redis `t_zset.c` read, then `150` scored three at a time:
+
+| | Before | After |
+| --- | --- | --- |
+| Mean NLL, `48` chunks (each run) | `0.6799`, `0.6887`, `0.6887` | `0.6781`, `0.6781`, `0.6781` |
+| Mean NLL, `40` chunks | `0.6795` | `0.6781` |
+| All logits with `48` and `40` chunks | different | identical bytes |
+| Scoring, `48` chunks (each run) | `41.2`, `39.7`, `40.6 ms/token` | `51.3`, `45.2`, `39.3 ms/token` |
+| Scoring, `40` chunks | `42.4 ms/token` | `43.3 ms/token` |
+| Reading | `5.0–5.7 s` | `5.1–5.9 s` |
+
+The times after the change vary too much to rule out a small slowdown. Reading takes up to `189 MB` more for the slots (`30 KB` per token, at most `6,144` tokens at once), freed afterwards. `make test-server` checks the same thing on the small synthetic model.

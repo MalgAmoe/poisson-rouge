@@ -230,7 +230,6 @@ void pr_enc_latent_moe(PrCmdBatch *b, PrMetalBuf *x_latent, PrMetalBuf *hidden_s
 
 /* ---------- Batched Prefill Encoders (B tokens per dispatch) ---------- */
 void pr_enc_use_resource_read(PrCmdBatch *b, PrMetalBuf *buf);
-void pr_enc_zero_f32(PrCmdBatch *b, PrMetalBuf *buf, uint64_t buf_off, uint32_t count);
 
 void pr_enc_embed_streams_batch(PrCmdBatch *b, PrMetalBuf *embed_rows, uint32_t B,
                                 const PrWideResArgs *args, PrMetalBuf *streams, uint64_t streams_off);
@@ -303,9 +302,11 @@ void pr_kctx_sparse_mqa_shared_info(PrKernelCtx *k, uint32_t *out_max_threads_pe
                                     uint32_t *out_static_tg_mem_bytes);
 void pr_enc_grouped_moe_w1(PrCmdBatch *b, PrMetalBuf *latent_in, PrMetalBuf *task_tok_ids,
                            PrMetalBuf *moe_hid, uint64_t moe_hid_off, const PrGroupedMoeArgs *args);
+/* Writes each weighted result to its own slot (token * 10 + rank); pr_enc_moe_sum_experts adds them up */
 void pr_enc_grouped_moe_w2(PrCmdBatch *b, PrMetalBuf *moe_hid, uint64_t moe_hid_off,
-                           PrMetalBuf *task_tok_ids, PrMetalBuf *task_weights,
-                           PrMetalBuf *latent_out, const PrGroupedMoeArgs *args);
+                           PrMetalBuf *task_slots, PrMetalBuf *task_weights,
+                           PrMetalBuf *expert_out, const PrGroupedMoeArgs *args);
+void pr_enc_moe_sum_experts(PrCmdBatch *b, PrMetalBuf *expert_out, uint32_t tok_count, PrMetalBuf *latent_out);
 
 /* 4-Bit E2M1 Trunk Encoders (f16_scale=false -> UE8M0 MXFP4 4.25 bpw, true -> FP16 4.50 bpw) */
 void pr_enc_fp4_matvec(PrCmdBatch *b, PrMetalBuf *trunk, uint64_t W_off, PrMetalBuf *x,

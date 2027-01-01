@@ -17,7 +17,7 @@ Concise record of why the engine is shaped the way it is, backed by direct measu
 - **Why**: Saves **`~3.0 GiB`** of pinned RAM (~960 extra cached experts) while keeping precision-sensitive routing/gating/head weights in BF16 (`output.weight` stays BF16; the `2.01×` MXFP8 `lm_head` figure in `test_kernels` is an isolated kernel microbenchmark, not active on the packed BF16 head). Preserves **10/10 exact top-10 rank match** (`#1 ' Paris' = 18.1613` vs `18.2879`) and **32/32 identical greedy tokens** on real 95.2B weights.
 
 ## 4. Prefill Compute: M5 GPU Neural Accelerators (`mpp::tensor_ops::matmul2d` BF16×BF16→FP32)
-- **Choice**: Use Metal 4 `mpp::tensor_ops::matmul2d` (`64×64×32` for trunk, `32×64×32` for grouped MXFP4 experts) with `bfloat` tiles and FP32 accumulation, paired with `atomic<float>` packed `W1`/`W2` waves and a `2×48`-slot (`306 MiB`) Tier-3 prefill ring with double-half pre-mixer NVMe prefetch.
+- **Choice**: Use Metal 4 `mpp::tensor_ops::matmul2d` (`64×64×32` for trunk, `32×64×32` for grouped MXFP4 experts) with `bfloat` tiles and FP32 accumulation, paired with packed `W1`/`W2` waves (each expert writes its own slot, then `moe_sum_experts` adds them in the router's order) and a `2×48`-slot (`306 MiB`) Tier-3 prefill ring with double-half pre-mixer NVMe prefetch.
 - **Why**:
   - `bfloat` preserves full FP32 exponent range (`2^-126..2^+127`) so UE8M0 block scales never overflow/underflow, while matching FP8/MXFP4 mantissa precision losslessly.
   - Hits **`6.20 TFLOPS`** (`2.41×` faster than `simdgroup_float8x8`), driving real 95.2B prefill from `12 tok/s` (`B=1`) → **`199.3 tok/s`** (`B=1536`, `7.71 s`) and **`281.9 tok/s`** (`B=4096`, `14.53 s`) with `0.0019` real logit diff.

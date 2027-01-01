@@ -2464,14 +2464,14 @@ kernel void mxfp4_expert_w1_batch(
 }
 
 /* 37. Grouped-Token Single-Expert MXFP4 W2 GEMM — M5 Neural Accelerators (mpp::tensor_ops 32x64x32)!
- *     Uses native Metal 3/4 hardware atomic<float> add so dozens of experts execute CONCURRENTLY!
+ *     Each (token, rank) pair has its own slot, so experts can run in any order (see moe_sum_experts).
  *     Grid: (ceil(latent_dim / 64), ceil(tok_count / 32), 1), TG: (128, 1, 1) */
-kernel void mxfp4_expert_w2_batch_accum(
+kernel void mxfp4_expert_w2_batch(
     const device float4           *moe_hid4     [[buffer(0)]], /* [tok_count, 4096/4] */
-    const device uint32_t         *task_tok_ids [[buffer(1)]],
+    const device uint32_t         *task_slots   [[buffer(1)]],
     const device float            *task_weights [[buffer(2)]],
     constant     PrGroupedMoeArgs &args         [[buffer(3)]],
-    device       atomic<float>    *latent_out   [[buffer(4)]], /* [B_outer, 768]      */
+    device       float            *expert_out   [[buffer(4)]], /* [B_outer * 10, 768] */
     uint2                          tg_id        [[threadgroup_position_in_grid]],
     uint                           tid          [[thread_index_in_threadgroup]]
 ) {
@@ -2552,22 +2552,27 @@ kernel void mxfp4_expert_w2_batch_accum(
             uint gr = row_base + (uint)idx[0];
             uint gt = k_base   + (uint)idx[1];
             if (gr < args.latent_dim && gt < args.tok_count) {
-                uint  tidx = task_tok_ids[args.tok_offset + gt];
+                uint  slot = task_slots[args.tok_offset + gt];
                 float rw   = task_weights[args.tok_offset + gt];
-                atomic_fetch_add_explicit(&latent_out[(uint64_t)tidx * args.latent_dim + gr],
-                                          rw * cT[i], memory_order_relaxed);
+                expert_out[(uint64_t)slot * args.latent_dim + gr] = rw * cT[i];
             }
         }
     }
 }
 
-/* 38. Zero-fill a float buffer on GPU (used to clear latent_out before grouped MoE accumulation) */
-kernel void zero_f32_buf(
-    device float *buf [[buffer(0)]],
-    constant uint &n  [[buffer(1)]],
-    uint gid          [[thread_position_in_grid]]
+/* 38. Adds up each token's 10 weighted expert outputs, always in the router's order. Rounding then
+ *     does not depend on which experts were in RAM. Grid: (tok_count * latent_dim / 4, 1, 1) */
+kernel void moe_sum_experts(
+    const device float4 *expert_out4 [[buffer(0)]], /* [tok_count * 10, 768/4] */
+    device       float4 *latent_out4 [[buffer(1)]], /* [tok_count, 768/4]      */
+    uint gid                         [[thread_position_in_grid]]
 ) {
-    if (gid < n) buf[gid] = 0.0f;
+    const uint L4 = PR_EXPERT_LATENT_DIM / 4u;
+    const uint t = gid / L4, col = gid % L4;
+    float4 sum = 0.0f;
+    for (uint k = 0u; k < PR_ACTIVE_EXPERTS_PER_TOK; k++)
+        sum += expert_out4[(uint64_t)(t * PR_ACTIVE_EXPERTS_PER_TOK + k) * L4 + col];
+    latent_out4[gid] = sum;
 }
 
 /* ============================================================================
@@ -2756,15 +2761,15 @@ kernel void mxfp4_expert_w1_microbatch(
     if (T > 7u) { float s = simd_sum(a7); if (lane == 0u) moe_hid[(uint64_t)7u * args.hidden_dim + row] = clamped_squared_relu(s, args.clamp_scale); }
 }
 
-/* 44. Grouped-Token Single-Expert MXFP4 W2 Micro-Batch + Atomic Accum (1 <= tok_count <= 8):
+/* 44. Grouped-Token Single-Expert MXFP4 W2 Micro-Batch (1 <= tok_count <= 8):
  *     Exact FP32 register-tiled GEMV — reads each 4-bit weight ONCE across 1..8 tokens!
  *     Grid: (ceil(latent_dim / 4), 1, 1), TG: (128, 1, 1) */
-kernel void mxfp4_expert_w2_microbatch_accum(
+kernel void mxfp4_expert_w2_microbatch(
     const device float4           *moe_hid4     [[buffer(0)]], /* [tok_count, 4096/4] */
-    const device uint32_t         *task_tok_ids [[buffer(1)]],
+    const device uint32_t         *task_slots   [[buffer(1)]],
     const device float            *task_weights [[buffer(2)]],
     constant     PrGroupedMoeArgs &args         [[buffer(3)]],
-    device       atomic<float>    *latent_out   [[buffer(4)]], /* [B_outer, 768]      */
+    device       float            *expert_out   [[buffer(4)]], /* [B_outer * 10, 768] */
     uint                           tg_id        [[threadgroup_position_in_grid]],
     uint                           simd_id      [[simdgroup_index_in_threadgroup]],
     uint                           lane         [[thread_index_in_simdgroup]]
@@ -2814,14 +2819,14 @@ kernel void mxfp4_expert_w2_microbatch_accum(
     }
 
     float s0 = simd_sum(a0);
-    if (lane == 0u) atomic_fetch_add_explicit(&latent_out[(uint64_t)task_tok_ids[args.tok_offset + 0u] * args.latent_dim + row], task_weights[args.tok_offset + 0u] * s0, memory_order_relaxed);
-    if (T > 1u) { float s = simd_sum(a1); if (lane == 0u) atomic_fetch_add_explicit(&latent_out[(uint64_t)task_tok_ids[args.tok_offset + 1u] * args.latent_dim + row], task_weights[args.tok_offset + 1u] * s, memory_order_relaxed); }
-    if (T > 2u) { float s = simd_sum(a2); if (lane == 0u) atomic_fetch_add_explicit(&latent_out[(uint64_t)task_tok_ids[args.tok_offset + 2u] * args.latent_dim + row], task_weights[args.tok_offset + 2u] * s, memory_order_relaxed); }
-    if (T > 3u) { float s = simd_sum(a3); if (lane == 0u) atomic_fetch_add_explicit(&latent_out[(uint64_t)task_tok_ids[args.tok_offset + 3u] * args.latent_dim + row], task_weights[args.tok_offset + 3u] * s, memory_order_relaxed); }
-    if (T > 4u) { float s = simd_sum(a4); if (lane == 0u) atomic_fetch_add_explicit(&latent_out[(uint64_t)task_tok_ids[args.tok_offset + 4u] * args.latent_dim + row], task_weights[args.tok_offset + 4u] * s, memory_order_relaxed); }
-    if (T > 5u) { float s = simd_sum(a5); if (lane == 0u) atomic_fetch_add_explicit(&latent_out[(uint64_t)task_tok_ids[args.tok_offset + 5u] * args.latent_dim + row], task_weights[args.tok_offset + 5u] * s, memory_order_relaxed); }
-    if (T > 6u) { float s = simd_sum(a6); if (lane == 0u) atomic_fetch_add_explicit(&latent_out[(uint64_t)task_tok_ids[args.tok_offset + 6u] * args.latent_dim + row], task_weights[args.tok_offset + 6u] * s, memory_order_relaxed); }
-    if (T > 7u) { float s = simd_sum(a7); if (lane == 0u) atomic_fetch_add_explicit(&latent_out[(uint64_t)task_tok_ids[args.tok_offset + 7u] * args.latent_dim + row], task_weights[args.tok_offset + 7u] * s, memory_order_relaxed); }
+    if (lane == 0u) expert_out[(uint64_t)task_slots[args.tok_offset + 0u] * args.latent_dim + row] = task_weights[args.tok_offset + 0u] * s0;
+    if (T > 1u) { float s = simd_sum(a1); if (lane == 0u) expert_out[(uint64_t)task_slots[args.tok_offset + 1u] * args.latent_dim + row] = task_weights[args.tok_offset + 1u] * s; }
+    if (T > 2u) { float s = simd_sum(a2); if (lane == 0u) expert_out[(uint64_t)task_slots[args.tok_offset + 2u] * args.latent_dim + row] = task_weights[args.tok_offset + 2u] * s; }
+    if (T > 3u) { float s = simd_sum(a3); if (lane == 0u) expert_out[(uint64_t)task_slots[args.tok_offset + 3u] * args.latent_dim + row] = task_weights[args.tok_offset + 3u] * s; }
+    if (T > 4u) { float s = simd_sum(a4); if (lane == 0u) expert_out[(uint64_t)task_slots[args.tok_offset + 4u] * args.latent_dim + row] = task_weights[args.tok_offset + 4u] * s; }
+    if (T > 5u) { float s = simd_sum(a5); if (lane == 0u) expert_out[(uint64_t)task_slots[args.tok_offset + 5u] * args.latent_dim + row] = task_weights[args.tok_offset + 5u] * s; }
+    if (T > 6u) { float s = simd_sum(a6); if (lane == 0u) expert_out[(uint64_t)task_slots[args.tok_offset + 6u] * args.latent_dim + row] = task_weights[args.tok_offset + 6u] * s; }
+    if (T > 7u) { float s = simd_sum(a7); if (lane == 0u) expert_out[(uint64_t)task_slots[args.tok_offset + 7u] * args.latent_dim + row] = task_weights[args.tok_offset + 7u] * s; }
 }
 
 /* ============================================================================
