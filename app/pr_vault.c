@@ -98,6 +98,10 @@ void pr_vault_config_load(PrVaultConfig *cfg) {
     }
     pr_buf_free(&lv);
 
+    PrBuf ly = {0};
+    if (pr_json_get_str(buf, "layout", &ly) && ly.data) snprintf(cfg->layout, sizeof(cfg->layout), "%s", ly.data);
+    pr_buf_free(&ly);
+
     int ctx_v = 0;
     if (pr_json_get_int(buf, "context_size", &ctx_v) && ctx_v >= 4096 && ctx_v <= 131072) {
         cfg->context_size = (uint32_t)ctx_v;
@@ -127,7 +131,7 @@ void pr_vault_config_load(PrVaultConfig *cfg) {
             memcpy(obj, obj_s, olen);
             obj[olen] = '\0';
 
-            PrBuf nm = {0}, pt = {0};
+            PrBuf nm = {0}, pt = {0}, of = {0};
             int ts = 0;
             if (pr_json_get_str(obj, "path", &pt) && pt.data && pt.data[0]) {
                 PrVaultEntry *ve = &cfg->vaults[cfg->n_vaults++];
@@ -139,10 +143,12 @@ void pr_vault_config_load(PrVaultConfig *cfg) {
                     const char *bn = strrchr(pt.data, '/');
                     snprintf(ve->name, sizeof(ve->name), "%s", bn ? bn + 1 : pt.data);
                 }
+                if (pr_json_get_str(obj, "open_file", &of) && of.data) snprintf(ve->open_file, sizeof(ve->open_file), "%s", of.data);
                 if (pr_json_get_int(obj, "last_opened", &ts)) ve->last_opened = (int64_t)ts;
             }
             pr_buf_free(&nm);
             pr_buf_free(&pt);
+            pr_buf_free(&of);
             free(obj);
         }
     }
@@ -156,6 +162,8 @@ bool pr_vault_config_save(const PrVaultConfig *cfg) {
     PrBuf sb = {0};
     pr_buf_puts(&sb, "{\n  \"last_vault\": ");
     pr_buf_json_str(&sb, cfg->last_vault, strlen(cfg->last_vault));
+    pr_buf_puts(&sb, ",\n  \"layout\": ");
+    pr_buf_json_str(&sb, cfg->layout, strlen(cfg->layout));
     pr_buf_printf(&sb, ",\n  \"context_size\": %u,\n  \"vaults\": [\n",
                   cfg->context_size ? cfg->context_size : 65536u);
     for (int i = 0; i < cfg->n_vaults; i++) {
@@ -164,6 +172,8 @@ bool pr_vault_config_save(const PrVaultConfig *cfg) {
         pr_buf_json_str(&sb, ve->name, strlen(ve->name));
         pr_buf_puts(&sb, ", \"path\": ");
         pr_buf_json_str(&sb, ve->path, strlen(ve->path));
+        pr_buf_puts(&sb, ", \"open_file\": ");
+        pr_buf_json_str(&sb, ve->open_file, strlen(ve->open_file));
         pr_buf_printf(&sb, ", \"last_opened\": %lld}%s\n",
                       (long long)ve->last_opened, (i + 1 < cfg->n_vaults) ? "," : "");
     }

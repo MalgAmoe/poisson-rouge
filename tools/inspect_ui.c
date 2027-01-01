@@ -76,6 +76,10 @@ static bool check_invariants(const char *scenario, const PrApp *app, const PrUiO
                 ok = false;
             }
         }
+        if (strcmp(a->kind, "tab") == 0 && pr_rect_w(a->visible_rect) < pr_rect_w(a->rect) - 1.0f) {
+            fprintf(stderr, "[inspect_ui] FAIL %s: tab '%s' is cut off\n", scenario, a->label);
+            ok = false;
+        }
         /* Header texts never overlap each other */
         for (int j = i + 1; strcmp(a->kind, "label") == 0 && j < obs->count; j++) {
             const PrUiObsItem *b = &obs->items[j];
@@ -98,7 +102,7 @@ static bool check_invariants(const char *scenario, const PrApp *app, const PrUiO
             }
         }
     }
-    int min_panels = (app->hide_left && app->hide_right) ? 1 : (app->hide_right ? 2 : 4);
+    int min_panels = (app->zoomed || (app->hide_left && app->hide_right)) ? 1 : (app->hide_right ? 2 : 4);
     if (panels < min_panels) {
         fprintf(stderr, "[inspect_ui] FAIL %s: expected >=%d panels, got %d\n", scenario, min_panels, panels);
         ok = false;
@@ -352,6 +356,152 @@ static bool check_status(PrPlatform *plat, PrApp *app, const PrUiObs *obs) {
     return ok;
 }
 
+static bool expect(bool cond, const char *what) {
+    if (!cond) fprintf(stderr, "[inspect_ui] FAIL navigation: %s\n", what);
+    return cond;
+}
+
+static int count_panels(const PrUiObs *obs) {
+    int n = 0;
+    for (int i = 0; i < obs->count; i++) n += strcmp(obs->items[i].kind, "panel") == 0;
+    return n;
+}
+
+static void frames(PrPlatform *plat, PrApp *app, int n) {
+    for (int i = 0; i < n; i++) pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+}
+
+static void open_note(PrPlatform *plat, PrApp *app, const char *name) {
+    char p[1200];
+    snprintf(p, sizeof(p), "%s/%s", app->workspace_root, name);
+    pr_app_open_file(app, p, name);
+    frames(plat, app, 2);
+}
+
+static bool is_button(const PrUiObsItem *w) {
+    return strcmp(w->kind, "button") == 0 || strcmp(w->kind, "pill") == 0;
+}
+
+/* Every view in small windows: no button over another one, no button text cut off */
+static bool check_small_panels(PrPlatform *plat, PrApp *app, const PrUiObs *obs, const char *out_dir) {
+    static const float SIZES[][2] = { { PR_MIN_WINDOW_W, PR_MIN_WINDOW_H }, { 960, 640 }, { 1200, 760 }, { 1200, 760 } };
+    bool ok = true;
+    for (int s = 0; s < 4; s++) {
+        if (s == 3) { /* side panels dragged as narrow as they go */
+            app->root_panel->split_pct = 0.14f;
+            app->root_panel->child[1]->split_pct = 0.86f;
+        }
+        pr_plat_set_viewport(plat, SIZES[s][0], SIZES[s][1], 2.0f);
+        for (int v = 0; v < VIEW_COUNT * 2; v++) {
+            int view = v % VIEW_COUNT;
+            app->hide_left = v >= VIEW_COUNT;
+            app->hide_right = false;
+            focus_panel_view(app, view);
+            frames(plat, app, 2);
+            char png[512];
+            snprintf(png, sizeof(png), "%s/small-%d-%s%d.png", out_dir, s, app->hide_left ? "noleft-" : "", view);
+            pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, png);
+            for (int i = 0; i < obs->count; i++) {
+                const PrUiObsItem *a = &obs->items[i];
+                if (!is_button(a) || pr_rect_h(a->visible_rect) < 1.0f) continue;
+                float text_w = pr_plat_measure_text(plat, PR_FONT_UI_BOLD, 10.5f, a->label, strlen(a->label));
+                if (pr_rect_w(a->visible_rect) < text_w) {
+                    fprintf(stderr, "[inspect_ui] FAIL small-panels %s: '%s' is cut off\n", png, a->label);
+                    ok = false;
+                }
+                for (int j = i + 1; j < obs->count; j++) {
+                    const PrUiObsItem *b = &obs->items[j];
+                    if (!is_button(b) || !rects_overlap(a->visible_rect, b->visible_rect)) continue;
+                    fprintf(stderr, "[inspect_ui] FAIL small-panels %s: '%s' is over '%s'\n", png, b->label, a->label);
+                    ok = false;
+                }
+            }
+        }
+    }
+    return ok;
+}
+
+/* Shortcuts, back and forward, zoom, and what is still there after a restart */
+static bool check_navigation(PrPlatform *plat, PrApp *app, const PrUiObs *obs, const char *ws) {
+    const uint32_t go = PR_MOD_CMD | PR_MOD_ALT;
+    const uint64_t scroll_key = pr_ui_hash("md_editor") ^ 0x5C8011ULL;
+    bool ok = true;
+
+    /* Back returns to the same place, past a file that is gone */
+    open_note(plat, app, "long.md");
+    app->editor.mode = PR_EDIT_SOURCE;
+    frames(plat, app, 2);
+    app->editor.cursor = app->editor.sel_anchor = 700;
+    pr_ui_slot(&app->ui, scroll_key)->scroll_target_y = 900.0f;
+    frames(plat, app, 60);
+    open_note(plat, app, "gone.md");
+    open_note(plat, app, "b.md");
+    char gone[1200];
+    snprintf(gone, sizeof(gone), "%s/gone.md", ws);
+    unlink(gone);
+    app->ui.focus_key = pr_ui_hash("md_editor");
+    press(plat, app, PR_KEY_LEFT, go);
+    frames(plat, app, 2);
+    ok &= expect(strcmp(app->editor.rel_path, "long.md") == 0, "back did not open long.md");
+    ok &= expect(app->editor.cursor == 700, "back lost the cursor");
+    ok &= expect(fabsf(pr_ui_slot(&app->ui, scroll_key)->scroll_y - 900.0f) < 1.0f, "back lost the scroll position");
+    press(plat, app, PR_KEY_RIGHT, go);
+    ok &= expect(strcmp(app->editor.rel_path, "b.md") == 0, "forward did not open b.md");
+    press(plat, app, PR_KEY_RIGHT, go);
+    ok &= expect(strcmp(app->editor.rel_path, "b.md") == 0, "forward went past the end");
+    press(plat, app, PR_KEY_LEFT, go);
+    open_note(plat, app, "c.md");
+    press(plat, app, PR_KEY_RIGHT, go);
+    ok &= expect(strcmp(app->editor.rel_path, "c.md") == 0, "opening a file must forget what was forward");
+    PrVec2 back;
+    ok &= expect(find_widget_center(obs, "button", "<", &back), "no back button");
+    for (int i = 0; i < PR_MAX_VISITS + 5; i++) open_note(plat, app, (i % 2) ? "c.md" : "b.md");
+    ok &= expect(app->n_visits == PR_MAX_VISITS && app->cur_visit == PR_MAX_VISITS - 1, "the list of visits is not limited");
+
+    /* A shortcut needs exactly its keys, and is not typed into the chat box */
+    app->hide_right = true;
+    press(plat, app, PR_KEY_B, PR_MOD_CMD | PR_MOD_SHIFT);
+    ok &= expect(!app->hide_left, "Cmd+Shift+B is not Cmd+B");
+    press(plat, app, PR_KEY_L, PR_MOD_CMD);
+    press(plat, app, PR_KEY_ENTER, PR_MOD_CMD | PR_MOD_SHIFT);
+    frames(plat, app, 1);
+    ok &= expect(app->zoomed && count_panels(obs) == 1, "zoom does not show one panel");
+    ok &= expect(app->composer.len == 0, "the zoom shortcut typed into the chat box");
+    PrVec2 pill;
+    ok &= expect(find_widget_center(obs, "pill", "Zoom", &pill), "no zoom pill");
+    press(plat, app, PR_KEY_3, PR_MOD_CMD); /* files are in another panel */
+    frames(plat, app, 1);
+    ok &= expect(!app->zoomed && count_panels(obs) == 2, "showing another panel must leave zoom");
+
+    /* The menu runs the same commands */
+    press(plat, app, PR_KEY_K, PR_MOD_CMD);
+    type_letters(plat, app, "zoom");
+    press(plat, app, PR_KEY_ENTER, 0);
+    ok &= expect(app->zoomed, "the menu did not zoom");
+    press(plat, app, PR_KEY_ENTER, PR_MOD_CMD | PR_MOD_SHIFT);
+    ok &= expect(!app->zoomed, "the zoom shortcut did not show all panels again");
+
+    /* Restart */
+    app->root_panel->split_pct = 0.31f;
+    app->hide_right = false;
+    open_note(plat, app, "b.md");
+    PrApp *again = calloc(1, sizeof(*again));
+    if (!again) return false;
+    PrAppConfig cfg = { .workspace_root = ws, .sock_path = "/tmp/pr_inspect_unused.sock" };
+    pr_app_init(again, plat, &cfg);
+    ok &= expect(fabsf(again->root_panel->split_pct - 0.31f) < 0.001f && !again->hide_right, "the panels were not restored");
+    ok &= expect(strcmp(again->editor.rel_path, "b.md") == 0, "the open file was not restored");
+    /* Damaged: a view twice, one missing */
+    snprintf(again->vault_cfg.layout, sizeof(again->vault_cfg.layout), "0 0 x 0.400 t 0 0 2 0 0 t 0 0 1 1 ");
+    ok &= expect(pr_vault_config_save(&again->vault_cfg), "could not write the damaged layout");
+    pr_app_destroy(again);
+    pr_app_init(again, plat, &cfg);
+    ok &= expect(fabsf(again->root_panel->split_pct - 0.22f) < 0.001f && again->hide_right, "a damaged layout must give the default one");
+    pr_app_destroy(again);
+    free(again);
+    return ok;
+}
+
 static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name, float scale) {
     bool smallest = strncmp(name, "smallest-window", 15) == 0;
     int w = smallest ? PR_MIN_WINDOW_W : (strcmp(name, "narrow") == 0) ? 960 : 1480;
@@ -362,13 +512,30 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
     char app_data[256];
     snprintf(app_data, sizeof(app_data), "%s/appdata", out_dir);
     setenv("PR_APP_DATA_DIR", app_data, 1);
+    char config[300], nav_ws[300];
+    snprintf(config, sizeof(config), "%s/config.json", app_data);
+    (void)unlink(config); /* the layout of the scenario before this one */
+    bool nav = strcmp(name, "navigation") == 0;
+    snprintf(nav_ws, sizeof(nav_ws), "%s/nav_vault", out_dir);
+    if (nav) {
+        static const char *NOTES[] = { "b.md", "c.md", "gone.md", "long.md" };
+        PrBuf text = {0};
+        for (int i = 0; i < 300; i++) pr_buf_printf(&text, "line %d\n", i);
+        (void)mkdir(nav_ws, 0755);
+        for (int i = 0; i < 4; i++) {
+            char np[400];
+            snprintf(np, sizeof(np), "%s/%s", nav_ws, NOTES[i]);
+            if (!write_text(np, i == 3 ? text.data : "short\n")) { pr_buf_free(&text); return false; }
+        }
+        pr_buf_free(&text);
+    }
 
     PrApp *app = calloc(1, sizeof(*app));
     PrUiObs *obs = calloc(1, sizeof(*obs));
     if (!app || !obs) { free(app); free(obs); return false; }
 
     PrAppConfig cfg = {
-        .workspace_root = ".",
+        .workspace_root = nav ? nav_ws : ".",
         .sock_path = "/tmp/pr_inspect_unused.sock",
         .auto_connect = false,
     };
@@ -396,6 +563,7 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         pr_app_refresh_memories(app);
         app->ipc.state = PR_CONN_STREAMING;
         focus_panel_view(app, VIEW_MEMORY);
+        app->zoomed = strcmp(name, "smallest-window-zoom") == 0;
     } else if (strcmp(name, "editor-preview") == 0) {
         /* Create a realistic mini vault in /tmp so Split Markdown Preview + [[links]] shine */
         char vdir[256];
@@ -796,6 +964,11 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         pr_ipc_note_tool_mutation(&app->ipc, tc.name, &tres);
         pr_tool_call_free(&tc);
         pr_tool_result_free(&tres);
+    } else if (strcmp(name, "small-panels") == 0) {
+        populate_telemetry(&app->ipc);
+        populate_rich_conversation(&app->ipc);
+    } else if (nav) {
+        open_note(plat, app, "c.md"); /* shows the back and forward buttons */
     } else if (strcmp(name, "notice") == 0) {
         populate_telemetry(&app->ipc);
         pr_ipc_notice(&app->ipc, "Error: auto-save failed for Research Notes.md (No space left on device)");
@@ -983,6 +1156,8 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
             ok = false;
         }
     }
+    if (ok && strcmp(name, "small-panels") == 0) ok = check_small_panels(plat, app, obs, out_dir);
+    if (ok && nav) ok = check_navigation(plat, app, obs, nav_ws);
     if (ok && strcmp(name, "notice") == 0) ok = check_status(plat, app, obs);
     if (ok && strcmp(name, "big-folder") == 0) {
         int files = 0;
@@ -1037,6 +1212,7 @@ int main(int argc, char **argv) {
         "narrow",
         "smallest-window",
         "smallest-window-next",
+        "smallest-window-zoom",
         "editor-preview",
         "sessions-panel",
         "conversation-tools-diff",
@@ -1059,6 +1235,8 @@ int main(int argc, char **argv) {
         "move-folder-picker",
         "nano-created-file",
         "notice",
+        "navigation",
+        "small-panels",
         "big-folder",
         "md-link-line-jump",
     };

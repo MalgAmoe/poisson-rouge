@@ -12,6 +12,7 @@
 #include "pr_editor.h"
 #include "pr_sessions.h"
 
+/* The saved panel layout uses these numbers: add new ones at the end */
 typedef enum {
     VIEW_FILES = 0,
     VIEW_SEARCH,
@@ -93,6 +94,15 @@ typedef struct {
     uint32_t    max_seq_override;
 } PrAppConfig;
 
+/* A file that was open, for back and forward */
+typedef struct {
+    char        abs_path[1024];
+    char        title[256];
+    PrEditorPos pos;
+} PrVisit;
+
+#define PR_MAX_VISITS 64
+
 typedef struct {
     PrPlatform *plat;
     PrUi        ui;
@@ -103,6 +113,8 @@ typedef struct {
     PrImage    *logo_img;
     bool        hide_left;
     bool        hide_right;
+    PrPanel    *focus_panel;    /* last clicked or opened; may be gone, see app_focused_panel */
+    bool        zoomed;         /* only the focused panel is shown */
 
     /* Vault registry, [[wiki-link]] index, native Markdown Editor & Sessions */
     PrVaultConfig  vault_cfg;
@@ -156,6 +168,10 @@ typedef struct {
     PrRect           hover_url_rect;
     double           url_copied_until_t;
     bool             chat_scroll_to_bottom;
+
+    PrVisit      visits[PR_MAX_VISITS]; /* oldest first */
+    int          n_visits;
+    int          cur_visit;
 
     PrViewerMode viewer_mode;
     char         viewer_title[256];

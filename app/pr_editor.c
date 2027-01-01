@@ -12,6 +12,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* Scroll areas of the two panes */
+#define SOURCE_SCROLL  0x5C8011ULL
+#define PREVIEW_SCROLL 0x98371EULL
+
 static void undo_clear(PrUndoStack *st) {
     for (int i = 0; i < st->n; i++) free(st->v[i].text);
     st->n = 0;
@@ -417,7 +421,7 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
     float lh = fm.line_height + 2.0f;
     float gutter_w = 46.0f;
 
-    PrScrollCtx sc = pr_ui_scroll_begin(ui, key ^ 0x5C8011ULL, r, clip, false);
+    PrScrollCtx sc = pr_ui_scroll_begin(ui, key ^ SOURCE_SCROLL, r, clip, false);
     if (ed->pending_scroll_line > 0) {
         PrWidgetSlot *sl = pr_ui_slot(ui, sc.key);
         float ty = (float)(ed->pending_scroll_line - 4) * lh;
@@ -736,7 +740,7 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
 
 static void draw_preview_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrRect clip, PrEditorEvent *ev_out) {
     pr_plat_push_rect(ui->plat, r, ui->theme.bg_panel, clip, 0.0f, 0.0f, 0.5f);
-    PrScrollCtx sc = pr_ui_scroll_begin(ui, key ^ 0x98371EULL, r, clip, false);
+    PrScrollCtx sc = pr_ui_scroll_begin(ui, key ^ PREVIEW_SCROLL, r, clip, false);
     if (ed->pending_preview_scroll_line < 0) {
         PrWidgetSlot *sl = pr_ui_slot(ui, sc.key);
         sl->scroll_target_y = sl->scroll_y = 0.0f;
@@ -804,6 +808,25 @@ void pr_editor_insert_text(PrEditor *ed, const char *utf8, size_t len) {
     undo_step(ed, PR_EDIT_OTHER, pr_plat_time_sec());
     ed_delete_selection(ed);
     ed_insert(ed, utf8, len, pr_plat_time_sec());
+}
+
+PrEditorPos pr_editor_get_pos(const PrEditor *ed, PrUi *ui, uint64_t key) {
+    return (PrEditorPos){
+        .cursor    = ed->cursor,
+        .source_y  = pr_ui_slot(ui, key ^ SOURCE_SCROLL)->scroll_target_y,
+        .preview_y = pr_ui_slot(ui, key ^ PREVIEW_SCROLL)->scroll_target_y,
+    };
+}
+
+void pr_editor_set_pos(PrEditor *ed, PrUi *ui, uint64_t key, PrEditorPos pos) {
+    size_t c = (pos.cursor <= ed->len) ? pos.cursor : ed->len; /* the file may be shorter now */
+    while (c > 0 && c < ed->len && ((unsigned char)ed->buf[c] & 0xC0u) == 0x80u) c--;
+    ed->cursor = ed->sel_anchor = c;
+    ed->pending_scroll_line = ed->pending_preview_scroll_line = 0;
+    PrWidgetSlot *src = pr_ui_slot(ui, key ^ SOURCE_SCROLL);
+    src->scroll_y = src->scroll_target_y = pos.source_y;
+    PrWidgetSlot *prev = pr_ui_slot(ui, key ^ PREVIEW_SCROLL);
+    prev->scroll_y = prev->scroll_target_y = pos.preview_y;
 }
 
 PrEditorEvent pr_editor_draw(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrRect clip,

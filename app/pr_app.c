@@ -343,12 +343,63 @@ static void app_build_default_panels(PrApp *app) {
     app->hide_right   = true;
 }
 
+static bool panel_in_tree(const PrPanel *root, const PrPanel *p) {
+    return root && (root == p || panel_in_tree(root->child[0], p) || panel_in_tree(root->child[1], p));
+}
+
+/* Panels disappear when tabs are moved: never use focus_panel directly */
+static PrPanel *app_focused_panel(PrApp *app) {
+    if (!app->focus_panel || !panel_in_tree(app->root_panel, app->focus_panel)) app->focus_panel = app->center_panel;
+    return app->focus_panel;
+}
+
+/* Puts back the saved panels. Keeps the default ones if the text is damaged. */
+static void app_restore_layout(PrApp *app) {
+    int hide_left = 0, hide_right = 0, used = 0;
+    if (sscanf(app->vault_cfg.layout, "%d %d%n", &hide_left, &hide_right, &used) != 2) return;
+    PrPanel *root = pr_panel_read(app->vault_cfg.layout + used, VIEW_COUNT);
+    if (!root) return;
+    pr_panel_free(app->root_panel);
+    app->root_panel   = root;
+    app->left_panel   = pr_panel_find_view(root, VIEW_FILES, NULL);
+    app->center_panel = pr_panel_find_view(root, VIEW_CONVERSATION, NULL);
+    app->hide_left    = hide_left != 0;
+    app->hide_right   = hide_right != 0;
+}
+
+/* Every frame: save the panels and the open file when they changed */
+static void app_keep_layout(PrApp *app) {
+    if (app->ui.mouse_down) return; /* still dragging */
+    PrVaultConfig *cfg = &app->vault_cfg;
+    bool changed = false;
+
+    char layout[sizeof(cfg->layout)];
+    snprintf(layout, sizeof(layout), "%d %d ", app->hide_left, app->hide_right);
+    if (pr_panel_write(app->root_panel, layout, sizeof(layout)) && strcmp(layout, cfg->layout) != 0) {
+        memcpy(cfg->layout, layout, sizeof(layout));
+        changed = true;
+    }
+    size_t rl = strlen(app->workspace_root);
+    const char *rel = app->viewer_abs_path + rl + 1;
+    if (cfg->n_vaults > 0 && strcmp(cfg->vaults[0].path, app->ipc.tools.workspace_real) == 0 &&
+        strncmp(app->viewer_abs_path, app->workspace_root, rl) == 0 && app->viewer_abs_path[rl] == '/' &&
+        strlen(rel) < sizeof(cfg->vaults[0].open_file) && strcmp(rel, cfg->vaults[0].open_file) != 0) {
+        snprintf(cfg->vaults[0].open_file, sizeof(cfg->vaults[0].open_file), "%s", rel);
+        changed = true;
+    }
+    if (changed && !pr_vault_config_save(cfg)) {
+        pr_ipc_notice(&app->ipc, "Warning: could not save the panel layout and the open file");
+    }
+}
+
 static void app_focus_view(PrApp *app, int view_id) {
     int ti = 0;
     PrPanel *p = pr_panel_find_view(app->root_panel, view_id, &ti);
     if (p) {
         p->active_tab = ti;
         p->collapsed = false;
+        if (p != app_focused_panel(app)) app->zoomed = false;
+        app->focus_panel = p;
         if (p == app->left_panel) app->hide_left = false;
         if (view_id == VIEW_TELEMETRY || view_id == VIEW_TRACE || view_id == VIEW_KV_INSPECTOR) {
             app->hide_right = false;
@@ -375,8 +426,7 @@ static void app_sync_active_editor_hint(PrApp *app) {
     }
 }
 
-void pr_app_open_file_at(PrApp *app, const char *abs_path, const char *display_title, int target_line) {
-    if (!abs_path || !abs_path[0]) return;
+static void load_viewer_file(PrApp *app, const char *abs_path, const char *display_title, int target_line) {
     strncpy(app->viewer_abs_path, abs_path, sizeof(app->viewer_abs_path) - 1);
     strncpy(app->viewer_title, display_title ? display_title : abs_path, sizeof(app->viewer_title) - 1);
     app->viewer_find_open = false;
@@ -453,8 +503,61 @@ void pr_app_open_file_at(PrApp *app, const char *abs_path, const char *display_t
     app_focus_view(app, VIEW_FILE_VIEWER);
 }
 
+/* Remember where the user is in the current file (which may have been renamed since) */
+static void update_current_visit(PrApp *app) {
+    if (app->n_visits == 0 || !app->viewer_abs_path[0]) return;
+    PrVisit *v = &app->visits[app->cur_visit];
+    snprintf(v->abs_path, sizeof(v->abs_path), "%s", app->viewer_abs_path);
+    snprintf(v->title, sizeof(v->title), "%s", app->viewer_title);
+    v->pos = pr_editor_get_pos(&app->editor, &app->ui, pr_ui_hash("md_editor"));
+}
+
+void pr_app_open_file_at(PrApp *app, const char *abs_path, const char *display_title, int target_line) {
+    if (!abs_path || !abs_path[0]) return;
+    update_current_visit(app);
+    load_viewer_file(app, abs_path, display_title, target_line);
+    if (strcmp(app->viewer_abs_path, abs_path) != 0) return; /* could not save the open file, so it stays open */
+    if (app->n_visits > 0 && target_line <= 0 &&
+        strcmp(app->visits[app->cur_visit].abs_path, abs_path) == 0) return;
+    if (app->n_visits > 0) app->n_visits = ++app->cur_visit; /* opening a file forgets what was forward */
+    if (app->n_visits == PR_MAX_VISITS) {
+        memmove(&app->visits[0], &app->visits[1], (PR_MAX_VISITS - 1) * sizeof(PrVisit));
+        app->cur_visit--;
+    } else {
+        app->n_visits++;
+    }
+    PrVisit *v = &app->visits[app->cur_visit];
+    memset(v, 0, sizeof(*v));
+    snprintf(v->abs_path, sizeof(v->abs_path), "%s", app->viewer_abs_path);
+    snprintf(v->title, sizeof(v->title), "%s", app->viewer_title);
+}
+
+/* dir: -1 = back, 1 = forward. Skips files that are gone. */
+static void app_go(PrApp *app, int dir) {
+    int to = app->cur_visit + dir;
+    while (to >= 0 && to < app->n_visits && access(app->visits[to].abs_path, R_OK) != 0) to += dir;
+    if (to < 0 || to >= app->n_visits) return;
+    update_current_visit(app);
+    const PrVisit *v = &app->visits[to];
+    load_viewer_file(app, v->abs_path, v->title, 0);
+    if (strcmp(app->viewer_abs_path, v->abs_path) != 0) return; /* could not save the open file */
+    app->cur_visit = to;
+    if (app->viewer_mode == PR_VIEWER_TEXT) pr_editor_set_pos(&app->editor, &app->ui, pr_ui_hash("md_editor"), v->pos);
+}
+
 static void app_open_starter_note(PrApp *app) {
-    /* Open Home.md / README.md / first vault note automatically in the Editor */
+    /* The file that was open last time, else Home.md / README.md / the first note */
+    const PrVaultConfig *cfg = &app->vault_cfg;
+    if (cfg->n_vaults > 0 && cfg->vaults[0].open_file[0] && strcmp(cfg->vaults[0].path, app->ipc.tools.workspace_real) == 0) {
+        char abs_p[1100], rel[512];
+        snprintf(rel, sizeof(rel), "%s", cfg->vaults[0].open_file);
+        snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, rel);
+        struct stat st;
+        if (stat(abs_p, &st) == 0 && S_ISREG(st.st_mode)) {
+            pr_app_open_file(app, abs_p, rel);
+            return;
+        }
+    }
     const char *preferred[] = { "Home.md", "README.md", "index.md" };
     for (size_t i = 0; i < sizeof(preferred) / sizeof(preferred[0]); i++) {
         char abs_p[1024];
@@ -527,6 +630,7 @@ static void app_set_workspace(PrApp *app, const char *new_path) {
     strncpy(app->workspace_root, new_path, sizeof(app->workspace_root) - 1);
     app->workspace_root[sizeof(app->workspace_root) - 1] = '\0';
     app->n_expanded_dirs = 0;
+    app->n_visits = app->cur_visit = 0;
     app->file_menu_kind = PR_FMENU_NONE;
     app->file_modal_kind = PR_FMODAL_NONE;
     app->file_drag_armed = false;
@@ -2348,8 +2452,14 @@ static void draw_view_file_viewer(PrApp *app, PrRect r, PrRect clip) {
     char ttl_buf[360];
     if (active_rule->format_title) active_rule->format_title(app, ttl_buf, sizeof(ttl_buf));
     else snprintf(ttl_buf, sizeof(ttl_buf), "%s", app->viewer_title[0] ? app->viewer_title : "Editor");
+    float tx = hdr.x0 + 14.0f;
+    if (app->n_visits > 1) {
+        if (pr_ui_button(ui, pr_ui_hash("go_back"), pr_rect(hdr.x0 + 6.0f, by0, hdr.x0 + 28.0f, by1), clip, "<", false)) app_go(app, -1);
+        if (pr_ui_button(ui, pr_ui_hash("go_forward"), pr_rect(hdr.x0 + 30.0f, by0, hdr.x0 + 52.0f, by1), clip, ">", false)) app_go(app, 1);
+        tx = hdr.x0 + 60.0f;
+    }
     PrRect tclip = pr_rect_intersect(pr_rect(hdr.x0, hdr.y0, rx - 4.0f, hdr.y1), clip);
-    pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 12.0f, (PrVec2){hdr.x0 + 14.0f, hdr.y0 + 8.0f}, ui->theme.text, tclip, ttl_buf, strlen(ttl_buf));
+    pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 12.0f, (PrVec2){tx, hdr.y0 + 8.0f}, ui->theme.text, tclip, ttl_buf, strlen(ttl_buf));
 
     /* Optional Cmd+F in-file search strip */
     float top_y = hdr.y1;
@@ -2571,28 +2681,29 @@ static void draw_view_kv_inspector(PrApp *app, PrRect r, PrRect clip) {
         if (compact_kv) snprintf(leg, sizeof(leg), "S:%u T:%.0f GC:-%u/-%u", sys_t, conv_t, th_gc, tool_gc);
         else            snprintf(leg, sizeof(leg), "SYS:%u  TURNS:%.0f  GC: th-%u tl-%u", sys_t, conv_t, th_gc, tool_gc);
     }
-    pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.5f, (PrVec2){r.x0 + pad, y}, ui->theme.text_muted, clip, leg, strlen(leg));
-    y += 22.0f;
+    y += pr_ui_draw_wrapped(ui, PR_FONT_MONO, 10.5f, (PrVec2){r.x0 + pad, y}, w, ui->theme.text_muted, clip, leg, strlen(leg)) + 6.0f;
 
-    /* Action buttons row: Dump | Compact | Reset | gc_think */
-    float bw = (w - 18.0f) / 4.0f;
-    if (pr_ui_button(ui, pr_ui_hash("kv_dump"), pr_rect(r.x0 + pad, y, r.x0 + pad + bw, y + 24.0f), clip, "Dump", false)) {
-        pr_ipc_request_history(&app->ipc);
+    /* Action buttons: one row, or two if the panel is narrow */
+    const int cols = (w >= 260.0f) ? 4 : 2;
+    const float bw = (w - 6.0f * (float)(cols - 1)) / (float)cols;
+    PrRect br[4];
+    for (int i = 0; i < 4; i++) {
+        float bx0 = r.x0 + pad + (float)(i % cols) * (bw + 6.0f);
+        float by0 = y + (float)(i / cols) * 28.0f;
+        br[i] = pr_rect(bx0, by0, bx0 + bw, by0 + 24.0f);
     }
-    if (pr_ui_button(ui, pr_ui_hash("kv_compact"), pr_rect(r.x0 + pad + (bw + 6.0f), y, r.x0 + pad + 2.0f * bw + 6.0f, y + 24.0f), clip, "Compact", false)) {
+    if (pr_ui_button(ui, pr_ui_hash("kv_dump"), br[0], clip, "Dump", false)) pr_ipc_request_history(&app->ipc);
+    if (pr_ui_button(ui, pr_ui_hash("kv_compact"), br[1], clip, "Compact", false)) {
         app_sync_session_ckpt(app, true);
         pr_ipc_compact(&app->ipc);
     }
-    if (pr_ui_button(ui, pr_ui_hash("kv_reset"), pr_rect(r.x0 + pad + 2.0f * (bw + 6.0f), y, r.x0 + pad + 3.0f * bw + 12.0f, y + 24.0f), clip, "Reset", false)) {
-        pr_ipc_reset(&app->ipc);
-    }
-    if (pr_ui_button(ui, pr_ui_hash("kv_gc_th"), pr_rect(r.x0 + pad + 3.0f * (bw + 6.0f), y, r.x1 - pad, y + 24.0f), clip,
-                     gc_on ? "GC: ON" : "GC: OFF", gc_on)) {
+    if (pr_ui_button(ui, pr_ui_hash("kv_reset"), br[2], clip, "Reset", false)) pr_ipc_reset(&app->ipc);
+    if (pr_ui_button(ui, pr_ui_hash("kv_gc_th"), br[3], clip, gc_on ? "GC: ON" : "GC: OFF", gc_on)) {
         pthread_mutex_lock(&app->ipc.mu);
         app->ipc.gc_think = !app->ipc.gc_think;
         pthread_mutex_unlock(&app->ipc.mu);
     }
-    y += 28.0f;
+    y = br[3].y1 + 4.0f;
 
     /* Context window selector row: Context [ 32K | 64K | 128K ] */
     float lbl_w = compact_kv ? 36.0f : 58.0f;
@@ -2632,8 +2743,6 @@ static void draw_view_kv_inspector(PrApp *app, PrRect r, PrRect clip) {
 static void draw_view_trace(PrApp *app, PrRect r, PrRect clip) {
     PrUi *ui = &app->ui;
     PrRect hdr = pr_rect(r.x0, r.y0, r.x1, r.y0 + 30.0f);
-    pr_plat_push_rect(ui->plat, hdr, ui->theme.bg_sidebar, clip, 0.0f, 0.0f, 0.5f);
-    pr_plat_push_rect(ui->plat, pr_rect(hdr.x0, hdr.y1 - 1.0f, hdr.x1, hdr.y1), ui->theme.border, clip, 0.0f, 0.0f, 0.5f);
 
     char jump_abs[1280] = {0}, jump_ttl[512] = {0};
     int  jump_line = 0;
@@ -2655,7 +2764,11 @@ static void draw_view_trace(PrApp *app, PrRect r, PrRect clip) {
     int cur_turn = (n_asst > 0 && sel_ord >= 0) ? asst_idx[sel_ord] : -1;
     bool is_busy = app->ipc.agent_busy;
 
-    /* Header left: < T2/2 > + Live toggle */
+    /* Header: < T2/2 > Live, then the filter next to it, or below it if the panel is narrow */
+    const bool two_rows = pr_rect_w(hdr) < 290.0f;
+    const float hdr_y1 = hdr.y1 + (two_rows ? 26.0f : 0.0f);
+    pr_plat_push_rect(ui->plat, pr_rect(hdr.x0, hdr.y0, hdr.x1, hdr_y1), ui->theme.bg_sidebar, clip, 0.0f, 0.0f, 0.5f);
+    pr_plat_push_rect(ui->plat, pr_rect(hdr.x0, hdr_y1 - 1.0f, hdr.x1, hdr_y1), ui->theme.border, clip, 0.0f, 0.0f, 0.5f);
     float lx = hdr.x0 + 6.0f;
     if (pr_ui_button(ui, pr_ui_hash("tr_prev"), pr_rect(lx, hdr.y0 + 4.0f, lx + 20.0f, hdr.y1 - 4.0f), clip, "<", false)) {
         if (n_asst > 0 && sel_ord > 0) {
@@ -2690,14 +2803,13 @@ static void draw_view_trace(PrApp *app, PrRect r, PrRect clip) {
         }
     }
 
-    /* Header right: unified All | Think | Tools segmented filter */
     static const char *TF_LBLS[3] = { "All", "Think", "Tools" };
     int picked_tf = pr_ui_segmented(ui, pr_ui_hash("tr_filter_seg"),
-                                    pr_rect(hdr.x1 - 126.0f, hdr.y0 + 3.0f, hdr.x1 - 6.0f, hdr.y1 - 3.0f),
+                                    pr_rect(two_rows ? hdr.x0 + 6.0f : hdr.x1 - 126.0f, hdr_y1 - 27.0f, hdr.x1 - 6.0f, hdr_y1 - 3.0f),
                                     clip, TF_LBLS, 3, (int)app->trace_filter);
     if (picked_tf >= 0) app->trace_filter = (PrTraceFilter)picked_tf;
 
-    PrRect body = pr_rect(r.x0, hdr.y1, r.x1, r.y1);
+    PrRect body = pr_rect(r.x0, hdr_y1, r.x1, r.y1);
     PrScrollCtx sc = pr_ui_scroll_begin(ui, pr_ui_hash("scroll_trace"), body, clip, app->trace_live && is_busy);
     float pad = 8.0f;
     float max_w = pr_rect_w(body) - 2.0f * pad - 8.0f;
@@ -2786,8 +2898,6 @@ static void draw_view_trace(PrApp *app, PrRect r, PrRect clip) {
 
                     char badge[80];
                     snprintf(badge, sizeof(badge), "%s %s", te->expanded ? "v" : ">", te->name);
-                    pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 10.5f, (PrVec2){tc.x0 + 8.0f, tc.y0 + 5.0f},
-                                      stripe, sc.clip, badge, strlen(badge));
                     float bw = pr_plat_measure_text(ui->plat, PR_FONT_MONO_BOLD, 10.5f, badge, strlen(badge));
 
                     char dur[24];
@@ -2795,6 +2905,9 @@ static void draw_view_trace(PrApp *app, PrRect r, PrRect clip) {
                     else snprintf(dur, sizeof(dur), "...");
                     float dw = pr_plat_measure_text(ui->plat, PR_FONT_MONO, 9.5f, dur, strlen(dur));
                     float rlim = tc.x1 - (te->jump_path[0] ? 48.0f : 6.0f);
+                    PrRect bclip = pr_rect_intersect(pr_rect(tc.x0, tc.y0, rlim - dw - 6.0f, tc.y0 + 24.0f), sc.clip);
+                    pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 10.5f, (PrVec2){tc.x0 + 8.0f, tc.y0 + 5.0f},
+                                      stripe, bclip, badge, strlen(badge));
 
                     PrRect sclip = pr_rect_intersect(pr_rect(tc.x0 + 12.0f + bw, tc.y0, rlim - dw - 6.0f, tc.y0 + 24.0f), sc.clip);
                     pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.0f, (PrVec2){tc.x0 + 12.0f + bw, tc.y0 + 5.0f},
@@ -2888,9 +3001,8 @@ static void draw_view_trace(PrApp *app, PrRect r, PrRect clip) {
             char foot[192];
             snprintf(foot, sizeof(foot), "KV [%u..%u]  |  think_gc -%ut  |  tool_gc -%ut",
                      t->kv_start, t->kv_end, t->think_gc_evicted, t->tool_gc_evicted);
-            pr_plat_draw_text(ui->plat, PR_FONT_MONO, 9.5f, (PrVec2){body.x0 + pad, y + 4.0f},
-                              ui->theme.text_dim, sc.clip, foot, strlen(foot));
-            y += 20.0f;
+            y += pr_ui_draw_wrapped(ui, PR_FONT_MONO, 9.5f, (PrVec2){body.x0 + pad, y + 4.0f}, max_w,
+                                    ui->theme.text_dim, sc.clip, foot, strlen(foot)) + 8.0f;
         }
     }
     pthread_mutex_unlock(&app->ipc.mu);
@@ -3047,17 +3159,21 @@ static void render_panel_tree(PrApp *app, PrPanel *p, PrRect clip) {
 
     PrUi *ui = &app->ui;
     PrRect r = p->computed_rect;
+    for (size_t i = 0; i < ui->n_events; i++) {
+        if (ui->events[i].kind == PR_EV_MOUSE_DOWN && pr_rect_contains(r, ui->events[i].pos)) app->focus_panel = p;
+    }
     bool is_center = (p == app->center_panel);
     pr_plat_push_rect(ui->plat, r, is_center ? ui->theme.bg_panel : ui->theme.bg_sidebar, clip, 0.0f, 0.0f, 0.5f);
 
     const char *labels[PR_UI_MAX_TABS];
     for (int i = 0; i < p->n_tabs; i++) labels[i] = VIEW_LABELS[p->tabs[i]];
     PrRect tab_r = pr_rect(r.x0, r.y0, r.x1, r.y0 + 30.0f);
-    p->active_tab = pr_ui_tab_bar(ui, p, tab_r, clip, labels, p->n_tabs, p->active_tab, is_center);
+    float tabs_bottom;
+    p->active_tab = pr_ui_tab_bar(ui, p, tab_r, &tabs_bottom, pr_rect_intersect(r, clip), labels, p->n_tabs, p->active_tab, is_center);
 
-    if (p->collapsed || pr_rect_h(r) <= 34.0f) return;
+    if (p->collapsed || r.y1 - tabs_bottom <= 4.0f) return;
 
-    PrRect body = pr_rect(r.x0, r.y0 + 30.0f, r.x1, r.y1);
+    PrRect body = pr_rect(r.x0, tabs_bottom, r.x1, r.y1);
     PrRect bclip = pr_rect_intersect(body, clip);
     PrViewDrawFn draw_fn = view_draw_fn(p->tabs[p->active_tab]);
     if (draw_fn) draw_fn(app, body, bclip);
@@ -3232,7 +3348,12 @@ static void draw_top_bar(PrApp *app, PrRect r, PrRect clip) {
         rx -= 86.0f;
     }
 
-    if (bg_jobs > 0) {
+    if (app->zoomed) {
+        if (pr_ui_pill(ui, pr_ui_hash("top_zoom"), pr_rect(rx - 44.0f, cy + 1.0f, rx, cy + 21.0f), clip, "Zoom",
+                       pr_rgba(0xECC276, 0.16f), ui->theme.amber)) app->zoomed = false;
+        rx -= 52.0f;
+    }
+    if (bg_jobs > 0 && !(compact && app->zoomed)) { /* no room for both */
         char jb[24];
         snprintf(jb, sizeof(jb), "%d bg", bg_jobs);
         pr_ui_pill(ui, 0, pr_rect(rx - 44.0f, cy + 1.0f, rx, cy + 21.0f), clip, jb, pr_rgba(0x7DA9D8, 0.16f), ui->theme.blue);
@@ -3400,89 +3521,212 @@ static int draw_fuzzy_picker(
     return chosen_id;
 }
 
-static void draw_command_palette(PrApp *app) {
-    static const PrPickerItem CMDS[] = {
-        { "New Markdown Note",               "Cmd+N",    0  },
-        { "New Folder in Vault",             NULL,       1  },
-        { "Switch / Create Vault",           NULL,       2  },
-        { "Open Workspace Folder...",        "Cmd+O",    3  },
-        { "Wake Nano (95.2B Local Engine)",  NULL,       4  },
-        { "Sleep Nano (Unload 95.2B)",       "0 MiB",    5  },
-        { "Quick Ask (Ephemeral Chat)",      NULL,       6  },
-        { "New Persistent Project Thread",   NULL,       7  },
-        { "Compact Conversation",            "/compact", 8  },
-        { "Toggle Read-Only Sandbox Mode",   NULL,       9  },
-        { "Toggle Companion Tools ON / OFF", NULL,       10 },
-        { "Toggle Left Sidebar",             "Cmd+B",    11 },
-        { "Toggle Right X-Ray Drawer",       "Cmd+I",    12 },
-        { "Reset Panel Layout",              NULL,       13 },
-        { "Dump Live KV History",            NULL,       14 },
-        { "Reset KV Context",                NULL,       15 },
-        { "Set Effort: low",                 NULL,       16 },
-        { "Set Effort: high",                NULL,       17 },
-        { "Set Effort: max",                 NULL,       18 },
-        { "Set Context: 32K",                "352 MiB",  19 },
-        { "Set Context: 64K",                "704 MiB",  20 },
-        { "Set Context: 128K",               "1.38 GiB", 21 },
+/* Every command, once: the Cmd+K menu and the shortcuts both come from this table */
+typedef enum {
+    CMD_PALETTE,
+    CMD_QUICK_OPEN, CMD_BACK, CMD_FORWARD, CMD_NEW_NOTE, CMD_NEW_FOLDER, CMD_FIND, CMD_SEARCH, CMD_EDIT_MODE,
+    CMD_VAULTS, CMD_OPEN_FOLDER,
+    CMD_WAKE, CMD_SLEEP, CMD_QUICK_ASK, CMD_NEW_THREAD, CMD_COMPACT, CMD_READ_ONLY, CMD_TOOLS,
+    CMD_ZOOM, CMD_LEFT_SIDEBAR, CMD_XRAY, CMD_RESET_LAYOUT,
+    CMD_SHOW_EDITOR, CMD_SHOW_CHAT, CMD_SHOW_FILES, CMD_SHOW_SESSIONS, CMD_SHOW_TRACE, CMD_WRITE,
+    CMD_DUMP_KV, CMD_RESET_KV, CMD_EFFORT_LOW, CMD_EFFORT_HIGH, CMD_EFFORT_MAX, CMD_CTX_32K, CMD_CTX_64K, CMD_CTX_128K,
+} PrCommand;
+
+static const struct {
+    PrCommand   id;
+    const char *label;
+    PrKey       key;
+    uint32_t    mods;
+    const char *note; /* shown in the menu if there is no shortcut */
+} COMMANDS[] = {
+    { CMD_PALETTE,       "Command Menu",                    PR_KEY_K,     PR_MOD_CMD, NULL },
+    { CMD_QUICK_OPEN,    "Open File...",                    PR_KEY_P,     PR_MOD_CMD, NULL },
+    { CMD_BACK,          "Go Back",                         PR_KEY_LEFT,  PR_MOD_CMD | PR_MOD_ALT, NULL },
+    { CMD_FORWARD,       "Go Forward",                      PR_KEY_RIGHT, PR_MOD_CMD | PR_MOD_ALT, NULL },
+    { CMD_NEW_NOTE,      "New Markdown Note",               PR_KEY_N,     PR_MOD_CMD, NULL },
+    { CMD_NEW_FOLDER,    "New Folder in Vault",             PR_KEY_NONE,  0, NULL },
+    { CMD_FIND,          "Find in File",                    PR_KEY_F,     PR_MOD_CMD, NULL },
+    { CMD_SEARCH,        "Search the Vault",                PR_KEY_F,     PR_MOD_CMD | PR_MOD_SHIFT, NULL },
+    { CMD_EDIT_MODE,     "Edit / Split / Preview",          PR_KEY_E,     PR_MOD_CMD, NULL },
+    { CMD_VAULTS,        "Switch / Create Vault",           PR_KEY_NONE,  0, NULL },
+    { CMD_OPEN_FOLDER,   "Open Workspace Folder...",        PR_KEY_O,     PR_MOD_CMD, NULL },
+    { CMD_WAKE,          "Wake Nano (95.2B Local Engine)",  PR_KEY_NONE,  0, NULL },
+    { CMD_SLEEP,         "Sleep Nano (Unload 95.2B)",       PR_KEY_NONE,  0, "0 MiB" },
+    { CMD_QUICK_ASK,     "Quick Ask (Ephemeral Chat)",      PR_KEY_NONE,  0, NULL },
+    { CMD_NEW_THREAD,    "New Persistent Project Thread",   PR_KEY_NONE,  0, NULL },
+    { CMD_COMPACT,       "Compact Conversation",            PR_KEY_NONE,  0, "/compact" },
+    { CMD_READ_ONLY,     "Toggle Read-Only Sandbox Mode",   PR_KEY_NONE,  0, NULL },
+    { CMD_TOOLS,         "Toggle Companion Tools ON / OFF", PR_KEY_NONE,  0, NULL },
+    { CMD_ZOOM,          "Zoom Panel / Show All",           PR_KEY_ENTER, PR_MOD_CMD | PR_MOD_SHIFT, NULL },
+    { CMD_LEFT_SIDEBAR,  "Toggle Left Sidebar",             PR_KEY_B,     PR_MOD_CMD, NULL },
+    { CMD_XRAY,          "Toggle Right X-Ray Drawer",       PR_KEY_I,     PR_MOD_CMD, NULL },
+    { CMD_RESET_LAYOUT,  "Reset Panel Layout",              PR_KEY_NONE,  0, NULL },
+    { CMD_SHOW_EDITOR,   "Show Editor",                     PR_KEY_1,     PR_MOD_CMD, NULL },
+    { CMD_SHOW_CHAT,     "Show Conversation",               PR_KEY_2,     PR_MOD_CMD, NULL },
+    { CMD_SHOW_FILES,    "Show Files",                      PR_KEY_3,     PR_MOD_CMD, NULL },
+    { CMD_SHOW_SESSIONS, "Show Sessions",                   PR_KEY_4,     PR_MOD_CMD, NULL },
+    { CMD_SHOW_TRACE,    "Show Trace",                      PR_KEY_5,     PR_MOD_CMD, NULL },
+    { CMD_WRITE,         "Write to Nano",                   PR_KEY_L,     PR_MOD_CMD, NULL },
+    { CMD_DUMP_KV,       "Dump Live KV History",            PR_KEY_NONE,  0, NULL },
+    { CMD_RESET_KV,      "Reset KV Context",                PR_KEY_NONE,  0, NULL },
+    { CMD_EFFORT_LOW,    "Set Effort: low",                 PR_KEY_NONE,  0, NULL },
+    { CMD_EFFORT_HIGH,   "Set Effort: high",                PR_KEY_NONE,  0, NULL },
+    { CMD_EFFORT_MAX,    "Set Effort: max",                 PR_KEY_NONE,  0, NULL },
+    { CMD_CTX_32K,       "Set Context: 32K",                PR_KEY_NONE,  0, "352 MiB" },
+    { CMD_CTX_64K,       "Set Context: 64K",                PR_KEY_NONE,  0, "704 MiB" },
+    { CMD_CTX_128K,      "Set Context: 128K",               PR_KEY_NONE,  0, "1.38 GiB" },
+};
+#define N_COMMANDS ((int)(sizeof(COMMANDS) / sizeof(COMMANDS[0])))
+
+static void format_shortcut(PrKey key, uint32_t mods, char *out, size_t cap) {
+    static const char *const NAMES[] = {
+        [PR_KEY_ENTER] = "Enter", [PR_KEY_LEFT] = "Left", [PR_KEY_RIGHT] = "Right",
+        [PR_KEY_B] = "B", [PR_KEY_E] = "E", [PR_KEY_F] = "F", [PR_KEY_I] = "I", [PR_KEY_K] = "K", [PR_KEY_L] = "L",
+        [PR_KEY_N] = "N", [PR_KEY_O] = "O", [PR_KEY_P] = "P",
+        [PR_KEY_1] = "1", [PR_KEY_2] = "2", [PR_KEY_3] = "3", [PR_KEY_4] = "4", [PR_KEY_5] = "5",
     };
-    const int n_cmds = (int)(sizeof(CMDS) / sizeof(CMDS[0]));
-    int exec_cmd = draw_fuzzy_picker(&app->ui, pr_ui_hash("palette_edit"), NULL, "Type a command...",
-                                     &app->palette_input, &app->palette_sel, CMDS, n_cmds,
-                                     false, app->ui.theme.accent, NULL);
-    if (exec_cmd == -2) { app->palette_open = false; return; }
-    if (exec_cmd >= 0) {
+    const char *name = (size_t)key < sizeof(NAMES) / sizeof(NAMES[0]) ? NAMES[key] : NULL;
+    snprintf(out, cap, "%s%s%s%s", (mods & PR_MOD_CMD) ? "Cmd+" : "", (mods & PR_MOD_ALT) ? "Option+" : "",
+             (mods & PR_MOD_SHIFT) ? "Shift+" : "", name ? name : "?");
+}
+
+static void app_run_command(PrApp *app, PrCommand cmd) {
+    PrUi *ui = &app->ui;
+    switch (cmd) {
+        case CMD_PALETTE:
+            app->quick_open_open = false;
+            app->palette_open = !app->palette_open;
+            if (app->palette_open) {
+                pr_text_edit_clear(&app->palette_input);
+                app->palette_sel = 0;
+                ui->focus_key = pr_ui_hash("palette_edit");
+            }
+            break;
+        case CMD_QUICK_OPEN:
+            app->palette_open = false;
+            app->quick_open_open = !app->quick_open_open;
+            if (app->quick_open_open) {
+                pr_text_edit_clear(&app->quick_open_input);
+                app->quick_open_sel = 0;
+                ui->focus_key = pr_ui_hash("quick_open_edit");
+            }
+            break;
+        case CMD_BACK:    app_go(app, -1); break;
+        case CMD_FORWARD: app_go(app, 1); break;
+        case CMD_NEW_NOTE:
+            if (app->file_modal_kind == PR_FMODAL_NEW_NOTE) app->file_modal_kind = PR_FMODAL_NONE;
+            else app_open_file_modal(app, PR_FMODAL_NEW_NOTE, "", NULL);
+            break;
+        case CMD_NEW_FOLDER: app_open_file_modal(app, PR_FMODAL_NEW_FOLDER, "", NULL); break;
+        case CMD_FIND:
+            app->viewer_find_open = true;
+            app_focus_view(app, VIEW_FILE_VIEWER);
+            ui->focus_key = pr_ui_hash("fv_find_edit");
+            break;
+        case CMD_SEARCH:
+            app->palette_open = false;
+            app->quick_open_open = false;
+            app_focus_view(app, VIEW_SEARCH);
+            ui->focus_key = pr_ui_hash("proj_search_edit");
+            break;
+        case CMD_EDIT_MODE:
+            if (app->editor.is_markdown) app->editor.mode = (PrEditMode)((app->editor.mode + 1) % 3);
+            break;
+        case CMD_VAULTS:
+            app->vault_modal_open = true;
+            pr_text_edit_clear(&app->vault_new_input);
+            ui->focus_key = pr_ui_hash("vault_new_edit");
+            break;
+        case CMD_OPEN_FOLDER: pr_plat_pick_folder_async(app->plat, app->workspace_root); break;
+        case CMD_WAKE:
+            if (!pr_ipc_connect(&app->ipc)) {
+                pr_ipc_spawn_and_connect(&app->ipc, app->engine_bin, app->model_dir, app->kernels_metallib, app->tekken_path, app->profile_path);
+            }
+            break;
+        case CMD_SLEEP: pr_ipc_sleep_engine(&app->ipc); break;
+        case CMD_QUICK_ASK:
+            if (!app_block_if_busy(app, "switching to Quick Ask")) {
+                pr_ipc_reset(&app->ipc);
+                pr_sessions_enter_quick_ask(&app->sessions);
+                app_sync_session_ckpt(app, false);
+                app_focus_view(app, VIEW_CONVERSATION);
+            }
+            break;
+        case CMD_NEW_THREAD:
+            if (!app_block_if_busy(app, "starting a new thread")) {
+                pr_ipc_reset(&app->ipc);
+                pr_sessions_new_thread(&app->sessions, NULL);
+                app_sync_session_ckpt(app, false);
+                app_focus_view(app, VIEW_CONVERSATION);
+            }
+            break;
+        case CMD_COMPACT:
+            app_sync_session_ckpt(app, true);
+            pr_ipc_compact(&app->ipc);
+            break;
+        case CMD_READ_ONLY: pr_ipc_set_read_only(&app->ipc, !app->ipc.tools.read_only_mode); break;
+        case CMD_TOOLS:     pr_ipc_set_tools_enabled(&app->ipc, !app->ipc.tools_enabled); break;
+        case CMD_ZOOM:
+            app->zoomed = !app->zoomed;
+            if (app->zoomed) app_focused_panel(app)->collapsed = false;
+            break;
+        case CMD_LEFT_SIDEBAR: app->zoomed = false; app->hide_left = !app->hide_left; break;
+        case CMD_XRAY:         app->zoomed = false; app->hide_right = !app->hide_right; break;
+        case CMD_RESET_LAYOUT: app->zoomed = false; app_build_default_panels(app); break;
+        case CMD_SHOW_EDITOR:   app_focus_view(app, VIEW_FILE_VIEWER); break;
+        case CMD_SHOW_CHAT:     app_focus_view(app, VIEW_CONVERSATION); break;
+        case CMD_SHOW_FILES:    app_focus_view(app, VIEW_FILES); break;
+        case CMD_SHOW_SESSIONS: app_focus_view(app, VIEW_SESSIONS); break;
+        case CMD_SHOW_TRACE:    app_focus_view(app, VIEW_TRACE); break;
+        case CMD_WRITE:
+            app->palette_open = false;
+            app->quick_open_open = false;
+            app_focus_view(app, VIEW_CONVERSATION);
+            ui->focus_key = pr_ui_hash("composer_edit");
+            break;
+        case CMD_DUMP_KV:     pr_ipc_request_history(&app->ipc); break;
+        case CMD_RESET_KV:    pr_ipc_reset(&app->ipc); break;
+        case CMD_EFFORT_LOW:  pr_ipc_set_effort(&app->ipc, "low"); break;
+        case CMD_EFFORT_HIGH: pr_ipc_set_effort(&app->ipc, "high"); break;
+        case CMD_EFFORT_MAX:  pr_ipc_set_effort(&app->ipc, "max"); break;
+        case CMD_CTX_32K:     app_set_context_size(app, 32768u); break;
+        case CMD_CTX_64K:     app_set_context_size(app, 65536u); break;
+        case CMD_CTX_128K:    app_set_context_size(app, 131072u); break;
+    }
+}
+
+static void app_run_shortcuts(PrApp *app) {
+    PrUi *ui = &app->ui;
+    const uint32_t all = PR_MOD_CMD | PR_MOD_ALT | PR_MOD_SHIFT | PR_MOD_CTRL;
+    for (size_t i = 0; i < ui->n_events; i++) {
+        const PrEvent *e = &ui->events[i];
+        if (e->kind != PR_EV_KEY_DOWN || e->key == PR_KEY_NONE) continue;
+        for (int c = 0; c < N_COMMANDS; c++) {
+            if (e->key != COMMANDS[c].key || (e->mods & all) != COMMANDS[c].mods) continue;
+            ui->events_taken[i] = true; /* not also typed into a text field */
+            app_run_command(app, COMMANDS[c].id);
+            break;
+        }
+    }
+}
+
+static void draw_command_palette(PrApp *app) {
+    PrPickerItem items[N_COMMANDS];
+    char keys[N_COMMANDS][32];
+    int n = 0;
+    for (int c = 0; c < N_COMMANDS; c++) {
+        if (COMMANDS[c].id == CMD_PALETTE) continue; /* this menu */
+        if (COMMANDS[c].key != PR_KEY_NONE) format_shortcut(COMMANDS[c].key, COMMANDS[c].mods, keys[c], sizeof(keys[c]));
+        items[n++] = (PrPickerItem){ COMMANDS[c].label, COMMANDS[c].key != PR_KEY_NONE ? keys[c] : COMMANDS[c].note, (int)COMMANDS[c].id };
+    }
+    int picked = draw_fuzzy_picker(&app->ui, pr_ui_hash("palette_edit"), NULL, "Type a command...",
+                                   &app->palette_input, &app->palette_sel, items, n,
+                                   false, app->ui.theme.accent, NULL);
+    if (picked == -2) { app->palette_open = false; return; }
+    if (picked >= 0) {
         app->palette_open = false;
         app->ui.focus_key = pr_ui_hash("composer_edit");
-        switch (exec_cmd) {
-            case 0: app_open_file_modal(app, PR_FMODAL_NEW_NOTE, "", NULL); break;
-            case 1: app_open_file_modal(app, PR_FMODAL_NEW_FOLDER, "", NULL); break;
-            case 2:
-                app->vault_modal_open = true;
-                pr_text_edit_clear(&app->vault_new_input);
-                app->ui.focus_key = pr_ui_hash("vault_new_edit");
-                break;
-            case 3: pr_plat_pick_folder_async(app->plat, app->workspace_root); break;
-            case 4:
-                if (!pr_ipc_connect(&app->ipc)) {
-                    pr_ipc_spawn_and_connect(&app->ipc, app->engine_bin, app->model_dir, app->kernels_metallib, app->tekken_path, app->profile_path);
-                }
-                break;
-            case 5: pr_ipc_sleep_engine(&app->ipc); break;
-            case 6:
-                if (!app_block_if_busy(app, "switching to Quick Ask")) {
-                    pr_ipc_reset(&app->ipc);
-                    pr_sessions_enter_quick_ask(&app->sessions);
-                    app_sync_session_ckpt(app, false);
-                    app_focus_view(app, VIEW_CONVERSATION);
-                }
-                break;
-            case 7:
-                if (!app_block_if_busy(app, "starting a new thread")) {
-                    pr_ipc_reset(&app->ipc);
-                    pr_sessions_new_thread(&app->sessions, NULL);
-                    app_sync_session_ckpt(app, false);
-                    app_focus_view(app, VIEW_CONVERSATION);
-                }
-                break;
-            case 8:
-                app_sync_session_ckpt(app, true);
-                pr_ipc_compact(&app->ipc);
-                break;
-            case 9: pr_ipc_set_read_only(&app->ipc, !app->ipc.tools.read_only_mode); break;
-            case 10: pr_ipc_set_tools_enabled(&app->ipc, !app->ipc.tools_enabled); break;
-            case 11: app->hide_left = !app->hide_left; break;
-            case 12: app->hide_right = !app->hide_right; break;
-            case 13: app_build_default_panels(app); break;
-            case 14: pr_ipc_request_history(&app->ipc); break;
-            case 15: pr_ipc_reset(&app->ipc); break;
-            case 16: pr_ipc_set_effort(&app->ipc, "low"); break;
-            case 17: pr_ipc_set_effort(&app->ipc, "high"); break;
-            case 18: pr_ipc_set_effort(&app->ipc, "max"); break;
-            case 19: app_set_context_size(app, 32768u); break;
-            case 20: app_set_context_size(app, 65536u); break;
-            case 21: app_set_context_size(app, 131072u); break;
-            default: break;
-        }
+        app_run_command(app, (PrCommand)picked);
     }
 }
 
@@ -3962,65 +4206,11 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
         }
     }
 
-    /* Global hotkeys (Cmd+K palette, Cmd+P quick open, Cmd+Shift+F project search, Cmd+F in-file find, Cmd+O folder, Cmd+B/I sidebars, Cmd+1..4 tabs, Cmd+L composer, Esc) */
+    app_run_shortcuts(app);
     for (size_t i = 0; i < ui->n_events; i++) {
         PrEvent *e = &ui->events[i];
         if (e->kind == PR_EV_KEY_DOWN) {
-            if (e->key == PR_KEY_K && (e->mods & PR_MOD_CMD)) {
-                app->quick_open_open = false;
-                app->palette_open = !app->palette_open;
-                if (app->palette_open) {
-                    pr_text_edit_clear(&app->palette_input);
-                    app->palette_sel = 0;
-                    ui->focus_key = pr_ui_hash("palette_edit");
-                }
-            } else if (e->key == PR_KEY_P && (e->mods & PR_MOD_CMD)) {
-                app->palette_open = false;
-                app->quick_open_open = !app->quick_open_open;
-                if (app->quick_open_open) {
-                    pr_text_edit_clear(&app->quick_open_input);
-                    app->quick_open_sel = 0;
-                    ui->focus_key = pr_ui_hash("quick_open_edit");
-                }
-            } else if (e->key == PR_KEY_F && (e->mods & PR_MOD_CMD) && (e->mods & PR_MOD_SHIFT)) {
-                app->palette_open = false;
-                app->quick_open_open = false;
-                app_focus_view(app, VIEW_SEARCH);
-                ui->focus_key = pr_ui_hash("proj_search_edit");
-            } else if (e->key == PR_KEY_F && (e->mods & PR_MOD_CMD)) {
-                app->viewer_find_open = true;
-                app_focus_view(app, VIEW_FILE_VIEWER);
-                ui->focus_key = pr_ui_hash("fv_find_edit");
-            } else if (e->key == PR_KEY_O && (e->mods & PR_MOD_CMD)) {
-                pr_plat_pick_folder_async(app->plat, app->workspace_root);
-            } else if (e->key == PR_KEY_B && (e->mods & PR_MOD_CMD)) {
-                app->hide_left = !app->hide_left;
-            } else if (e->key == PR_KEY_I && (e->mods & PR_MOD_CMD)) {
-                app->hide_right = !app->hide_right;
-            } else if (e->key == PR_KEY_L && (e->mods & PR_MOD_CMD)) {
-                app->palette_open = false;
-                app->quick_open_open = false;
-                app_focus_view(app, VIEW_CONVERSATION);
-                ui->focus_key = pr_ui_hash("composer_edit");
-            } else if (e->key == PR_KEY_N && (e->mods & PR_MOD_CMD)) {
-                if (app->file_modal_kind == PR_FMODAL_NEW_NOTE) {
-                    app->file_modal_kind = PR_FMODAL_NONE;
-                } else {
-                    app_open_file_modal(app, PR_FMODAL_NEW_NOTE, "", NULL);
-                }
-            } else if (e->key == PR_KEY_E && (e->mods & PR_MOD_CMD) && app->editor.is_markdown) {
-                app->editor.mode = (PrEditMode)((app->editor.mode + 1) % 3);
-            } else if (e->key == PR_KEY_1 && (e->mods & PR_MOD_CMD)) {
-                app_focus_view(app, VIEW_FILE_VIEWER);
-            } else if (e->key == PR_KEY_2 && (e->mods & PR_MOD_CMD)) {
-                app_focus_view(app, VIEW_CONVERSATION);
-            } else if (e->key == PR_KEY_3 && (e->mods & PR_MOD_CMD)) {
-                app_focus_view(app, VIEW_FILES);
-            } else if (e->key == PR_KEY_4 && (e->mods & PR_MOD_CMD)) {
-                app_focus_view(app, VIEW_SESSIONS);
-            } else if (e->key == PR_KEY_5 && (e->mods & PR_MOD_CMD)) {
-                app_focus_view(app, VIEW_TRACE);
-            } else if (e->key == PR_KEY_ESCAPE) {
+            if (e->key == PR_KEY_ESCAPE) {
                 if (app->palette_open || app->quick_open_open || app->vault_modal_open ||
                     app->file_modal_kind != PR_FMODAL_NONE || app->file_menu_kind != PR_FMENU_NONE ||
                     app->peek_open || app->viewer_find_open) {
@@ -4067,7 +4257,11 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
                             app->root_panel->child[0] == app->left_panel &&
                             app->root_panel->child[1] && app->root_panel->child[1]->child[0] == app->center_panel);
     PrPanel *active_root = app->root_panel;
-    if (standard_layout && app->hide_left && app->hide_right) {
+    if (app->zoomed && app_focused_panel(app)->collapsed) app->zoomed = false;
+    if (app->zoomed) {
+        active_root = app_focused_panel(app);
+        memset(&ui->tab_drag, 0, sizeof(ui->tab_drag)); /* nowhere to drop a tab */
+    } else if (standard_layout && app->hide_left && app->hide_right) {
         active_root = app->center_panel;
     } else if (standard_layout && app->hide_left) {
         active_root = app->root_panel->child[1];
@@ -4267,6 +4461,7 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
         else if (app->file_menu_kind != PR_FMENU_NONE) draw_file_menu(app);
     }
     draw_notice(app, top_r, vp);
+    app_keep_layout(app);
 
     pr_ui_end_frame(ui);
 
@@ -4373,6 +4568,7 @@ void pr_app_init(PrApp *app, PrPlatform *plat, const PrAppConfig *cfg) {
 
     /* Build default Editor-First RAD Panel Tree */
     app_build_default_panels(app);
+    app_restore_layout(app);
 
     int lw = 0, lh = 0;
     app->logo_img = pr_plat_load_image(app->plat, "assets/logo_mark.png", 0, &lw, &lh, NULL);

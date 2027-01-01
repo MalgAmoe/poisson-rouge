@@ -272,17 +272,28 @@ int pr_ui_segmented(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char **
     return out_idx;
 }
 
-int pr_ui_tab_bar(PrUi *ui, PrPanel *panel, PrRect r, PrRect clip, const char **labels, int n_tabs, int active_idx, bool focused) {
+int pr_ui_tab_bar(PrUi *ui, PrPanel *panel, PrRect r, float *out_bottom, PrRect clip, const char **labels, int n_tabs, int active_idx, bool focused) {
     uint64_t key = panel ? (panel->id ^ 0x11223344ULL) : 0x11223344ULL;
     PrColor tab_bg = focused ? ui->theme.bg_panel : ui->theme.bg_sidebar;
-    pr_plat_push_rect(ui->plat, r, ui->theme.bg_header, clip, 0.0f, 0.0f, 0.5f);
-    pr_plat_push_rect(ui->plat, pr_rect(r.x0, r.y1 - 1.0f, r.x1, r.y1), ui->theme.border, clip, 0.0f, 0.0f, 0.5f);
+    const float pt = 11.5f, row_h = pr_rect_h(r), x_first = r.x0 + 6.0f;
+    float right_lim = r.x1 - (panel ? 28.0f : 4.0f); /* the first row leaves room for the collapse button */
+    const float first_lim = right_lim;
+
+    float widths[PR_UI_MAX_TABS];
+    float x = x_first, bottom = r.y1;
+    if (n_tabs > PR_UI_MAX_TABS) n_tabs = PR_UI_MAX_TABS;
+    for (int i = 0; i < n_tabs; i++) {
+        widths[i] = pr_plat_measure_text(ui->plat, PR_FONT_UI_BOLD, pt, labels[i], strlen(labels[i])) + 22.0f;
+        if (x > x_first && x + widths[i] > right_lim) { x = x_first; bottom += row_h; right_lim = r.x1 - 4.0f; }
+        x += widths[i] + 2.0f;
+    }
+    *out_bottom = bottom;
+    pr_plat_push_rect(ui->plat, pr_rect(r.x0, r.y0, r.x1, bottom), ui->theme.bg_header, clip, 0.0f, 0.0f, 0.5f);
+    pr_plat_push_rect(ui->plat, pr_rect(r.x0, bottom - 1.0f, r.x1, bottom), ui->theme.border, clip, 0.0f, 0.0f, 0.5f);
 
     /* Right-side collapse/expand button on every panel header */
-    float right_lim = r.x1 - 4.0f;
     if (panel) {
         PrRect cr = pr_rect(r.x1 - 24.0f, r.y0 + 5.0f, r.x1 - 5.0f, r.y1 - 5.0f);
-        right_lim = cr.x0 - 4.0f;
         uint64_t ck = panel->id ^ 0xC011A95EULL;
         PrUiSignal csig = pr_ui_interact(ui, ck, cr, clip);
         if (csig.hovered) {
@@ -296,16 +307,17 @@ int pr_ui_tab_bar(PrUi *ui, PrPanel *panel, PrRect r, PrRect clip, const char **
     }
 
     int out_idx = active_idx;
-    float x = r.x0 + 6.0f;
-    float pt = 11.5f;
+    float y = r.y0;
+    x = x_first;
     PrFontMetrics fm = pr_plat_font_metrics(ui->plat, PR_FONT_UI_BOLD, pt);
-    PrRect tabs_clip = pr_rect_intersect(pr_rect(r.x0, r.y0, right_lim, r.y1), clip);
+    right_lim = first_lim;
 
     for (int i = 0; i < n_tabs; i++) {
         const char *lbl = labels[i];
-        float tw = pr_plat_measure_text(ui->plat, PR_FONT_UI_BOLD, pt, lbl, strlen(lbl));
-        float tab_w = tw + 22.0f;
-        PrRect tr = pr_rect(x, r.y0 + 3.0f, x + tab_w, r.y1);
+        float tab_w = widths[i];
+        if (x > x_first && x + tab_w > right_lim) { x = x_first; y += row_h; right_lim = r.x1 - 4.0f; }
+        PrRect tabs_clip = pr_rect_intersect(pr_rect(r.x0, y, right_lim, y + row_h), clip);
+        PrRect tr = pr_rect(x, y + 3.0f, x + tab_w, y + row_h);
         uint64_t tkey = key ^ (uint64_t)(i + 1) * 0x9E3779B97F4A7C15ULL;
         bool is_act = (i == active_idx);
         pr_ui_obs_record(ui, "tab", lbl, tr, tabs_clip, is_act);
@@ -1291,6 +1303,8 @@ bool pr_ui_text_edit(
 
 /* ---------- Binary-Split Dockable Panel Tree ---------- */
 
+static uint64_t g_panel_id_seq = 0x10000ULL;
+
 PrPanel *pr_panel_leaf(uint64_t id, const int *tabs, int n_tabs) {
     PrPanel *p = calloc(1, sizeof(*p));
     p->id = id;
@@ -1356,6 +1370,61 @@ void pr_panel_layout(PrUi *ui, PrPanel *p, PrRect area, PrRect clip) {
     pr_panel_layout(ui, p->child[0], r0, clip);
     pr_panel_layout(ui, p->child[1], r1, clip);
     pr_ui_splitter(ui, p->id ^ 0x55AA55AA12345678ULL, area, p->split_axis, &p->split_pct, clip);
+}
+
+/* Split: "x 0.220 first second" (or y). Leaf: "t collapsed active count view..." */
+bool pr_panel_write(const PrPanel *p, char *out, size_t cap) {
+    if (!p) return false;
+    size_t len = strlen(out);
+    if (p->split_axis != PR_SPLIT_NONE) {
+        int n = snprintf(out + len, cap - len, "%c %.3f ", p->split_axis == PR_SPLIT_X ? 'x' : 'y', (double)p->split_pct);
+        return n > 0 && (size_t)n < cap - len && pr_panel_write(p->child[0], out, cap) && pr_panel_write(p->child[1], out, cap);
+    }
+    int n = snprintf(out + len, cap - len, "t %d %d %d ", p->collapsed, p->active_tab, p->n_tabs);
+    for (int i = 0; i < p->n_tabs && n > 0 && (size_t)n < cap - len; i++) {
+        len += (size_t)n;
+        n = snprintf(out + len, cap - len, "%d ", p->tabs[i]);
+    }
+    return n > 0 && (size_t)n < cap - len;
+}
+
+static PrPanel *read_panel(const char **text, int n_views, uint32_t *seen, int depth) {
+    char kind = 0;
+    int used = 0;
+    if (depth > n_views || sscanf(*text, " %c%n", &kind, &used) != 1) return NULL;
+    *text += used;
+    if (kind == 'x' || kind == 'y') {
+        float pct = 0.0f;
+        if (sscanf(*text, "%f%n", &pct, &used) != 1 || !(pct >= 0.12f && pct <= 0.88f)) return NULL;
+        *text += used;
+        PrPanel *a = read_panel(text, n_views, seen, depth + 1);
+        PrPanel *b = a ? read_panel(text, n_views, seen, depth + 1) : NULL;
+        if (!b) { pr_panel_free(a); return NULL; }
+        return pr_panel_split(++g_panel_id_seq, kind == 'x' ? PR_SPLIT_X : PR_SPLIT_Y, pct, a, b);
+    }
+    int collapsed = 0, active = 0, n = 0, tabs[PR_UI_MAX_TABS];
+    if (kind != 't' || sscanf(*text, "%d %d %d%n", &collapsed, &active, &n, &used) != 3) return NULL;
+    if (n < 1 || n > PR_UI_MAX_TABS || active < 0 || active >= n) return NULL;
+    *text += used;
+    for (int i = 0; i < n; i++) {
+        int v = -1;
+        if (sscanf(*text, "%d%n", &v, &used) != 1 || v < 0 || v >= n_views || (*seen & (1u << v))) return NULL;
+        *text += used;
+        *seen |= 1u << v;
+        tabs[i] = v;
+    }
+    PrPanel *p = pr_panel_leaf(++g_panel_id_seq, tabs, n);
+    p->active_tab = active;
+    p->collapsed = collapsed != 0;
+    return p;
+}
+
+PrPanel *pr_panel_read(const char *text, int n_views) {
+    uint32_t seen = 0;
+    PrPanel *p = read_panel(&text, n_views, &seen, 0);
+    if (p && seen == (1u << n_views) - 1u) return p;
+    pr_panel_free(p);
+    return NULL;
 }
 
 PrPanel *pr_panel_find_view(PrPanel *root, int view_id, int *out_tab_idx) {
@@ -1428,7 +1497,6 @@ static PrPanel *prune_empty_leaves(PrPanel *p) {
     return p;
 }
 
-static uint64_t g_panel_id_seq = 0x10000ULL;
 
 bool pr_panel_handle_tab_drag(PrUi *ui, PrPanel **io_root, PrRect clip) {
     if (!ui || !io_root || !*io_root) return false;

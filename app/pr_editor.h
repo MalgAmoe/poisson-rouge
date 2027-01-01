@@ -108,6 +108,15 @@ void pr_editor_insert_text(PrEditor *ed, const char *utf8, size_t len);
 /* Poll disk mtime (~1 Hz) and auto-save dirty buffers after idle; returns true if disk changed */
 bool pr_editor_tick(PrEditor *ed, double now_sec);
 
+/* Cursor and scrolling, to come back to the same place later. `key` is the one given to pr_editor_draw. */
+typedef struct {
+    size_t cursor;
+    float  source_y;
+    float  preview_y;
+} PrEditorPos;
+PrEditorPos pr_editor_get_pos(const PrEditor *ed, PrUi *ui, uint64_t key);
+void        pr_editor_set_pos(PrEditor *ed, PrUi *ui, uint64_t key, PrEditorPos pos);
+
 /* Draw editor (Source / Split / Preview) inside body rect; handles keyboard & mouse input */
 PrEditorEvent pr_editor_draw(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrRect clip,
                              const char *find_query);

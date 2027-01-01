@@ -992,6 +992,9 @@ PrPlatform *pr_plat_create(const PrWindowConfig *cfg) {
         p->window.acceptsMouseMovedEvents = YES;
         p->window.contentMinSize = NSMakeSize(PR_MIN_WINDOW_W, PR_MIN_WINDOW_H);
         [p->window center];
+        [p->window setFrameAutosaveName:@"main"]; /* macOS remembers size and position */
+        frame = [p->window contentRectForFrameRect:p->window.frame];
+        frame.origin = NSZeroPoint;
 
         p->view = [[PrMetalView alloc] initWithFrame:frame];
         p->view.plat = p;
@@ -1016,8 +1019,8 @@ PrPlatform *pr_plat_create(const PrWindowConfig *cfg) {
         NSImage *dockIcon = [[NSImage alloc] initWithContentsOfFile:iconPath];
         if (dockIcon) [NSApp setApplicationIconImage:dockIcon];
 
-        p->viewport.x = (float)w;
-        p->viewport.y = (float)h;
+        p->viewport.x = (float)frame.size.width;
+        p->viewport.y = (float)frame.size.height;
         p->dpi_scale = (float)(p->window.backingScaleFactor >= 1.0 ? p->window.backingScaleFactor : 2.0);
         return p;
     }

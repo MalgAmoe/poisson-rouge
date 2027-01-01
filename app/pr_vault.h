@@ -26,6 +26,7 @@ extern "C" {
 typedef struct {
     char   name[128];
     char   path[1024];
+    char   open_file[512]; /* the file that was open, inside the vault */
     int64_t last_opened;
 } PrVaultEntry;
 
@@ -33,7 +34,8 @@ typedef struct {
     char         app_data_dir[512];
     char         last_vault[1024];
     uint32_t     context_size; /* preferred daemon --max-seq (32768 / 65536 / 131072; default 65536) */
-    PrVaultEntry vaults[PR_MAX_VAULTS];
+    char         layout[512];  /* panels, see app_keep_layout; "" = the default ones */
+    PrVaultEntry vaults[PR_MAX_VAULTS]; /* last used first */
     int          n_vaults;
 } PrVaultConfig;
 

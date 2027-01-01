@@ -163,7 +163,8 @@ void          pr_ui_set_blacklist(PrUi *ui, PrRect r);
 bool pr_ui_button(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char *label, bool active_accent);
 bool pr_ui_pill(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char *label, PrColor bg, PrColor fg);
 int  pr_ui_segmented(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char **labels, int count, int active_idx);
-int  pr_ui_tab_bar(PrUi *ui, PrPanel *panel, PrRect r, PrRect clip, const char **labels, int n_tabs, int active_idx, bool focused);
+/* Tabs that don't fit go on a new row: r is the first row, and out_bottom gets the bottom of the last one */
+int  pr_ui_tab_bar(PrUi *ui, PrPanel *panel, PrRect r, float *out_bottom, PrRect clip, const char **labels, int n_tabs, int active_idx, bool focused);
 void pr_ui_splitter(PrUi *ui, uint64_t key, PrRect parent_rect, PrSplitAxis axis, float *io_pct, PrRect clip);
 
 /* Scroll view */
@@ -225,6 +226,10 @@ PrPanel *pr_panel_leaf(uint64_t id, const int *tabs, int n_tabs);
 PrPanel *pr_panel_split(uint64_t id, PrSplitAxis axis, float pct, PrPanel *a, PrPanel *b);
 void     pr_panel_free(PrPanel *p);
 void     pr_panel_layout(PrUi *ui, PrPanel *p, PrRect area, PrRect clip);
+/* The panel tree as one line of text, to save it. pr_panel_read returns NULL unless the text holds every view
+ * 0..n_views-1 exactly once. */
+bool     pr_panel_write(const PrPanel *p, char *out, size_t cap);
+PrPanel *pr_panel_read(const char *text, int n_views);
 PrPanel *pr_panel_find_view(PrPanel *root, int view_id, int *out_tab_idx);
 /* Draw live drop-zone preview while dragging a tab and execute move/split on release.
  * Returns true if the panel tree topology changed. */
