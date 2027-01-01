@@ -1596,6 +1596,49 @@ static int extract_verified_citations(const char *ws_root, const char *text, siz
     return count;
 }
 
+/* Nano reads the files on disk, so an open note is saved before a message goes to it */
+static bool app_save_note_for_nano(PrApp *app) {
+    if (!app->editor.dirty) return true;
+    if (!pr_editor_save(&app->editor)) {
+        pr_ipc_notice(&app->ipc, app->editor.conflict_on_disk
+                                     ? "File changed on disk — click Reload or Force before sending"
+                                     : "Failed to save open note — fix save error before sending");
+        return false;
+    }
+    app->vault_idx.dirty = true;
+    return true;
+}
+
+static bool app_send_message(PrApp *app, const char *text, const char *image_path, int image_page) {
+    if (!app_save_note_for_nano(app)) return false;
+    if (strcmp(text, "/reset") != 0) app_sync_session_ckpt(app, true);
+    if (!pr_ipc_send_user_message_ex(&app->ipc, text, image_path, image_page)) return false;
+    app->chat_scroll_to_bottom = true;
+    return true;
+}
+
+/* Waiting text goes back in front of what is in the text box now */
+static void app_give_back_waiting(PrApp *app, const char *text) {
+    PrTextEdit *ed = &app->composer;
+    bool more = ed->len > 0;
+    ed->cursor = ed->sel_anchor = 0;
+    pr_text_edit_insert(ed, text, strlen(text));
+    if (more) pr_text_edit_insert(ed, "\n\n", 2);
+    ed->cursor = ed->sel_anchor = ed->len;
+}
+
+/* Nano is done and text still waits: it is the next message, or goes back if Nano was stopped or failed */
+static void app_send_waiting(PrApp *app) {
+    pthread_mutex_lock(&app->ipc.mu);
+    bool idle = !app->ipc.agent_busy && !app->ipc.turn_finished_flag;
+    bool give_back = app->ipc.waiting_give_back;
+    pthread_mutex_unlock(&app->ipc.mu);
+    char *text = idle ? pr_ipc_take_waiting(&app->ipc) : NULL;
+    if (!text) return;
+    if (give_back || !app_send_message(app, text, NULL, 0)) app_give_back_waiting(app, text);
+    free(text);
+}
+
 static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
     PrUi *ui = &app->ui;
     app->conv_drop_rect = r;
@@ -1621,6 +1664,10 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
     uint32_t cur_pos = app->ipc.pos;
     uint32_t max_seq = app->ipc.max_seq ? app->ipc.max_seq : 32768u;
     bool kv_high = (app->ipc.sock_fd >= 0 && cur_pos >= (max_seq * 78u / 100u));
+    char waiting[240] = {0}; /* its beginning; the row is one line */
+    size_t waiting_len = app->ipc.waiting.len;
+    bool waiting_goes_in = app->ipc.waiting_sending > 0;
+    if (waiting_len > 0) snprintf(waiting, sizeof(waiting), "%s", app->ipc.waiting.data);
     bool memories_dirty = app->ipc.tools.memories_dirty;
     if (memories_dirty) app->ipc.tools.memories_dirty = false;
     pthread_mutex_unlock(&app->ipc.mu);
@@ -1628,8 +1675,10 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
     if (memories_dirty) pr_app_refresh_memories(app);
 
     float warn_h = kv_high ? 32.0f : 0.0f;
-    PrRect log_r = pr_rect(r.x0, r.y0, r.x1, r.y1 - composer_h - warn_h - 1.0f);
-    PrRect warn_r = pr_rect(r.x0, r.y1 - composer_h - warn_h, r.x1, r.y1 - composer_h);
+    float wait_h = waiting_len > 0 ? 30.0f : 0.0f;
+    PrRect log_r = pr_rect(r.x0, r.y0, r.x1, r.y1 - composer_h - wait_h - warn_h - 1.0f);
+    PrRect warn_r = pr_rect(r.x0, r.y1 - composer_h - wait_h - warn_h, r.x1, r.y1 - composer_h - wait_h);
+    PrRect wait_r = pr_rect(r.x0, r.y1 - composer_h - wait_h, r.x1, r.y1 - composer_h);
     PrRect comp_bar = pr_rect(r.x0, r.y1 - composer_h, r.x1, r.y1);
 
     /* Pending file jump / trace inspect / clipboard copy / link click (deferred until mutex released) */
@@ -1984,6 +2033,28 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
         }
     }
 
+    /* Text written while Nano works, until it goes in */
+    if (waiting_len > 0) {
+        pr_plat_push_rect(ui->plat, wait_r, pr_rgb(0x2E2332), clip, 0.0f, 0.0f, 0.5f);
+        pr_plat_push_rect(ui->plat, pr_rect(wait_r.x0, wait_r.y0, wait_r.x1, wait_r.y0 + 1.0f), ui->theme.border, clip, 0.0f, 0.0f, 0.5f);
+        for (char *c = waiting; *c; c++) if (*c == '\n') *c = ' ';
+        const char *label = waiting_goes_in ? "Going in now:" : "After this step:";
+        float lw = pr_plat_measure_text(ui->plat, PR_FONT_UI_BOLD, 11.5f, label, strlen(label));
+        pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 11.5f, (PrVec2){wait_r.x0 + 12.0f, wait_r.y0 + 7.0f},
+                          ui->theme.accent, pr_rect_intersect(wait_r, clip), label, strlen(label));
+        PrRect wclip = pr_rect_intersect(pr_rect(wait_r.x0 + 20.0f + lw, wait_r.y0, wait_r.x1 - 96.0f, wait_r.y1), clip);
+        pr_plat_draw_text(ui->plat, PR_FONT_UI, 11.5f, (PrVec2){wait_r.x0 + 20.0f + lw, wait_r.y0 + 7.0f},
+                          ui->theme.text, wclip, waiting, strlen(waiting));
+        if (!waiting_goes_in &&
+            pr_ui_button(ui, pr_ui_hash("wait_take_back"), pr_rect(wait_r.x1 - 88.0f, wait_r.y0 + 4.0f, wait_r.x1 - 10.0f, wait_r.y1 - 4.0f),
+                         clip, "Take back", false)) {
+            char *text = pr_ipc_take_waiting(&app->ipc);
+            if (text) app_give_back_waiting(app, text);
+            free(text);
+            ui->focus_key = pr_ui_hash("composer_edit");
+        }
+    }
+
     /* Bottom Prompt Composer (with optional attached image chip for Vision) */
     bool has_att = (app->attached_image_path[0] != '\0');
     float att_h = has_att ? 26.0f : 0.0f;
@@ -2013,31 +2084,20 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
     PrRect send_r = pr_rect(comp_bar.x1 - btn_w - 10.0f, comp_bar.y1 - 58.0f, comp_bar.x1 - 10.0f, comp_bar.y1 - 10.0f);
 
     bool submitted = pr_ui_text_edit(ui, pr_ui_hash("composer_edit"), ed_r, clip, &app->composer,
-                                     "Ask Nano... (Enter send, Shift+Enter newline, /compact, Cmd+K)", true);
+                                     is_busy ? "Add a message: Nano reads it after the current step (Enter)"
+                                             : "Ask Nano... (Enter send, Shift+Enter newline, /compact, Cmd+K)", true);
     bool send_clicked = pr_ui_button(ui, pr_ui_hash("btn_send"), send_r, clip, is_busy ? "Stop" : "Send", true);
 
     if (send_clicked && is_busy) {
         pr_ipc_cancel(&app->ipc);
+    } else if (submitted && is_busy && app->composer.len > 0) {
+        if (has_att) {
+            pr_ipc_notice(&app->ipc, "An image can only go in when Nano is done");
+        } else if (app_save_note_for_nano(app) && pr_ipc_queue_message(&app->ipc, app->composer.buf)) {
+            pr_text_edit_clear(&app->composer);
+        }
     } else if ((submitted || send_clicked) && !is_busy && app->composer.len > 0) {
-        /* Flush unsaved Editor edits immediately so Nano always reads the latest file on disk */
-        if (app->editor.dirty) {
-            if (!pr_editor_save(&app->editor)) {
-                pthread_mutex_lock(&app->ipc.mu);
-                pr_ipc_notice_locked(&app->ipc, "%s",
-                         app->editor.conflict_on_disk
-                             ? "File changed on disk — click Reload or Force before sending"
-                             : "Failed to save open note — fix save error before sending");
-                pthread_mutex_unlock(&app->ipc.mu);
-                return;
-            }
-            app->vault_idx.dirty = true;
-        }
-        if (strcmp(app->composer.buf, "/reset") != 0) {
-            app_sync_session_ckpt(app, true);
-        }
-        if (pr_ipc_send_user_message_ex(&app->ipc, app->composer.buf,
-                                        app->attached_image_path, app->attached_image_page)) {
-            app->chat_scroll_to_bottom = true;
+        if (app_send_message(app, app->composer.buf, app->attached_image_path, app->attached_image_page)) {
             pr_text_edit_clear(&app->composer);
             app->attached_image_path[0] = '\0';
             app->attached_image_page = 0;
@@ -4184,6 +4244,7 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
             }
         }
     }
+    app_send_waiting(app);
 
     app_run_shortcuts(app);
     for (size_t i = 0; i < ui->n_events; i++) {

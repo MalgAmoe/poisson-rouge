@@ -31,6 +31,7 @@ double pr_plat_time_sec(void) {
 #define FILLER_ID 999u
 #define T_BOS 1u
 #define T_EOS 2u
+#define T_INST 3u
 #define T_INST_END 4u
 #define T_TOOLS 5u
 #define T_TOOLS_END 6u
@@ -1119,6 +1120,96 @@ static void s_fork_not_loaded(void) {
     open_chat(A); expect("msg-A3", "A1 A2 A3");
     open_chat(id); expect("msg-C2", "A1 A2 C1 C2");
 }
+#define SLEEP_CALL "[TOOL_CALLS]bash[ARGS]{\\\"command\\\":\\\"sleep 0.3\\\"}"
+static void queue_msg(const char *text) { if (!pr_ipc_queue_message(g_ipc, text)) fail("queue", "refused", "accepted"); }
+static void expect_waiting(const char *want) {
+    char *text = pr_ipc_take_waiting(g_ipc);
+    if (strcmp(text ? text : "", want) != 0) fail("waiting text", text ? text : "", want);
+    free(text);
+}
+static uint32_t ctx_at(const char *needle) {
+    for (uint32_t i = 0; i < F.n; i++) if (strstr(text_of(F.ctx[i]), needle)) return i;
+    return 0;
+}
+static void s_waiting_goes_in(void) {
+    use_tools(SLEEP_CALL, 1);
+    send_msg("msg-A3");
+    usleep(100000); /* the first command runs */
+    queue_msg("msg-A4");
+    queue_msg("msg-A5");
+    frame();
+    if (strcmp(F.saw, "A1 A2 A3 A4 A5") != 0) fail("messages in context", F.saw, "A1 A2 A3 A4 A5");
+    uint32_t at = ctx_at("msg-A4");
+    if (at < 2 || F.ctx[at - 1] != T_INST || F.ctx[at - 2] != T_TOOL_RES_END || F.ctx[at + 1] != T_INST_END) fail("place of the message", "another", "after the results");
+    if (g_ipc->n_turns != 8 || strcmp(g_ipc->turns[6].text.data, "msg-A4\n\nmsg-A5") != 0) fail("messages in the chat", "others", "one below the first part of the reply");
+    if (g_ipc->turns[5].n_tool_execs != 1 || g_ipc->turns[7].n_tool_execs != 1) fail("tool calls around the message", "others", "one before, one after");
+    expect_waiting("");
+    /* The results around it are removed after the next reply, the message is not */
+    expect("msg-A6", "A1 A2 A3 A4 A5 A6");
+    if (!F.saw_result) fail("results at the next message", "removed", "still there");
+    expect("msg-A7", "A1 A2 A3 A4 A5 A6 A7");
+    if (F.saw_result) fail("results one message later", "still there", "removed");
+    if (!ctx_has("msg-A4")) fail("added message", "removed with the results", "still there");
+    expect("msg-A8", "A1 A2 A3 A4 A5 A6 A7 A8");
+    damage_ckpt(A); reopen(A);
+    expect("msg-A9", "A1 A2 A3 A4 A5 A6 A7 A8 A9");
+}
+static void s_waiting_and_compaction(void) {
+    /* Added early in a long task: every compaction keeps it, though the steps around it are forgotten */
+    F.thinks = F.forgetful = true;
+    write_vault_file("big.md", "WEIGHS 500\n");
+    set_engine_size(20000);
+    use_tools(READ_BIG, 90);
+    send_msg("msg-A3");
+    queue_msg("msg-A4");
+    frame();
+    if (n_compactions() != 3) fail("compactions", "another number", "3");
+    if (!strstr(F.saw, "A3") || !strstr(F.saw, "A4") || ctx_at("msg-A4") < ctx_at("msg-A3")) fail("messages in context", F.saw, "A3, then A4");
+    if (F.kept_thoughts != 7) fail("steps kept word for word", "another number", "7");
+    F.thinks = false;
+    ask("msg-A5"); ask("msg-A6");
+    if (F.saw_result || !ctx_has("msg-A4")) fail("after the clean-up", "results there or message gone", "only the message");
+}
+static void s_waiting_at_compaction(void) {
+    /* It comes with the very results that fill the context */
+    F.forgetful = true;
+    write_vault_file("big.md", "WEIGHS 3000\n");
+    set_engine_size(20000);
+    use_tools(READ_BIG READ_BIG READ_BIG, 1);
+    send_msg("msg-A3");
+    queue_msg("msg-A4 WEIGHS 8000");
+    frame();
+    if (n_compactions() < 1) fail("compactions", "none", "some");
+    if (!ctx_has("msg-A3") || !ctx_has("msg-A4")) fail("messages in context", F.saw, "A3 and A4");
+    expect_waiting("");
+}
+static void s_waiting_image(void) {
+    write_vault_file("p.png", "x");
+    use_tools("[TOOL_CALLS]view_image[ARGS]{\\\"path\\\":\\\"p.png\\\"}" SLEEP_CALL, 0);
+    send_msg("msg-A3"); usleep(100000); queue_msg("msg-A4"); frame();
+    if (strcmp(F.saw, "A1 A2 A3 A4") != 0) fail("messages in context", F.saw, "A1 A2 A3 A4");
+    if (!F.saw_image) fail("image", "gone", "still there");
+}
+static void s_waiting_stop(void) {
+    /* Nano never read it: it goes back to the user */
+    break_next("generate", 0, F_WAIT_FOR_STOP); send_msg("msg-A3"); queue_msg("msg-A4"); stop_when_engine_waits();
+    if (!g_ipc->waiting_give_back) fail("waiting text after Stop", "sent", "given back");
+    expect_waiting("msg-A4");
+    /* Stopped while it was going in, and refused by the engine */
+    break_next("append", 1, F_WAIT_FOR_STOP); use_tools(SLEEP_CALL, 0); send_msg("msg-A5"); usleep(100000);
+    queue_msg("msg-A6"); stop_when_engine_waits();
+    expect_waiting("msg-A6");
+    break_next("append", 1, F_REJECT); use_tools(SLEEP_CALL, 0); ask("msg-A7"); /* without one, for the turns */
+    break_next("append", 1, F_REJECT); use_tools(SLEEP_CALL, 0); send_msg("msg-A8"); usleep(100000);
+    queue_msg("msg-A9"); frame();
+    expect_waiting("msg-A9");
+    F.tool_calls[0] = '\0';
+    /* Nano wrote its last words: it stays for the next message */
+    F.slow = true; send_msg("msg-B1"); usleep(100000); queue_msg("msg-B2"); frame(); F.slow = false;
+    if (g_ipc->waiting_give_back) fail("waiting text after the reply", "given back", "the next message");
+    expect_waiting("msg-B2");
+    if (pr_ipc_queue_message(g_ipc, "/compact")) fail("command while Nano works", "sent as text", "refused");
+}
 /* The log has these texts, in this order ("" ends the list) */
 static void expect_log(const char *id, const char *const *texts) {
     char p[1024];
@@ -1181,6 +1272,11 @@ static void s_log_files(void) {
 }
 
 static const struct { const char *name; void (*run)(void); } SCENARIOS[] = {
+    { "message while Nano works", s_waiting_goes_in },
+    { "message while Nano works, then compactions", s_waiting_and_compaction },
+    { "message with the results that fill the context", s_waiting_at_compaction },
+    { "message while Nano looks at an image", s_waiting_image },
+    { "message that does not go in", s_waiting_stop },
     { "log of the chat", s_log },
     { "compaction in the log", s_log_compact },
     { "log files", s_log_files },

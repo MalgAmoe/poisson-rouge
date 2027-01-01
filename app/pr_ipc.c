@@ -38,7 +38,6 @@
 #define PR_WARN_CTX_PCT        70u
 #define PR_COMPACT_SOFT_PCT    80u /* before a message */
 #define PR_COMPACT_TASK_PCT    84u /* during a task */
-#define PR_MAX_AGENT_STEPS     100   /* ends a task that goes in circles; the chat is only saved when the reply ends */
 #define PR_MAX_THINK_TOKENS    8192  /* per step: ends the thinking if Nano gets stuck repeating itself */
 #define PR_KEEP_STEPS_PCT      20u   /* of the context: the latest steps that a compaction during a task keeps word for word */
 #define PR_SAVE_ROOM           4096u /* free tokens Nano needs to save something before a compaction */
@@ -596,7 +595,7 @@ static void ctx_lost_locked(PrIpc *ipc, const char *msg) {
     ipc->ctx_memory_list[0] = '\0';
     ipc->pos = 0;
     ipc->sys_tokens = 0;
-    ipc->has_pending_gc = false;
+    ipc->n_pending_gc = 0;
     ipc->pending_gc_heavy = false;
     ipc->pending_gc_receipt[0] = '\0';
     pr_tools_clear_loaded_memories(&ipc->tools, false);
@@ -658,10 +657,9 @@ typedef struct {
     uint32_t        unload_start[PR_MAX_LOADED_MEMORIES];
     uint32_t        unload_end[PR_MAX_LOADED_MEMORIES];
     int             n_unloads;
-    bool            has_gc;
+    PrKvRange       gc[PR_MAX_AGENT_STEPS + 1];
+    int             n_gc;
     bool            gc_heavy;
-    uint32_t        gc_start;
-    uint32_t        gc_end;
     int             gc_turn_idx;
     char            gc_receipt[PR_RECEIPT_CAP];
 } CtxBackup;
@@ -683,10 +681,9 @@ static CtxBackup *ctx_backup(PrIpc *ipc, const char *name) {
     memcpy(b->unload_start, ipc->tools.pending_unload_start, sizeof(b->unload_start));
     memcpy(b->unload_end, ipc->tools.pending_unload_end, sizeof(b->unload_end));
     b->n_unloads = ipc->tools.n_pending_unloads;
-    b->has_gc = ipc->has_pending_gc;
+    memcpy(b->gc, ipc->pending_gc, sizeof(b->gc));
+    b->n_gc = ipc->n_pending_gc;
     b->gc_heavy = ipc->pending_gc_heavy;
-    b->gc_start = ipc->pending_gc_start;
-    b->gc_end = ipc->pending_gc_end;
     b->gc_turn_idx = ipc->pending_gc_turn_idx;
     memcpy(b->gc_receipt, ipc->pending_gc_receipt, sizeof(b->gc_receipt));
     pthread_mutex_unlock(&ipc->mu);
@@ -720,10 +717,9 @@ static bool ctx_rollback(PrIpc *ipc, CtxBackup *b, const char *ok_msg, const cha
     memcpy(ipc->tools.pending_unload_start, b->unload_start, sizeof(b->unload_start));
     memcpy(ipc->tools.pending_unload_end, b->unload_end, sizeof(b->unload_end));
     ipc->tools.n_pending_unloads = b->n_unloads;
-    ipc->has_pending_gc = b->has_gc;
+    memcpy(ipc->pending_gc, b->gc, sizeof(b->gc));
+    ipc->n_pending_gc = b->n_gc;
     ipc->pending_gc_heavy = b->gc_heavy;
-    ipc->pending_gc_start = b->gc_start;
-    ipc->pending_gc_end = b->gc_end;
     ipc->pending_gc_turn_idx = b->gc_turn_idx;
     memcpy(ipc->pending_gc_receipt, b->gc_receipt, sizeof(b->gc_receipt));
     if (ok_msg) pr_ipc_notice_locked(ipc, "%s", ok_msg);
@@ -841,9 +837,9 @@ static void shift_kv_slots_after_evict(PrIpc *ipc, uint32_t ev_start, uint32_t e
                 ? (ipc->tools.pending_unload_end[i] - evicted) : 0;
         }
     }
-    if (ipc->has_pending_gc && ipc->pending_gc_start >= ev_start) {
-        ipc->pending_gc_start = (ipc->pending_gc_start >= evicted) ? (ipc->pending_gc_start - evicted) : 0;
-        ipc->pending_gc_end   = (ipc->pending_gc_end >= evicted)   ? (ipc->pending_gc_end - evicted)   : 0;
+    for (int i = 0; i < ipc->n_pending_gc; i++) {
+        PrKvRange *r = &ipc->pending_gc[i];
+        if (r->start >= ev_start && r->start >= evicted) *r = (PrKvRange){ r->start - evicted, r->end - evicted };
     }
 }
 
@@ -1912,14 +1908,13 @@ static void insert_compaction_note_locked(PrIpc *ipc, const char *header, const 
  *   2. Captures recent 1-2 completed turns verbatim so Nano keeps immediate context
  *   3. Stops summary generation on [TOOL_CALLS] and filters [THINK] tokens
  *   4. Rebuilds KV = base_state + summary + verbatim recent tail (append_tool_results adds the latest steps)
- * The last skip_tail_turns turns are not part of the summary: 0 for a manual /compact, 1 (Nano's reply)
- * during a task, 2 (that and the message it answers) before the message went in. */
-static bool perform_compaction(PrIpc *ipc, const char *reason, int skip_tail_turns) {
+ * The last skip_tail_turns turns are not part of the summary: 0 for a manual /compact, Nano's reply during a
+ * task (several turns if the user added messages), or the message and the empty reply before it went in. */
+static bool perform_compaction(PrIpc *ipc, const char *reason, int skip_tail_turns, bool mid_task) {
     CtxBackup *backup = ctx_backup(ipc, "compact_rollback.prckpt");
 
     pthread_mutex_lock(&ipc->mu);
     bool manual = (skip_tail_turns == 0);
-    bool mid_task = (skip_tail_turns == 1);
     bool allow_mem_capture = (!ipc->ephemeral_session && ipc->tools_enabled);
     uint32_t old_pos = ipc->pos;
     uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
@@ -2011,6 +2006,13 @@ static void commit_session_ckpt_sync(PrIpc *ipc) {
 
 typedef enum { STEP_OK, STEP_RESTART, STEP_STOP } StepResult;
 
+/* What Nano wrote and the results, as they stand in the context but without notices. From message_at on:
+ * the message the user added after them */
+typedef struct {
+    TokVec ids;
+    size_t message_at;
+} AgentStep;
+
 typedef struct {
     /* Settings, fixed when the message is sent */
     uint32_t max_toks;
@@ -2022,14 +2024,16 @@ typedef struct {
     /* Where this turn's tool calls and results sit in the context */
     uint32_t trace_start;
     uint32_t trace_end;
+    PrKvRange messages[PR_MAX_AGENT_STEPS]; /* between them: what the user added, which stays */
+    int      n_messages;
+    int      n_added;      /* all messages added during this task, also before a compaction */
     int      tool_steps;
     bool     warned_full;  /* told Nano that the context is filling up */
     bool     saved_memory;
     bool     image_sent;   /* this step's results are partly in the context already */
     PrBuf    last_output;  /* this step's last result, and where it starts in the step's results */
     size_t   last_start;
-    /* Earlier steps as they stand in the context, without notices: a compaction keeps the latest ones */
-    TokVec   steps[PR_MAX_AGENT_STEPS];
+    AgentStep steps[PR_MAX_AGENT_STEPS]; /* a compaction keeps the latest ones, and every added message */
     int      n_steps;
     PrToolCall *calls;     /* of this step */
     int      *output_ids;  /* where their full results are saved; 0 = nowhere */
@@ -2055,6 +2059,7 @@ static bool context_above(PrIpc *ipc, uint32_t pct) {
 static void restart_tool_trace(PrIpc *ipc, AgentTurn *t) {
     t->trace_start = ipc_get_pos(ipc);
     t->trace_end = t->trace_start;
+    t->n_messages = 0;
     t->warned_full = false;
 }
 
@@ -2062,7 +2067,7 @@ static void restart_tool_trace(PrIpc *ipc, AgentTurn *t) {
 static bool prepare_context(PrIpc *ipc, int hist_before_turn) {
     /* Automatic compaction before appending new user turn when KV >= 80% (never silently evicts loaded memories) */
     if (context_above(ipc, PR_COMPACT_SOFT_PCT)) {
-        (void)perform_compaction(ipc, "soft limit before user turn", 2);
+        (void)perform_compaction(ipc, "soft limit before user turn", 2, false);
     }
     evict_unloaded_memories(ipc);
     evict_changed_memories(ipc);
@@ -2344,13 +2349,39 @@ static bool run_tool_calls(PrIpc *ipc, AgentTurn *t, int step, TokVec *ids) {
     return !ipc_is_cancelled_cb(ipc);
 }
 
+/* This turn's tool calls and results, without the messages added between them. Returns how many ranges */
+static int tool_ranges(const AgentTurn *t, PrKvRange out[PR_MAX_AGENT_STEPS + 1]) {
+    int n = 0;
+    uint32_t from = t->trace_start;
+    for (int i = 0; i <= t->n_messages; i++) {
+        uint32_t to = i < t->n_messages ? t->messages[i].start : t->trace_end;
+        if (to > from) out[n++] = (PrKvRange){ from, to };
+        if (i < t->n_messages) from = t->messages[i].end;
+    }
+    return n;
+}
+
+/* The last range first, so that the positions of the others stay right. Returns the number of tokens removed */
+static uint32_t evict_ranges(PrIpc *ipc, const PrKvRange *ranges, int n) {
+    uint32_t total = 0;
+    for (int i = n - 1; i >= 0; i--) {
+        uint32_t evicted = 0;
+        if (!rpc_kv_evict(ipc, ranges[i].start, ranges[i].end, &evicted)) break;
+        pthread_mutex_lock(&ipc->mu);
+        shift_kv_slots_after_evict(ipc, ranges[i].start, evicted);
+        ipc->total_tool_gc += evicted;
+        pthread_mutex_unlock(&ipc->mu);
+        total += evicted;
+    }
+    return total;
+}
+
 /* Remove this turn's tool outputs from the context. Returns the number of tokens removed. */
 static uint32_t evict_tool_trace(PrIpc *ipc, const AgentTurn *t) {
-    uint32_t evicted = 0;
-    if (!rpc_kv_evict(ipc, t->trace_start, t->trace_end, &evicted) || evicted == 0) return 0;
+    PrKvRange r[PR_MAX_AGENT_STEPS + 1];
+    uint32_t evicted = evict_ranges(ipc, r, tool_ranges(t, r));
+    if (evicted == 0) return 0;
     pthread_mutex_lock(&ipc->mu);
-    shift_kv_slots_after_evict(ipc, t->trace_start, evicted);
-    ipc->total_tool_gc += evicted;
     PrTurn *at = reply_turn_locked(ipc);
     if (at) {
         at->tool_gc_evicted += evicted;
@@ -2380,20 +2411,38 @@ static void tokvec_add(TokVec *v, const TokVec *more) {
     for (size_t i = 0; i < more->len; i++) tokvec_push(v, more->data[i]);
 }
 
+/* Forget the first n steps, but never a message the user added */
 static void forget_steps(AgentTurn *t, int n) {
-    for (int i = 0; i < n; i++) tokvec_free(&t->steps[i]);
-    t->n_steps -= n;
-    memmove(t->steps, t->steps + n, (size_t)t->n_steps * sizeof(TokVec));
-    memset(t->steps + t->n_steps, 0, (size_t)n * sizeof(TokVec)); /* moved: a new step must not share their memory */
+    int kept = 0;
+    for (int i = 0; i < t->n_steps; i++) {
+        AgentStep step = t->steps[i];
+        if (i < n) {
+            step.ids.len -= step.message_at;
+            if (step.ids.len == 0) { tokvec_free(&step.ids); continue; }
+            memmove(step.ids.data, step.ids.data + step.message_at, step.ids.len * sizeof(*step.ids.data));
+            step.message_at = 0;
+        }
+        t->steps[kept++] = step;
+    }
+    memset(t->steps + kept, 0, (size_t)(t->n_steps - kept) * sizeof(*t->steps)); /* moved: a new step must not share their memory */
+    t->n_steps = kept;
 }
 
-/* After a compaction: put back the latest steps that fit, as they were, and forget the rest */
-static void push_latest_steps(AgentTurn *t, size_t newest_len, size_t room, TokVec *ids) {
+/* After a compaction: put back the latest steps that fit, as they were, and forget the rest. The added
+ * messages always go back in. `pos` is where `ids` starts */
+static void push_latest_steps(AgentTurn *t, uint32_t pos, size_t newest_len, size_t room, TokVec *ids) {
     int from = t->n_steps;
     size_t total = newest_len;
-    while (from > 0 && total + t->steps[from - 1].len <= room) total += t->steps[--from].len;
+    for (int i = 0; i < t->n_steps; i++) total += t->steps[i].ids.len - t->steps[i].message_at;
+    while (from > 0 && total + t->steps[from - 1].message_at <= room) total += t->steps[--from].message_at;
     forget_steps(t, from);
-    for (int i = 0; i < t->n_steps; i++) tokvec_add(ids, &t->steps[i]);
+    for (int i = 0; i < t->n_steps; i++) {
+        const AgentStep *step = &t->steps[i];
+        uint32_t at = pos + (uint32_t)(ids->len + step->message_at);
+        tokvec_add(ids, &step->ids);
+        uint32_t end = pos + (uint32_t)ids->len;
+        if (end > at) t->messages[t->n_messages++] = (PrKvRange){ at, end };
+    }
 }
 
 /* The same results, with a notice inside the last one so that the format stays valid */
@@ -2425,17 +2474,19 @@ static bool push_results_too_long(PrIpc *ipc, const AgentTurn *t, TokVec *ids) {
     return ok;
 }
 
-/* Feed the results to Nano. `said` is what it wrote in this step. When the context fills up, Nano is told
- * first and gets a step to save what it needs; after that, or if there is no room for it, compact. Then
- * the latest steps and these results are added again, so that Nano goes on from what it just read. */
-static StepResult append_tool_results(PrIpc *ipc, AgentTurn *t, const TokVec *said, const TokVec *results) {
+/* Feed the results to Nano. `said` is what it wrote in this step, `message` what the user added (or empty).
+ * When the context fills up, Nano is told first and gets a step to save what it needs; after that, or if
+ * there is no room for it, compact. Then the latest steps and these results are added again, so that Nano
+ * goes on from what it just read. Only after STEP_OK is the message in the context. */
+static StepResult append_tool_results(PrIpc *ipc, AgentTurn *t, const TokVec *said, const TokVec *results,
+                                      const TokVec *message) {
     pthread_mutex_lock(&ipc->mu);
     uint32_t pos = ipc->pos;
     uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
     uint32_t sys_t = ipc->sys_tokens;
     pthread_mutex_unlock(&ipc->mu);
     uint32_t limit = (mseq > 1536u) ? (mseq - 1536u) : mseq;
-    uint32_t want = pos + (uint32_t)results->len;
+    uint32_t want = pos + (uint32_t)(results->len + message->len);
     uint32_t save_room = PR_SAVE_ROOM < mseq / 8u ? PR_SAVE_ROOM : mseq / 8u;
 
     TokVec before = {0}, changed = {0}; /* goes in ahead of the results; results that differ from `results` */
@@ -2447,23 +2498,26 @@ static StepResult append_tool_results(PrIpc *ipc, AgentTurn *t, const TokVec *sa
         send = &changed;
         t->warned_full = true;
     } else if (above_soft || want > limit) {
-        if (perform_compaction(ipc, "tool results fill the context", 1)) {
+        if (perform_compaction(ipc, "tool results fill the context", 1 + 2 * t->n_added, true)) {
             restart_tool_trace(ipc, t);
+            pos = ipc_get_pos(ipc);
             if (t->image_sent) { /* the image is gone: Nano has to look again */
                 forget_steps(t, t->n_steps);
-                return STEP_RESTART;
+                push_latest_steps(t, pos, 0, 0, &before);
+                bool added = before.len == 0 || rpc_append_ids(ipc, before.data, before.len, false);
+                tokvec_free(&before);
+                return added ? STEP_RESTART : STEP_STOP;
             }
-            pos = ipc_get_pos(ipc);
             size_t room = mseq * PR_KEEP_STEPS_PCT / 100u;
             if (pos + room > limit) room = limit > pos ? limit - pos : 0;
-            push_latest_steps(t, said->len + results->len, room, &before);
+            push_latest_steps(t, pos, said->len + results->len + message->len, room, &before);
             tokvec_add(&before, said);
         } else if (ctx_is_lost(ipc)) {
             return STEP_STOP;
         }
     }
     pos = ipc_get_pos(ipc);
-    if (ok && pos + before.len + send->len > limit && !t->image_sent) {
+    if (ok && pos + before.len + send->len + message->len > limit && !t->image_sent) {
         changed.len = 0;
         tokvec_push(&changed, TOK_EOS);
         ok = push_results_too_long(ipc, t, &changed);
@@ -2472,20 +2526,110 @@ static StepResult append_tool_results(PrIpc *ipc, AgentTurn *t, const TokVec *sa
 
     StepResult r = STEP_STOP;
     tokvec_add(&before, send);
+    tokvec_add(&before, message);
     if (!ok) pr_ipc_notice(ipc, "Error: failed to tokenize tool step — turn stopped");
     else if (pos + before.len > limit) show_context_full(ipc, pos, mseq);
     else if (before.len == 0 || rpc_append_ids(ipc, before.data, before.len, false)) r = STEP_OK;
-    if (r == STEP_OK && t->image_sent) {
-        forget_steps(t, t->n_steps); /* an image can't be put back, and neither can the steps before it */
-    } else if (r == STEP_OK) {
-        TokVec *step = &t->steps[t->n_steps++];
-        tokvec_add(step, said);
-        tokvec_add(step, results);
+    if (r == STEP_OK) {
+        if (t->image_sent) forget_steps(t, t->n_steps); /* an image can't be put back, and neither can the steps before it */
+        if (!t->image_sent || message->len > 0) {
+            AgentStep *step = &t->steps[t->n_steps++];
+            if (!t->image_sent) {
+                tokvec_add(&step->ids, said);
+                tokvec_add(&step->ids, results);
+            }
+            step->message_at = step->ids.len;
+            tokvec_add(&step->ids, message);
+        }
+        pos = ipc_get_pos(ipc);
+        if (message->len > 0) t->messages[t->n_messages++] = (PrKvRange){ pos - (uint32_t)message->len, pos };
     }
     tokvec_free(&before);
     tokvec_free(&changed);
     return r;
 }
+
+/* ---------- Messages written while Nano works ---------- */
+
+/* The waiting text as tokens, ready to go in after the tool results. Empty if nothing waits */
+static void start_waiting_message(PrIpc *ipc, TokVec *ids) {
+    PrStr text = {0};
+    pthread_mutex_lock(&ipc->mu);
+    if (ipc->waiting.len > 0 && ipc->n_turns + 3 < PR_MAX_TURNS) { /* two turns, and a note if the chat is compacted */
+        pr_str_append(&text, ipc->waiting.data, ipc->waiting.len);
+        ipc->waiting_sending = text.len;
+    }
+    pthread_mutex_unlock(&ipc->mu);
+    if (text.len == 0) return;
+    tokvec_push(ids, TOK_INST);
+    bool ok = rpc_tokenize(ipc, text.data, text.len, ids);
+    tokvec_push(ids, TOK_INST_END);
+    pr_str_free(&text);
+    if (!ok) ids->len = 0; /* it keeps waiting */
+}
+
+/* `added`: it is in the context now. It ends the reply so far in the chat, and a new one starts below it */
+static void finish_waiting_message(PrIpc *ipc, AgentTurn *t, bool added) {
+    pthread_mutex_lock(&ipc->mu);
+    size_t n = ipc->waiting_sending;
+    ipc->waiting_sending = 0;
+    PrTurn *at = reply_turn_locked(ipc);
+    if (added && at) {
+        pr_str_clear(&at->streaming_tools);
+        at->active_think_idx = -1;
+        PrTurn *ut = &ipc->turns[ipc->n_turns++];
+        memset(ut, 0, sizeof(*ut));
+        ut->role = PR_TURN_USER;
+        ut->kv_start = t->messages[t->n_messages - 1].start;
+        ut->kv_end = ipc->pos;
+        pr_str_append(&ut->text, ipc->waiting.data, n);
+        at->kv_end = ut->kv_start;
+        PrTurn *next = &ipc->turns[ipc->n_turns++];
+        memset(next, 0, sizeof(*next));
+        next->role = PR_TURN_ASSISTANT;
+        next->active_think_idx = -1;
+        next->kv_start = ipc->pos;
+        t->n_added++;
+        log_entry_locked(ipc, "Message of the user, while Nano worked", ut->text.data, ut->text.len);
+
+        size_t rest = ipc->waiting.len - n;
+        if (rest >= 2) { n += 2; rest -= 2; } /* the empty line before text that was added meanwhile */
+        memmove(ipc->waiting.data, ipc->waiting.data + n, rest);
+        ipc->waiting.len = rest;
+        ipc->waiting.data[rest] = '\0';
+    }
+    pthread_mutex_unlock(&ipc->mu);
+    pr_plat_wakeup(ipc->plat);
+}
+
+bool pr_ipc_queue_message(PrIpc *ipc, const char *text) {
+    if (!text || !text[0]) return false;
+    bool command = strcmp(text, "/compact") == 0 || strcmp(text, "/reset") == 0;
+    pthread_mutex_lock(&ipc->mu);
+    if (command) {
+        pr_ipc_notice_locked(ipc, "Nano is busy — wait or click Stop");
+    } else {
+        if (ipc->waiting.len > 0) pr_str_append(&ipc->waiting, "\n\n", 2);
+        pr_str_append(&ipc->waiting, text, strlen(text));
+    }
+    pthread_mutex_unlock(&ipc->mu);
+    return !command;
+}
+
+char *pr_ipc_take_waiting(PrIpc *ipc) {
+    char *text = NULL;
+    pthread_mutex_lock(&ipc->mu);
+    size_t from = ipc->waiting_sending > 0 ? ipc->waiting_sending + 2 : 0;
+    if (ipc->waiting.len > from && (text = strdup(ipc->waiting.data + from)) != NULL) {
+        ipc->waiting.len = ipc->waiting_sending;
+        ipc->waiting.data[ipc->waiting.len] = '\0';
+        ipc->waiting_give_back = false;
+    }
+    pthread_mutex_unlock(&ipc->mu);
+    return text;
+}
+
+/* ---------- Steps ---------- */
 
 static void free_calls(AgentTurn *t) {
     for (int i = 0; i < t->n_calls; i++) pr_tool_call_free(&t->calls[i]);
@@ -2545,14 +2689,17 @@ static void run_agent_steps(PrIpc *ipc, AgentTurn *t) {
         if (!generate_step(ipc, t, step)) return;
 
         t->tool_steps++;
-        TokVec said = {0}, results = {0};
+        TokVec said = {0}, results = {0}, message = {0};
         pthread_mutex_lock(&ipc->mu);
         tokvec_add(&said, &ipc->step_ids);
         pthread_mutex_unlock(&ipc->mu);
         bool ran = run_tool_calls(ipc, t, step, &results);
-        StepResult fed = ran ? append_tool_results(ipc, t, &said, &results) : STEP_STOP;
+        if (ran) start_waiting_message(ipc, &message);
+        StepResult fed = ran ? append_tool_results(ipc, t, &said, &results, &message) : STEP_STOP;
+        if (message.len > 0) finish_waiting_message(ipc, t, fed == STEP_OK);
         tokvec_free(&said);
         tokvec_free(&results);
+        tokvec_free(&message);
         if (fed == STEP_STOP) return;
         if (fed == STEP_RESTART) continue;
         t->trace_end = ipc_get_pos(ipc);
@@ -2580,25 +2727,29 @@ static void set_tool_receipt_locked(PrIpc *ipc, const char *receipt, bool sugges
 static void evict_previous_tool_trace(PrIpc *ipc, AgentTurn *t) {
     char receipt[PR_RECEIPT_CAP];
     pthread_mutex_lock(&ipc->mu);
-    uint32_t start = ipc->pending_gc_start, end = ipc->pending_gc_end;
+    PrKvRange ranges[PR_MAX_AGENT_STEPS + 1];
+    int n = ipc->n_pending_gc;
+    memcpy(ranges, ipc->pending_gc, sizeof(ranges));
+    uint32_t end = n > 0 ? ranges[n - 1].end : 0;
     int turn_idx = ipc->pending_gc_turn_idx;
     bool heavy = ipc->pending_gc_heavy;
     snprintf(receipt, sizeof(receipt), "%s", ipc->pending_gc_receipt);
-    bool pending = ipc->has_pending_gc && end > start && end <= ipc->pos;
+    bool pending = n > 0 && end <= ipc->pos;
     if (pending) {
-        ipc->has_pending_gc = false;
+        ipc->n_pending_gc = 0;
         ipc->pending_gc_heavy = false;
         ipc->pending_gc_receipt[0] = '\0';
     }
     pthread_mutex_unlock(&ipc->mu);
 
-    uint32_t evicted = 0;
-    if (!pending || !rpc_kv_evict(ipc, start, end, &evicted) || evicted == 0) return;
+    uint32_t evicted = pending ? evict_ranges(ipc, ranges, n) : 0;
+    if (evicted == 0) return;
     if (t->trace_start >= end) t->trace_start -= evicted;
     if (t->trace_end >= end)   t->trace_end -= evicted;
+    for (int i = 0; i < t->n_messages; i++) {
+        if (t->messages[i].start >= end) t->messages[i] = (PrKvRange){ t->messages[i].start - evicted, t->messages[i].end - evicted };
+    }
     pthread_mutex_lock(&ipc->mu);
-    shift_kv_slots_after_evict(ipc, start, evicted);
-    ipc->total_tool_gc += evicted;
     if (turn_idx >= 0 && turn_idx < ipc->n_turns && ipc->turns[turn_idx].role == PR_TURN_ASSISTANT) {
         ipc->turns[turn_idx].tool_gc_evicted += evicted;
     }
@@ -2635,10 +2786,8 @@ static void clean_up_tool_outputs(PrIpc *ipc, AgentTurn *t) {
     }
     /* Keep current turn's verbatim tool outputs live in KV for the next follow-up turn */
     pthread_mutex_lock(&ipc->mu);
-    ipc->has_pending_gc = true;
+    ipc->n_pending_gc = tool_ranges(t, ipc->pending_gc);
     ipc->pending_gc_heavy = heavy;
-    ipc->pending_gc_start = t->trace_start;
-    ipc->pending_gc_end = t->trace_end;
     ipc->pending_gc_turn_idx = ipc->n_turns - 1;
     format_receipt(t, ipc->pending_gc_receipt);
     pthread_mutex_unlock(&ipc->mu);
@@ -2684,7 +2833,7 @@ static bool run_user_turn(PrIpc *ipc, const AgentJob *job) {
     pr_buf_free(&t.receipt);
     pr_buf_free(&t.last_output);
     free_calls(&t);
-    forget_steps(&t, t.n_steps);
+    for (int i = 0; i < t.n_steps; i++) tokvec_free(&t.steps[i].ids);
     return true;
 }
 
@@ -2692,7 +2841,7 @@ static void *agent_worker_main(void *arg) {
     AgentJob *job = (AgentJob *)arg;
     PrIpc *ipc = job->ipc;
     bool finished = job->is_compact
-        ? sync_session_kv(ipc, -1) && perform_compaction(ipc, "manual /compact", 0)
+        ? sync_session_kv(ipc, -1) && perform_compaction(ipc, "manual /compact", 0, false)
         : run_user_turn(ipc, job);
     /* Commit session .prckpt synchronously BEFORE signaling UI to write session .json */
     if (finished) commit_session_ckpt_sync(ipc);
@@ -2703,6 +2852,7 @@ static void *agent_worker_main(void *arg) {
         log_heading_locked(ipc, !finished ? "The message did not reach Nano" : ipc->cancel_requested ? "Stopped by the user" : "End of the reply");
     }
     if (finished) ipc->turn_finished_flag = true;
+    if (!finished || ipc->cancel_requested) ipc->waiting_give_back = true;
     ipc->agent_busy = false;
     ipc->cancel_requested = false;
     ipc->doing = NULL;
@@ -2764,6 +2914,7 @@ void pr_ipc_destroy(PrIpc *ipc) {
     tokvec_free(&ipc->step_ids);
     pr_str_free(&ipc->rpc_last_line);
     pr_str_free(&ipc->compact_buf);
+    pr_str_free(&ipc->waiting);
     pthread_cond_destroy(&ipc->rpc_cv);
     pthread_mutex_destroy(&ipc->mu);
 }
@@ -3118,6 +3269,7 @@ bool pr_ipc_send_user_message_ex(PrIpc *ipc, const char *text, const char *image
 
     ipc->agent_busy = true;
     ipc->cancel_requested = false;
+    ipc->waiting_give_back = false;
     ipc->state = PR_CONN_PREFILLING;
     ipc->read_total = 0;
     ipc->notice[0] = '\0';
@@ -3179,6 +3331,7 @@ void pr_ipc_compact(PrIpc *ipc) {
     }
     ipc->agent_busy = true;
     ipc->cancel_requested = false;
+    ipc->waiting_give_back = false;
     ipc->state = PR_CONN_PREFILLING;
     ipc->read_total = 0;
     ipc->notice[0] = '\0';

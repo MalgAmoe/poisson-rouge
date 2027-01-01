@@ -371,6 +371,51 @@ static void frames(PrPlatform *plat, PrApp *app, int n) {
     for (int i = 0; i < n; i++) pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
 }
 
+static void press_enter(PrPlatform *plat, PrApp *app) {
+    app->ui.focus_key = pr_ui_hash("composer_edit");
+    PrEvent key = { .kind = PR_EV_KEY_DOWN, .key = PR_KEY_ENTER };
+    pr_plat_inject_event(plat, key);
+    frames(plat, app, 2);
+}
+
+/* Enter while Nano works: the text waits, can be taken back, and comes back after Stop or if it can't be sent */
+static bool check_waiting(PrPlatform *plat, PrApp *app, const PrUiObs *obs, const char *out_dir) {
+    const char *text = "Skip the build folder, and sort the list by size.";
+    pr_text_edit_insert(&app->composer, text, strlen(text));
+    press_enter(plat, app);
+    char shot[600];
+    snprintf(shot, sizeof(shot), "%s/waiting-message-row.png", out_dir);
+    pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, shot);
+    PrEvent click = { .kind = PR_EV_MOUSE_DOWN, .button = 0, .clicks = 1 };
+    if (app->composer.len != 0 || app->ipc.waiting.len != strlen(text) || !find_widget_center(obs, "button", "Take back", &click.pos)) {
+        fprintf(stderr, "[inspect_ui] FAIL waiting-message: the text does not wait\n");
+        return false;
+    }
+    pr_text_edit_insert(&app->composer, "more", 4);
+    pr_plat_inject_event(plat, click);
+    frames(plat, app, 1);
+    click.kind = PR_EV_MOUSE_UP;
+    pr_plat_inject_event(plat, click);
+    frames(plat, app, 2);
+    char want[200];
+    snprintf(want, sizeof(want), "%s\n\nmore", text);
+    bool ok = app->ipc.waiting.len == 0 && strcmp(app->composer.buf, want) == 0;
+    if (!ok) fprintf(stderr, "[inspect_ui] FAIL waiting-message: taken back as '%s'\n", app->composer.buf);
+    for (int stopped = 0; stopped < 2 && ok; stopped++) {
+        press_enter(plat, app);
+        ok = app->composer.len == 0 && app->ipc.waiting.len == strlen(want);
+        app->ipc.waiting_give_back = stopped;
+        app->ipc.agent_busy = false; /* there is no engine, so sending it fails */
+        app->ipc.state = PR_CONN_READY;
+        frames(plat, app, 2);
+        ok = ok && app->ipc.waiting.len == 0 && strcmp(app->composer.buf, want) == 0;
+        if (!ok) fprintf(stderr, "[inspect_ui] FAIL waiting-message: '%s' in the box when Nano is done\n", app->composer.buf);
+        app->ipc.agent_busy = true;
+    }
+    app->ipc.agent_busy = false;
+    return ok;
+}
+
 /* The size only changes with a click, and a size picked while Nano is busy stays picked */
 static bool check_context_size(PrPlatform *plat, PrApp *app, const PrUiObs *obs) {
     app->ipc.sock_fd = open("/dev/null", O_RDWR); /* connected to an engine that runs with 64K */
@@ -633,7 +678,7 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         populate_rich_conversation(&app->ipc);
         focus_panel_view(app, VIEW_CONVERSATION);
         focus_panel_view(app, VIEW_TELEMETRY);
-    } else if (strcmp(name, "streaming-tool-viz") == 0) {
+    } else if (strcmp(name, "streaming-tool-viz") == 0 || strcmp(name, "waiting-message") == 0) {
         populate_telemetry(&app->ipc);
         focus_panel_view(app, VIEW_CONVERSATION);
         focus_panel_view(app, VIEW_TELEMETRY);
@@ -1189,6 +1234,7 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
     if (ok && nav) ok = check_navigation(plat, app, obs, nav_ws);
     if (ok && strcmp(name, "notice") == 0) ok = check_status(plat, app, obs);
     if (ok && strcmp(name, "kv-inspector") == 0) ok = check_context_size(plat, app, obs);
+    if (ok && strcmp(name, "waiting-message") == 0) ok = check_waiting(plat, app, obs, out_dir);
     if (ok && strcmp(name, "big-folder") == 0) {
         int files = 0;
         for (int i = 0; i < app->n_entries; i++) files += strncmp(app->entries[i].rel, "a/file_", 7) == 0;
@@ -1250,6 +1296,7 @@ int main(int argc, char **argv) {
         "text-selection",
         "markdown-chat",
         "streaming-tool-viz",
+        "waiting-message",
         "command-palette",
         "file-viewer",
         "kv-inspector",

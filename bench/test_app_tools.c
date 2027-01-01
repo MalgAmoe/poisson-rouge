@@ -1727,9 +1727,8 @@ int main(void) {
         ipc8->sys_tokens = 2500;
         ipc8->pos = 10000;
         ipc8->max_seq = 65536;
-        ipc8->has_pending_gc = true; /* tool outputs of the previous turn: these positions are wrong once the context is lost */
-        ipc8->pending_gc_start = 40;
-        ipc8->pending_gc_end = 90;
+        ipc8->n_pending_gc = 1; /* tool outputs of the previous turn: these positions are wrong once the context is lost */
+        ipc8->pending_gc[0] = (PrKvRange){ 40, 90 };
         ipc8->pending_gc_turn_idx = 0;
         pthread_mutex_unlock(&ipc8->mu);
         pr_ipc_set_session_paths(ipc8, mctx.sess_ckpt_path, NULL);
@@ -1746,7 +1745,7 @@ int main(void) {
         pthread_mutex_lock(&ipc8->mu);
         assert(!ipc8->agent_busy);
         assert(!ipc8->ctx_ready);
-        assert(!ipc8->has_pending_gc);
+        assert(ipc8->n_pending_gc == 0);
         pthread_mutex_unlock(&ipc8->mu);
 
         pr_ipc_destroy(ipc8);
@@ -1793,9 +1792,8 @@ int main(void) {
         ipc9->ctx_ready = true;
         ipc9->sys_tokens = 2500;
         ipc9->pos = 10000;
-        ipc9->has_pending_gc = true;
-        ipc9->pending_gc_start = 40;
-        ipc9->pending_gc_end = 90;
+        ipc9->n_pending_gc = 1;
+        ipc9->pending_gc[0] = (PrKvRange){ 40, 90 };
         pthread_mutex_unlock(&ipc9->mu);
         pr_ipc_set_session_paths(ipc9, mctx.sess_ckpt_path, NULL);
 
@@ -1811,7 +1809,7 @@ int main(void) {
         pthread_mutex_lock(&ipc9->mu);
         assert(!ipc9->agent_busy);
         assert(!ipc9->ctx_ready);
-        assert(!ipc9->has_pending_gc);
+        assert(ipc9->n_pending_gc == 0);
         assert(strstr(ipc9->notice, "Engine error") != NULL);
         pthread_mutex_unlock(&ipc9->mu);
 

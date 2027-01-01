@@ -11,6 +11,7 @@
 #include "pr_tools.h"
 
 #define PR_SPARK_LEN      48
+#define PR_MAX_AGENT_STEPS 100 /* ends a task that goes in circles; the chat is only saved when the reply ends */
 #define PR_RECEIPT_CHARS  2000 /* list of removed tool results: goes into the next message, so about 500 tokens */
 #define PR_RECEIPT_CAP    (PR_RECEIPT_CHARS + 400) /* with the notes around it */
 #define PR_MAX_TURNS      512
@@ -57,6 +58,8 @@ typedef struct {
     size_t    len;
     size_t    cap;
 } TokVec;
+
+typedef struct { uint32_t start, end; } PrKvRange; /* positions in the context, end not included */
 
 typedef struct {
     PrTraceKind kind;
@@ -142,10 +145,10 @@ typedef struct {
     bool            tools_enabled;
     bool            gc_tools;
     char            last_tool_receipt[PR_RECEIPT_CAP];
-    bool            has_pending_gc;
+    /* Tool calls and results of the last reply, in order; messages the user added in between are not in them */
+    PrKvRange       pending_gc[PR_MAX_AGENT_STEPS + 1];
+    int             n_pending_gc;
     bool            pending_gc_heavy;
-    uint32_t        pending_gc_start;
-    uint32_t        pending_gc_end;
     int             pending_gc_turn_idx;
     char            pending_gc_receipt[PR_RECEIPT_CAP];
     bool            ephemeral_session;    /* true in Quick Ask (disables auto memory capture on compact) */
@@ -209,6 +212,11 @@ typedef struct {
     double          stream_win_t0;
     uint32_t        stream_win_toks;
 
+    /* Written while Nano works. Goes in after the running tool calls, or becomes the next message */
+    PrStr           waiting;
+    size_t          waiting_sending;   /* this much of it is going in now and can't be taken back */
+    bool            waiting_give_back; /* Nano was stopped or failed: back to the text box */
+
     TokVec          step_ids; /* what Nano wrote in the running step, token by token */
 
     /* Conversation turns */
@@ -240,6 +248,10 @@ void pr_ipc_disconnect(PrIpc *ipc, bool kill_spawned);
 /* High-level async operations (thread-safe; UI wakes on incoming events) */
 bool pr_ipc_send_user_message(PrIpc *ipc, const char *text);
 bool pr_ipc_send_user_message_ex(PrIpc *ipc, const char *text, const char *image_path, int image_page);
+/* While Nano works: several messages are joined to one. False for a command, which has to wait */
+bool pr_ipc_queue_message(PrIpc *ipc, const char *text);
+/* The waiting text (free it), or NULL if there is none or it is already going in */
+char *pr_ipc_take_waiting(PrIpc *ipc);
 void pr_ipc_compact(PrIpc *ipc);
 void pr_ipc_cancel(PrIpc *ipc);
 bool pr_ipc_reset(PrIpc *ipc);
