@@ -1064,9 +1064,9 @@ static void s_think_cut(void) {
     if (t->n_trace != 1 || strstr(t->trace[0].text.data, "ended by the app")) fail("normal thought", "marked", "not marked");
 }
 static void s_step_limit(void) {
-    use_tools("[TOOL_CALLS]list_memories[ARGS]{}", 200);
+    use_tools("[TOOL_CALLS]list_memories[ARGS]{}", 400);
     ask("msg-A3");
-    if (!strstr(g_ipc->turns[g_ipc->n_turns - 1].text.data, "Stopped after 100 steps")) fail("step limit", "not mentioned", "mentioned");
+    if (!strstr(g_ipc->turns[g_ipc->n_turns - 1].text.data, "Stopped after 300 steps")) fail("step limit", "not mentioned", "mentioned");
     F.tool_calls[0] = '\0';
     expect("msg-A4", "A1 A2 A3 A4");
 }

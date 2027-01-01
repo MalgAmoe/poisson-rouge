@@ -11,7 +11,7 @@
 #include "pr_tools.h"
 
 #define PR_SPARK_LEN      48
-#define PR_MAX_AGENT_STEPS 100 /* ends a task that goes in circles; the chat is only saved when the reply ends */
+#define PR_MAX_AGENT_STEPS 300 /* ends a task that never finishes; the longest real one took 90. The chat is only saved when the reply ends */
 #define PR_RECEIPT_CHARS  2000 /* list of removed tool results: goes into the next message, so about 500 tokens */
 #define PR_RECEIPT_CAP    (PR_RECEIPT_CHARS + 400) /* with the notes around it */
 
