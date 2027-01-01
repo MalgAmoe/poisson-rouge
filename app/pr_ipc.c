@@ -928,7 +928,21 @@ static bool base_ready(PrIpc *ipc) {
     return true;
 }
 
-/* Leaves the engine with the system prompt and tools, but without the chat */
+static bool push_section(PrIpc *ipc, uint32_t open, const char *text, size_t len, uint32_t close, TokVec *ids) {
+    tokvec_push(ids, open);
+    bool ok = rpc_tokenize(ipc, text, len, ids);
+    tokvec_push(ids, close);
+    return ok;
+}
+
+static bool push_effort(PrIpc *ipc, const char *effort, TokVec *ids) {
+    if (!effort[0]) return true;
+    char ms[64];
+    int ml = snprintf(ms, sizeof(ms), "{\"reasoning_effort\": \"%s\"}", effort);
+    return push_section(ipc, TOK_MODEL_SETTINGS, ms, (size_t)ml, TOK_MODEL_SETTINGS_END, ids);
+}
+
+/* Leaves the engine with the system prompt, tools and effort, but without the chat */
 static bool rebuild_base_context(PrIpc *ipc) {
     pthread_mutex_lock(&ipc->mu);
     ctx_lost_locked(ipc, NULL);
@@ -943,61 +957,28 @@ static bool rebuild_base_context(PrIpc *ipc) {
     pr_tools_build_system_prompt(&ipc->tools, use_tools, &sys_p);
     if (use_tools) pr_tools_build_schema_json(&ipc->tools, &tools_j);
 
-    /* Hash (system_prompt + effort + tools_json) for exact .prckpt cache key */
-    PrBuf key_in = {0};
-    pr_buf_append(&key_in, sys_p.data ? sys_p.data : "", sys_p.len);
-    pr_buf_puts(&key_in, "\n");
-    pr_buf_puts(&key_in, eff);
-    pr_buf_puts(&key_in, "\n");
-    pr_buf_append(&key_in, tools_j.data ? tools_j.data : "", tools_j.len);
-    char hex[65];
-    pr_sha256_hex(key_in.data ? key_in.data : "", key_in.len, hex);
-    pr_buf_free(&key_in);
+    /* Mistral's order: system prompt, tools, then effort right before the first message */
+    TokVec ids = {0};
+    tokvec_push(&ids, TOK_BOS);
+    bool ok = push_section(ipc, TOK_SYS, sys_p.data, sys_p.len, TOK_SYS_END, &ids);
+    if (ok && tools_j.len > 0) ok = push_section(ipc, TOK_TOOLS, tools_j.data, tools_j.len, TOK_TOOLS_END, &ids);
+    ok = ok && push_effort(ipc, eff, &ids);
+    pr_buf_free(&sys_p);
+    pr_buf_free(&tools_j);
+    if (!ok) { tokvec_free(&ids); return false; }
 
-    char ckpt_path[640];
+    /* Named after the exact tokens, so a saved state never holds anything else */
+    char hex[65], ckpt_path[640];
+    pr_sha256_hex(ids.data, ids.len * sizeof(ids.data[0]), hex);
     snprintf(ckpt_path, sizeof(ckpt_path), "%s/base_state.%.16s.prckpt", ipc->tools.kv_dir, hex);
 
     /* Fast path: restore full 40-GDN + 8-SparseMQA state in ~25 ms! */
     if (access(ckpt_path, R_OK) == 0 && rpc_restore(ipc, ckpt_path)) {
-        pr_buf_free(&sys_p);
-        pr_buf_free(&tools_j);
+        tokvec_free(&ids);
         return base_ready(ipc);
     }
 
-    /* Full native prefill once: [BOS][SYS]...[SYS_END][MODEL_SETTINGS]...[TOOLS]... */
-    TokVec ids = {0};
-    tokvec_push(&ids, TOK_BOS);
-    tokvec_push(&ids, TOK_SYS);
-    if (!rpc_tokenize(ipc, sys_p.data, sys_p.len, &ids)) {
-        tokvec_free(&ids); pr_buf_free(&sys_p); pr_buf_free(&tools_j);
-        return false;
-    }
-    tokvec_push(&ids, TOK_SYS_END);
-
-    if (eff[0]) {
-        char ms[64];
-        int ml = snprintf(ms, sizeof(ms), "{\"reasoning_effort\": \"%s\"}", eff);
-        tokvec_push(&ids, TOK_MODEL_SETTINGS);
-        if (!rpc_tokenize(ipc, ms, (size_t)ml, &ids)) {
-            tokvec_free(&ids); pr_buf_free(&sys_p); pr_buf_free(&tools_j);
-            return false;
-        }
-        tokvec_push(&ids, TOK_MODEL_SETTINGS_END);
-    }
-
-    if (use_tools && tools_j.len > 0) {
-        tokvec_push(&ids, TOK_TOOLS);
-        if (!rpc_tokenize(ipc, tools_j.data, tools_j.len, &ids)) {
-            tokvec_free(&ids); pr_buf_free(&sys_p); pr_buf_free(&tools_j);
-            return false;
-        }
-        tokvec_push(&ids, TOK_TOOLS_END);
-    }
-
-    pr_buf_free(&sys_p);
-    pr_buf_free(&tools_j);
-
-    bool ok = rpc_append_ids(ipc, ids.data, ids.len, true);
+    ok = rpc_append_ids(ipc, ids.data, ids.len, true);
     tokvec_free(&ids);
     if (!ok) return false;
 
@@ -2037,13 +2018,7 @@ static bool push_message_start(PrIpc *ipc, bool first_after_base, const char *ef
     bool ok = true;
     if (!first_after_base) {
         tokvec_push(ids, TOK_EOS);
-        if (effort[0]) {
-            char ms[64];
-            int ml = snprintf(ms, sizeof(ms), "{\"reasoning_effort\": \"%s\"}", effort);
-            tokvec_push(ids, TOK_MODEL_SETTINGS);
-            ok = rpc_tokenize(ipc, ms, (size_t)ml, ids);
-            tokvec_push(ids, TOK_MODEL_SETTINGS_END);
-        }
+        ok = push_effort(ipc, effort, ids);
     }
     tokvec_push(ids, TOK_INST);
     return ok;

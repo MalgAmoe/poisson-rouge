@@ -801,8 +801,8 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         focus_panel_view(app, VIEW_KV_INSPECTOR);
         const char *dump =
             "[SYSTEM_PROMPT]You are Poisson Rouge, a concise, technically rigorous local coding & research companion...\n"
-            "[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS]\n"
             "[AVAILABLE_TOOLS][{\"type\":\"function\",\"function\":{\"name\":\"list_dir\",...}}][/AVAILABLE_TOOLS]\n"
+            "[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS]\n"
             "[INST]Check write_all_fd in src/server.c[/INST]\n"
             "Fixed in src/server.c:722. write_all_fd() now polls POLLOUT on EAGAIN...";
         pr_str_append(&app->ipc.kv_history_dump, dump, strlen(dump));

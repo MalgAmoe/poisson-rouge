@@ -23,12 +23,18 @@ double pr_plat_time_sec(void) { return 0.0; }
 
 #define MAX_CTX   4096
 #define MAX_TEXTS 8192
-#define FIRST_TEXT_ID 1000u /* below: control tokens; one id per tokenized text */
+#define FIRST_TEXT_ID 1000u /* below: control tokens; the same text always gets the same id */
 #define FILLER_ID 999u
 #define T_BOS 1u
 #define T_INST_END 4u
+#define T_TOOLS 5u
+#define T_TOOLS_END 6u
 #define T_TOOL_RES 7u
 #define T_TOOL_RES_END 8u
+#define T_SYS 17u
+#define T_SYS_END 18u
+#define T_SETTINGS 36u
+#define T_SETTINGS_END 37u
 #define CKPT_MAGIC 0x54504B43u
 
 typedef enum { F_NONE, F_REJECT, F_BREAK, F_CRASH, F_WAIT_FOR_STOP } FaultKind;
@@ -53,7 +59,8 @@ typedef struct {
     bool            empty_summary;
 
     char            saw[512];    /* messages in the context at the last reply, in order */
-    bool            saw_base;    /* complete system prompt */
+    bool            saw_base;    /* system prompt, tools and effort, complete and in Mistral's order */
+    int             base_reads;  /* times the system prompt was read, not restored */
     bool            saw_tools;
     bool            saw_write;   /* a tool that read-only mode hides */
     bool            saw_image;
@@ -79,6 +86,7 @@ static void reply_line(const char *s) {
 }
 
 static uint32_t intern(const char *s) {
+    for (uint32_t i = 0; i < F.n_texts; i++) if (strcmp(F.texts[i], s) == 0) return FIRST_TEXT_ID + i;
     if (F.n_texts == MAX_TEXTS) { fprintf(stderr, "fake engine: too many texts\n"); exit(1); }
     F.texts[F.n_texts] = strdup(s);
     return FIRST_TEXT_ID + F.n_texts++;
@@ -104,6 +112,18 @@ static void list_messages(const uint32_t *ids, uint32_t n, char *out, size_t cap
 static bool ctx_has(const char *needle) {
     for (uint32_t i = 0; i < F.n; i++) if (strstr(text_of(F.ctx[i]), needle)) return true;
     return false;
+}
+
+static bool starts_in_order(void) {
+    const uint32_t *c = F.ctx;
+    if (F.n < 10 || c[0] != T_BOS || c[1] != T_SYS || !strstr(text_of(c[2]), "You are Poisson Rouge") || c[3] != T_SYS_END) return false;
+    c += 4;
+    if (c[0] == T_TOOLS) {
+        if (!strstr(text_of(c[1]), "List immediate subdirectories") || c[2] != T_TOOLS_END) return false;
+        c += 3;
+    }
+    return c[0] == T_SETTINGS && strstr(text_of(c[1]), "reasoning_effort") && c[2] == T_SETTINGS_END &&
+           c[3] != T_TOOLS;
 }
 
 static uint32_t num(const char *line, const char *key) {
@@ -204,6 +224,7 @@ static bool handle(char *line, FILE *rf, size_t cap) {
             if (!wait_for_stop(rf, line, cap)) return false;
             n /= 2; /* like the real engine: "ok", but only part of it went in */
         }
+        if (n > 2 && ids[0] == T_BOS) F.base_reads++;
         memcpy(F.ctx + F.n, ids, n * sizeof(uint32_t));
         F.n += n;
         snprintf(out, sizeof(out), "{\"ev\":\"ok\",\"op\":\"append\",\"added\":%u,\"pos\":%u,\"cancelled\":%s,\"ms\":1.0}\n",
@@ -224,9 +245,7 @@ static bool handle(char *line, FILE *rf, size_t cap) {
         if (open != 0) F.open_result = true;
         if (!compacting) {
             snprintf(F.saw, sizeof(F.saw), "%s", list);
-            /* [BOS][SYS] prompt [/SYS][SETTINGS] effort [/SETTINGS] */
-            F.saw_base = F.n > 6 && F.ctx[0] == T_BOS && strstr(text_of(F.ctx[2]), "You are Poisson Rouge") &&
-                         strstr(text_of(F.ctx[5]), "reasoning_effort");
+            F.saw_base = starts_in_order();
             F.saw_tools = ctx_has("List immediate subdirectories");
             F.saw_write = ctx_has("write_file\\\"");
             F.saw_image = ctx_has("<pixels>");
@@ -698,15 +717,21 @@ static void s_memory_list(void) {
 static void s_same_start(void) {
     /* New notes, memories and commits do not make Nano read the instructions again */
     write_note("fresh-note"); write_memory("memory text");
-    pthread_mutex_lock(&F.mu);
-    uint32_t from = F.n_texts;
-    pthread_mutex_unlock(&F.mu);
+    int reads = F.base_reads;
     new_chat("B", NULL); expect("msg-B1", "B1");
     expect_count("fresh-note.md", 1); expect_count("  - facts", 1);
-    pthread_mutex_lock(&F.mu);
-    for (uint32_t i = from; i < F.n_texts; i++)
-        if (strstr(F.texts[i], "You are Poisson Rouge")) fail("system prompt", "read again", "reused");
-    pthread_mutex_unlock(&F.mu);
+    if (F.base_reads != reads) fail("system prompt", "read again", "reused");
+}
+static void s_new_start(void) {
+    /* The saved start holds the effort, so another effort cannot reuse it */
+    int reads = F.base_reads;
+    pthread_mutex_lock(&g_ipc->mu);
+    char before[16];
+    snprintf(before, sizeof(before), "%s", g_ipc->effort);
+    snprintf(g_ipc->effort, sizeof(g_ipc->effort), "%s", strcmp(before, "max") ? "max" : "low");
+    pthread_mutex_unlock(&g_ipc->mu);
+    new_chat("B", NULL); expect("msg-B1", "B1");
+    if (F.base_reads != reads + 1) fail("other effort", "reused", "read");
 }
 static void s_memory_deleted(void) {
     load_facts();
@@ -926,6 +951,7 @@ static const struct { const char *name; void (*run)(void); } SCENARIOS[] = {
     { "loaded memory edited", s_memory_changed },
     { "memory list follows the saved memories", s_memory_list },
     { "new notes and memories, same instructions", s_same_start },
+    { "new chat with another effort", s_new_start },
     { "loaded memory deleted", s_memory_deleted },
     { "loaded memory and compaction", s_memory_compact },
     { "memory loaded just before a compaction", s_memory_queued },
