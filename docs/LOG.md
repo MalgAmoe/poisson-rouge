@@ -404,3 +404,19 @@ Tried instead: sending each layer's mixer, which doesn't depend on the chosen ex
 | Long (from token `2,400`) | `0.82663` |
 
 A second run of the same engine gave byte-identical logits everywhere. Its speed differed by `4%`, so this checks quality, not small speed gains.
+
+### M18 — Skipping Zeros and Rare Neurons Is Not Worth It (Real 95.2B, Not Kept)
+
+An expert has two halves of `1.6 MiB`. The first decides which of its `4,096` neurons fire, the second is only needed for those that do. The stored weights themselves can't be made smaller: only `10.7%` of them are zero, and perfect compression would save about `3%`.
+
+Recorded for `2,393` tokens of the answers in `tools/eval_answers.json`: `15%` of the neurons fire per use. Two ideas built on that:
+
+- **Leave the second half's weights of rarely used neurons on the SSD.** Three answers chose the rare neurons, the other two tested the choice (`3,050` experts, `135,508` uses). There is no unused group:
+
+| Neurons kept in RAM | Uses that still need one of the others |
+| --- | --- |
+| `50%` | `99.4%` |
+| `75%` | `97.8%` |
+| `95%` | `92.0%` |
+
+- **Skip the zeros in the calculation.** Ten experts take `0.39–0.83 ms` on the GPU in `make test-kernels`, at best about `11 ms` per token for all `28` layers. Skipping `85%` of the second half could save at most `3–5 ms` of a step of about `74 ms`, so `4–6%`. That is before the cost of gathering scattered neurons, and the experts file (`44.6 GiB`) would have to be rewritten in another order. Not built.
