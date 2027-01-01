@@ -11,13 +11,6 @@ CFLAGS    := -std=c11 -O2 -g -Wall -Wextra -Iinclude
 OBJCFLAGS := -fobjc-arc -O2 -g -Wall -Wextra -Iinclude
 LDFLAGS   := -framework Foundation -framework Metal -lm
 
-# M1: Memory & I/O harness
-M1_C_SRCS := src/vm_slab.c src/cache.c bench/bench_io_cache.c
-M1_M_SRCS := src/metal_backend.m
-M1_OBJS   := $(patsubst %.c,$(BUILD)/%.o,$(M1_C_SRCS)) $(patsubst %.m,$(BUILD)/%.o,$(M1_M_SRCS))
-M1_BIN    := $(BUILD)/bench_io_cache
-M1_SHADER := $(BUILD)/bench_kernels.metallib
-
 # M2: Core NemoChonk Metal 4 kernels & parity suite
 M2_C_SRCS := bench/test_kernels.c
 M2_M_SRCS := src/metal_backend.m src/metal_kernels.m
@@ -59,7 +52,7 @@ HEADERS   := include/shared_types.h include/model_format.h include/metal_backend
 
 .PHONY: all app inspect-ui clean asan tsan check test-kernels test-tokenizer test-python test-server test-vision test-app-tools test-app-context test-app-tools-asan test-app-tools-tsan test-app-e2e test-cache-stress smoke-44 smoke-44-mxfp8 fetch-weights repack repack-mxfp8 repack-fp4-trunk repack-mtp repack-vision
 
-all: $(M1_BIN) $(M1_SHADER) $(M2_BIN) $(M2_SHADER) $(M3_BIN) $(TOK_BIN)
+all: $(M2_BIN) $(M2_SHADER) $(M3_BIN) $(TOK_BIN)
 
 app: $(APP_BIN) $(M3_BIN) $(M2_SHADER)
 	@if $(METAL) -v >/dev/null 2>&1; then $(MAKE) $(APP_SHADER); else echo "[app] using runtime Metal shader compilation (shaders/ui_rect.metal)"; fi
@@ -82,10 +75,6 @@ $(INSPECT_BIN): $(APP_CORE_OBJS) $(BUILD)/tools/inspect_ui.o
 
 inspect-ui: $(INSPECT_BIN)
 	$(call RUN_BIN,$(INSPECT_BIN)) /tmp/pr_inspect_ui all 2
-
-$(M1_BIN): $(M1_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(M1_OBJS) $(LDFLAGS) -o $@
 
 $(M2_BIN): $(M2_OBJS)
 	@mkdir -p $(dir $@)
@@ -121,8 +110,8 @@ $(STRESS_BIN): $(STRESS_OBJS)
 	$(CC) $(STRESS_OBJS) $(LDFLAGS) -lpthread -o $@
 
 # Writes a 1.3 GB temporary experts file and deletes it afterwards
-test-cache-stress: $(STRESS_BIN) $(M1_SHADER)
-	$(call RUN_BIN,$(STRESS_BIN)) $(M1_SHADER) $(BUILD)/stress_experts.bin 15
+test-cache-stress: $(STRESS_BIN)
+	$(call RUN_BIN,$(STRESS_BIN)) $(BUILD)/stress_experts.bin 15
 
 test-tokenizer: $(TOK_BIN)
 	$(call RUN_BIN,$(TOK_BIN)) weights/hf/tekken.json
@@ -157,7 +146,7 @@ $(BUILD)/test_app_e2e: $(BUILD)/app/pr_fs.o $(BUILD)/app/pr_ipc.o $(BUILD)/app/p
 
 test-app-e2e: $(BUILD)/test_app_e2e $(M3_BIN) $(M2_SHADER)
 	python3 tools/make_synth_model.py $(BUILD)/synth_e2e 262144 96
-	python3 -c 'import subprocess,time,os; s="/tmp/pr_make_e2e.sock"; (os.unlink(s) if os.path.exists(s) else None); p=subprocess.Popen(["./build/poisson_rouge","--model-dir","build/synth_e2e","--metallib","build/nemochonk_kernels.metallib","--tekken","weights/hf/tekken.json","--max-seq","8192","--chunks","1","--allow-missing-experts","--serve-sock",s]); [time.sleep(0.05) for _ in range(200) if not os.path.exists(s)]; rc=subprocess.call(["./build/test_app_e2e",s,"."]); p.terminate(); p.wait(); (os.unlink(s) if os.path.exists(s) else None); raise SystemExit(rc)'
+	python3 -c 'import subprocess,time,os; s="/tmp/pr_make_e2e.sock"; (os.unlink(s) if os.path.exists(s) else None); p=subprocess.Popen(["$(call RUN_BIN,$(M3_BIN))","--model-dir","$(BUILD)/synth_e2e","--metallib","$(M2_SHADER)","--tekken","weights/hf/tekken.json","--max-seq","8192","--chunks","1","--allow-missing-experts","--serve-sock",s]); [time.sleep(0.05) for _ in range(200) if not os.path.exists(s)]; rc=subprocess.call(["$(call RUN_BIN,$(BUILD)/test_app_e2e)",s,"."]); p.terminate(); p.wait(); (os.unlink(s) if os.path.exists(s) else None); raise SystemExit(rc)'
 	rm -rf $(BUILD)/synth_e2e
 
 test-server: $(M3_BIN) $(M2_SHADER)

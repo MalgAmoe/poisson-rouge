@@ -217,7 +217,7 @@ PrKernelCtx *pr_kernels_init_with_ctx(PrMetalCtx *mctx, const char *metallib_pat
 }
 
 PrKernelCtx *pr_kernels_init(const char *metallib_path) {
-    PrMetalCtx *mctx = pr_metal_init(NULL);
+    PrMetalCtx *mctx = pr_metal_init();
     if (!mctx) return NULL;
     PrKernelCtx *k = init_internal(pr_metal_ctx_device(mctx), pr_metal_ctx_compute_queue(mctx),
                                    metallib_path, mctx);

@@ -60,12 +60,9 @@
 @interface PrScratchAllocator : NSObject <MTLIOScratchBufferAllocator> {
     id<MTLDevice>     _dev;
     uint64_t          _cap_bytes;
-    _Atomic uint64_t  _alloc_count;
     _Atomic uint64_t  _cur_bytes;
-    _Atomic uint64_t  _peak_bytes;
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)dev capBytes:(uint64_t)cap;
-- (void)readStats:(PrIOScratchStats *)out;
 @end
 
 @implementation PrScratchAllocator
@@ -74,9 +71,7 @@
     if (self) {
         _dev = dev;
         _cap_bytes = cap;
-        atomic_init(&_alloc_count, 0);
         atomic_init(&_cur_bytes, 0);
-        atomic_init(&_peak_bytes, 0);
     }
     return self;
 }
@@ -92,21 +87,10 @@
     id<MTLBuffer> buf = [_dev newBufferWithLength:aligned options:MTLResourceStorageModeShared];
     if (!buf) return nil;
 
-    atomic_fetch_add_explicit(&_alloc_count, 1, memory_order_relaxed);
-    uint64_t after = atomic_fetch_add_explicit(&_cur_bytes, aligned, memory_order_relaxed) + aligned;
-    uint64_t peak = atomic_load_explicit(&_peak_bytes, memory_order_relaxed);
-    while (after > peak &&
-           !atomic_compare_exchange_weak_explicit(&_peak_bytes, &peak, after,
-                                                   memory_order_relaxed, memory_order_relaxed)) {
-    }
+    atomic_fetch_add_explicit(&_cur_bytes, aligned, memory_order_relaxed);
     return [[PrScratchBuf alloc] initWithBuffer:buf curBytes:&_cur_bytes length:aligned];
 }
 
-- (void)readStats:(PrIOScratchStats *)out {
-    out->scratch_alloc_count   = atomic_load_explicit(&_alloc_count, memory_order_relaxed);
-    out->scratch_current_bytes = atomic_load_explicit(&_cur_bytes, memory_order_relaxed);
-    out->scratch_peak_bytes    = atomic_load_explicit(&_peak_bytes, memory_order_relaxed);
-}
 @end
 
 /* ---------- Opaque Wrapper Structs ---------- */
@@ -114,10 +98,6 @@
 struct PrMetalCtx {
     id<MTLDevice>               device;
     id<MTLCommandQueue>         compute_queue;
-    id<MTLLibrary>              library;
-    id<MTLComputePipelineState> pso_verify;
-    id<MTLComputePipelineState> pso_mixer;
-    id<MTLBuffer>               result_buf; /* tiny shared buffer for PrVerifyResult[10] */
     dispatch_queue_t            pressure_q;
     dispatch_source_t           pressure_src;
     dispatch_semaphore_t        pressure_cancel_sem;
@@ -146,7 +126,7 @@ struct PrMetalIO {
 
 /* ---------- Context Init / Teardown ---------- */
 
-PrMetalCtx *pr_metal_init(const char *metallib_path) {
+PrMetalCtx *pr_metal_init(void) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) {
@@ -164,27 +144,6 @@ PrMetalCtx *pr_metal_init(const char *metallib_path) {
             return NULL;
         }
 
-        ctx->result_buf = [dev newBufferWithLength:sizeof(PrVerifyResult) * PR_ACTIVE_EXPERTS_PER_TOK
-                                           options:MTLResourceStorageModeShared];
-
-        if (metallib_path && metallib_path[0] != '\0') {
-            NSError *err = nil;
-            NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:metallib_path]];
-            ctx->library = [dev newLibraryWithURL:url error:&err];
-            if (!ctx->library) {
-                fprintf(stderr, "[metal_backend] failed to load metallib '%s': %s\n",
-                        metallib_path, err ? err.localizedDescription.UTF8String : "unknown");
-            } else {
-                id<MTLFunction> fn_verify = [ctx->library newFunctionWithName:@"bench_read_experts"];
-                id<MTLFunction> fn_m = [ctx->library newFunctionWithName:@"bench_synthetic_mixer"];
-                if (fn_verify) ctx->pso_verify = [dev newComputePipelineStateWithFunction:fn_verify error:&err];
-                if (fn_m)      ctx->pso_mixer  = [dev newComputePipelineStateWithFunction:fn_m error:&err];
-                if (!ctx->pso_verify || !ctx->pso_mixer) {
-                    fprintf(stderr, "[metal_backend] pipeline compile error: %s\n",
-                            err ? err.localizedDescription.UTF8String : "missing kernel");
-                }
-            }
-        }
         return ctx;
     }
 }
@@ -193,29 +152,14 @@ void pr_metal_destroy(PrMetalCtx *ctx) {
     if (!ctx) return;
     pr_metal_pressure_stop(ctx);
     @autoreleasepool {
-        ctx->result_buf       = nil;
-        ctx->pso_verify       = nil;
-        ctx->pso_mixer        = nil;
-        ctx->library          = nil;
         ctx->compute_queue    = nil;
         ctx->device           = nil;
     }
     free(ctx);
 }
 
-void pr_metal_get_device_info(const PrMetalCtx *ctx, PrDeviceInfo *out) {
-    if (!ctx || !out) return;
-    memset(out, 0, sizeof(*out));
-    @autoreleasepool {
-        const char *name = ctx->device.name.UTF8String;
-        if (name) {
-            strncpy(out->device_name, name, sizeof(out->device_name) - 1);
-        }
-        out->recommended_max_working_set = (uint64_t)ctx->device.recommendedMaxWorkingSetSize;
-        out->max_buffer_length           = (uint64_t)ctx->device.maxBufferLength;
-        out->has_unified_memory          = ctx->device.hasUnifiedMemory ? true : false;
-        out->supports_metal4             = [ctx->device supportsFamily:MTLGPUFamilyMetal4] ? true : false;
-    }
+uint64_t pr_metal_max_working_set(const PrMetalCtx *ctx) {
+    return ctx ? (uint64_t)ctx->device.recommendedMaxWorkingSetSize : 0;
 }
 
 /* ---------- Process Memory & OS Pressure ---------- */
@@ -226,10 +170,7 @@ bool pr_proc_mem_stats(PrProcMemStats *out) {
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
     kern_return_t kr = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count);
     if (kr != KERN_SUCCESS) return false;
-    out->phys_footprint   = (uint64_t)info.phys_footprint;
-    out->internal_bytes   = (uint64_t)info.internal;
-    out->compressed_bytes = (uint64_t)info.compressed;
-    out->external_bytes   = (uint64_t)info.external;
+    out->phys_footprint = (uint64_t)info.phys_footprint;
     return true;
 }
 
@@ -382,8 +323,6 @@ bool pr_metal_event_wait_cpu(PrMetalEvent *ev, uint64_t value, uint64_t timeout_
 PrMetalIO *pr_metal_io_open(
     PrMetalCtx  *ctx,
     const char  *filepath,
-    PrIOPriority prio,
-    bool         concurrent,
     uint64_t     scratch_cap_bytes
 ) {
     if (!ctx || !filepath) return NULL;
@@ -398,11 +337,8 @@ PrMetalIO *pr_metal_io_open(
         }
 
         MTLIOCommandQueueDescriptor *desc = [MTLIOCommandQueueDescriptor new];
-        desc.type = concurrent ? MTLIOCommandQueueTypeConcurrent : MTLIOCommandQueueTypeSerial;
-        switch (prio) {
-            case PR_IO_PRIO_NORMAL: desc.priority = MTLIOPriorityNormal; break;
-            case PR_IO_PRIO_LOW:    desc.priority = MTLIOPriorityLow;    break;
-        }
+        desc.type = MTLIOCommandQueueTypeConcurrent;
+        desc.priority = MTLIOPriorityNormal;
         PrScratchAllocator *alloc = nil;
         if (scratch_cap_bytes > 0) {
             alloc = [[PrScratchAllocator alloc] initWithDevice:ctx->device capBytes:scratch_cap_bytes];
@@ -450,20 +386,10 @@ void pr_metal_io_close(PrMetalIO *io) {
     free(io);
 }
 
-void pr_metal_io_get_scratch_stats(const PrMetalIO *io, PrIOScratchStats *out) {
-    if (!out) return;
-    memset(out, 0, sizeof(*out));
-    if (io && io->scratch_alloc) {
-        [io->scratch_alloc readStats:out];
-    }
-}
-
 bool pr_metal_io_load_batch(
     PrMetalIO         *io,
     const PrIOReadReq *reqs,
     size_t             req_count,
-    PrMetalEvent      *wait_event,
-    uint64_t           wait_val,
     PrMetalEvent      *signal_event,
     uint64_t           signal_val,
     bool               wait_cpu
@@ -473,9 +399,6 @@ bool pr_metal_io_load_batch(
         id<MTLIOCommandBuffer> cb = [io->queue commandBuffer];
         if (!cb) return false;
 
-        if (wait_event && wait_event->ev) {
-            [cb waitForEvent:wait_event->ev value:wait_val];
-        }
         for (size_t i = 0; i < req_count; i++) {
             if (!reqs[i].dst_buf || !reqs[i].dst_buf->buf) return false;
             [cb loadBuffer:reqs[i].dst_buf->buf
@@ -549,93 +472,6 @@ bool pr_metal_io_consume_errors(PrMetalIO *io) {
         had_err = true;
     }
     return had_err;
-}
-
-/* ---------- GPU Verification & Overlap Kernels ---------- */
-
-bool pr_metal_dispatch_verify(
-    PrMetalCtx                 *ctx,
-    const PrVerifyDispatchArgs *args,
-    PrMetalBuf *const          *resident_chunks,
-    size_t                      chunk_count,
-    PrMetalEvent               *wait_event,
-    uint64_t                    wait_val,
-    PrVerifyResult             *out_results,
-    double                     *out_gpu_ms
-) {
-    if (!ctx || !ctx->pso_verify || !args || args->num_experts == 0) return false;
-    @autoreleasepool {
-        id<MTLCommandBuffer> cb = [ctx->compute_queue commandBuffer];
-        if (!cb) return false;
-        if (wait_event && wait_event->ev) {
-            [cb encodeWaitForEvent:wait_event->ev value:wait_val];
-        }
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:ctx->pso_verify];
-        [enc setBytes:args length:sizeof(*args) atIndex:0];
-        [enc setBuffer:ctx->result_buf offset:0 atIndex:1];
-        for (size_t i = 0; i < chunk_count; i++) {
-            if (resident_chunks[i] && resident_chunks[i]->buf) {
-                [enc useResource:resident_chunks[i]->buf usage:MTLResourceUsageRead];
-            }
-        }
-        MTLSize tg = MTLSizeMake(256, 1, 1);
-        MTLSize grid = MTLSizeMake(args->num_experts, 1, 1);
-        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-        [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) {
-            fprintf(stderr, "[metal_backend] expert verify GPU error: %s\n",
-                    cb.error ? cb.error.localizedDescription.UTF8String : "unknown");
-            return false;
-        }
-        if (out_gpu_ms) {
-            *out_gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
-        }
-        if (out_results) {
-            memcpy(out_results, ctx->result_buf.contents,
-                   sizeof(PrVerifyResult) * args->num_experts);
-        }
-        return true;
-    }
-}
-
-bool pr_metal_dispatch_mixer_async(
-    PrMetalCtx   *ctx,
-    PrMetalBuf   *scratch_buf,
-    uint32_t      num_elements,
-    uint32_t      inner_iters,
-    PrMetalEvent *signal_event,
-    uint64_t      signal_val,
-    bool          wait_cpu,
-    double       *out_gpu_ms
-) {
-    if (!ctx || !ctx->pso_mixer || !scratch_buf || !scratch_buf->buf) return false;
-    @autoreleasepool {
-        id<MTLCommandBuffer> cb = [ctx->compute_queue commandBuffer];
-        if (!cb) return false;
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:ctx->pso_mixer];
-        [enc setBuffer:scratch_buf->buf offset:0 atIndex:0];
-        PrMixerArgs ma = { .num_elements = num_elements, .inner_iters = inner_iters };
-        [enc setBytes:&ma length:sizeof(ma) atIndex:1];
-        uint32_t tgs = (num_elements + 255) / 256;
-        [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc endEncoding];
-        if (signal_event && signal_event->ev) {
-            [cb encodeSignalEvent:signal_event->ev value:signal_val];
-        }
-        [cb commit];
-        if (wait_cpu) {
-            [cb waitUntilCompleted];
-            if (cb.status != MTLCommandBufferStatusCompleted) return false;
-            if (out_gpu_ms) {
-                *out_gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
-            }
-        }
-        return true;
-    }
 }
 
 /* ---------- Internal Obj-C accessors for metal_kernels.m ---------- */

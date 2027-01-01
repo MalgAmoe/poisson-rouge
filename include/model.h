@@ -99,14 +99,10 @@ uint32_t pr_model_preloaded_experts(const PrModel *m);
 void     pr_model_get_cache_stats(const PrModel *m, PrCacheStats *out);
 
 /* Multi-turn prefix state cache (in-RAM + optional content-addressed on-disk `.prstate`):
- *   - `pr_model_restore_prefix_if_match` picks the LONGEST matching prefix across RAM & Disk
- *     (strictly shorter than `n_tokens` so at least the final token runs lm_head) and restores
- *     GDP + SparseMQA KV states in ~0.2 ms (RAM) or ~20 ms (NVMe).
  *   - `pr_model_save_prefix_snapshot` saves current state in RAM (and optionally to disk).
  *   - `pr_model_prefill_smart` combines longest-prefix restore + automatic boundary checkpointing
  *     (e.g., before first `[INST]` when >= 512 tokens, and at prompt end when delta >= 1024). */
 bool     pr_model_save_prefix_snapshot(PrModel *m, const uint32_t *token_ids, uint32_t n_tokens, bool persist_disk);
-uint32_t pr_model_restore_prefix_if_match(PrModel *m, const uint32_t *token_ids, uint32_t n_tokens);
 bool     pr_model_prefill_smart(PrModel *m, const uint32_t *token_ids, uint32_t n_tokens,
                                 bool allow_save, uint32_t *out_skipped);
 

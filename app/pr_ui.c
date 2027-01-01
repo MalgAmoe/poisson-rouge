@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-PrTheme pr_theme_rad_dark(void) {
+static PrTheme theme_rad_dark(void) {
     PrTheme t;
     /* Oceanic midnight-blue palette harmonized with Poisson Rouge coral-red (#EB5E43) */
     t.bg_sidebar   = pr_rgb(0x0D1523);
@@ -59,7 +59,7 @@ PrWidgetSlot *pr_ui_slot(PrUi *ui, uint64_t key) {
 void pr_ui_init(PrUi *ui, PrPlatform *plat) {
     memset(ui, 0, sizeof(*ui));
     ui->plat = plat;
-    ui->theme = pr_theme_rad_dark();
+    ui->theme = theme_rad_dark();
 }
 
 void pr_ui_obs_record(PrUi *ui, const char *kind, const char *label, PrRect r, PrRect clip, bool active) {
@@ -354,7 +354,7 @@ int pr_ui_tab_bar(PrUi *ui, PrPanel *panel, PrRect r, float *out_bottom, PrRect 
     return out_idx;
 }
 
-void pr_ui_splitter(PrUi *ui, uint64_t key, PrRect parent_rect, PrSplitAxis axis, float *io_pct, PrRect clip) {
+static void ui_splitter(PrUi *ui, uint64_t key, PrRect parent_rect, PrSplitAxis axis, float *io_pct, PrRect clip) {
     float pct = *io_pct;
     PrRect bar, hit;
     if (axis == PR_SPLIT_X) {
@@ -1370,7 +1370,7 @@ void pr_panel_layout(PrUi *ui, PrPanel *p, PrRect area, PrRect clip) {
     }
     pr_panel_layout(ui, p->child[0], r0, clip);
     pr_panel_layout(ui, p->child[1], r1, clip);
-    pr_ui_splitter(ui, p->id ^ 0x55AA55AA12345678ULL, area, p->split_axis, &p->split_pct, clip);
+    ui_splitter(ui, p->id ^ 0x55AA55AA12345678ULL, area, p->split_axis, &p->split_pct, clip);
 }
 
 /* Split: "x 0.220 first second" (or y). Leaf: "t collapsed active count view..." */

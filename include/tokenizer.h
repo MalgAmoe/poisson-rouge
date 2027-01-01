@@ -10,8 +10,6 @@ typedef struct PrTokenizer PrTokenizer;
 PrTokenizer *pr_tok_load(const char *tekken_json_path);
 void         pr_tok_destroy(PrTokenizer *tok);
 
-uint32_t     pr_tok_vocab_size(const PrTokenizer *tok);
-uint32_t     pr_tok_bos_id(const PrTokenizer *tok);
 uint32_t     pr_tok_eos_id(const PrTokenizer *tok);
 int32_t      pr_tok_special_id(const PrTokenizer *tok, const char *name);
 

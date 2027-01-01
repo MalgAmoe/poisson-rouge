@@ -146,7 +146,6 @@ struct PrPanel {
 };
 
 /* Lifecycle */
-PrTheme  pr_theme_rad_dark(void);
 void     pr_ui_init(PrUi *ui, PrPlatform *plat);
 void     pr_ui_begin_frame(PrUi *ui, float dt);
 void     pr_ui_end_frame(PrUi *ui);
@@ -165,7 +164,6 @@ bool pr_ui_pill(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char *label
 int  pr_ui_segmented(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char **labels, int count, int active_idx);
 /* Tabs that don't fit go on a new row: r is the first row, and out_bottom gets the bottom of the last one */
 int  pr_ui_tab_bar(PrUi *ui, PrPanel *panel, PrRect r, float *out_bottom, PrRect clip, const char **labels, int n_tabs, int active_idx, bool focused);
-void pr_ui_splitter(PrUi *ui, uint64_t key, PrRect parent_rect, PrSplitAxis axis, float *io_pct, PrRect clip);
 
 /* Scroll view */
 PrScrollCtx pr_ui_scroll_begin(PrUi *ui, uint64_t key, PrRect r, PrRect clip, bool auto_follow_bottom);

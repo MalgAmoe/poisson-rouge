@@ -35,8 +35,8 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    printf("Loaded %s in %.1f ms | vocab=%u | [INST]=%d [/INST]=%d [THINK]=%d [/THINK]=%d [TOOL_CALLS]=%d\n",
-           path, load_ms, pr_tok_vocab_size(tok),
+    printf("Loaded %s in %.1f ms | [INST]=%d [/INST]=%d [THINK]=%d [/THINK]=%d [TOOL_CALLS]=%d\n",
+           path, load_ms,
            pr_tok_special_id(tok, "[INST]"),
            pr_tok_special_id(tok, "[/INST]"),
            pr_tok_special_id(tok, "[THINK]"),

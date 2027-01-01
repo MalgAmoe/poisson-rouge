@@ -81,7 +81,7 @@ typedef struct {
     uint32_t vocab_size;     /* 262144 */
     uint32_t dim;            /* 3072 */
     uint32_t row_bytes;      /* 6144 (dim * 2) */
-    uint64_t data_offset;    /* PR_PAGE_16K (16384) */
+    uint64_t data_offset;    /* 16384 */
 } PrEmbedHeader;
 
 PR_STATIC_ASSERT(sizeof(PrEmbedHeader) == 32, "PrEmbedHeader packed size");

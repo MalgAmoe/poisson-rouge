@@ -28,7 +28,8 @@ static void ensure_dir_p(const char *path) {
     (void)mkdir(tmp, 0755);
 }
 
-void pr_vault_get_app_data_dir(char *out, size_t cap) {
+/* Durable app data directory ($PR_APP_DATA_DIR for tests) */
+static void get_app_data_dir(char *out, size_t cap) {
     if (!out || cap == 0) return;
     const char *env = getenv("PR_APP_DATA_DIR");
     if (env && env[0]) {
@@ -47,7 +48,7 @@ void pr_vault_get_app_data_dir(char *out, size_t cap) {
 void pr_vault_workspace_dirs(const char *workspace_real, char *out_base, size_t base_cap,
                              char *out_sessions, size_t sess_cap, char *out_kv, size_t kv_cap) {
     char app_dir[512];
-    pr_vault_get_app_data_dir(app_dir, sizeof(app_dir));
+    get_app_data_dir(app_dir, sizeof(app_dir));
 
     char real_buf[1024];
     const char *ws = workspace_real ? workspace_real : ".";
@@ -76,7 +77,7 @@ void pr_vault_workspace_dirs(const char *workspace_real, char *out_base, size_t 
 void pr_vault_config_load(PrVaultConfig *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->context_size = 65536u;
-    pr_vault_get_app_data_dir(cfg->app_data_dir, sizeof(cfg->app_data_dir));
+    get_app_data_dir(cfg->app_data_dir, sizeof(cfg->app_data_dir));
 
     char cpath[640];
     snprintf(cpath, sizeof(cpath), "%s/config.json", cfg->app_data_dir);

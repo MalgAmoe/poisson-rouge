@@ -17,6 +17,8 @@
 
 #include "metal_backend.h"
 
+#define TOK_BOS 1u
+
 typedef struct {
     uint32_t off;
     uint16_t len;
@@ -455,8 +457,6 @@ void pr_tok_destroy(PrTokenizer *tok) {
     free(tok);
 }
 
-uint32_t pr_tok_vocab_size(const PrTokenizer *tok) { return tok ? tok->vocab_size : 0; }
-uint32_t pr_tok_bos_id(const PrTokenizer *tok)     { (void)tok; return 1u; }
 uint32_t pr_tok_eos_id(const PrTokenizer *tok)     { (void)tok; return 2u; }
 
 int32_t pr_tok_special_id(const PrTokenizer *tok, const char *name) {
@@ -751,7 +751,7 @@ int64_t pr_tok_encode(
 ) {
     if (!tok || !out_ids || max_ids == 0) return -1;
     size_t n = 0;
-    if (add_bos && n < max_ids) out_ids[n++] = pr_tok_bos_id(tok);
+    if (add_bos && n < max_ids) out_ids[n++] = TOK_BOS;
 
     if (text && text_len > 0) {
         size_t clean_len = text_len;
@@ -826,7 +826,7 @@ int64_t pr_tok_encode_chat_turn_ex(
 ) {
     if (!tok || !user_prompt || !out_ids || max_ids < 16) return -1;
     size_t n = 0;
-    out_ids[n++] = pr_tok_bos_id(tok);
+    out_ids[n++] = TOK_BOS;
 
     if (system_prompt && system_prompt[0] != '\0') {
         int32_t sp_open  = pr_tok_special_id(tok, "[SYSTEM_PROMPT]");

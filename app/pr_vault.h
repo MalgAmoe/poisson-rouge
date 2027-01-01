@@ -51,9 +51,6 @@ typedef struct {
     bool         dirty;
 } PrVaultIndex;
 
-/* Resolve durable app data directory (respects $PR_APP_DATA_DIR for tests) */
-void pr_vault_get_app_data_dir(char *out, size_t cap);
-
 /* Resolve per-workspace durable subdirs under app_data_dir/workspaces/<sha256_12>/ */
 void pr_vault_workspace_dirs(const char *workspace_real, char *out_base, size_t base_cap,
                              char *out_sessions, size_t sess_cap, char *out_kv, size_t kv_cap);

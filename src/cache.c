@@ -195,7 +195,6 @@ PrExpertCache *pr_cache_create(PrMetalCtx *mctx, const PrCacheConfig *cfg) {
 
     if (c->cfg.experts_path && c->cfg.experts_path[0] != '\0') {
         c->metal_io = pr_metal_io_open(mctx, c->cfg.experts_path,
-                                       c->cfg.io_priority, true,
                                        c->cfg.io_scratch_cap_bytes);
         if (!c->metal_io) {
             pr_cache_destroy(c);
@@ -223,6 +222,8 @@ PrExpertCache *pr_cache_create(PrMetalCtx *mctx, const PrCacheConfig *cfg) {
 
 void pr_cache_destroy(PrExpertCache *c) {
     if (!c) return;
+    /* First: waits for reads still writing into the buffers freed below */
+    if (c->metal_io) pr_metal_io_close(c->metal_io);
     for (uint32_t i = 0; i < PR_MAX_CHUNKS; i++) {
         SlabChunk *ch = &c->chunks[i];
         if (ch->allocated) {
@@ -232,7 +233,6 @@ void pr_cache_destroy(PrExpertCache *c) {
     }
     if (c->prefill_buf) pr_metal_buf_destroy(c->prefill_buf);
     if (c->prefill_slab.ptr) pr_vm_slab_free(&c->prefill_slab);
-    if (c->metal_io) pr_metal_io_close(c->metal_io);
     if (c->io_event) pr_metal_event_destroy(c->io_event);
     if (c->prefill_io_event[0]) pr_metal_event_destroy(c->prefill_io_event[0]);
     if (c->prefill_io_event[1]) pr_metal_event_destroy(c->prefill_io_event[1]);
@@ -326,7 +326,6 @@ bool pr_cache_acquire_layer(
             os_unfair_lock_unlock(&c->lock);
             return false;
         }
-        out->expert_ids[i] = eid;
         c->stats.total_lookups++;
         if (c->lifetime_hits[eid] < UINT32_MAX) c->lifetime_hits[eid]++;
         count_use_locked(c, eid);
@@ -424,7 +423,6 @@ bool pr_cache_acquire_layer(
         out->io_signal_val = sig_val;
         bool io_ok = pr_metal_io_load_batch(
             c->metal_io, reqs, miss_n,
-            NULL, 0,
             c->io_event, sig_val,
             !async_io
         );
@@ -522,7 +520,6 @@ bool pr_cache_acquire_prefill_layer(
     c->prefill_ring_phase ^= 1u;
     for (uint32_t i = 0; i < count; i++) {
         uint32_t eid = expert_ids[i];
-        out->expert_ids[i] = eid;
         out->packed_slots[i] = -1; /* -1 marks Tier 3 ring slot (not pinned in Tier 2) */
         if (eid < PR_TOTAL_EXPERTS && c->lifetime_hits[eid] < UINT32_MAX) c->lifetime_hits[eid]++;
 
@@ -577,7 +574,7 @@ bool pr_cache_acquire_prefill_layer(
     if (c->metal_io) {
         uint64_t sig = pr_metal_event_next_value(c->io_event);
         out->io_signal_val = sig;
-        if (!pr_metal_io_load_batch(c->metal_io, reqs, miss_n, NULL, 0, c->io_event, sig, !async_io)) {
+        if (!pr_metal_io_load_batch(c->metal_io, reqs, miss_n, c->io_event, sig, !async_io)) {
             pr_cache_release_layer(c, out);
             return false;
         }
@@ -658,7 +655,7 @@ bool pr_cache_load_prefill_ring_batch(PrExpertCache *c, const uint32_t *expert_i
         PrMetalEvent *ev = c->prefill_io_event[ring_half & 1u];
         uint64_t sig = pr_metal_event_next_value(ev);
         if (out_sig_val) *out_sig_val = sig;
-        if (!pr_metal_io_load_batch(c->metal_io, reqs, count, NULL, 0, ev, sig, !async_io)) {
+        if (!pr_metal_io_load_batch(c->metal_io, reqs, count, ev, sig, !async_io)) {
             return false;
         }
     }
@@ -759,7 +756,7 @@ bool pr_cache_admit_and_load_batch(PrExpertCache *c, const uint32_t *expert_ids,
             PrMetalEvent *ev = c->prefill_io_event[0];
             uint64_t sig = pr_metal_event_next_value(ev);
             if (out_sig_val) *out_sig_val = sig;
-            io_ok = pr_metal_io_load_batch(c->metal_io, reqs, io_n, NULL, 0, ev, sig, !async_io);
+            io_ok = pr_metal_io_load_batch(c->metal_io, reqs, io_n, ev, sig, !async_io);
         }
     }
     if (!io_ok) {
@@ -1033,17 +1030,6 @@ uint32_t pr_cache_live_chunks(const PrExpertCache *c) {
     return c ? c->live_chunks : 0;
 }
 
-uint32_t pr_cache_resident_experts(const PrExpertCache *c) {
-    if (!c) return 0;
-    uint32_t total = 0;
-    for (uint32_t cid = 0; cid < PR_MAX_CHUNKS; cid++) {
-        if (c->chunks[cid].allocated && !c->chunks[cid].draining) {
-            total += c->chunks[cid].live_slots;
-        }
-    }
-    return total;
-}
-
 PrMetalEvent *pr_cache_io_event(const PrExpertCache *c) {
     return c ? c->io_event : NULL;
 }
@@ -1083,7 +1069,3 @@ void pr_cache_get_stats(const PrExpertCache *c, PrCacheStats *out) {
     *out = c->stats;
 }
 
-void pr_cache_reset_stats(PrExpertCache *c) {
-    if (!c) return;
-    memset(&c->stats, 0, sizeof(c->stats));
-}

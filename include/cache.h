@@ -14,7 +14,6 @@ typedef struct {
     uint32_t     max_chunks;
     uint32_t     min_chunks;
     uint64_t     io_scratch_cap_bytes;
-    PrIOPriority io_priority;
     const char  *experts_path;
 } PrCacheConfig;
 
@@ -40,7 +39,6 @@ void           pr_cache_destroy(PrExpertCache *cache);
  */
 typedef struct {
     uint32_t     count;
-    uint32_t     expert_ids[PR_ACTIVE_EXPERTS_PER_TOK];
     int32_t      packed_slots[PR_ACTIVE_EXPERTS_PER_TOK]; /* (chunk << 16) | slot */
     uint64_t     gpu_addrs[PR_ACTIVE_EXPERTS_PER_TOK];
     PrMetalBuf  *chunks[PR_ACTIVE_EXPERTS_PER_TOK];
@@ -120,13 +118,11 @@ uint32_t pr_cache_load_and_preload(PrExpertCache *cache, const char *path, uint3
 void     pr_cache_handle_pressure(PrExpertCache *cache, PrPressureLevel level);
 bool     pr_cache_try_grow_chunk(PrExpertCache *cache);
 uint32_t pr_cache_live_chunks(const PrExpertCache *cache);
-uint32_t pr_cache_resident_experts(const PrExpertCache *cache);
 
 /* Accessors for shared MTLIO events & telemetry */
 PrMetalEvent *pr_cache_io_event(const PrExpertCache *cache);
 PrMetalEvent *pr_cache_prefill_io_event(const PrExpertCache *cache, uint32_t ring_half);
 bool          pr_cache_consume_io_error(PrExpertCache *cache);
 void          pr_cache_get_stats(const PrExpertCache *cache, PrCacheStats *out);
-void          pr_cache_reset_stats(PrExpertCache *cache);
 
 #endif /* POISSON_ROUGE_CACHE_H */

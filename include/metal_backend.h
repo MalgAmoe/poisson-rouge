@@ -17,43 +17,21 @@ typedef struct PrMetalIO    PrMetalIO;
 typedef struct PrMetalEvent PrMetalEvent;
 
 typedef enum {
-    PR_IO_PRIO_NORMAL = 1,
-    PR_IO_PRIO_LOW    = 2,
-} PrIOPriority;
-
-typedef enum {
     PR_PRESSURE_NORMAL   = 1,
     PR_PRESSURE_WARN     = 2,
     PR_PRESSURE_CRITICAL = 4,
 } PrPressureLevel;
 
 typedef struct {
-    char     device_name[128];
-    uint64_t recommended_max_working_set;
-    uint64_t max_buffer_length;
-    bool     has_unified_memory;
-    bool     supports_metal4;
-} PrDeviceInfo;
-
-typedef struct {
-    uint64_t scratch_alloc_count;
-    uint64_t scratch_current_bytes;
-    uint64_t scratch_peak_bytes;
-} PrIOScratchStats;
-
-typedef struct {
     uint64_t phys_footprint;
-    uint64_t internal_bytes;
-    uint64_t compressed_bytes;
-    uint64_t external_bytes;
 } PrProcMemStats;
 
 typedef void (*PrPressureCallback)(PrPressureLevel level, void *user_ctx);
 
 /* Context lifecycle */
-PrMetalCtx *pr_metal_init(const char *metallib_path);
+PrMetalCtx *pr_metal_init(void);
 void        pr_metal_destroy(PrMetalCtx *ctx);
-void        pr_metal_get_device_info(const PrMetalCtx *ctx, PrDeviceInfo *out);
+uint64_t    pr_metal_max_working_set(const PrMetalCtx *ctx); /* recommendedMaxWorkingSetSize */
 
 /* Process memory & OS pressure inspection */
 bool            pr_proc_mem_stats(PrProcMemStats *out);
@@ -76,18 +54,15 @@ void        pr_metal_buf_destroy(PrMetalBuf *buf);
 PrMetalEvent *pr_metal_event_create(PrMetalCtx *ctx);
 void          pr_metal_event_destroy(PrMetalEvent *ev);
 uint64_t      pr_metal_event_next_value(PrMetalEvent *ev);
-bool          pr_metal_event_wait_cpu(PrMetalEvent *ev, uint64_t value, uint64_t timeout_ms);
+bool          pr_metal_event_wait_cpu(PrMetalEvent *ev, uint64_t value, uint64_t timeout_ms); /* for tests: the engine waits on the GPU */
 
 /* Async NVMe I/O via MTLIOCommandQueue + bounded custom scratch allocator */
 PrMetalIO *pr_metal_io_open(
     PrMetalCtx  *ctx,
     const char  *filepath,
-    PrIOPriority prio,
-    bool         concurrent,
     uint64_t     scratch_cap_bytes /* 0 = Metal default allocator */
 );
 void pr_metal_io_close(PrMetalIO *io);
-void pr_metal_io_get_scratch_stats(const PrMetalIO *io, PrIOScratchStats *out);
 
 typedef struct {
     PrMetalBuf *dst_buf;
@@ -102,8 +77,6 @@ bool pr_metal_io_load_batch(
     PrMetalIO         *io,
     const PrIOReadReq *reqs,
     size_t             req_count,
-    PrMetalEvent      *wait_event,
-    uint64_t           wait_val,
     PrMetalEvent      *signal_event,
     uint64_t           signal_val,
     bool               wait_cpu
@@ -112,30 +85,6 @@ bool pr_metal_io_load_batch(
 /* Check and consume any errors reported by completed async MTLIOCommandBuffers.
  * Returns true if one or more async I/O batches failed since the last check. */
 bool pr_metal_io_consume_errors(PrMetalIO *io);
-
-/* GPU Verification & Overlap Benchmarks */
-bool pr_metal_dispatch_verify(
-    PrMetalCtx                 *ctx,
-    const PrVerifyDispatchArgs *args,
-    PrMetalBuf *const          *resident_chunks,
-    size_t                      chunk_count,
-    PrMetalEvent               *wait_event,
-    uint64_t                    wait_val,
-    PrVerifyResult             *out_results, /* array of args->num_experts */
-    double                     *out_gpu_ms
-);
-
-/* Submit synthetic mixer compute asynchronously (for E5 overlap) */
-bool pr_metal_dispatch_mixer_async(
-    PrMetalCtx   *ctx,
-    PrMetalBuf   *scratch_buf,
-    uint32_t      num_elements,
-    uint32_t      inner_iters,
-    PrMetalEvent *signal_event,
-    uint64_t      signal_val,
-    bool          wait_cpu,
-    double       *out_gpu_ms
-);
 
 /* Exact ICU Unicode regex splitting helper (Foundation NSRegularExpression) for tekken.json */
 typedef struct {

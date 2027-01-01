@@ -486,7 +486,6 @@ static bool load_mtp_sidecars(PrModel *m, const PrModelConfig *cfg) {
         .max_chunks           = 3,
         .min_chunks           = 1,
         .io_scratch_cap_bytes = 32ULL << 20,
-        .io_priority          = PR_IO_PRIO_NORMAL,
         .experts_path         = mtp_exp_path,
     };
     m->mtp_cache = pr_cache_create(m->mctx, &mccfg);
@@ -642,7 +641,7 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
     m->embed_fd = -1;
     m->max_seq_len = cfg->max_seq_len ? cfg->max_seq_len : 4096;
 
-    m->mctx = pr_metal_init(NULL);
+    m->mctx = pr_metal_init();
     if (!m->mctx) { pr_model_destroy(m); return NULL; }
     m->kctx = pr_kernels_init_with_ctx(m->mctx, cfg->metallib_path);
     if (!m->kctx) { pr_model_destroy(m); return NULL; }
@@ -756,7 +755,6 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
         .max_chunks           = cfg->cache_max_chunks ? cfg->cache_max_chunks : (cfg->cache_chunks ? cfg->cache_chunks : 4),
         .min_chunks           = cfg->cache_min_chunks ? cfg->cache_min_chunks : 1,
         .io_scratch_cap_bytes = 64ULL << 20,
-        .io_priority          = PR_IO_PRIO_NORMAL,
         .experts_path         = (exp_size > 0) ? experts_path : NULL,
     };
     /* Startup Mach VM admission guard (inspired by Lunelette):
@@ -811,11 +809,7 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
     m->cache = pr_cache_create(m->mctx, &ccfg);
     if (!m->cache) { pr_model_destroy(m); return NULL; }
     m->cache_max_chunks = ccfg.max_chunks;
-    {
-        PrDeviceInfo di;
-        pr_metal_get_device_info(m->mctx, &di);
-        m->rec_max_working_set = di.recommended_max_working_set;
-    }
+    m->rec_max_working_set = pr_metal_max_working_set(m->mctx);
     if (cfg->enable_pressure_hook) {
         pr_metal_pressure_start(m->mctx, pressure_cb, m);
     }
@@ -2874,7 +2868,9 @@ bool pr_model_save_prefix_snapshot(PrModel *m, const uint32_t *token_ids, uint32
     return true;
 }
 
-uint32_t pr_model_restore_prefix_if_match(PrModel *m, const uint32_t *token_ids, uint32_t n_tokens) {
+/* Restores the longest saved prefix, from RAM (~0.2 ms) or disk (~20 ms). It is always shorter than n_tokens,
+ * so at least the final token runs lm_head. */
+static uint32_t restore_prefix_if_match(PrModel *m, const uint32_t *token_ids, uint32_t n_tokens) {
     if (!m || !token_ids || n_tokens == 0) return 0;
 
     uint32_t best_ram = 0;
@@ -2919,7 +2915,7 @@ uint32_t pr_model_restore_prefix_if_match(PrModel *m, const uint32_t *token_ids,
 bool pr_model_prefill_smart(PrModel *m, const uint32_t *token_ids, uint32_t n_tokens,
                             bool allow_save, uint32_t *out_skipped) {
     if (!m || !token_ids || n_tokens == 0) return false;
-    uint32_t skipped = pr_model_restore_prefix_if_match(m, token_ids, n_tokens);
+    uint32_t skipped = restore_prefix_if_match(m, token_ids, n_tokens);
     if (out_skipped) *out_skipped = skipped;
 
     /* Generalized automatic boundary checkpointing:

@@ -142,7 +142,6 @@ typedef struct {
     /* Native C11 companion tools */
     PrTools         tools;
     bool            tools_enabled;
-    bool            gc_tools;
     char            last_tool_receipt[PR_RECEIPT_CAP];
     /* Tool calls and results of the last reply, in order; messages the user added in between are not in them */
     PrKvRange       pending_gc[PR_MAX_AGENT_STEPS + 1];
@@ -246,7 +245,6 @@ void pr_ipc_set_tools_enabled(PrIpc *ipc, bool enabled);
 bool pr_ipc_connect(PrIpc *ipc);
 bool pr_ipc_spawn_and_connect(PrIpc *ipc, const char *binary, const char *model_dir,
                               const char *metallib, const char *tekken, const char *profile);
-void pr_ipc_disconnect(PrIpc *ipc, bool kill_spawned);
 
 /* High-level async operations (thread-safe; UI wakes on incoming events) */
 bool pr_ipc_send_user_message(PrIpc *ipc, const char *text);

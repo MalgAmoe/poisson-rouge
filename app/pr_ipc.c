@@ -29,8 +29,6 @@
 #define TOK_TOOL_RES_END       8u
 #define TOK_TOOL_CALLS         9u
 #define TOK_SYS                17u
-#define TOK_ARGS               32u
-#define TOK_CALL_ID            33u
 #define TOK_SYS_END            18u
 #define TOK_MODEL_SETTINGS     36u
 #define TOK_MODEL_SETTINGS_END 37u
@@ -2058,7 +2056,6 @@ typedef struct {
     uint32_t think_budget;
     bool     gc_think;
     bool     use_tools;
-    bool     gc_tools;
     /* Where this turn's tool calls and results sit in the context */
     uint32_t trace_start;
     uint32_t trace_end;
@@ -2179,7 +2176,6 @@ static bool send_user_message(PrIpc *ipc, AgentTurn *t, const char *user_msg,
     t->think_budget = ipc->think_budget;
     t->gc_think = ipc->gc_think;
     t->use_tools = ipc->tools_enabled;
-    t->gc_tools = ipc->gc_tools;
     pthread_mutex_unlock(&ipc->mu);
     pr_buf_puts(&text, user_msg);
 
@@ -2843,7 +2839,7 @@ static void evict_previous_tool_trace(PrIpc *ipc, AgentTurn *t) {
  *   2. Keep the CURRENT turn's tool trace hot for the next turn unless the context is filling up.
  *   Skip completely if the context was lost mid-turn so stale positions are never evicted! */
 static void clean_up_tool_outputs(PrIpc *ipc, AgentTurn *t) {
-    if (!t->gc_tools || ctx_is_lost(ipc) || ipc_is_cancelled_cb(ipc)) return;
+    if (ctx_is_lost(ipc) || ipc_is_cancelled_cb(ipc)) return;
     evict_previous_tool_trace(ipc, t);
     if (t->tool_steps == 0 || t->trace_end <= t->trace_start) return;
 
@@ -2957,7 +2953,6 @@ void pr_ipc_init(PrIpc *ipc, PrPlatform *plat, const char *sock_path, const char
     ipc->cache_chunks = 48;
     ipc->cache_max_chunks = 56;
     ipc->gc_think = true;
-    ipc->gc_tools = true;
     ipc->tools_enabled = true;
     ipc->ctx_with_tools = true;
     ipc->think_budget = PR_MAX_THINK_TOKENS;
@@ -2968,6 +2963,8 @@ void pr_ipc_init(PrIpc *ipc, PrPlatform *plat, const char *sock_path, const char
     ipc->tools.is_cancelled = ipc_is_cancelled_cb;
     ipc->tools.cancel_ud = ipc;
 }
+
+static void pr_ipc_disconnect(PrIpc *ipc, bool kill_spawned);
 
 void pr_ipc_destroy(PrIpc *ipc) {
     pr_ipc_disconnect(ipc, true);
@@ -3221,7 +3218,7 @@ bool pr_ipc_spawn_and_connect(PrIpc *ipc, const char *binary, const char *model_
     return true;
 }
 
-void pr_ipc_disconnect(PrIpc *ipc, bool kill_spawned) {
+static void pr_ipc_disconnect(PrIpc *ipc, bool kill_spawned) {
     pthread_t join_spawn, join_reader;
     bool do_join_spawn = false, do_join_reader = false;
 

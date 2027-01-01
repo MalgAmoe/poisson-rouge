@@ -36,9 +36,6 @@ typedef enum {
  * Sets out->valid = false and returns false if the path does not exist or is not a regular file. */
 bool pr_fs_stat_stamp(const char *abs_path, PrFileStamp *out);
 
-/* Return true iff two valid stamps match identically. */
-bool pr_fs_stamp_equal(const PrFileStamp *a, const PrFileStamp *b);
-
 /* Atomically write `len` bytes to `abs_path` via sibling temp file + rename:
  *   - Creates missing parent directories when `create_parents` is true.
  *   - Preserves existing file mode bits (st_mode & 0777) when overwriting a regular file.

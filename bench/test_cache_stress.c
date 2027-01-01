@@ -44,16 +44,20 @@ static bool write_experts(const char *path) {
     return ok;
 }
 
+static bool holds_expert(const PrMetalBuf *buf, uint64_t addr, uint32_t expert) {
+    const uint32_t *p = (const uint32_t *)((const char *)pr_metal_buf_contents(buf) + (addr - pr_metal_buf_gpu_addr(buf)));
+    for (size_t w = 0; w < WORDS; w += PAGE_WORDS) {
+        if (p[w] != expert + 1) return false;
+    }
+    return true;
+}
+
 static bool expert_is_right(const PrLayerAcquire *acq, uint32_t i, uint32_t expert) {
     for (size_t k = 0; k < acq->unique_chunk_count; k++) {
         uint64_t base = pr_metal_buf_gpu_addr(acq->chunks[k]);
         uint64_t addr = acq->gpu_addrs[i];
         if (addr < base || addr >= base + (uint64_t)PR_SLOTS_PER_CHUNK * PR_EXPERT_BYTES) continue;
-        const uint32_t *p = (const uint32_t *)((const char *)pr_metal_buf_contents(acq->chunks[k]) + (addr - base));
-        for (size_t w = 0; w < WORDS; w += PAGE_WORDS) {
-            if (p[w] != expert + 1) return false;
-        }
-        return true;
+        return holds_expert(acq->chunks[k], addr, expert);
     }
     return false;
 }
@@ -120,14 +124,75 @@ static bool fills_every_slot(PrExpertCache *c) {
     return missing == 0;
 }
 
+/* Each half of the prompt-reading ring has its own event. With a shared one, a small read into one half announced the
+ * big read into the other as finished. The ring must also leave the cached experts alone. */
+static bool ring_halves_are_separate(PrMetalCtx *mctx, const char *path) {
+    PrCacheConfig cfg = { .initial_chunks = 1, .max_chunks = 1, .min_chunks = 1, .experts_path = path };
+    PrExpertCache *c = pr_cache_create(mctx, &cfg);
+    if (!c) return false;
+    bool ok = true;
+    for (uint32_t e = 300; e < 310; e++) ok &= use(c, e, 1);
+
+    uint32_t wrong = 0;
+    for (uint32_t round = 0; ok && round < 24; round++) {
+        uint32_t big[PR_PREFILL_RING_HALF], small = 2 * PR_PREFILL_RING_HALF;
+        for (uint32_t i = 0; i < PR_PREFILL_RING_HALF; i++) big[i] = (round & 1) * PR_PREFILL_RING_HALF + i;
+        uint64_t big_addrs[PR_PREFILL_RING_HALF], small_addr, big_done, small_done;
+        PrMetalBuf *ring;
+        ok = pr_cache_load_prefill_ring_batch(c, big, PR_PREFILL_RING_HALF, 0, true, big_addrs, &ring, &big_done) &&
+             pr_cache_load_prefill_ring_batch(c, &small, 1, 1, true, &small_addr, &ring, &small_done) &&
+             pr_metal_event_wait_cpu(pr_cache_prefill_io_event(c, 0), big_done, 5000);
+        /* From the last one: it arrives last */
+        for (uint32_t i = PR_PREFILL_RING_HALF; ok && i-- > 0;) wrong += !holds_expert(ring, big_addrs[i], big[i]);
+        ok = ok && pr_metal_event_wait_cpu(pr_cache_prefill_io_event(c, 1), small_done, 5000);
+        if (ok) wrong += !holds_expert(ring, small_addr, small);
+    }
+
+    uint32_t lost = 0;
+    for (uint32_t e = 300; e < 310; e++) lost += !is_cached(c, e);
+    PrCacheStats st;
+    pr_cache_get_stats(c, &st);
+    pr_cache_destroy(c);
+    ok = ok && wrong == 0 && lost == 0 && st.evictions == 0;
+    printf("[%s] prompt ring: %u wrong experts, %u cached experts lost\n", ok ? "PASS" : "FAIL", wrong, lost);
+    return ok;
+}
+
+/* With room for one new expert and two asked for, nothing may change: expert 0 was already cached,
+ * and expert 79 was pushed out for the first new one. */
+static bool failed_admission_changes_nothing(PrMetalCtx *mctx, const char *path) {
+    enum { LAST = PR_SLOTS_PER_CHUNK - 1 };
+    PrCacheConfig cfg = { .initial_chunks = 1, .max_chunks = 1, .min_chunks = 1, .experts_path = path };
+    PrExpertCache *c = pr_cache_create(mctx, &cfg);
+    if (!c) return false;
+    bool ok = true;
+    for (uint32_t e = 0; e <= LAST; e++) ok &= use(c, e, 1);
+    int32_t pinned[LAST];
+    for (uint32_t e = 1; e < LAST; e++) ok = ok && pr_cache_pin_if_resident(c, e, false, NULL, NULL, &pinned[e]);
+
+    bool admitted = true, kept = false;
+    if (ok) {
+        uint32_t ids[3] = { 0, LAST + 1, LAST + 2 };
+        uint64_t addrs[3];
+        PrMetalBuf *bufs[3];
+        int32_t packed[3];
+        admitted = pr_cache_admit_and_load_batch(c, ids, 3, false, addrs, bufs, packed, NULL);
+        kept = is_cached(c, 0) && is_cached(c, LAST) && !is_cached(c, LAST + 1);
+    }
+    pr_cache_destroy(c);
+    ok = ok && !admitted && kept;
+    printf("[%s] failed admission: refused %d, cache unchanged %d\n", ok ? "PASS" : "FAIL", !admitted, kept);
+    return ok;
+}
+
 int main(int argc, char **argv) {
-    if (argc != 4) {
-        fprintf(stderr, "Usage: %s <kernels.metallib> <temp experts file> <seconds>\n", argv[0]);
+    if (argc != 3) {
+        fprintf(stderr, "Usage: %s <temp experts file> <seconds>\n", argv[0]);
         return 2;
     }
-    const char *path = argv[2];
-    int seconds = atoi(argv[3]);
-    PrMetalCtx *mctx = pr_metal_init(argv[1]);
+    const char *path = argv[1];
+    int seconds = atoi(argv[2]);
+    PrMetalCtx *mctx = pr_metal_init();
     if (!mctx || !keeps_the_right_experts(mctx)) {
         pr_metal_destroy(mctx);
         return 1;
@@ -137,6 +202,8 @@ int main(int argc, char **argv) {
         remove(path);
         return 1;
     }
+    bool loads_ok = ring_halves_are_separate(mctx, path);
+    loads_ok &= failed_admission_changes_nothing(mctx, path);
 
     PrCacheConfig cfg = {
         .initial_chunks = CHUNKS, .max_chunks = CHUNKS, .min_chunks = 1,
@@ -185,7 +252,7 @@ int main(int argc, char **argv) {
     remove(path);
 
     /* Without salvaged slots the run never reached the code it is meant to test */
-    bool ok = checked > 0 && wrong == 0 && failed == 0 && st.salvaged_slots > 0 && all_slots;
+    bool ok = loads_ok && checked > 0 && wrong == 0 && failed == 0 && st.salvaged_slots > 0 && all_slots;
     printf("[%s] cache stress: %llu experts checked, %llu wrong, %llu failed loads, %llu slots salvaged\n",
            ok ? "PASS" : "FAIL", (unsigned long long)checked, (unsigned long long)wrong,
            (unsigned long long)failed, (unsigned long long)st.salvaged_slots);

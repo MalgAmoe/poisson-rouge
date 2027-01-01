@@ -27,7 +27,7 @@ static void sess_json_path(const PrSessionStore *st, const char *id, char *out, 
     snprintf(out, cap, "%s/%s.json", st->sessions_dir, id);
 }
 
-/* Read the 12-byte prefix of a .prckpt header: magic ("CKPT"), version (1), n_tokens. */
+/* Newest first */
 static int cmp_session_meta(const void *a, const void *b) {
     const PrSessionMeta *sa = (const PrSessionMeta *)a;
     const PrSessionMeta *sb = (const PrSessionMeta *)b;

@@ -29,55 +29,10 @@ using namespace metal;
 #define PR_EXPERT_W2_SCALE_BYTES  98304u    /* U8 [768, 128]   = 0.09375 MiB */
 #define PR_EXPERT_BYTES           3342336u  /* 3.1875 MiB = 204*16KiB = 51*64KiB */
 
-#define PR_PAGE_16K               16384u
-#define PR_PAGE_64K               65536u
-
 /* Exact 255.0 MiB chunk = 80 experts (zero leftover bytes at 16K or 64K!) */
 #define PR_SLOTS_PER_CHUNK        80u
 #define PR_CHUNK_BYTES            ((uint64_t)PR_SLOTS_PER_CHUNK * (uint64_t)PR_EXPERT_BYTES) /* 267,386,880 B */
 #define PR_MAX_CHUNKS             80u       /* up to ~20 GiB expert cache */
-
-/* Synthetic sentinel placed at head & tail of each expert blob in M1 benchmarks */
-#define PR_SYNTH_MAGIC            0x50524558u /* "PREX" */
-
-typedef struct {
-    uint32_t magic;
-    uint32_t expert_id;
-    uint32_t layer_id;
-    uint32_t checksum_xor;
-} PrSynthHeader;
-
-PR_STATIC_ASSERT(sizeof(PrSynthHeader) == 16, "PrSynthHeader must be 16 bytes");
-
-/* GPU dispatch arguments for the expert read check (gpuAddress indirection) */
-typedef struct {
-    uint64_t gpu_addrs[PR_ACTIVE_EXPERTS_PER_TOK];
-    uint32_t expert_ids[PR_ACTIVE_EXPERTS_PER_TOK];
-    uint32_t num_experts;
-    uint32_t expert_bytes;
-    uint32_t stride_words; /* sampling stride in uint32_t words for bandwidth sweep */
-    uint32_t _pad;
-} PrVerifyDispatchArgs;
-
-PR_STATIC_ASSERT(sizeof(PrVerifyDispatchArgs) == 136, "PrVerifyDispatchArgs layout");
-
-/* Per-expert verification result written by GPU benchmark kernel */
-typedef struct {
-    uint32_t magic_ok;
-    uint32_t id_ok;
-    uint32_t tail_ok;
-    uint32_t accum;
-} PrVerifyResult;
-
-PR_STATIC_ASSERT(sizeof(PrVerifyResult) == 16, "PrVerifyResult must be 16 bytes");
-
-/* Synthetic mixer compute parameters (Experiment E5 overlap) */
-typedef struct {
-    uint32_t num_elements;
-    uint32_t inner_iters;
-} PrMixerArgs;
-
-PR_STATIC_ASSERT(sizeof(PrMixerArgs) == 8, "PrMixerArgs must be 8 bytes");
 
 /* === M2 NemoChonk-Nano Compute Kernel Constants & Dispatch Args === */
 #define PR_MODEL_DIM              3072u

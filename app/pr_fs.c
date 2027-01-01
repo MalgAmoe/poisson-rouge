@@ -45,7 +45,7 @@ bool pr_fs_stat_stamp(const char *abs_path, PrFileStamp *out) {
     return true;
 }
 
-bool pr_fs_stamp_equal(const PrFileStamp *a, const PrFileStamp *b) {
+static bool stamp_equal(const PrFileStamp *a, const PrFileStamp *b) {
     if (!a || !b || !a->valid || !b->valid) return false;
     return a->mtime_sec == b->mtime_sec &&
            a->mtime_nsec == b->mtime_nsec &&
@@ -81,7 +81,7 @@ PrWriteStatus pr_fs_write_atomic(const char *abs_path,
             .mtime_nsec = (int64_t)orig_st.st_mtimespec.tv_nsec,
             .size = (size_t)orig_st.st_size,
         };
-        if (!pr_fs_stamp_equal(&cur, expected)) {
+        if (!stamp_equal(&cur, expected)) {
             return PR_WRITE_CONFLICT;
         }
     }
@@ -113,7 +113,7 @@ PrWriteStatus pr_fs_write_atomic(const char *abs_path,
     /* Final optimistic conflict check immediately before atomic rename */
     if (expected && expected->valid) {
         PrFileStamp cur;
-        if (pr_fs_stat_stamp(abs_path, &cur) && !pr_fs_stamp_equal(&cur, expected)) {
+        if (pr_fs_stat_stamp(abs_path, &cur) && !stamp_equal(&cur, expected)) {
             unlink(tmp);
             return PR_WRITE_CONFLICT;
         }
