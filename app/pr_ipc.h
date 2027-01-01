@@ -154,6 +154,7 @@ typedef struct {
     char            ctx_ckpt[1024];             /* if not: saved state that restores it ("" = replay the text) */
     bool            ctx_read_only;              /* settings the context's system prompt was built with */
     bool            ctx_with_tools;
+    char            ctx_effort[16];             /* effort last written in the context ("" = unknown) */
     char            ctx_memory_list[65];        /* hash of the last memory list in the context ("" = none yet) */
     char            active_ckpt_path[1024];     /* where the worker saves the context after each reply */
 
@@ -238,6 +239,7 @@ bool pr_ipc_ckpt_tokens(const char *path, uint32_t *out_n_tokens);
 void pr_ipc_set_session_ckpt(PrIpc *ipc, const char *path);
 bool pr_ipc_sleep_engine(PrIpc *ipc);
 void pr_ipc_set_active_note(PrIpc *ipc, const char *rel_path);
+bool pr_ipc_is_effort(const char *effort);
 void pr_ipc_set_effort(PrIpc *ipc, const char *effort);
 void pr_ipc_set_spawn_max_seq(PrIpc *ipc, uint32_t max_seq);
 bool pr_ipc_toggle_memory_load(PrIpc *ipc, const char *name_or_slug);

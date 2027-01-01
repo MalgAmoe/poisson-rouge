@@ -260,9 +260,9 @@ bool pr_sessions_save_active(PrSessionStore *st, PrIpc *ipc, char *out_ckpt_path
     pr_buf_puts(&sb, ",\n  \"title\": ");
     pr_buf_json_str(&sb, st->active_title, strlen(st->active_title));
     pr_buf_printf(&sb, ",\n  \"updated_at\": %lld,\n  \"pos\": %u,\n  \"n_turns\": %d,\n"
-                       "  \"ctx_read_only\": %s,\n  \"ctx_with_tools\": %s,\n  \"turns\": [\n",
+                       "  \"ctx_read_only\": %s,\n  \"ctx_with_tools\": %s,\n  \"ctx_effort\": \"%s\",\n  \"turns\": [\n",
                   (long long)now_s, ipc->pos, ipc->n_turns,
-                  ipc->ctx_read_only ? "true" : "false", ipc->ctx_with_tools ? "true" : "false");
+                  ipc->ctx_read_only ? "true" : "false", ipc->ctx_with_tools ? "true" : "false", ipc->ctx_effort);
 
     for (int i = 0; i < ipc->n_turns; i++) {
         const PrTurn *t = &ipc->turns[i];
@@ -528,6 +528,10 @@ bool pr_sessions_load(PrSessionStore *st, const char *id, PrIpc *ipc) {
     ipc->ctx_with_tools = ipc->tools_enabled;
     pr_json_get_bool(buf, "ctx_read_only", &ipc->ctx_read_only);
     pr_json_get_bool(buf, "ctx_with_tools", &ipc->ctx_with_tools);
+    PrBuf effort = {0};
+    pr_json_get_str(buf, "ctx_effort", &effort);
+    snprintf(ipc->ctx_effort, sizeof(ipc->ctx_effort), "%s", pr_ipc_is_effort(effort.data) ? effort.data : "");
+    pr_buf_free(&effort);
     restore_loaded_memories(&ipc->tools, buf, has_ckpt);
     pthread_mutex_unlock(&ipc->mu);
 

@@ -590,6 +590,7 @@ typedef struct {
     bool            ready;
     bool            read_only;
     bool            with_tools;
+    char            effort[16];
     char            memory_list[65];
     uint32_t        sys_tokens;
     PrLoadedMemory  memories[PR_MAX_LOADED_MEMORIES];
@@ -614,6 +615,7 @@ static CtxBackup *ctx_backup(PrIpc *ipc, const char *name) {
     b->ready = ipc->ctx_ready;
     b->read_only = ipc->ctx_read_only;
     b->with_tools = ipc->ctx_with_tools;
+    memcpy(b->effort, ipc->ctx_effort, sizeof(b->effort));
     memcpy(b->memory_list, ipc->ctx_memory_list, sizeof(b->memory_list));
     b->sys_tokens = ipc->sys_tokens;
     memcpy(b->memories, ipc->tools.loaded_memories, sizeof(b->memories));
@@ -650,6 +652,7 @@ static bool ctx_rollback(PrIpc *ipc, CtxBackup *b, const char *ok_msg, const cha
     if (b->ready) ctx_ready_locked(ipc);
     ipc->ctx_read_only = b->read_only;
     ipc->ctx_with_tools = b->with_tools;
+    memcpy(ipc->ctx_effort, b->effort, sizeof(b->effort));
     memcpy(ipc->ctx_memory_list, b->memory_list, sizeof(b->memory_list));
     ipc->sys_tokens = b->sys_tokens;
     memcpy(ipc->tools.loaded_memories, b->memories, sizeof(b->memories));
@@ -950,6 +953,7 @@ static bool rebuild_base_context(PrIpc *ipc) {
     ipc->ctx_with_tools = ipc->tools_enabled;
     char eff[16];
     snprintf(eff, sizeof(eff), "%s", ipc->effort);
+    memcpy(ipc->ctx_effort, eff, sizeof(eff));
     bool use_tools = ipc->ctx_with_tools;
     pthread_mutex_unlock(&ipc->mu);
 
@@ -2013,15 +2017,19 @@ static void push_message_notes_locked(PrIpc *ipc, PrBuf *out) {
     }
 }
 
-/* Ends the previous reply, repeats the effort setting and opens the user message */
-static bool push_message_start(PrIpc *ipc, bool first_after_base, const char *effort, TokVec *ids) {
-    bool ok = true;
-    if (!first_after_base) {
-        tokvec_push(ids, TOK_EOS);
-        ok = push_effort(ipc, effort, ids);
-    }
+/* Ends the previous reply and opens the user message. Mistral writes the effort once, before the
+ * first message, so here only if the user changed it (`new_effort`, else ""). */
+static bool push_message_start(PrIpc *ipc, bool first_after_base, const char *new_effort, TokVec *ids) {
+    if (!first_after_base) tokvec_push(ids, TOK_EOS);
+    bool ok = push_effort(ipc, new_effort, ids);
     tokvec_push(ids, TOK_INST);
     return ok;
+}
+
+static void mark_effort_told(PrIpc *ipc, const char *effort) {
+    pthread_mutex_lock(&ipc->mu);
+    snprintf(ipc->ctx_effort, sizeof(ipc->ctx_effort), "%s", effort);
+    pthread_mutex_unlock(&ipc->mu);
 }
 
 static bool send_user_message(PrIpc *ipc, AgentTurn *t, const char *user_msg,
@@ -2034,6 +2042,7 @@ static bool send_user_message(PrIpc *ipc, AgentTurn *t, const char *user_msg,
     bool first_after_base = (ipc->pos == ipc->sys_tokens);
     char effort[16];
     snprintf(effort, sizeof(effort), "%s", ipc->effort);
+    const char *new_effort = strcmp(effort, ipc->ctx_effort) != 0 ? effort : "";
     t->max_toks = ipc->max_tokens;
     t->think_budget = ipc->think_budget;
     t->temp = ipc->temp;
@@ -2044,11 +2053,14 @@ static bool send_user_message(PrIpc *ipc, AgentTurn *t, const char *user_msg,
     pr_buf_puts(&text, user_msg);
 
     TokVec ids = {0};
-    bool ok = push_message_start(ipc, first_after_base, effort, &ids) && push_loaded_memories(ipc, &ids);
+    bool ok = push_message_start(ipc, first_after_base, new_effort, &ids) && push_loaded_memories(ipc, &ids);
     if (ok && image_path) {
         /* Multimodal turn: [prefix + INST] -> append_image([IMG]..[IMG_END]) -> [\n + text + /INST] */
         ok = rpc_append_ids(ipc, ids.data, ids.len, false);
-        if (ok) mark_memories_in_context(ipc);
+        if (ok) {
+            mark_memories_in_context(ipc);
+            mark_effort_told(ipc, effort);
+        }
         ids.len = 0;
         if (ok && !rpc_append_image(ipc, image_path, image_page, 896u)) {
             ok = !ctx_is_lost(ipc);
@@ -2063,6 +2075,7 @@ static bool send_user_message(PrIpc *ipc, AgentTurn *t, const char *user_msg,
     if (ok) {
         mark_memories_in_context(ipc);
         mark_workspace_told(ipc, list_hash);
+        mark_effort_told(ipc, effort);
     }
     tokvec_free(&ids);
     pr_buf_free(&text);
@@ -3186,9 +3199,13 @@ void pr_ipc_set_active_note(PrIpc *ipc, const char *rel_path) {
     pthread_mutex_unlock(&ipc->mu);
 }
 
+bool pr_ipc_is_effort(const char *effort) {
+    return effort && (strcmp(effort, "low") == 0 || strcmp(effort, "high") == 0 || strcmp(effort, "max") == 0);
+}
+
 void pr_ipc_set_effort(PrIpc *ipc, const char *effort) {
     pthread_mutex_lock(&ipc->mu);
-    if (effort && (strcmp(effort, "low") == 0 || strcmp(effort, "high") == 0 || strcmp(effort, "max") == 0)) {
+    if (pr_ipc_is_effort(effort)) {
         strncpy(ipc->effort, effort, sizeof(ipc->effort) - 1);
     }
     pthread_mutex_unlock(&ipc->mu);

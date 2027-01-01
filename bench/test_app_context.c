@@ -59,6 +59,7 @@ typedef struct {
     bool            empty_summary;
 
     char            saw[512];    /* messages in the context at the last reply, in order */
+    int             saw_efforts; /* times the effort is written */
     bool            saw_base;    /* system prompt, tools and effort, complete and in Mistral's order */
     int             base_reads;  /* times the system prompt was read, not restored */
     bool            saw_tools;
@@ -71,6 +72,7 @@ typedef struct {
     char            tool_calls[256]; /* what the next reply asks for, JSON-escaped */
     int             more_tool_calls; /* ask for the same again this many times */
     bool            saw_question; /* context ended with a complete user message */
+    bool            repeated_effort; /* some reply had the same effort written twice in a row */
     bool            open_result;  /* some reply started inside a tool result */
 } Fake;
 
@@ -246,6 +248,15 @@ static bool handle(char *line, FILE *rf, size_t cap) {
         if (!compacting) {
             snprintf(F.saw, sizeof(F.saw), "%s", list);
             F.saw_base = starts_in_order();
+            F.saw_efforts = 0;
+            const char *last = "";
+            for (uint32_t i = 0; i + 1 < F.n; i++) {
+                if (F.ctx[i] != T_SETTINGS) continue;
+                const char *now = text_of(F.ctx[i + 1]);
+                if (strcmp(now, last) == 0) F.repeated_effort = true;
+                last = now;
+                F.saw_efforts++;
+            }
             F.saw_tools = ctx_has("List immediate subdirectories");
             F.saw_write = ctx_has("write_file\\\"");
             F.saw_image = ctx_has("<pixels>");
@@ -581,7 +592,7 @@ static void write_vault_file(const char *name, const char *text) {
 static void s_compact_in_task(void) {
     /* After a compaction there is room for one tool result, not for two: one task needs several compactions */
     set_engine_size(32);
-    use_tools("[TOOL_CALLS]list_memories[ARGS]{}", 3);
+    use_tools("[TOOL_CALLS]list_memories[ARGS]{}", 5);
     ask("msg-A3");
     if (strcmp(F.saw, "A1 A2 A3") != 0) fail("messages in context", F.saw, "A1 A2 A3");
     if (n_compactions() != 3) fail("compactions", "another number", "3");
@@ -733,6 +744,18 @@ static void s_new_start(void) {
     new_chat("B", NULL); expect("msg-B1", "B1");
     if (F.base_reads != reads + 1) fail("other effort", "reused", "read");
 }
+static void expect_efforts(const char *msg, const char *want, int times) {
+    expect(msg, want);
+    if (F.saw_efforts != times) fail("effort written", F.saw_efforts < times ? "too rarely" : "too often", "once per change");
+}
+static void s_effort_changed(void) {
+    pr_ipc_set_effort(g_ipc, "max"); /* the app starts with "low" */
+    /* The engine refuses the message: the new effort is not in the context yet */
+    break_next("append", 0, F_REJECT); ask("msg-A3");
+    expect_efforts("msg-A4", "A1 A2 A4", 2);
+    expect_efforts("msg-A5", "A1 A2 A4 A5", 2);
+    reopen(A); expect_efforts("msg-A6", "A1 A2 A4 A5 A6", 3);
+}
 static void s_memory_deleted(void) {
     load_facts();
     if (!pr_ipc_delete_memory(g_ipc, "facts")) fail("delete memory", "failed", "deleted");
@@ -773,7 +796,7 @@ static void s_compact_keeps_result(void) {
     /* The result that no longer fitted comes after the summary, together with the call */
     for (int i = 3; i < 9; i++) { char m[16]; snprintf(m, sizeof(m), "msg-A%d", i); ask(m); }
     write_memory("memory text");
-    set_max_seq(0, 8);
+    set_max_seq(0, 5);
     pthread_mutex_lock(&F.mu);
     snprintf(F.tool_calls, sizeof(F.tool_calls), "[TOOL_CALLS]list_memories[ARGS]{}");
     pthread_mutex_unlock(&F.mu);
@@ -952,6 +975,7 @@ static const struct { const char *name; void (*run)(void); } SCENARIOS[] = {
     { "memory list follows the saved memories", s_memory_list },
     { "new notes and memories, same instructions", s_same_start },
     { "new chat with another effort", s_new_start },
+    { "effort changed mid-chat", s_effort_changed },
     { "loaded memory deleted", s_memory_deleted },
     { "loaded memory and compaction", s_memory_compact },
     { "memory loaded just before a compaction", s_memory_queued },
@@ -1004,6 +1028,7 @@ int main(int argc, char **argv) {
         F.more_tool_calls = 0;
         F.max_seq = 65536;
         F.open_result = false;
+        F.repeated_effort = false;
         atomic_store(&F.quit, false);
         pthread_create(&F.th, NULL, fake_main, NULL);
 
@@ -1015,6 +1040,7 @@ int main(int argc, char **argv) {
         SCENARIOS[i].run();
         quit_app();
         if (F.open_result) fail("tool result", "left open", "closed");
+        if (F.repeated_effort) fail("effort", "written again unchanged", "written once");
 
         /* One last connection lets accept() return */
         atomic_store(&F.quit, true);
