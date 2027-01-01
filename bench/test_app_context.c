@@ -535,6 +535,7 @@ static void start_app(void) {
 }
 
 static void quit_app(void) {
+    pr_sessions_free(&g_store);
     pr_ipc_destroy(g_ipc);
     free(g_ipc);
 }
@@ -944,6 +945,38 @@ static void s_long_trace(void) {
     t = &g_ipc->turns[g_ipc->n_turns - 1];
     if (t->n_tool_execs != 273 || t->n_trace < 273) fail("calls after opening the chat", "some missing", "all 273");
 }
+static void s_shortened_result(void) {
+    /* The trace keeps the start of a long result and says so, without cutting a character in half */
+    char text[3600] = "";
+    for (int i = 0; i < 1100; i++) strcat(text, "\xe2\x82\xac");
+    write_vault_file("euro.md", text);
+    use_tools("[TOOL_CALLS]read_file[ARGS]{\\\"path\\\":\\\"euro.md\\\"}", 0);
+    ask("msg-A3");
+    const PrToolExec *te = &g_ipc->turns[g_ipc->n_turns - 1].tool_execs[0];
+    const char *mark = te->preview.data ? strstr(te->preview.data, "\n[shortened, full text in the log]") : NULL;
+    if (!mark || mark[strlen(mark) - 1] != ']') { fail("long result in the trace", "not marked", "marked as shortened"); return; }
+    if (mark - te->preview.data > 2400 || memcmp(mark - 3, "\xe2\x82\xac", 3) != 0) fail("end of the shortened result", "half a character", "a whole one");
+}
+static void s_long_chat(void) {
+    /* More than 600 messages: the chat goes on, also while Nano compacts it and after opening it again */
+    pthread_mutex_lock(&g_ipc->mu);
+    bool ok = pr_turns_reserve(&g_ipc->turns, &g_ipc->cap_turns, 604);
+    for (int i = g_ipc->n_turns; ok && i < 604; i++) {
+        g_ipc->turns[i].role = i % 2 ? PR_TURN_ASSISTANT : PR_TURN_USER;
+        pr_str_append(&g_ipc->turns[i].text, "old", 3);
+    }
+    g_ipc->n_turns = 604;
+    pthread_mutex_unlock(&g_ipc->mu);
+    expect("msg-A3", "A1 A2 A3");
+    compact();
+    if (n_compactions() != 1) fail("summary in a long chat", "missing", "shown");
+    reopen(A);
+    if (g_ipc->n_turns != 607) fail("messages after opening again", "some missing", "all 607");
+    damage_ckpt(A);
+    reopen(A);
+    ask("msg-A4");
+    if (!ctx_has("msg-A4")) fail("message after 607 others", "not sent", "sent");
+}
 static void s_results_stay(void) {
     /* 15,000 tokens of results are less than a quarter of this context: the next reply still sees them */
     write_vault_file("big.md", "WEIGHS 5000\n");
@@ -1335,6 +1368,8 @@ static const struct { const char *name; void (*run)(void); } SCENARIOS[] = {
     { "one point in the cache graph per step", s_cache_graph },
     { "every tool call of a long task", s_long_trace },
     { "results stay for the next message", s_results_stay },
+    { "long result in the trace", s_shortened_result },
+    { "chat with 600 messages", s_long_chat },
     { "20 tool calls in one step", s_many_calls },
     { "list of removed results", s_removed_results },
     { "step limit", s_step_limit },

@@ -139,37 +139,40 @@ void pr_app_refresh_memories(PrApp *app) {
     DIR *md = opendir(mdir);
     if (!md) return;
     struct dirent *mf = NULL;
-    while ((mf = readdir(md)) != NULL && app->n_memories < 64) {
+    while ((mf = readdir(md)) != NULL) {
         if (mf->d_name[0] == '.') continue;
         char fp[800];
         snprintf(fp, sizeof(fp), "%s/%s", mdir, mf->d_name);
         struct stat st;
         if (stat(fp, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (!grow((void **)&app->memories, &app->cap_memories, app->n_memories, sizeof(PrDirEntry))) break;
         PrDirEntry *e = &app->memories[app->n_memories++];
-        strncpy(e->name, mf->d_name, sizeof(e->name) - 1);
+        memset(e, 0, sizeof(*e));
+        snprintf(e->name, sizeof(e->name), "%s", mf->d_name);
         e->is_dir = false;
         e->size = (size_t)st.st_size;
     }
     closedir(md);
+    if (app->n_memories > 1) qsort(app->memories, (size_t)app->n_memories, sizeof(PrDirEntry), cmp_dir_entries);
 }
 
 static void app_free_proj_index(PrApp *app) {
-    if (app->proj_files) {
-        for (int i = 0; i < app->n_proj_files; i++) free(app->proj_files[i]);
-        free(app->proj_files);
-        app->proj_files = NULL;
-        app->n_proj_files = 0;
-    }
-    if (app->proj_dirs) {
-        for (int i = 0; i < app->n_proj_dirs; i++) free(app->proj_dirs[i]);
-        free(app->proj_dirs);
-        app->proj_dirs = NULL;
-        app->n_proj_dirs = 0;
-    }
+    for (int i = 0; i < app->n_proj_files; i++) free(app->proj_files[i]);
+    for (int i = 0; i < app->n_proj_dirs; i++) free(app->proj_dirs[i]);
+    free(app->proj_files);
+    free(app->proj_dirs);
+    app->proj_files = app->proj_dirs = NULL;
+    app->n_proj_files = app->cap_proj_files = 0;
+    app->n_proj_dirs = app->cap_proj_dirs = 0;
 }
 
-static void walk_proj_files(PrApp *app, const char *abs_dir, const char *rel_prefix, int depth) {
-    if (depth > 8 || (app->n_proj_files >= PR_MAX_PROJ_FILES && app->n_proj_dirs >= 512)) return;
+static void add_path(char ***list, int *n, int *cap, const char *path) {
+    if (!grow((void **)list, cap, *n, sizeof(char *))) return;
+    char *copy = strdup(path);
+    if (copy) (*list)[(*n)++] = copy;
+}
+
+static void walk_proj_files(PrApp *app, const char *abs_dir, const char *rel_prefix) {
     DIR *d = opendir(abs_dir);
     if (!d) return;
     struct dirent *de;
@@ -178,21 +181,17 @@ static void walk_proj_files(PrApp *app, const char *abs_dir, const char *rel_pre
             strcmp(de->d_name, ".git") == 0 || strcmp(de->d_name, ".DS_Store") == 0)) continue;
         if (strcmp(de->d_name, "build") == 0 || strcmp(de->d_name, "node_modules") == 0 ||
             strcmp(de->d_name, "__pycache__") == 0) continue;
-        char child_abs[1280], child_rel[512];
-        snprintf(child_abs, sizeof(child_abs), "%s/%s", abs_dir, de->d_name);
-        if (rel_prefix[0]) snprintf(child_rel, sizeof(child_rel), "%s/%s", rel_prefix, de->d_name);
-        else snprintf(child_rel, sizeof(child_rel), "%s", de->d_name);
+        char child_abs[1600], child_rel[512];
+        int rl = snprintf(child_rel, sizeof(child_rel), "%s%s%s", rel_prefix, rel_prefix[0] ? "/" : "", de->d_name);
+        if (rl < 0 || (size_t)rl >= sizeof(child_rel)) continue; /* a cut path would name another file */
+        snprintf(child_abs, sizeof(child_abs), "%s/%s", app->workspace_root, child_rel);
         struct stat st;
-        if (lstat(child_abs, &st) != 0 || S_ISLNK(st.st_mode)) continue;
+        if (lstat(child_abs, &st) != 0) continue;
         if (S_ISDIR(st.st_mode)) {
-            if (app->proj_dirs && app->n_proj_dirs < 512) {
-                app->proj_dirs[app->n_proj_dirs++] = strdup(child_rel);
-            }
-            walk_proj_files(app, child_abs, child_rel, depth + 1);
+            add_path(&app->proj_dirs, &app->n_proj_dirs, &app->cap_proj_dirs, child_rel);
+            walk_proj_files(app, child_abs, child_rel);
         } else if (S_ISREG(st.st_mode)) {
-            if (app->proj_files && app->n_proj_files < PR_MAX_PROJ_FILES) {
-                app->proj_files[app->n_proj_files++] = strdup(child_rel);
-            }
+            add_path(&app->proj_files, &app->n_proj_files, &app->cap_proj_files, child_rel);
         }
     }
     closedir(d);
@@ -205,22 +204,26 @@ static int cmp_cstr_ci(const void *a, const void *b) {
 }
 
 static void app_ensure_proj_index(PrApp *app) {
-    if (!app->proj_index_dirty && app->proj_files) return;
+    if (!app->proj_index_dirty) return;
     app_free_proj_index(app);
-    app->proj_files = calloc(PR_MAX_PROJ_FILES, sizeof(char *));
-    app->proj_dirs  = calloc(512, sizeof(char *));
-    if (!app->proj_files || !app->proj_dirs) return;
-    walk_proj_files(app, app->workspace_root, "", 0);
+    walk_proj_files(app, app->workspace_root, "");
     if (app->n_proj_dirs > 1) qsort(app->proj_dirs, (size_t)app->n_proj_dirs, sizeof(char *), cmp_cstr_ci);
     app->proj_index_dirty = false;
 }
 
-void pr_app_run_search(PrApp *app, const char *query) {
+static void app_clear_search(PrApp *app) {
+    free(app->search_hits);
+    app->search_hits = NULL;
     app->n_search_hits = 0;
+    app->search_more = false;
+    app->search_ran = false;
+}
+
+void pr_app_run_search(PrApp *app, const char *query) {
+    app_clear_search(app);
     app->search_ran = true;
     if (!query || !query[0]) return;
-
-    app->n_search_hits = pr_tools_search(&app->ipc.tools, query, app->search_hits, PR_MAX_SEARCH_HITS);
+    app->n_search_hits = pr_tools_search(&app->ipc.tools, query, &app->search_hits, &app->search_more);
 }
 
 static bool has_ext_ci(const char *path, const char *ext) {
@@ -279,6 +282,10 @@ static void app_load_git_diff(PrApp *app) {
     close(pfd[0]);
     int st = 0;
     while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    if (app->viewer_diff_text.len >= 131072) {
+        const char *cut = "\n[Only the first 128 KB of the changes are shown]";
+        pr_str_append(&app->viewer_diff_text, cut, strlen(cut));
+    }
     if (app->viewer_diff_text.len == 0) {
         pr_str_append(&app->viewer_diff_text, "(No unstaged/staged changes vs HEAD for this file.)", 50);
     }
@@ -610,13 +617,13 @@ static void app_set_workspace(PrApp *app, const char *new_path) {
     app->file_drag_armed = false;
     app->file_drag_active = false;
     app->proj_index_dirty = true;
-    app->n_search_hits = 0;
-    app->search_ran = false;
+    app_clear_search(app);
     if (!pr_vault_register(&app->vault_cfg, app->workspace_root)) {
         pr_ipc_notice(&app->ipc, "Warning: switched workspace, but failed to save vault config");
     }
     pr_vault_index_rebuild(&app->vault_idx, app->workspace_root);
     (void)pr_ipc_set_workspace(&app->ipc, app->workspace_root);
+    pr_sessions_free(&app->sessions);
     pr_sessions_init(&app->sessions, app->ipc.tools.workspace_real[0] ? app->ipc.tools.workspace_real : app->workspace_root);
     app_sync_session_ckpt(app, false);
     pr_plat_watch_dir(app->plat, app->ipc.tools.workspace_real[0] ? app->ipc.tools.workspace_real : app->workspace_root);
@@ -1460,7 +1467,8 @@ static void draw_view_search(PrApp *app, PrRect r, PrRect clip) {
     }
 
     char hdr[64];
-    if (app->search_ran) snprintf(hdr, sizeof(hdr), "%d match%s", app->n_search_hits, app->n_search_hits == 1 ? "" : "es");
+    if (app->search_ran) snprintf(hdr, sizeof(hdr), "%d match%s%s", app->n_search_hits, app->n_search_hits == 1 ? "" : "es",
+                                  app->search_more ? " shown, there are more" : "");
     else                 snprintf(hdr, sizeof(hdr), "Cmd+Shift+F to search workspace");
     pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.5f, (PrVec2){r.x0 + pad, r.y0 + 40.0f}, ui->theme.text_dim, clip, hdr, strlen(hdr));
 
@@ -1483,7 +1491,7 @@ static void draw_view_search(PrApp *app, PrRect r, PrRect clip) {
                 snprintf(abs_p, sizeof(abs_p), "%s/%s", app->workspace_root, h->rel);
                 pr_app_open_file_at(app, abs_p, h->rel, h->line);
             }
-            char loc[300];
+            char loc[540];
             snprintf(loc, sizeof(loc), "%s:%d", h->rel, h->line);
             pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 10.5f, (PrVec2){rr.x0 + 6.0f, rr.y0 + 3.0f}, ui->theme.blue, sc.clip, loc, strlen(loc));
             pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.5f, (PrVec2){rr.x0 + 6.0f, rr.y0 + 18.0f}, ui->theme.text_muted, sc.clip, h->text, strlen(h->text));
@@ -2782,9 +2790,9 @@ static void draw_view_trace(PrApp *app, PrRect r, PrRect clip) {
 
     pthread_mutex_lock(&app->ipc.mu);
     /* Collect assistant turn indices */
-    int asst_idx[PR_MAX_TURNS];
+    int *asst_idx = calloc((size_t)app->ipc.n_turns + 1, sizeof(int));
     int n_asst = 0;
-    for (int i = 0; i < app->ipc.n_turns; i++) {
+    for (int i = 0; asst_idx && i < app->ipc.n_turns; i++) {
         if (app->ipc.turns[i].role == PR_TURN_ASSISTANT) asst_idx[n_asst++] = i;
     }
 
@@ -2999,12 +3007,20 @@ static void draw_view_trace(PrApp *app, PrRect r, PrRect clip) {
 
         /* Live Streaming [TOOL_CALLS] visualizer at the bottom of the active turn's Trace */
         if (t->streaming_tools.len > 0 && app->trace_filter != PR_TRACE_FILTER_THINK) {
-            PrToolCall scalls[4];
-            int nsc = pr_parse_tool_calls(t->streaming_tools.data, scalls, 4);
+            int max_calls = pr_count_tool_calls(t->streaming_tools.data);
+            PrToolCall *scalls = calloc((size_t)max_calls + 1, sizeof(PrToolCall));
+            int nsc = scalls ? pr_parse_tool_calls(t->streaming_tools.data, scalls, max_calls) : 0;
             for (int si = 0; si < nsc; si++) {
+                /* The end of it: that is where Nano is writing */
                 const char *args_s = scalls[si].args_json.data ? scalls[si].args_json.data : "";
                 size_t show_len = scalls[si].args_json.len;
-                if (show_len > 360) show_len = 360;
+                char tail[368];
+                if (show_len > 360) {
+                    size_t from = show_len - 356;
+                    while (((unsigned char)args_s[from] & 0xC0u) == 0x80u) from++;
+                    show_len = (size_t)snprintf(tail, sizeof(tail), "...%s", args_s + from);
+                    args_s = tail;
+                }
                 float ah = show_len > 0 ? pr_ui_measure_wrapped(ui, PR_FONT_MONO, 10.0f, max_w - 18.0f, args_s, show_len) : 0.0f;
                 float ch = 22.0f + ah + (ah > 0 ? 8.0f : 0.0f);
                 PrRect lc = pr_rect(body.x0 + pad, y, body.x1 - pad - 6.0f, y + ch);
@@ -3023,6 +3039,7 @@ static void draw_view_trace(PrApp *app, PrRect r, PrRect clip) {
                 y += ch + 5.0f;
                 pr_tool_call_free(&scalls[si]);
             }
+            free(scalls);
         }
 
         /* Turn KV hygiene summary footer */
@@ -3039,6 +3056,7 @@ static void draw_view_trace(PrApp *app, PrRect r, PrRect clip) {
         }
     }
     pthread_mutex_unlock(&app->ipc.mu);
+    free(asst_idx);
 
     pr_ui_scroll_end(ui, &sc, (y + sc.scroll_y) - body.y0 + 16.0f);
     if (jump_abs[0]) pr_app_open_file_at(app, jump_abs, jump_ttl, jump_line);
@@ -3163,6 +3181,8 @@ static void draw_view_sessions(PrApp *app, PrRect r, PrRect clip) {
                 app_sync_session_ckpt(app, false);
                 app->chat_scroll_to_bottom = true;
                 app_focus_view(app, VIEW_CONVERSATION);
+            } else {
+                pr_ipc_notice(&app->ipc, "Error: could not open this chat, its file can't be read");
             }
         }
     }
@@ -3454,10 +3474,11 @@ static int draw_fuzzy_picker(
 
     typedef struct { int idx; int score; } MatchEnt;
     MatchEnt top[14];
-    int n_m = 0;
+    int n_m = 0, n_found = 0;
     for (int i = 0; i < n_items; i++) {
         int sc = fuzzy_match_score(items[i].label, input->buf, input->len);
         if (sc <= 0) continue;
+        n_found++;
         /* Insertion-sort into top 14 (stable by original order on ties) */
         int pos = n_m < 14 ? n_m : 13;
         if (n_m == 14 && sc <= top[13].score) continue;
@@ -3475,9 +3496,10 @@ static int draw_fuzzy_picker(
     float err_extra = (err_msg && err_msg[0]) ? 20.0f : 0.0f;
     float row_h = 27.0f;
     float pw = 520.0f;
-    float ph = 62.0f + hdr_extra + err_extra + (float)(n_m > 0 ? n_m : 1) * row_h;
+    float more_h = n_found > n_m ? 20.0f : 0.0f;
+    float ph = 62.0f + hdr_extra + err_extra + (float)(n_m > 0 ? n_m : 1) * row_h + more_h;
     if (ph < 96.0f + hdr_extra) ph = 96.0f + hdr_extra;
-    if (ph > 460.0f) ph = 460.0f;
+    if (ph > vp.y1 - 100.0f) ph = vp.y1 - 100.0f;
     PrRect box = pr_rect(0.5f * (vp.x1 - pw), 84.0f, 0.5f * (vp.x1 + pw), 84.0f + ph);
 
     pr_plat_push_rect(ui->plat, pr_rect(box.x0 + 3.0f, box.y0 + 6.0f, box.x1 + 3.0f, box.y1 + 8.0f),
@@ -3546,6 +3568,14 @@ static int draw_fuzzy_picker(
                           (mi == *io_sel) ? ui->theme.text : ui->theme.text_muted,
                           lclip, it->label, strlen(it->label));
         y += row_h;
+    }
+
+    if (n_found > n_m) {
+        char more[64];
+        snprintf(more, sizeof(more), "%d more, type to narrow", n_found - n_m);
+        pr_plat_draw_text(ui->plat, PR_FONT_UI, 11.0f, (PrVec2){box.x0 + 18.0f, y + 1.0f},
+                          ui->theme.text_dim, box, more, strlen(more));
+        pr_ui_obs_record(ui, "label", more, pr_rect(box.x0 + 18.0f, y, box.x1 - 10.0f, y + 18.0f), box, false);
     }
 
     if (chosen_id < 0) {
@@ -4002,18 +4032,20 @@ static void draw_file_modal(PrApp *app) {
     /* Move-to uses the shared fuzzy folder picker so you never type paths from memory! */
     if (app->file_modal_kind == PR_FMODAL_MOVE) {
         app_ensure_proj_index(app);
-        PrPickerItem items[516];
+        const int create_id = app->n_proj_dirs + 1; /* 0 is the vault root, then the folders */
+        PrPickerItem *items = calloc((size_t)app->n_proj_dirs + 2, sizeof(PrPickerItem)); /* root and "create" */
+        if (!items) return;
         int n_items = 0;
         if (drag_can_drop_on_dir(app->file_modal_target, "")) {
             items[n_items++] = (PrPickerItem){ "(vault root)", "/", 0 };
         }
-        for (int i = 0; i < app->n_proj_dirs && n_items < 514; i++) {
+        for (int i = 0; i < app->n_proj_dirs; i++) {
             if (drag_can_drop_on_dir(app->file_modal_target, app->proj_dirs[i])) {
                 items[n_items++] = (PrPickerItem){ app->proj_dirs[i], "folder", i + 1 };
             }
         }
         /* Optional live "Create & move into '<typed>'" fallback when user types a new folder name */
-        char create_lbl[300] = {0};
+        char create_lbl[600] = {0};
         if (app->file_modal_input.len > 0) {
             bool exact = false;
             for (int i = 0; i < app->n_proj_dirs; i++) {
@@ -4021,7 +4053,7 @@ static void draw_file_modal(PrApp *app) {
             }
             if (!exact) {
                 snprintf(create_lbl, sizeof(create_lbl), "Create folder & move -> %s/", app->file_modal_input.buf);
-                items[n_items++] = (PrPickerItem){ create_lbl, "new", 9999 };
+                items[n_items++] = (PrPickerItem){ create_lbl, "new", create_id };
             }
         }
         char title_buf[600];
@@ -4030,10 +4062,11 @@ static void draw_file_modal(PrApp *app) {
                                        "Filter vault folders (or type a new folder)...",
                                        &app->file_modal_input, &app->file_modal_sel,
                                        items, n_items, true, ui->theme.accent, app->file_modal_err);
+        free(items);
         if (picked == -2) { app->file_modal_kind = PR_FMODAL_NONE; return; }
         if (picked >= 0) {
             const char *dst_dir = (picked == 0) ? ""
-                                : (picked == 9999) ? app->file_modal_input.buf
+                                : (picked == create_id) ? app->file_modal_input.buf
                                 : app->proj_dirs[picked - 1];
             if (app_move_path_to_dir(app, app->file_modal_target, dst_dir,
                                      app->file_modal_err, sizeof(app->file_modal_err))) {
@@ -4655,7 +4688,10 @@ void pr_app_destroy(PrApp *app) {
     free(app->viewer_bin);
     free(app->entries);
     free(app->expanded_dirs);
+    free(app->memories);
+    app_clear_search(app);
     app_free_proj_index(app);
+    pr_sessions_free(&app->sessions);
     pr_text_edit_free(&app->composer);
     pr_text_edit_free(&app->palette_input);
     pr_text_edit_free(&app->quick_open_input);

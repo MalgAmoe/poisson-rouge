@@ -35,19 +35,21 @@ static int cmp_session_meta(const void *a, const void *b) {
     return strcmp(sb->id, sa->id);
 }
 
-static char *read_small_file(const char *path, size_t max_bytes, size_t *out_len) {
+static char *read_whole_file(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
+    char *buf = NULL;
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);
-    if (sz <= 0 || (size_t)sz > max_bytes) { fclose(f); return NULL; }
-    char *buf = malloc((size_t)sz + 1);
-    if (!buf) { fclose(f); return NULL; }
-    size_t nr = fread(buf, 1, (size_t)sz, f);
-    buf[nr] = '\0';
+    if (sz > 0 && (buf = malloc((size_t)sz + 1)) != NULL) {
+        buf[sz] = '\0';
+        if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+            free(buf);
+            buf = NULL;
+        }
+    }
     fclose(f);
-    if (out_len) *out_len = nr;
     return buf;
 }
 
@@ -73,6 +75,11 @@ void pr_sessions_init(PrSessionStore *st, const char *workspace_real) {
     (void)mkdir(st->logs_dir, 0700); /* if this fails, the first write to a log tells the user */
     st->is_quick_ask = false;
     pr_sessions_refresh(st);
+}
+
+void pr_sessions_free(PrSessionStore *st) {
+    free(st->list);
+    memset(st, 0, sizeof(*st));
 }
 
 void pr_sessions_refresh(PrSessionStore *st) {
@@ -128,15 +135,10 @@ void pr_sessions_refresh(PrSessionStore *st) {
     }
     closedir(d);
 
-    /* Sort ALL discovered threads by updated_at descending BEFORE capping to PR_MAX_SESSIONS */
-    if (n_all > 1) {
-        qsort(all, (size_t)n_all, sizeof(PrSessionMeta), cmp_session_meta);
-    }
-    st->count = (n_all < PR_MAX_SESSIONS) ? n_all : PR_MAX_SESSIONS;
-    if (st->count > 0) {
-        memcpy(st->list, all, (size_t)st->count * sizeof(PrSessionMeta));
-    }
-    free(all);
+    if (n_all > 1) qsort(all, (size_t)n_all, sizeof(PrSessionMeta), cmp_session_meta);
+    free(st->list);
+    st->list = all;
+    st->count = n_all;
 }
 
 void pr_sessions_new_thread(PrSessionStore *st, const char *title) {
@@ -412,40 +414,20 @@ bool pr_sessions_load(PrSessionStore *st, const char *id, PrIpc *ipc) {
 
     char jpath[1024];
     sess_json_path(st, id, jpath, sizeof(jpath));
-    char *buf = read_small_file(jpath, 32 * 1024 * 1024, NULL);
+    char *buf = read_whole_file(jpath);
     if (!buf) return false;
 
-    PrBuf ttl = {0};
-    pr_json_get_str(buf, "title", &ttl);
-
-    pthread_mutex_lock(&ipc->mu);
-    /* Clear current UI turns cleanly */
-    for (int i = 0; i < ipc->n_turns; i++) {
-        pr_str_free(&ipc->turns[i].text);
-        pr_str_free(&ipc->turns[i].think);
-        pr_str_free(&ipc->turns[i].streaming_tools);
-        for (int ti = 0; ti < ipc->turns[i].n_tool_execs; ti++) {
-            pr_str_free(&ipc->turns[i].tool_execs[ti].args_preview);
-            pr_str_free(&ipc->turns[i].tool_execs[ti].preview);
-        }
-        free(ipc->turns[i].tool_execs);
-        for (int k = 0; k < ipc->turns[i].n_trace; k++) pr_str_free(&ipc->turns[i].trace[k].text);
-        free(ipc->turns[i].trace);
-        memset(&ipc->turns[i], 0, sizeof(ipc->turns[i]));
-    }
-    ipc->n_turns = 0;
-
-    uint32_t saved_pos = 0;
-    int pos_i = 0;
-    if (pr_json_get_int(buf, "pos", &pos_i) && pos_i >= 0) saved_pos = (uint32_t)pos_i;
-
+    /* Read the whole chat before the open one is replaced */
+    PrTurn *turns = NULL;
+    int n_turns = 0, cap_turns = 0;
+    bool ok = true;
     const char *tp = pr_json_find_key(buf, "turns");
     if (tp && *tp == '[') {
         tp++;
         char *tobj = NULL;
-        while ((tp = next_json_obj(tp, &tobj)) != NULL && ipc->n_turns < PR_MAX_TURNS) {
-            PrTurn *t = &ipc->turns[ipc->n_turns++];
-            memset(t, 0, sizeof(*t));
+        while (ok && (tp = next_json_obj(tp, &tobj)) != NULL) {
+            if (!pr_turns_reserve(&turns, &cap_turns, n_turns + 1)) { ok = false; free(tobj); break; }
+            PrTurn *t = &turns[n_turns++];
             t->active_think_idx = -1;
             int iv = 0;
             if (pr_json_get_int(tobj, "role", &iv)) t->role = (PrTurnRole)iv;
@@ -470,7 +452,7 @@ bool pr_sessions_load(PrSessionStore *st, const char *id, PrIpc *ipc) {
                     if (t->n_tool_execs >= t->cap_tool_execs) {
                         int nc = t->cap_tool_execs ? t->cap_tool_execs * 2 : 8;
                         PrToolExec *ne = realloc(t->tool_execs, (size_t)nc * sizeof(PrToolExec));
-                        if (!ne) { free(eobj); break; }
+                        if (!ne) { ok = false; free(eobj); break; }
                         t->tool_execs = ne;
                         t->cap_tool_execs = nc;
                     }
@@ -503,7 +485,7 @@ bool pr_sessions_load(PrSessionStore *st, const char *id, PrIpc *ipc) {
                     if (t->n_trace >= t->cap_trace) {
                         int nc = t->cap_trace ? t->cap_trace * 2 : 16;
                         PrTraceItem *ni = realloc(t->trace, (size_t)nc * sizeof(PrTraceItem));
-                        if (!ni) { free(robj); break; }
+                        if (!ni) { ok = false; free(robj); break; }
                         t->trace = ni;
                         t->cap_trace = nc;
                     }
@@ -525,6 +507,25 @@ bool pr_sessions_load(PrSessionStore *st, const char *id, PrIpc *ipc) {
             free(tobj);
         }
     }
+    if (!ok) {
+        for (int i = 0; i < n_turns; i++) pr_turn_free(&turns[i]);
+        free(turns);
+        free(buf);
+        return false;
+    }
+
+    PrBuf ttl = {0};
+    pr_json_get_str(buf, "title", &ttl);
+    uint32_t saved_pos = 0;
+    int pos_i = 0;
+    if (pr_json_get_int(buf, "pos", &pos_i) && pos_i >= 0) saved_pos = (uint32_t)pos_i;
+
+    pthread_mutex_lock(&ipc->mu);
+    for (int i = 0; i < ipc->n_turns; i++) pr_turn_free(&ipc->turns[i]);
+    free(ipc->turns);
+    ipc->turns = turns;
+    ipc->n_turns = n_turns;
+    ipc->cap_turns = cap_turns;
     pr_tools_clear_read_stamps(&ipc->tools);
     pr_tools_clear_loaded_memories(&ipc->tools, true);
     char ckpt[1024];

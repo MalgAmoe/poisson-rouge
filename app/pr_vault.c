@@ -281,73 +281,29 @@ static void extract_stem(const char *rel, char *out, size_t cap) {
     out[len] = '\0';
 }
 
-static void parse_markdown_note(const char *abs_path, PrVaultNote *note) {
-    FILE *f = fopen(abs_path, "rb");
-    if (!f) return;
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (sz <= 0 || sz > 512 * 1024) { fclose(f); return; }
-    char *buf = malloc((size_t)sz + 1);
-    if (!buf) { fclose(f); return; }
-    size_t nr = fread(buf, 1, (size_t)sz, f);
-    buf[nr] = '\0';
-    fclose(f);
-
-    bool in_fence = false;
-    const char *p = buf;
-    const char *end = buf + nr;
-
-    while (p < end) {
-        const char *nl = memchr(p, '\n', (size_t)(end - p));
-        size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
-        while (ll > 0 && p[ll - 1] == '\r') ll--;
-
-        if (ll >= 3 && p[0] == '`' && p[1] == '`' && p[2] == '`') {
-            in_fence = !in_fence;
-        } else if (!in_fence) {
-            if (ll >= 2 && p[0] == '#' && p[1] == ' ') {
-                const char *ts = p + 2;
-                size_t tl = ll - 2;
-                while (tl > 0 && isspace((unsigned char)*ts)) { ts++; tl--; }
-                if (tl > 0) {
-                    if (tl >= sizeof(note->title)) tl = sizeof(note->title) - 1;
-                    memcpy(note->title, ts, tl);
-                    note->title[tl] = '\0';
-                    break;
-                }
-            }
-        }
-        if (!nl) break;
-        p = nl + 1;
-    }
-    free(buf);
-}
-
-static void walk_vault_md(PrVaultIndex *idx, const char *rel, int depth) {
-    if (depth > 8 || idx->n_notes >= PR_MAX_VAULT_NOTES) return;
-    char dirp[1200];
+static void walk_vault_md(PrVaultIndex *idx, const char *rel) {
+    char dirp[1600];
     if (rel[0]) snprintf(dirp, sizeof(dirp), "%s/%s", idx->vault_root, rel);
     else        snprintf(dirp, sizeof(dirp), "%s", idx->vault_root);
 
     DIR *d = opendir(dirp);
     if (!d) return;
     struct dirent *de;
-    while ((de = readdir(d)) != NULL && idx->n_notes < PR_MAX_VAULT_NOTES) {
+    while ((de = readdir(d)) != NULL) {
         if (de->d_name[0] == '.') continue;
         if (strcmp(de->d_name, "build") == 0 || strcmp(de->d_name, "weights") == 0 ||
             strcmp(de->d_name, "node_modules") == 0) continue;
 
-        char sub_rel[256];
-        if (rel[0]) snprintf(sub_rel, sizeof(sub_rel), "%s/%s", rel, de->d_name);
-        else        snprintf(sub_rel, sizeof(sub_rel), "%s", de->d_name);
+        char sub_rel[512];
+        int rl = snprintf(sub_rel, sizeof(sub_rel), "%s%s%s", rel, rel[0] ? "/" : "", de->d_name);
+        if (rl < 0 || (size_t)rl >= sizeof(sub_rel)) continue; /* a cut path would name another file */
 
-        char full[1400];
+        char full[1600];
         snprintf(full, sizeof(full), "%s/%s", idx->vault_root, sub_rel);
         struct stat st;
         if (lstat(full, &st) != 0) continue;
         if (S_ISDIR(st.st_mode)) {
-            walk_vault_md(idx, sub_rel, depth + 1);
+            walk_vault_md(idx, sub_rel);
         } else if (S_ISREG(st.st_mode) && is_md_ext(de->d_name)) {
             if (idx->n_notes >= idx->cap_notes) {
                 int ncap = idx->cap_notes ? idx->cap_notes * 2 : 64;
@@ -360,8 +316,6 @@ static void walk_vault_md(PrVaultIndex *idx, const char *rel, int depth) {
             memset(note, 0, sizeof(*note));
             snprintf(note->rel_path, sizeof(note->rel_path), "%s", sub_rel);
             extract_stem(sub_rel, note->stem, sizeof(note->stem));
-            snprintf(note->title, sizeof(note->title), "%s", note->stem);
-            parse_markdown_note(full, note);
         }
     }
     closedir(d);
@@ -375,7 +329,7 @@ void pr_vault_index_rebuild(PrVaultIndex *idx, const char *vault_root) {
     if (!idx || !vault_root || !vault_root[0]) return;
     idx->n_notes = 0;
     snprintf(idx->vault_root, sizeof(idx->vault_root), "%s", vault_root);
-    walk_vault_md(idx, "", 0);
+    walk_vault_md(idx, "");
     if (idx->n_notes > 1) {
         qsort(idx->notes, (size_t)idx->n_notes, sizeof(PrVaultNote), cmp_vault_notes);
     }
@@ -385,7 +339,7 @@ void pr_vault_index_rebuild(PrVaultIndex *idx, const char *vault_root) {
 bool pr_vault_resolve_wikilink(const PrVaultIndex *idx, const char *link_target,
                                char *out_rel, size_t out_cap) {
     if (!link_target || !link_target[0] || !out_rel || out_cap == 0) return false;
-    char clean[160];
+    char clean[512];
     snprintf(clean, sizeof(clean), "%s", link_target);
     char *pipe = strchr(clean, '|'); if (pipe) *pipe = '\0';
     char *hash = strchr(clean, '#'); if (hash) *hash = '\0';
@@ -399,7 +353,7 @@ bool pr_vault_resolve_wikilink(const PrVaultIndex *idx, const char *link_target,
             bool match = (strcasecmp(clean, idx->notes[i].stem) == 0 ||
                           strcasecmp(clean, rel) == 0);
             if (!match) {
-                char rel_noext[256];
+                char rel_noext[512];
                 snprintf(rel_noext, sizeof(rel_noext), "%s", rel);
                 char *dot = strrchr(rel_noext, '.');
                 if (dot && (strcasecmp(dot, ".md") == 0 || strcasecmp(dot, ".markdown") == 0)) *dot = '\0';

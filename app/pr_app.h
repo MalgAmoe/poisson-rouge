@@ -40,9 +40,6 @@ typedef enum {
     PR_VIEWER_DIFF,
 } PrViewerMode;
 
-#define PR_MAX_PROJ_FILES     2048
-#define PR_MAX_SEARCH_HITS    128
-
 typedef struct {
     char   name[192];
     char   rel[512];
@@ -190,14 +187,17 @@ typedef struct {
     int          quick_open_sel;
     char       **proj_files;
     int          n_proj_files;
+    int          cap_proj_files;
     char       **proj_dirs;
     int          n_proj_dirs;
+    int          cap_proj_dirs;
     bool         proj_index_dirty;
 
     /* Project Search view (Cmd+Shift+F) */
     PrTextEdit   search_input;
-    PrSearchHit  search_hits[PR_MAX_SEARCH_HITS];
+    PrSearchHit *search_hits;
     int          n_search_hits;
+    bool         search_more;     /* not all matches are in the list */
     bool         search_ran;
 
     /* Pending image attachment for Vision chat */
@@ -206,8 +206,9 @@ typedef struct {
 
     /* Persistent agent memories viewer */
     char         memories_dir[512];
-    PrDirEntry   memories[64];
+    PrDirEntry  *memories;
     int          n_memories;
+    int          cap_memories;
 
     /* Composer & trace options */
     PrTextEdit    composer;

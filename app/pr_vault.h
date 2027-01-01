@@ -8,7 +8,7 @@
  *   - Durable app data lives in ~/Library/Application Support/poisson-rouge/
  *     (overridable via $PR_APP_DATA_DIR for isolated testing).
  *   - Vaults themselves stay 100% pure plain files on disk (.md, PDF, images, etc.).
- *   - Shared PrVaultIndex exposes notes and headings for fast [[wiki-link]] resolution.
+ *   - Shared PrVaultIndex lists the notes for fast [[wiki-link]] resolution.
  */
 
 #include <stdbool.h>
@@ -21,7 +21,6 @@ extern "C" {
 #endif
 
 #define PR_MAX_VAULTS         32
-#define PR_MAX_VAULT_NOTES    2048
 
 typedef struct {
     char   name[128];
@@ -40,9 +39,8 @@ typedef struct {
 } PrVaultConfig;
 
 typedef struct {
-    char        rel_path[256]; /* e.g. "ideas/local-memory.md" */
-    char        stem[128];     /* e.g. "local-memory" */
-    char        title[160];    /* first # Heading, or stem */
+    char        rel_path[512]; /* e.g. "ideas/local-memory.md" */
+    char        stem[256];     /* e.g. "local-memory" */
 } PrVaultNote;
 
 typedef struct {

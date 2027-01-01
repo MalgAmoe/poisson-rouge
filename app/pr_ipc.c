@@ -72,7 +72,7 @@ void pr_str_free(PrStr *s) {
     s->cap = 0;
 }
 
-static void turn_free(PrTurn *t) {
+void pr_turn_free(PrTurn *t) {
     pr_str_free(&t->text);
     pr_str_free(&t->think);
     pr_str_free(&t->streaming_tools);
@@ -86,6 +86,17 @@ static void turn_free(PrTurn *t) {
     }
     free(t->trace);
     memset(t, 0, sizeof(*t));
+}
+
+bool pr_turns_reserve(PrTurn **turns, int *cap, int n) {
+    if (n <= *cap) return true;
+    int ncap = n < 16 ? 16 : n + n / 2;
+    PrTurn *grown = realloc(*turns, (size_t)ncap * sizeof(PrTurn));
+    if (!grown) return false;
+    memset(grown + *cap, 0, (size_t)(ncap - *cap) * sizeof(PrTurn));
+    *turns = grown;
+    *cap = ncap;
+    return true;
 }
 
 static PrToolExec *turn_add_tool_exec(PrTurn *t) {
@@ -121,7 +132,8 @@ static PrTraceItem *turn_add_trace_item(PrTurn *t, PrTraceKind kind, int step) {
 static void format_compact_args(const char *raw, size_t len, PrStr *out) {
     pr_str_clear(out);
     if (!raw || len == 0) return;
-    size_t lim = len < 220 ? len : 220;
+    size_t lim = len;
+    if (len > 220) for (lim = 220; lim > 0 && ((unsigned char)raw[lim] & 0xC0u) == 0x80u; lim--) {}
     char prev = 0;
     for (size_t i = 0; i < lim; i++) {
         char c = raw[i];
@@ -1522,10 +1534,15 @@ static bool sync_session_kv(PrIpc *ipc, int replay_limit) {
     if (max_turn_chars < 512u) max_turn_chars = 512u;
     size_t used_chars = 0;
     int skipped_oversized = 0;
-    bool keep[PR_MAX_TURNS];
-    memset(keep, 0, sizeof(keep));
-    bool skipped_turn[PR_MAX_TURNS];
-    memset(skipped_turn, 0, sizeof(skipped_turn));
+    bool *keep = calloc((size_t)lim + 1, sizeof(bool));
+    bool *skipped_turn = calloc((size_t)lim + 1, sizeof(bool));
+    if (!keep || !skipped_turn) {
+        pthread_mutex_unlock(&ipc->mu);
+        free(keep);
+        free(skipped_turn);
+        ctx_lost(ipc, "Error: out of memory while loading the chat");
+        return false;
+    }
 
     for (int i = lim - 1; i >= 0; i--) {
         size_t tl = ipc->turns[i].text.len;
@@ -1575,6 +1592,8 @@ static bool sync_session_kv(PrIpc *ipc, int replay_limit) {
     }
     ipc->doing = "Loading the chat";
     pthread_mutex_unlock(&ipc->mu);
+    free(keep);
+    free(skipped_turn);
     pr_plat_wakeup(ipc->plat);
 
     int replayed_turns = 0;
@@ -1886,7 +1905,10 @@ static bool rebuild_compacted_context(PrIpc *ipc, const char *summary, int trans
 /* NEVER wipe visible chat history — insert an inline compaction divider before the last skip_tail_turns turns */
 static void insert_compaction_note_locked(PrIpc *ipc, const char *header, const PrStr *summary,
                                           const char *saved_slug, int skip_tail_turns) {
-    if (ipc->n_turns >= PR_MAX_TURNS) return;
+    if (!pr_turns_reserve(&ipc->turns, &ipc->cap_turns, ipc->n_turns + 1)) {
+        pr_ipc_notice_locked(ipc, "Error: out of memory, the summary is not shown in the chat");
+        return;
+    }
     int at = ipc->n_turns - skip_tail_turns;
     if (at < 0) at = 0;
     memmove(&ipc->turns[at + 1], &ipc->turns[at], (size_t)(ipc->n_turns - at) * sizeof(PrTurn));
@@ -2246,8 +2268,14 @@ static void show_tool_result(PrIpc *ipc, int exec_idx, const char *name, const P
         te->elapsed_ms = res->elapsed_ms;
         te->expanded = res->is_diff; /* Auto-expand diffs inside Trace panel */
         if (res->output.data && res->output.len > 0) {
-            size_t plen = res->output.len < 2400 ? res->output.len : 2400;
+            /* The chat keeps the start of each result: one file with all of them gets too large to save after every reply */
+            size_t plen = res->output.len;
+            if (plen > 2400) for (plen = 2400; plen > 0 && ((unsigned char)res->output.data[plen] & 0xC0u) == 0x80u; plen--) {}
             pr_str_append(&te->preview, res->output.data, plen);
+            if (plen < res->output.len) {
+                const char *cut = ipc->active_log_path[0] ? "\n[shortened, full text in the log]" : "\n[shortened]";
+                pr_str_append(&te->preview, cut, strlen(cut));
+            }
         }
     }
     pthread_mutex_unlock(&ipc->mu);
@@ -2555,7 +2583,8 @@ static StepResult append_tool_results(PrIpc *ipc, AgentTurn *t, const TokVec *sa
 static void start_waiting_message(PrIpc *ipc, TokVec *ids) {
     PrStr text = {0};
     pthread_mutex_lock(&ipc->mu);
-    if (ipc->waiting.len > 0 && ipc->n_turns + 3 < PR_MAX_TURNS) { /* two turns, and a note if the chat is compacted */
+    /* Two turns, and a note if the chat is compacted */
+    if (ipc->waiting.len > 0 && pr_turns_reserve(&ipc->turns, &ipc->cap_turns, ipc->n_turns + 3)) {
         pr_str_append(&text, ipc->waiting.data, ipc->waiting.len);
         ipc->waiting_sending = text.len;
     }
@@ -2909,7 +2938,8 @@ void pr_ipc_destroy(PrIpc *ipc) {
         pthread_join(join_agent, NULL);
     }
     pr_tools_destroy(&ipc->tools);
-    for (int i = 0; i < ipc->n_turns; i++) turn_free(&ipc->turns[i]);
+    for (int i = 0; i < ipc->n_turns; i++) pr_turn_free(&ipc->turns[i]);
+    free(ipc->turns);
     pr_str_free(&ipc->kv_history_dump);
     tokvec_free(&ipc->step_ids);
     pr_str_free(&ipc->rpc_last_line);
@@ -3241,8 +3271,8 @@ bool pr_ipc_send_user_message_ex(PrIpc *ipc, const char *text, const char *image
         pr_plat_wakeup(ipc->plat);
         return false;
     }
-    if (ipc->n_turns + 2 >= PR_MAX_TURNS) {
-        pr_ipc_notice_locked(ipc, "Thread reached %d-turn limit — click + Thread to continue", PR_MAX_TURNS);
+    if (!pr_turns_reserve(&ipc->turns, &ipc->cap_turns, ipc->n_turns + 2)) {
+        pr_ipc_notice_locked(ipc, "Error: out of memory, the message was not sent");
         pthread_mutex_unlock(&ipc->mu);
         pr_plat_wakeup(ipc->plat);
         return false;
@@ -3391,7 +3421,7 @@ bool pr_ipc_reset(PrIpc *ipc) {
         pr_plat_wakeup(ipc->plat);
         return false;
     }
-    for (int i = 0; i < ipc->n_turns; i++) turn_free(&ipc->turns[i]);
+    for (int i = 0; i < ipc->n_turns; i++) pr_turn_free(&ipc->turns[i]);
     ipc->n_turns = 0;
     pr_ipc_ctx_open_locked(ipc, NULL, 0);
     pr_tools_clear_read_stamps(&ipc->tools);

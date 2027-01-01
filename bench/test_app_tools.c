@@ -17,6 +17,12 @@
 void   pr_plat_wakeup(PrPlatform *p) { (void)p; }
 double pr_plat_time_sec(void) { return 0.0; }
 
+static void set_turns(PrIpc *ipc, int n) {
+    bool ok = pr_turns_reserve(&ipc->turns, &ipc->cap_turns, n);
+    assert(ok);
+    ipc->n_turns = n;
+}
+
 static void exec_helper(PrTools *t, const char *name, const char *args_json, PrToolResult *out) {
     PrToolCall tc;
     memset(&tc, 0, sizeof(tc));
@@ -693,13 +699,35 @@ int main(void) {
         char res_rel[256];
         assert(pr_vault_resolve_wikilink(&vidx, "Core Idea", res_rel, sizeof(res_rel)));
         assert(strcmp(res_rel, "ideas/Core Idea.md") == 0);
+
+        /* Links also find notes in big and deep vaults */
+        char many_dir[600], note_p[1400], deep[800] = "";
+        snprintf(many_dir, sizeof(many_dir), "%s/many_notes", app_data);
+        mkdir(many_dir, 0755);
+        for (int i = 0; i < 2100; i++) {
+            snprintf(note_p, sizeof(note_p), "%s/note %d.md", many_dir, i);
+            assert(pr_fs_write_atomic(note_p, "x\n", 2, false, NULL, NULL) == PR_WRITE_OK);
+        }
+        for (int i = 0; i < 12; i++) {
+            strcat(deep, "/level");
+            snprintf(note_p, sizeof(note_p), "%s%s", many_dir, deep);
+            mkdir(note_p, 0755);
+        }
+        snprintf(note_p, sizeof(note_p), "%s%s/Deep Note.md", many_dir, deep);
+        assert(pr_fs_write_atomic(note_p, "x\n", 2, false, NULL, NULL) == PR_WRITE_OK);
+        pr_vault_index_rebuild(&vidx, many_dir);
+        assert(vidx.n_notes == 2101);
+        assert(pr_vault_resolve_wikilink(&vidx, "Deep Note", res_rel, sizeof(res_rel)));
         pr_vault_index_free(&vidx);
+        char rm_cmd[700];
+        snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", many_dir);
+        (void)system(rm_cmd);
 
         /* Persistent Sessions round-trip (offline save/load + fork + delete) */
         PrIpc mock_ipc;
         pr_ipc_init(&mock_ipc, NULL, "/tmp/pr_unit_unused.sock", vault_dir);
         mock_ipc.pos = 1420;
-        mock_ipc.n_turns = 3;
+        set_turns(&mock_ipc, 3);
         mock_ipc.turns[0].role = PR_TURN_USER;
         pr_str_append(&mock_ipc.turns[0].text, "Organize my Core Idea note \\", 28); /* trailing backslash regression! */
         mock_ipc.turns[1].role = PR_TURN_ASSISTANT;
@@ -741,6 +769,41 @@ int main(void) {
                strcmp(mock_ipc.turns[2].text.data, "Follow-up after trailing backslash") == 0);
         assert(pr_sessions_delete(&ss, fork_id) && ss.count == 1);
 
+        /* A chat with 700 messages and 40 MB opens whole */
+        char long_id[48];
+        set_turns(&mock_ipc, 700);
+        size_t huge_len = 40u * 1024u * 1024u;
+        char *huge = malloc(huge_len);
+        assert(huge != NULL);
+        memset(huge, 'x', huge_len);
+        for (int i = 3; i < 700; i++) {
+            mock_ipc.turns[i].role = i % 2 ? PR_TURN_ASSISTANT : PR_TURN_USER;
+            pr_str_append(&mock_ipc.turns[i].text, "message", 7);
+        }
+        pr_str_append(&mock_ipc.turns[3].text, huge, huge_len);
+        free(huge);
+        pr_sessions_new_thread(&ss, "Long chat");
+        snprintf(long_id, sizeof(long_id), "%s", ss.active_id);
+        assert(pr_sessions_save_active(&ss, &mock_ipc, NULL, 0));
+        pr_ipc_reset(&mock_ipc);
+        assert(pr_sessions_load(&ss, long_id, &mock_ipc));
+        assert(mock_ipc.n_turns == 700 && mock_ipc.turns[3].text.len == huge_len + 7);
+        assert(strcmp(mock_ipc.turns[699].text.data, "message") == 0);
+
+        /* A chat that can't be read leaves the open one alone */
+        assert(!pr_sessions_load(&ss, "not_there", &mock_ipc));
+        assert(mock_ipc.n_turns == 700 && strcmp(ss.active_id, long_id) == 0);
+
+        /* All chats are listed */
+        for (int i = 0; i < 200; i++) {
+            char chat_p[1100];
+            int cl = snprintf(chat_p, sizeof(chat_p), "%s/old%d.json", ss.sessions_dir, i);
+            assert(cl > 0 && pr_fs_write_atomic(chat_p, "{\"title\": \"old\", \"updated_at\": 5}", 34, false, NULL, NULL) == PR_WRITE_OK);
+        }
+        pr_sessions_refresh(&ss);
+        assert(ss.count == 202 && strcmp(ss.list[0].id, long_id) == 0);
+
+        pr_sessions_free(&ss);
         pr_ipc_destroy(&mock_ipc);
         setenv("PR_APP_DATA_DIR", test_app_data, 1);
         printf("[OK] vault registry, [[wiki-link]] resolution, and persistent sessions (save/load/fork/delete)\n");
@@ -994,7 +1057,7 @@ int main(void) {
         ipc->tools.loaded_memories[0].tokens   = 200;
 
         ipc->pos = 3632;
-        ipc->n_turns = 2;
+        set_turns(ipc, 2);
         ipc->turns[0].role = PR_TURN_USER;
         pr_str_append(&ipc->turns[0].text, "hello", 5);
         ipc->turns[1].role = PR_TURN_SYSTEM_NOTE;
@@ -1164,11 +1227,25 @@ int main(void) {
         pr_tool_result_free(&r);
 
         /* The search box of the app uses the same order */
-        PrSearchHit sh[8];
-        int ns = pr_tools_search(&tools, "Flash|ROCm", sh, 8);
-        assert(ns == 8 && strcmp(sh[0].rel, "rank_box/d_common.md") == 0 && sh[0].line == 64);
+        PrSearchHit *sh = NULL;
+        bool more = true;
+        int ns = pr_tools_search(&tools, "Flash|ROCm", &sh, &more);
+        assert(ns == 152 && strcmp(sh[0].rel, "rank_box/d_common.md") == 0 && sh[0].line == 64);
         assert(strncmp(sh[0].text, "Vision on Flash", 15) == 0);
-        assert(pr_tools_search(&tools, "(?i)", sh, 8) == 0);
+        free(sh);
+        assert(pr_tools_search(&tools, "(?i)", &sh, &more) == 0 && !sh && !more);
+
+        /* At most 100 lines of one file: the search box has to say that there are more */
+        PrBuf same = {0};
+        for (int i = 0; i < 150; i++) pr_buf_puts(&same, "zebra\n");
+        char zebra_p[600];
+        snprintf(zebra_p, sizeof(zebra_p), "%s/zebra.txt", tools.workspace_real);
+        assert(pr_fs_write_atomic(zebra_p, same.data, same.len, false, NULL, NULL) == PR_WRITE_OK);
+        pr_buf_free(&same);
+        ns = pr_tools_search(&tools, "zebra", &sh, &more);
+        assert(ns == 100 && more);
+        free(sh);
+        unlink(zebra_p);
         printf("[OK] folder search: best passage first, whole function or section, same order in the search box\n");
     }
 
@@ -1521,7 +1598,7 @@ int main(void) {
         ipc4->ctx_ready = true;
         ipc4->sys_tokens = 2500;
         ipc4->pos = 15000;
-        ipc4->n_turns = 2;
+        set_turns(ipc4, 2);
         ipc4->turns[0].role = PR_TURN_USER;
         pr_str_append(&ipc4->turns[0].text, "user question", 13);
         ipc4->turns[1].role = PR_TURN_ASSISTANT;
@@ -1557,7 +1634,7 @@ int main(void) {
         PrIpc *ipc5 = calloc(1, sizeof(PrIpc));
         assert(ipc5 != NULL);
         pr_ipc_init(ipc5, NULL, "/tmp/pr_test_unused5.sock", tmp_dir);
-        ipc5->n_turns = 1;
+        set_turns(ipc5, 1);
         ipc5->turns[0].role = PR_TURN_USER;
         pr_str_append(&ipc5->turns[0].text, "keep me", 7);
 
@@ -1680,7 +1757,7 @@ int main(void) {
         PrSessionStore ss7;
         pr_sessions_init(&ss7, ipc7->tools.workspace_real);
         pr_sessions_new_thread(&ss7, "Thread A");
-        ipc7->n_turns = 1;
+        set_turns(ipc7, 1);
         ipc7->turns[0].role = PR_TURN_USER;
         pr_str_append(&ipc7->turns[0].text, "hi", 2);
         assert(pr_sessions_save_active(&ss7, ipc7, NULL, 0));
@@ -1828,9 +1905,9 @@ int main(void) {
     {
         PrIpc *a = calloc(1, sizeof(*a));
         assert(a);
-        PrTurn *at = &a->turns[0];
         char txt[128];
-        a->n_turns = 1;
+        set_turns(a, 1);
+        PrTurn *at = &a->turns[0];
         at->role = PR_TURN_ASSISTANT;
         at->active_think_idx = -1;
         #define SAYS(want) do { pr_ipc_activity_locked(a, txt, sizeof(txt)); \
@@ -1960,7 +2037,7 @@ int main(void) {
          *   Turn 3: diagnostic reply paired with skipped Turn 2 -> skipped cleanly. */
         pthread_mutex_lock(&ipc11->mu);
         ipc11->max_seq = 8192;
-        ipc11->n_turns = 4;
+        set_turns(ipc11, 4);
         ipc11->turns[0].role = PR_TURN_USER;
         pr_str_append(&ipc11->turns[0].text, "KEEP_TURN_ONE_MARKER ", 21);
         char pad[1024];
@@ -2001,7 +2078,7 @@ int main(void) {
         assert(ipc12 != NULL);
         pr_ipc_init(ipc12, NULL, "/tmp/pr_test_unused12.sock", lru_vault);
         ipc12->pos = 100;
-        ipc12->n_turns = 1;
+        set_turns(ipc12, 1);
         ipc12->turns[0].role = PR_TURN_USER;
         pr_str_append(&ipc12->turns[0].text, "thread body", 11);
 
@@ -2116,7 +2193,7 @@ int main(void) {
          *             budget it used is given back so both OLD turns fit again. */
         pthread_mutex_lock(&ipc14->mu);
         ipc14->max_seq = 1200;
-        ipc14->n_turns = 4;
+        set_turns(ipc14, 4);
         ipc14->turns[0].role = PR_TURN_USER;
         pr_str_append(&ipc14->turns[0].text, "OLD_TURN_USER", 13);
         ipc14->turns[1].role = PR_TURN_ASSISTANT;
@@ -2189,7 +2266,7 @@ int main(void) {
         pthread_mutex_lock(&ipc15->mu);
         ipc15->pos = 500;
         ipc15->ctx_ready = true;
-        ipc15->n_turns = 2;
+        set_turns(ipc15, 2);
         ipc15->turns[0].role = PR_TURN_USER;
         pr_str_append(&ipc15->turns[0].text, "KEEP_TURN_ONE_MARKER", 20);
         ipc15->turns[1].role = PR_TURN_ASSISTANT;

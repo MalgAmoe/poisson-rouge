@@ -167,13 +167,14 @@ int pr_tools_active_jobs(PrTools *t);
 void pr_tools_execute(PrTools *t, const PrToolCall *call, PrToolResult *out);
 
 typedef struct {
-    char rel[256];
+    char rel[512];
     int  line;
     char text[160];
 } PrSearchHit;
 
-/* The user's search over the whole workspace: matching lines, best first. Returns how many. */
-int  pr_tools_search(PrTools *t, const char *pattern, PrSearchHit *out, int max_hits);
+/* The user's search over the whole workspace: matching lines, best first. Returns how many, and the lines
+ * in *out (free it). *more: there are matches that are not in the list. */
+int  pr_tools_search(PrTools *t, const char *pattern, PrSearchHit **out, bool *more);
 
 /* Save arbitrary text (e.g. pre-compaction chat transcript) as a numbered spill artifact
  * retrievable via read_tool_output(id). Returns 1-based output_id or 0 on error. */

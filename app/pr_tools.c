@@ -921,7 +921,6 @@ void pr_tools_build_system_prompt(const PrTools *t, bool with_tools, PrBuf *out)
         }
         pr_buf_puts(out,
             "- Memory (save_memory, load_memory, unload_memory, list_memories) is your operational context across runs (stored in app data, NOT workspace files, always available even in read-only mode): put substantive facts, counts, decisions, and next steps directly inside memories — not just links to workspace files (you do not see the content of linked files). Before re-exploring this workspace, check the list of saved memories in the chat and call load_memory(name) for any relevant entry (its text then stays in this chat, also after compaction, until you call unload_memory).\n"
-            "- When making parallel tool calls, prefer 2-4 focused calls per step so results stay untruncated.\n"
         );
     }
 }
@@ -2198,27 +2197,35 @@ static void format_folder_search(const FolderSearch *s, int max_results, PrBuf *
     free(hit_shown);
 }
 
-int pr_tools_search(PrTools *t, const char *pattern, PrSearchHit *out, int max_hits) {
+int pr_tools_search(PrTools *t, const char *pattern, PrSearchHit **out, bool *more) {
     FolderSearch s;
     int n = 0;
+    *out = NULL;
+    *more = false;
     if (!strip_pcre_inline_flags(pattern, NULL)[0]) return 0;
-    if (folder_search(t, pattern, true, "", NULL, &s)) {
-        for (int i = 0; i < s.n_passages; i++) {
-            for (int k = 0; k < s.passages[i].n_hits && n < max_hits; k++) {
-                const SearchHit *h = &s.hits[s.passages[i].first_hit + k];
-                PrSearchHit *o = &out[n];
-                if ((size_t)h->path_len >= sizeof(o->rel)) continue;
-                snprintf(o->rel, sizeof(o->rel), "%.*s", h->path_len, h->path);
-                o->line = h->line;
-                PrBuf text = {0};
-                append_trimmed_snippet(&text, h->text, (size_t)h->text_len, sizeof(o->text) - 4);
-                snprintf(o->text, sizeof(o->text), "%s", text.data ? text.data : "");
-                pr_buf_free(&text);
-                n++;
-            }
+    bool ok = folder_search(t, pattern, true, "", NULL, &s);
+    PrSearchHit *list = ok && s.n_hits > 0 ? calloc((size_t)s.n_hits, sizeof(PrSearchHit)) : NULL;
+    *more = !ok || s.partial || (s.n_hits > 0 && !list);
+    for (int i = 0; list && i < s.n_passages; i++) {
+        for (int k = 0; k < s.passages[i].n_hits; k++) {
+            const SearchHit *h = &s.hits[s.passages[i].first_hit + k];
+            PrSearchHit *o = &list[n];
+            if ((size_t)h->path_len >= sizeof(o->rel)) { *more = true; continue; }
+            snprintf(o->rel, sizeof(o->rel), "%.*s", h->path_len, h->path);
+            o->line = h->line;
+            PrBuf text = {0};
+            append_trimmed_snippet(&text, h->text, (size_t)h->text_len, sizeof(o->text) - 4);
+            snprintf(o->text, sizeof(o->text), "%s", text.data ? text.data : "");
+            pr_buf_free(&text);
+            n++;
         }
     }
+    for (int i = 0, in_file = 0; ok && i < s.n_hits; i++) { /* sorted by file */
+        in_file = (i > 0 && same_search_file(&s.hits[i - 1], &s.hits[i])) ? in_file + 1 : 1;
+        if (in_file >= PR_SEARCH_PER_FILE) *more = true;
+    }
     folder_search_free(&s);
+    *out = list;
     return n;
 }
 

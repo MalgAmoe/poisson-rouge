@@ -111,6 +111,11 @@ static bool check_invariants(const char *scenario, const PrApp *app, const PrUiO
     return ok;
 }
 
+static PrTurn *add_turn(PrIpc *ipc) {
+    if (!pr_turns_reserve(&ipc->turns, &ipc->cap_turns, ipc->n_turns + 1)) abort();
+    return &ipc->turns[ipc->n_turns++];
+}
+
 static void populate_telemetry(PrIpc *ipc) {
     ipc->state = PR_CONN_READY;
     ipc->pos = 7420;
@@ -137,12 +142,12 @@ static void populate_telemetry(PrIpc *ipc) {
 }
 
 static void populate_rich_conversation(PrIpc *ipc) {
-    PrTurn *u = &ipc->turns[ipc->n_turns++];
+    PrTurn *u = add_turn(ipc);
     memset(u, 0, sizeof(*u));
     u->role = PR_TURN_USER;
     pr_str_append(&u->text, "Check write_all_fd in src/server.c and fix EAGAIN disconnects on >8KB replies.", 78);
 
-    PrTurn *a = &ipc->turns[ipc->n_turns++];
+    PrTurn *a = add_turn(ipc);
     memset(a, 0, sizeof(*a));
     a->role = PR_TURN_ASSISTANT;
     a->think_toks = 92;
@@ -272,6 +277,52 @@ static bool write_text(const char *path, const char *text) {
 }
 
 /* Keys go through the app's own frame, like the user's */
+/* Quick Open finds files in big and deep folders and says when there are more; every memory is listed, sorted */
+static bool check_long_lists(PrPlatform *plat, PrApp *app, PrUiObs *obs, const char *out_dir) {
+    char p[1400];
+    snprintf(p, sizeof(p), "%s", app->workspace_root);
+    for (int i = 0; i < 10; i++) {
+        strcat(p, "/deep");
+        mkdir(p, 0755);
+    }
+    strcat(p, "/needle.md");
+    bool ok = write_text(p, "");
+    for (int i = 0; i < 2100; i++) {
+        snprintf(p, sizeof(p), "%s/a/more_%04d.md", app->workspace_root, i);
+        ok = write_text(p, "") && ok;
+    }
+    for (int i = 0; i < 70; i++) {
+        snprintf(p, sizeof(p), "%s/fact_%02d.md", app->ipc.tools.memories_dir, i);
+        ok = write_text(p, "x\n") && ok;
+    }
+    pr_app_refresh_memories(app);
+    bool sorted = app->n_memories >= 70;
+    for (int i = 1; i < app->n_memories; i++) sorted = sorted && strcasecmp(app->memories[i - 1].name, app->memories[i].name) < 0;
+    if (!ok || !sorted) {
+        fprintf(stderr, "[inspect_ui] FAIL big-folder: %d memories listed, want 70, sorted\n", app->n_memories);
+        return false;
+    }
+    app->proj_index_dirty = true;
+    pr_plat_inject_event(plat, (PrEvent){ .kind = PR_EV_KEY_DOWN, .key = PR_KEY_P, .mods = PR_MOD_CMD });
+    for (int i = 0; i < 2; i++) pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+    PrVec2 at;
+    snprintf(p, sizeof(p), "%s/big-folder-quick-open.png", out_dir);
+    pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, p);
+    if (app->n_proj_files != 2801 || !find_widget_center(obs, "label", "2787 more, type to narrow", &at)) {
+        fprintf(stderr, "[inspect_ui] FAIL big-folder: Quick Open has %d of 2801 files, or does not say there are more\n", app->n_proj_files);
+        return false;
+    }
+    PrEvent tx = { .kind = PR_EV_TEXT };
+    snprintf(tx.text, sizeof(tx.text), "needle");
+    pr_plat_inject_event(plat, tx);
+    for (int i = 0; i < 2; i++) pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+    if (!find_widget_center(obs, "picker_row", "deep/deep/deep/deep/deep/deep/deep/deep/deep/deep/needle.md", &at)) {
+        fprintf(stderr, "[inspect_ui] FAIL big-folder: Quick Open does not find a file 10 folders deep\n");
+        return false;
+    }
+    return true;
+}
+
 static bool check_undo(PrPlatform *plat, PrApp *app, const char *note) {
     const char *typed = "one two three four five six seven eight nine ten";
     char two_lines[128];
@@ -684,11 +735,11 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         focus_panel_view(app, VIEW_TELEMETRY);
         app->ipc.state = PR_CONN_TOOL_EXEC;
         app->ipc.agent_busy = true;
-        PrTurn *u = &app->ipc.turns[app->ipc.n_turns++];
+        PrTurn *u = add_turn(&app->ipc);
         u->role = PR_TURN_USER;
         const char *up = "Hash all files in this workspace with Python and find duplicates.";
         pr_str_append(&u->text, up, strlen(up));
-        PrTurn *a = &app->ipc.turns[app->ipc.n_turns++];
+        PrTurn *a = add_turn(&app->ipc);
         a->role = PR_TURN_ASSISTANT;
         const char *st = "[TOOL_CALLS]run_python[CALL_ID]call_01[ARGS]{\"code\":\"import hashlib, os\\nfor root, _, files in os.walk('.'):\\n    for f in files:\\n        ...";
         pr_str_append(&a->streaming_tools, st, strlen(st));
@@ -834,7 +885,8 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
     } else if (strcmp(name, "markdown-chat") == 0) {
         populate_telemetry(&app->ipc);
         focus_panel_view(app, VIEW_CONVERSATION);
-        app->ipc.n_turns = 2;
+        add_turn(&app->ipc);
+        add_turn(&app->ipc);
         app->ipc.turns[0].role = PR_TURN_USER;
         const char *u0 = "Summarize the Tier-2 cache design and show the key struct.";
         pr_str_append(&app->ipc.turns[0].text, u0, strlen(u0));
@@ -1074,7 +1126,8 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
     } else if (strcmp(name, "md-link-line-jump") == 0) {
         /* Switch to Conversation with an assistant message linking to SPEC.md#L95 and SPEC.md:95 */
         populate_telemetry(&app->ipc);
-        app->ipc.n_turns = 2;
+        add_turn(&app->ipc);
+        add_turn(&app->ipc);
         app->ipc.turns[0].role = PR_TURN_USER;
         pr_str_append(&app->ipc.turns[0].text, "Where is the Native macOS Workbench described in SPEC.md?", 55);
         app->ipc.turns[1].role = PR_TURN_ASSISTANT;
@@ -1245,6 +1298,7 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         char note[600];
         snprintf(note, sizeof(note), "%s/a/file_699.md", app->workspace_root);
         ok = check_undo(plat, app, note) && ok;
+        ok = check_long_lists(plat, app, obs, out_dir) && ok;
     }
     if (ok && strcmp(name, "md-link-line-jump") == 0) {
         PrWidgetSlot *prev_sl = pr_ui_slot(&app->ui, pr_ui_hash("md_editor") ^ 0x98371EULL);

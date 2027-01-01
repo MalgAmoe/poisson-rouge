@@ -20,8 +20,6 @@
 extern "C" {
 #endif
 
-#define PR_MAX_SESSIONS 128
-
 typedef struct {
     char    id[48];
     char    title[96];
@@ -35,7 +33,7 @@ typedef struct {
     char          sessions_dir[768];
     char          kv_dir[768];
     char          logs_dir[800];
-    PrSessionMeta list[PR_MAX_SESSIONS];
+    PrSessionMeta *list;               /* newest first */
     int           count;
 
     bool          is_quick_ask;        /* true = ephemeral scratch mode (not persisted) */
@@ -44,6 +42,7 @@ typedef struct {
 } PrSessionStore;
 
 void pr_sessions_init(PrSessionStore *st, const char *workspace_real);
+void pr_sessions_free(PrSessionStore *st);
 void pr_sessions_refresh(PrSessionStore *st);
 
 /* Create a fresh persistent thread ID (does not touch engine state; caller resets KV) */
@@ -54,7 +53,8 @@ void pr_sessions_enter_quick_ask(PrSessionStore *st);
 bool pr_sessions_save_active(PrSessionStore *st, PrIpc *ipc, char *out_ckpt_path, size_t ckpt_cap);
 
 /* Load a saved thread's turns + trace into PrIpc (works offline even when Nano is asleep!).
- * The engine is not touched: the worker restores or replays the chat with the next message. */
+ * The engine is not touched: the worker restores or replays the chat with the next message.
+ * If it returns false, nothing was changed and the open chat is still there. */
 bool pr_sessions_load(PrSessionStore *st, const char *id, PrIpc *ipc);
 
 /* Fork current active thread (.json + .prckpt + log) into a new branch thread */

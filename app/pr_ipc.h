@@ -14,7 +14,6 @@
 #define PR_MAX_AGENT_STEPS 100 /* ends a task that goes in circles; the chat is only saved when the reply ends */
 #define PR_RECEIPT_CHARS  2000 /* list of removed tool results: goes into the next message, so about 500 tokens */
 #define PR_RECEIPT_CAP    (PR_RECEIPT_CHARS + 400) /* with the notes around it */
-#define PR_MAX_TURNS      512
 
 typedef struct {
     char  *data;
@@ -220,12 +219,17 @@ typedef struct {
     TokVec          step_ids; /* what Nano wrote in the running step, token by token */
 
     /* Conversation turns */
-    PrTurn          turns[PR_MAX_TURNS];
+    PrTurn         *turns;     /* may move when a turn is added: see pr_turns_reserve */
     int             n_turns;
+    int             cap_turns;
 
     /* Live KV history dump (from {"op":"history"}) */
     PrStr           kv_history_dump;
 } PrIpc;
+
+/* Room for n turns, the new ones zeroed. Do it before taking a pointer to a turn. False if out of memory */
+bool pr_turns_reserve(PrTurn **turns, int *cap, int n);
+void pr_turn_free(PrTurn *t);
 
 void pr_ipc_init(PrIpc *ipc, PrPlatform *plat, const char *sock_path, const char *workspace_root);
 void pr_ipc_destroy(PrIpc *ipc);
