@@ -102,6 +102,21 @@ int main(int argc, char **argv) {
         free(big);
     }
 
+    /* Going in circles: three copies of a passage over at least 384 tokens, nothing less */
+    {
+        uint32_t ids[1200];
+        for (uint32_t i = 0; i < 1200; i++) ids[i] = 1000u + i;
+        bool r_ok = pr_tok_repeat_period(ids, 1200) == 0;
+        for (uint32_t i = 600; i < 1200; i++) ids[i] = 1000u + i % 200u; /* three copies of 200, after other text */
+        r_ok = r_ok && pr_tok_repeat_period(ids, 1200) == 200 && pr_tok_repeat_period(ids, 1199) == 0;
+        ids[700]++; /* the copies differ in one token */
+        r_ok = r_ok && pr_tok_repeat_period(ids, 1200) == 0;
+        for (uint32_t i = 0; i < 400; i++) ids[i] = i % 7u;
+        r_ok = r_ok && pr_tok_repeat_period(ids, 400) == 7 && pr_tok_repeat_period(ids, 383) == 0;
+        if (!r_ok) ok = false;
+        printf("  [%s] repeated passage\n", r_ok ? "PASS" : "FAIL");
+    }
+
     pr_tok_destroy(tok);
     return ok ? 0 : 1;
 }

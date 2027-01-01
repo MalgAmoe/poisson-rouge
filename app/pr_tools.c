@@ -3849,6 +3849,8 @@ void pr_tools_execute(PrTools *t, const PrToolCall *call, PrToolResult *out) {
         pr_buf_printf(&out->output, "Error: unknown tool '%s'.", call->name);
     }
 
+    pr_sha256_hex(out->output.data ? out->output.data : "", out->output.len, out->sha256);
+
     /* Spill full untruncated output to numbered scratch artifact & apply explicit truncation marker */
     if (strcmp(call->name, "read_tool_output") != 0 && out->output.data && out->output.len > 0) {
         out->raw_bytes = out->output.len;

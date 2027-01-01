@@ -38,8 +38,11 @@
 #define PR_WARN_CTX_PCT        70u
 #define PR_COMPACT_SOFT_PCT    80u /* before a message */
 #define PR_COMPACT_TASK_PCT    84u /* during a task */
-#define PR_MAX_THINK_TOKENS    8192  /* per step: ends the thinking if Nano gets stuck repeating itself */
+#define PR_MAX_THINK_TOKENS    8192  /* per step: ends thinking that goes in circles in new words; the engine ends exact repeats itself */
 #define PR_KEEP_STEPS_PCT      20u   /* of the context: the latest steps that a compaction during a task keeps word for word */
+#define PR_SAME_STEPS_HINT     3     /* the same calls with the same results this often: tell Nano */
+#define PR_SAME_STEPS_STOP     4     /* and if it goes on, stop */
+#define PR_WAITING_MS          5000  /* a call that takes this long may be waiting for something: repeating it is fine */
 #define PR_SAVE_ROOM           4096u /* free tokens Nano needs to save something before a compaction */
 #define PR_SUMMARY_TOKENS      4096u /* at most a quarter of it for thinking */
 
@@ -1184,6 +1187,19 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
             t->think_gc_evicted += th_gc;
             t->spec_acc += sp_acc;
             t->spec_prop += sp_prop;
+            PrStr cut = {0};
+            if (json_get_str(line, "think_cut", &cut) && cut.data) {
+                const char *note = strcmp(cut.data, "loop") == 0 ? "[Thinking ended by the app: it repeated itself]"
+                                                                 : "[Thinking ended by the app: it reached the limit]";
+                log_entry_locked(ipc, "Note of the app", note, strlen(note));
+                for (int i = t->n_trace - 1; i >= 0; i--) {
+                    if (t->trace[i].kind != PR_TRACE_THINK) continue;
+                    pr_str_append(&t->trace[i].text, "\n", 1);
+                    pr_str_append(&t->trace[i].text, note, strlen(note));
+                    break;
+                }
+            }
+            pr_str_free(&cut);
             t->active_think_idx = -1;
         }
         PrStr reason = {0};
@@ -2053,6 +2069,10 @@ typedef struct {
     bool     warned_full;  /* told Nano that the context is filling up */
     bool     saved_memory;
     bool     image_sent;   /* this step's results are partly in the context already */
+    PrBuf    round;        /* this step's calls and results, to notice when Nano goes in circles */
+    bool     may_wait;     /* this step may be waiting for something */
+    char     last_round[65];
+    int      same_rounds;  /* this many steps in a row were the same */
     PrBuf    last_output;  /* this step's last result, and where it starts in the step's results */
     size_t   last_start;
     AgentStep steps[PR_MAX_AGENT_STEPS]; /* a compaction keeps the latest ones, and every added message */
@@ -2318,6 +2338,20 @@ static bool push_tool_result(PrIpc *ipc, const char *call_id, const PrToolResult
     return ok;
 }
 
+/* Adds a call to this step. After the last one: was the step the same as the ones before? */
+static void note_round(AgentTurn *t, const PrToolCall *call, const PrToolResult *res, bool last) {
+    pr_buf_append(&t->round, call->name, strlen(call->name) + 1);
+    pr_buf_append(&t->round, call->args_json.data ? call->args_json.data : "", call->args_json.len);
+    pr_buf_append(&t->round, "", 1);
+    pr_buf_append(&t->round, res->sha256, sizeof(res->sha256));
+    if (strcmp(call->name, "bash_status") == 0 || res->elapsed_ms >= PR_WAITING_MS) t->may_wait = true;
+    if (!last) return;
+    char round[65];
+    pr_sha256_hex(t->round.data, t->round.len, round);
+    t->same_rounds = t->may_wait ? 0 : strcmp(round, t->last_round) == 0 ? t->same_rounds + 1 : 1;
+    snprintf(t->last_round, sizeof(t->last_round), "%s", t->may_wait ? "" : round);
+}
+
 static bool run_tool_call(PrIpc *ipc, AgentTurn *t, int i, int step,
                           size_t *batch_chars, TokVec *ids) {
     const PrToolCall *call = &t->calls[i];
@@ -2344,6 +2378,11 @@ static bool run_tool_call(PrIpc *ipc, AgentTurn *t, int i, int step,
         *batch_chars += res.output.len;
     }
 
+    note_round(t, call, &res, i == t->n_calls - 1);
+    if (i == t->n_calls - 1 && t->same_rounds == PR_SAME_STEPS_HINT) {
+        pr_buf_printf(&res.output, "\n[You made the same calls %d times in a row and got the same results. "
+                                   "Use them, or try something else.]", PR_SAME_STEPS_HINT);
+    }
     add_receipt_entry(t, call->name, &res);
     show_tool_result(ipc, exec_idx, call->name, &res);
     t->output_ids[i] = res.output_id;
@@ -2367,6 +2406,8 @@ static bool run_tool_calls(PrIpc *ipc, AgentTurn *t, int step, TokVec *ids) {
 
     size_t batch_chars = 0;
     t->image_sent = false;
+    t->round.len = 0;
+    t->may_wait = false;
     tokvec_push(ids, TOK_EOS); /* ends Nano's calls */
     for (int i = 0; i < t->n_calls && !ipc_is_cancelled_cb(ipc); i++) {
         if (!run_tool_call(ipc, t, i, step, &batch_chars, ids)) {
@@ -2711,7 +2752,8 @@ static bool generate_step(PrIpc *ipc, AgentTurn *t, int step) {
 /* Generate, run the tools Nano asks for, feed back the results; repeat until it answers */
 static void run_agent_steps(PrIpc *ipc, AgentTurn *t) {
     restart_tool_trace(ipc, t);
-    for (int step = 0; step < PR_MAX_AGENT_STEPS; step++) {
+    bool circles = false;
+    for (int step = 0; step < PR_MAX_AGENT_STEPS && !circles; step++) {
         if (ipc_is_cancelled_cb(ipc)) return;
 
         free_calls(t);
@@ -2725,18 +2767,23 @@ static void run_agent_steps(PrIpc *ipc, AgentTurn *t) {
         bool ran = run_tool_calls(ipc, t, step, &results);
         if (ran) start_waiting_message(ipc, &message);
         StepResult fed = ran ? append_tool_results(ipc, t, &said, &results, &message) : STEP_STOP;
-        if (message.len > 0) finish_waiting_message(ipc, t, fed == STEP_OK);
+        if (message.len > 0) {
+            finish_waiting_message(ipc, t, fed == STEP_OK);
+            if (fed == STEP_OK) t->same_rounds = 0; /* the user said something new */
+        }
         tokvec_free(&said);
         tokvec_free(&results);
         tokvec_free(&message);
         if (fed == STEP_STOP) return;
-        if (fed == STEP_RESTART) continue;
-        t->trace_end = ipc_get_pos(ipc);
+        if (fed == STEP_OK) t->trace_end = ipc_get_pos(ipc);
+        circles = t->same_rounds >= PR_SAME_STEPS_STOP;
     }
     pthread_mutex_lock(&ipc->mu);
     PrTurn *at = reply_turn_locked(ipc);
-    char note[96];
-    snprintf(note, sizeof(note), "[Stopped after %d steps. Write \"continue\" to go on.]", PR_MAX_AGENT_STEPS);
+    char note[160];
+    if (circles) snprintf(note, sizeof(note), "[Stopped: Nano made the same calls %d times in a row, with the same results. "
+                                              "Write \"continue\" to go on.]", PR_SAME_STEPS_STOP);
+    else snprintf(note, sizeof(note), "[Stopped after %d steps. Write \"continue\" to go on.]", PR_MAX_AGENT_STEPS);
     if (at) add_app_note_locked(ipc, at, note);
     pthread_mutex_unlock(&ipc->mu);
 }
@@ -2861,6 +2908,7 @@ static bool run_user_turn(PrIpc *ipc, const AgentJob *job) {
     }
     pr_buf_free(&t.receipt);
     pr_buf_free(&t.last_output);
+    pr_buf_free(&t.round);
     free_calls(&t);
     for (int i = 0; i < t.n_steps; i++) tokvec_free(&t.steps[i].ids);
     return true;

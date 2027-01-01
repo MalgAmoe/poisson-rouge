@@ -92,6 +92,7 @@ typedef struct {
     bool   truncated;             /* true if output exceeded budget and was trimmed */
     int    output_id;             /* 1-based spill artifact id in scratch_dir (0 if none) */
     size_t raw_bytes;             /* untruncated byte count before trimming */
+    char   sha256[65];            /* of the whole output, to recognise the same result again */
     double elapsed_ms;
     char   summary[256];          /* 1-line UI summary, e.g. "app/pr_ui.c (L10-L85)" */
     char   tail_line[128];        /* last meaningful output line for honest evicted receipt */

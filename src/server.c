@@ -1492,6 +1492,7 @@ typedef struct {
     uint32_t think_start_pos;
     uint32_t think_end_pos;
     bool     think_closed;
+    const char *cut; /* why the engine ended the thinking: "loop", "limit", or NULL if it did not */
 } ThinkTrack;
 
 static void think_track_note(const PrServer *s, ThinkTrack *tt, uint32_t tid,
@@ -1642,9 +1643,20 @@ static bool gen_thinking_on_budget(const GenRun *g) {
     return g->cmd->has_think_budget && g->chan == CHAN_THINK && !g->tt.think_closed;
 }
 
-/* Insert [/THINK] once the think budget is used up. Returns false if the reply must end. */
-static bool enforce_think_budget(GenRun *g) {
-    if (!gen_thinking_on_budget(g) || g->tt.think_toks < g->cmd->think_budget) return true;
+static bool gen_thinking_repeats(const GenRun *g) {
+    const PrServer *s = g->s;
+    if (g->chan != CHAN_THINK || g->tt.think_closed || !s->has_pending_tok || g->tt.think_toks == 0) return false;
+    /* The thinking so far is the end of the history, apart from the pending token */
+    uint32_t n = g->tt.think_toks - 1u;
+    return n <= s->hist_len && pr_tok_repeat_period(s->hist + (s->hist_len - n), n) > 0;
+}
+
+/* Insert [/THINK] once the think budget is used up, or when the thinking goes in circles.
+ * Returns false if the reply must end. */
+static bool end_thinking_if_due(GenRun *g) {
+    if (gen_thinking_on_budget(g) && g->tt.think_toks >= g->cmd->think_budget) g->tt.cut = "limit";
+    else if (gen_thinking_repeats(g)) g->tt.cut = "loop";
+    else return true;
     const char *ferr = NULL;
     if (!flush_pending_tok(g->s, &ferr)) {
         g->reason = (ferr && strcmp(ferr, "flush_pending_failed") == 0) ? "error" : "context_limit";
@@ -1772,7 +1784,7 @@ static void run_decode_loop(GenRun *g) {
     PrServer *s = g->s;
     while (g->generated < g->max_toks && !s->op_cancelled) {
         poll_during_op(s);
-        if (s->op_cancelled || !enforce_think_budget(g)) return;
+        if (s->op_cancelled || !end_thinking_if_due(g)) return;
         if (pr_model_pos(s->m) >= g->max_seq) { g->reason = "context_limit"; return; }
 
         uint32_t draft[PR_VERIFY_MAX_BATCH];
@@ -1817,6 +1829,7 @@ static void send_generate_done(const GenRun *g, uint32_t think_gc_evicted) {
     sb_init(&sb, 320);
     sb_puts(&sb, "{\"ev\":\"done\"");
     sb_append_req_id(&sb, g->cmd->req_id_raw);
+    if (g->tt.cut) sb_printf(&sb, ",\"think_cut\":\"%s\"", g->tt.cut);
     sb_printf(&sb,
               ",\"reason\":\"%s\",\"pos\":%u,\"generated\":%u,\"skipped\":%u,"
               "\"think_toks\":%u,\"think_gc_evicted\":%u,"

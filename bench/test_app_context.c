@@ -77,6 +77,8 @@ typedef struct {
     bool            forgetful;   /* summaries say nothing useful */
     char            tool_calls[1200]; /* what the next reply asks for, JSON-escaped */
     int             more_tool_calls; /* ask for the same again this many times */
+    bool            same_calls;   /* ask for exactly the same again, not with another number in it */
+    const char     *think_cut;    /* why the engine ended the next thought, or NULL */
     bool            saw_question; /* context ended with a complete user message */
     bool            repeated_effort; /* some reply had the same effort written twice in a row */
     bool            open_result;  /* some reply started inside a tool result */
@@ -304,9 +306,17 @@ static bool handle(char *line, FILE *rf, size_t cap) {
             }
         }
         if (!compacting && F.tool_calls[0]) {
-            snprintf(out, sizeof(out), "{\"ev\":\"tok\",\"id\":%u,\"cls\":\"tool\",\"s\":\"%s\"}\n", intern(F.tool_calls), F.tool_calls);
+            /* The same calls step after step look like going in circles: number them */
+            char calls[4096];
+            size_t w = 0;
+            for (const char *p = F.tool_calls; *p && w + 32 < sizeof(calls); p++) {
+                calls[w++] = *p;
+                if (*p == '{' && !F.same_calls) w += (size_t)snprintf(calls + w, sizeof(calls) - w, "\\\"n\\\":%d%s", F.more_tool_calls, p[1] == '}' ? "" : ",");
+            }
+            calls[w] = '\0';
+            snprintf(out, sizeof(out), "{\"ev\":\"tok\",\"id\":%u,\"cls\":\"tool\",\"s\":\"%s\"}\n", intern(calls), calls);
             reply_line(out);
-            F.ctx[F.n++] = intern(F.tool_calls);
+            F.ctx[F.n++] = intern(calls);
             if (F.more_tool_calls-- <= 0) F.tool_calls[0] = '\0';
             snprintf(out, sizeof(out), "{\"ev\":\"done\",\"reason\":\"eos\",\"pos\":%u,\"generated\":1}\n", F.n);
             reply_line(out);
@@ -340,8 +350,10 @@ static bool handle(char *line, FILE *rf, size_t cap) {
             if (!wait_for_stop(rf, line, cap)) return false;
             reason = "cancelled";
         }
-        snprintf(out, sizeof(out), "{\"ev\":\"done\",\"reason\":\"%s\",\"pos\":%u,\"generated\":1%s}\n", reason, F.n,
-                 F.slow ? ",\"hits\":90,\"misses\":10" : "");
+        char cut[40] = "";
+        if (F.think_cut) snprintf(cut, sizeof(cut), ",\"think_cut\":\"%s\"", F.think_cut);
+        snprintf(out, sizeof(out), "{\"ev\":\"done\",\"reason\":\"%s\",\"pos\":%u,\"generated\":1%s%s}\n", reason, F.n,
+                 F.slow ? ",\"hits\":90,\"misses\":10" : "", cut);
         reply_line(out);
     } else if (strcmp(op, "checkpoint") == 0) {
         path_arg(line, path, sizeof(path));
@@ -1007,6 +1019,50 @@ static void s_removed_results(void) {
     if (!ctx_has("#120 list_memories")) fail("latest call in the list of removed results", "missing", "listed");
     if (!ctx_has("earlier calls not listed")) fail("calls left out of the list", "not mentioned", "mentioned");
 }
+static const char *last_text(void) { return g_ipc->turns[g_ipc->n_turns - 1].text.data; }
+static void s_circles(void) {
+    /* The third identical step gets a hint, the fourth is the last one. The chat goes on after it */
+    F.same_calls = true;
+    use_tools("[TOOL_CALLS]list_memories[ARGS]{}", 50);
+    ask("msg-A3");
+    int results = 0, hints = 0;
+    for (uint32_t i = 0; i < F.n; i++) {
+        results += F.ctx[i] == T_TOOL_RES;
+        hints += strstr(text_of(F.ctx[i]), "You made the same calls 3 times in a row") != NULL;
+    }
+    if (results != 4) fail("steps with the same calls", "another number", "4");
+    if (hints != 1) fail("hint for Nano", "missing or repeated", "once");
+    if (!strstr(last_text(), "same calls 4 times in a row")) fail("note for the user", "missing", "shown");
+    /* Every message counts anew, and looking at a running command again and again is no circle */
+    use_tools("[TOOL_CALLS]list_memories[ARGS]{}", 2);
+    ask("msg-A4");
+    if (strstr(last_text(), "Stopped")) fail("three identical steps", "stopped", "finished");
+    use_tools("[TOOL_CALLS]bash_status[ARGS]{}", 9);
+    ask("msg-A5");
+    if (strstr(last_text(), "Stopped")) fail("waiting for a command", "stopped", "finished");
+    /* Also with results that are too long for one step, and refer to a saved output with a new number each time */
+    char *big = calloc(1, 60001);
+    for (int i = 0; i < 2000; i++) memcpy(big + i * 30, "a line of thirty characters..\n", 30);
+    write_vault_file("long.txt", big);
+    free(big);
+    use_tools("[TOOL_CALLS]bash[ARGS]{\\\"command\\\":\\\"cat long.txt\\\"}", 50);
+    ask("msg-A6");
+    if (!strstr(last_text(), "same calls 4 times in a row")) fail("long results", "not noticed", "stopped");
+    F.tool_calls[0] = '\0';
+    expect("msg-A7", "A1 A2 A3 A4 A5 A6 A7");
+}
+static void s_think_cut(void) {
+    /* The trace says when the engine ended a thought */
+    F.thinks = true;
+    F.think_cut = "loop";
+    ask("msg-A3");
+    F.think_cut = NULL;
+    const PrTurn *t = &g_ipc->turns[g_ipc->n_turns - 1];
+    if (t->n_trace != 1 || !strstr(t->trace[0].text.data, "it repeated itself")) fail("ended thought", "not marked", "marked");
+    ask("msg-A4");
+    t = &g_ipc->turns[g_ipc->n_turns - 1];
+    if (t->n_trace != 1 || strstr(t->trace[0].text.data, "ended by the app")) fail("normal thought", "marked", "not marked");
+}
 static void s_step_limit(void) {
     use_tools("[TOOL_CALLS]list_memories[ARGS]{}", 200);
     ask("msg-A3");
@@ -1372,6 +1428,8 @@ static const struct { const char *name; void (*run)(void); } SCENARIOS[] = {
     { "chat with 600 messages", s_long_chat },
     { "20 tool calls in one step", s_many_calls },
     { "list of removed results", s_removed_results },
+    { "the same calls again and again", s_circles },
+    { "thought ended by the engine", s_think_cut },
     { "step limit", s_step_limit },
     { "long message and compaction", s_long_message },
     { "told before a compaction", s_notice_then_compact },
@@ -1424,6 +1482,8 @@ int main(int argc, char **argv) {
         F.forgetful = false;
         F.tool_calls[0] = '\0';
         F.more_tool_calls = 0;
+        F.same_calls = false;
+        F.think_cut = NULL;
         F.max_seq = 65536;
         F.open_result = false;
         F.repeated_effort = false;

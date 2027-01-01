@@ -867,3 +867,15 @@ int64_t pr_tok_encode_chat_turn_ex(
     if (inst_close >= 0 && n < max_ids) out_ids[n++] = (uint32_t)inst_close;
     return (int64_t)n;
 }
+
+uint32_t pr_tok_repeat_period(const uint32_t *ids, uint32_t n) {
+    const uint32_t min_span = 384u;
+    if (n < min_span) return 0;
+    for (uint32_t p = 1; p <= 2048u && p <= n / 3u; p++) {
+        if (ids[n - 1u] != ids[n - 1u - p]) continue;
+        uint32_t span = p * 3u > min_span ? p * 3u : min_span;
+        const uint32_t *from = ids + (n - span);
+        if (memcmp(from, from + p, (size_t)(span - p) * sizeof(*ids)) == 0) return p;
+    }
+    return 0;
+}

@@ -47,4 +47,8 @@ int64_t pr_tok_encode_chat_turn_ex(
     size_t             max_ids
 );
 
+/* Do the last tokens repeat the same passage, at least three times in a row and over at least 384 tokens?
+ * Returns the length of the passage (at most 2048), or 0. The first and last copy may be incomplete. */
+uint32_t pr_tok_repeat_period(const uint32_t *ids, uint32_t n);
+
 #endif /* POISSON_ROUGE_TOKENIZER_H */
