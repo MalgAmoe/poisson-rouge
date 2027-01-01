@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <math.h>
 #include <mach/mach_time.h>
 #include <regex.h>
 #include <signal.h>
@@ -684,16 +685,16 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
         "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative path to the file\"}},\"required\":[\"path\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"grep\","
-        "\"description\":\"Search text files across the workspace (or a single file/line range) using literal text or POSIX extended regex (e.g. a|b). Directory searches cap matches per file and globally, trimming long lines and listing remaining matched files; use glob (e.g. '*.md', '!*.html') to narrow. They may skip .git, build, weights, hidden and git-ignored files: to search one of those, give its path.\","
+        "\"description\":\"Search text files across the workspace (or a single file/line range) using literal text or POSIX extended regex (e.g. a|b). A folder search returns the best passages in full with line numbers, then other matching lines: passages with more of the searched words, or rarer ones, come first. Use glob (e.g. '*.md', '!*.html') to narrow. They may skip .git, build, weights, hidden and git-ignored files: to search one of those, give its path.\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
         "\"pattern\":{\"type\":\"string\",\"description\":\"Text or POSIX extended regex pattern\"},"
         "\"path\":{\"type\":\"string\",\"description\":\"Optional relative subdirectory or file\"},"
         "\"glob\":{\"type\":\"string\",\"description\":\"Optional filename glob filter for directory searches (e.g. '*.md', '!*.html')\"},"
         "\"ignore_case\":{\"type\":\"boolean\",\"description\":\"Case-insensitive match (default true)\"},"
-        "\"context\":{\"type\":\"integer\",\"description\":\"Context lines before/after each match (0-5, default 0)\"},"
+        "\"context\":{\"type\":\"integer\",\"description\":\"Context lines before/after each match when searching one file (0-5, default 0)\"},"
         "\"start_line\":{\"type\":\"integer\",\"description\":\"Optional 1-indexed start line when searching a file\"},"
         "\"end_line\":{\"type\":\"integer\",\"description\":\"Optional 1-indexed inclusive end line when searching a file\"},"
-        "\"max_results\":{\"type\":\"integer\",\"description\":\"Max total matches to show (default 35, max 150)\"}},"
+        "\"max_results\":{\"type\":\"integer\",\"description\":\"Max matching lines to show (default 35, max 150)\"}},"
         "\"required\":[\"pattern\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"read_file\","
@@ -1101,7 +1102,8 @@ static void exec_list_dir(PrTools *t, const char *args_json, PrToolResult *res) 
     pr_buf_free(&path_arg);
 }
 
-/* Native recursive grep fallback + subprocess helper */
+#define PR_SEARCH_PIPE_BYTES 1048576u /* folder search: grep output kept in total */
+
 static bool run_capture_argv_ex(const char *const *argv, const char *cwd, int timeout_s,
                                 bool (*is_cancelled)(void *), void *cancel_ud,
                                 PrBuf *out, int *out_exit, size_t max_line_bytes) {
@@ -1137,7 +1139,7 @@ static bool run_capture_argv_ex(const char *const *argv, const char *cwd, int ti
     bool pipe_eof = false;
     int status = 0;
     char tmp[4096];
-    const size_t cap_bytes = (max_line_bytes > 0) ? 262144u : 131072u;
+    const size_t cap_bytes = (max_line_bytes > 0) ? PR_SEARCH_PIPE_BYTES : 131072u;
     size_t cur_line_len = 0;
     bool line_clipped = false;
 
@@ -1234,72 +1236,6 @@ static bool run_capture_argv(const char *const *argv, const char *cwd, int timeo
     return run_capture_argv_ex(argv, cwd, timeout_s, is_cancelled, cancel_ud, out, out_exit, 0);
 }
 
-static bool str_contains_ci(const char *hay, const char *ned) {
-    size_t nl = strlen(ned);
-    if (nl == 0) return true;
-    for (const char *h = hay; *h; h++) {
-        size_t i = 0;
-        while (i < nl && h[i] && tolower((unsigned char)h[i]) == tolower((unsigned char)ned[i])) i++;
-        if (i == nl) return true;
-    }
-    return false;
-}
-
-static void grep_walk(const char *base_real, const char *cur_abs, const char *pattern,
-                      bool ignore_case, PrBuf *out, int *matches, int max_matches) {
-    if (*matches >= max_matches) return;
-    struct stat st;
-    if (lstat(cur_abs, &st) != 0) return;
-    if (S_ISLNK(st.st_mode)) return;
-
-    if (S_ISDIR(st.st_mode)) {
-        DIR *d = opendir(cur_abs);
-        if (!d) return;
-        struct dirent *de;
-        while ((de = readdir(d)) != NULL && *matches < max_matches) {
-            if (de->d_name[0] == '.' && (strcmp(de->d_name, ".") == 0 ||
-                strcmp(de->d_name, "..") == 0 || strcmp(de->d_name, ".git") == 0)) continue;
-            if (strcmp(de->d_name, "build") == 0 || strcmp(de->d_name, "node_modules") == 0) continue;
-            char child[1400];
-            snprintf(child, sizeof(child), "%s/%s", cur_abs, de->d_name);
-            grep_walk(base_real, child, pattern, ignore_case, out, matches, max_matches);
-        }
-        closedir(d);
-        return;
-    }
-
-    if (!S_ISREG(st.st_mode) || st.st_size == 0 || st.st_size > 4 * 1024 * 1024) return;
-    size_t flen = 0;
-    char *data = read_entire_file(cur_abs, 2 * 1024 * 1024, &flen);
-    if (!data) return;
-    if (is_binary_sample(data, flen)) { free(data); return; }
-
-    size_t blen = strlen(base_real);
-    const char *rel = cur_abs;
-    if (strncmp(cur_abs, base_real, blen) == 0) {
-        rel = cur_abs + blen;
-        if (*rel == '/') rel++;
-    }
-
-    int line_no = 1;
-    char *p = data;
-    while (*p && *matches < max_matches) {
-        char *nl = strchr(p, '\n');
-        if (nl) *nl = '\0';
-        bool hit = ignore_case ? str_contains_ci(p, pattern) : (strstr(p, pattern) != NULL);
-        if (hit) {
-            size_t ll = strlen(p);
-            if (ll > 220) ll = 220;
-            pr_buf_printf(out, "%s:%d: %.*s\n", rel, line_no, (int)ll, p);
-            (*matches)++;
-        }
-        if (!nl) break;
-        p = nl + 1;
-        line_no++;
-    }
-    free(data);
-}
-
 /* Helper: load workspace file text (with on-demand pdftotext for PDFs) */
 static char *load_text_or_pdf(PrTools *t, const char *abs_p, size_t max_bytes, size_t *out_len, bool *out_binary) {
     if (out_binary) *out_binary = false;
@@ -1337,6 +1273,15 @@ static char *load_text_or_pdf(PrTools *t, const char *abs_p, size_t max_bytes, s
 static bool path_has_ext_ci(const char *path, const char *ext) {
     size_t pl = strlen(path), el = strlen(ext);
     return pl >= el && strcasecmp(path + pl - el, ext) == 0;
+}
+
+static bool is_code_path(const char *path) {
+    static const char *const EXTS[] = { ".c", ".h", ".m", ".mm", ".cpp", ".hpp", ".metal", ".py", ".js", ".ts",
+                                        ".tsx", ".rs", ".go", ".java", ".swift", ".sh" };
+    for (size_t i = 0; i < sizeof(EXTS) / sizeof(EXTS[0]); i++) {
+        if (path_has_ext_ci(path, EXTS[i])) return true;
+    }
+    return strcasecmp(path, "Makefile") == 0;
 }
 
 static void append_trimmed_snippet(PrBuf *out, const char *s, size_t len, size_t max_len) {
@@ -1435,15 +1380,7 @@ static void exec_file_map(PrTools *t, const char *args_json, PrToolResult *res) 
         p = nl + 1;
     }
 
-    bool is_code = path_has_ext_ci(norm_rel, ".c") || path_has_ext_ci(norm_rel, ".h") ||
-                   path_has_ext_ci(norm_rel, ".m") || path_has_ext_ci(norm_rel, ".mm") ||
-                   path_has_ext_ci(norm_rel, ".cpp") || path_has_ext_ci(norm_rel, ".hpp") ||
-                   path_has_ext_ci(norm_rel, ".metal") || path_has_ext_ci(norm_rel, ".py") ||
-                   path_has_ext_ci(norm_rel, ".js") || path_has_ext_ci(norm_rel, ".ts") ||
-                   path_has_ext_ci(norm_rel, ".tsx") || path_has_ext_ci(norm_rel, ".rs") ||
-                   path_has_ext_ci(norm_rel, ".go") || path_has_ext_ci(norm_rel, ".java") ||
-                   path_has_ext_ci(norm_rel, ".swift") || path_has_ext_ci(norm_rel, ".sh") ||
-                   strcasecmp(norm_rel, "Makefile") == 0;
+    bool is_code = is_code_path(norm_rel);
     bool is_csv  = path_has_ext_ci(norm_rel, ".csv") || path_has_ext_ci(norm_rel, ".tsv");
     bool is_struct = path_has_ext_ci(norm_rel, ".json") || path_has_ext_ci(norm_rel, ".jsonl") ||
                      path_has_ext_ci(norm_rel, ".yaml") || path_has_ext_ci(norm_rel, ".yml") ||
@@ -1795,19 +1732,6 @@ static void grep_single_file_smart(PrTools *t, const char *abs_p, const char *no
     free(content);
 }
 
-typedef struct {
-    char path[256];
-    int  total;
-    int  shown;
-} DirGrepFile;
-
-static int cmp_dir_grep_file_desc(const void *a, const void *b) {
-    const DirGrepFile *fa = (const DirGrepFile *)a;
-    const DirGrepFile *fb = (const DirGrepFile *)b;
-    if (fb->total != fa->total) return fb->total - fa->total;
-    return strcmp(fa->path, fb->path);
-}
-
 /* Parse `path:lineno:content` match lines from rg / BSD grep output. */
 static bool parse_grep_match_line(const char *line, size_t len,
                                   const char **out_path, size_t *out_plen, int *out_lineno) {
@@ -1831,126 +1755,429 @@ static bool parse_grep_match_line(const char *line, size_t len,
     return true;
 }
 
-static void format_dir_grep_output(const PrBuf *raw, const char *pat, int max_results, int per_file,
-                                   PrBuf *out, char *jump_path, size_t jump_cap, int *jump_line) {
-    if (!raw->data || raw->len == 0) {
-        pr_buf_printf(out, "No matches for '%s'.", pat);
-        return;
+/* ---------- Folder search: finds matching lines with grep, groups them into passages and puts the best first ---------- */
+
+#define PR_SEARCH_MAX_TERMS   24
+#define PR_SEARCH_PER_FILE    100      /* matching lines taken from one file */
+
+typedef struct {
+    const char *path;      /* into the raw grep output */
+    const char *text;
+    int         path_len, text_len;
+    int         line;
+    int         passage;
+} SearchHit;
+
+typedef struct {
+    int      first_hit, n_hits;   /* range in FolderSearch.hits */
+    int      line0, line1;
+    uint32_t terms;               /* alternatives of the pattern found in the matching lines */
+    uint32_t around;              /* and in the heading or path */
+    double   score;
+    PrBuf    heading;
+    PrBuf    text;
+} SearchPassage;
+
+typedef struct {
+    regex_t        terms[PR_SEARCH_MAX_TERMS];
+    int            n_terms;
+    PrBuf          raw;
+    SearchHit     *hits;
+    int            n_hits, cap_hits;
+    SearchPassage *passages;      /* best first */
+    int            n_passages, cap_passages;
+    bool           partial;       /* stopped early: there may be more matches */
+} FolderSearch;
+
+static void folder_search_free(FolderSearch *s) {
+    for (int i = 0; i < s->n_terms; i++) regfree(&s->terms[i]);
+    for (int i = 0; i < s->n_passages; i++) {
+        pr_buf_free(&s->passages[i].heading);
+        pr_buf_free(&s->passages[i].text);
     }
+    free(s->passages);
+    free(s->hits);
+    pr_buf_free(&s->raw);
+}
 
-    DirGrepFile files[256];
-    int n_files = 0;
-    int extra_files = 0;
-    int total_matches = 0;
-    int shown_matches = 0;
-    bool emitting = true;
-    const size_t grep_budget = PR_MAX_TOOL_CHARS - 900u;
+/* "(a|b)|c" -> "(a|b)", "c". A pattern that is one group is opened first: "(a|b)" -> "a", "b". */
+static void split_search_terms(FolderSearch *s, const char *pat, bool ignore_case) {
+    size_t n = strlen(pat);
+    for (int pass = 0; pass < 2; pass++) {
+        int depth = 0;
+        bool in_set = false, whole = n >= 2 && pat[0] == '(' && pat[1] != '?' && pat[n - 1] == ')';
+        size_t start = 0;
+        for (size_t i = 0; i <= n; i++) {
+            char c = (i < n) ? pat[i] : '|';
+            if (c == '\\' && i + 1 < n) { i++; continue; }
+            if (i < n && in_set) { if (c == ']') in_set = false; continue; }
+            if (c == '[') in_set = true;
+            else if (c == '(') depth++;
+            else if (c == ')') { depth--; if (depth == 0 && i + 1 < n) whole = false; }
+            if (pass == 0 || c != '|' || (depth > 0 && i < n)) continue;
+            size_t len = i - start;
+            if (len > 0 && s->n_terms < PR_SEARCH_MAX_TERMS) {
+                char *term = strndup(pat + start, len);
+                int flags = REG_EXTENDED | REG_ENHANCED | (ignore_case ? REG_ICASE : 0);
+                if (term && regcomp(&s->terms[s->n_terms], term, flags) == 0) s->n_terms++;
+                free(term);
+            }
+            start = i + 1;
+        }
+        if (pass == 0 && whole && depth == 0) { pat++; n -= 2; }
+    }
+}
 
-    const char *p = raw->data;
-    const char *end = raw->data + raw->len;
-    while (p < end) {
-        const char *nl = memchr(p, '\n', (size_t)(end - p));
-        size_t llen = nl ? (size_t)(nl - p) : (size_t)(end - p);
-        while (llen > 0 && p[llen - 1] == '\r') llen--;
+/* Which terms a line contains; out_off is where the first one starts. */
+static uint32_t match_search_terms(const FolderSearch *s, const char *line, size_t len, size_t *out_off) {
+    uint32_t found = 0;
+    size_t off = len;
+    char *z = strndup(line, len);
+    for (int i = 0; z && i < s->n_terms; i++) {
+        regmatch_t m;
+        if (regexec(&s->terms[i], z, 1, &m, 0) != 0) continue;
+        found |= 1u << i;
+        if ((size_t)m.rm_so < off) off = (size_t)m.rm_so;
+    }
+    free(z);
+    if (out_off) *out_off = (off < len) ? off : 0;
+    return found;
+}
 
-        const char *fpath = NULL;
-        size_t fplen = 0;
-        int lineno = 0;
-        if (parse_grep_match_line(p, llen, &fpath, &fplen, &lineno)) {
-            total_matches++;
-            if (total_matches == 1 && jump_path && jump_cap > 0 && fplen < jump_cap) {
-                memcpy(jump_path, fpath, fplen);
-                jump_path[fplen] = '\0';
-                if (jump_line) *jump_line = lineno;
-            }
-            int fidx = -1;
-            for (int i = 0; i < n_files; i++) {
-                if (strlen(files[i].path) == fplen && memcmp(files[i].path, fpath, fplen) == 0) {
-                    fidx = i;
-                    break;
-                }
-            }
-            if (fidx < 0) {
-                if (n_files < 256) {
-                    fidx = n_files++;
-                    size_t cp = (fplen < sizeof(files[fidx].path) - 1) ? fplen : (sizeof(files[fidx].path) - 1);
-                    memcpy(files[fidx].path, fpath, cp);
-                    files[fidx].path[cp] = '\0';
-                    files[fidx].total = 0;
-                    files[fidx].shown = 0;
-                } else {
-                    extra_files++;
-                }
-            }
-            if (fidx >= 0) files[fidx].total++;
+/* Keeps the indentation; a long line is cut to the part around the match. */
+static void append_line_around(PrBuf *out, const char *s, size_t len, size_t match_off, size_t max_len) {
+    size_t from = (len > max_len && match_off > max_len / 2) ? match_off - max_len / 2 : 0;
+    while (from < len && ((unsigned char)s[from] & 0xC0u) == 0x80u) from++;
+    size_t n = (len - from > max_len) ? max_len : len - from;
+    while (n > 0 && from + n < len && ((unsigned char)s[from + n] & 0xC0u) == 0x80u) n--;
+    if (from > 0) pr_buf_puts(out, "...");
+    pr_buf_append(out, s + from, n);
+    if (from + n < len) pr_buf_puts(out, "...");
+}
 
-            if (shown_matches < max_results && out->len < grep_budget) {
-                const char *emit = p;
-                size_t elen = llen;
-                if (elen >= 2 && emit[0] == '.' && emit[1] == '/') { emit += 2; elen -= 2; }
-                pr_buf_append(out, emit, elen);
-                pr_buf_append(out, "\n", 1);
-                shown_matches++;
-                if (fidx >= 0) files[fidx].shown++;
-                emitting = true;
-            } else {
-                emitting = false;
+static int cmp_search_hit(const void *a, const void *b) {
+    const SearchHit *x = a, *y = b;
+    int n = (x->path_len < y->path_len) ? x->path_len : y->path_len;
+    int c = memcmp(x->path, y->path, (size_t)n);
+    if (c == 0) c = x->path_len - y->path_len;
+    return c ? c : (x->line - y->line);
+}
+
+static int cmp_search_passage(const void *a, const void *b) {
+    const SearchPassage *x = a, *y = b;
+    if (x->score != y->score) return (x->score < y->score) ? 1 : -1;
+    return x->first_hit - y->first_hit;
+}
+
+static bool same_search_file(const SearchHit *a, const SearchHit *b) {
+    return a->path_len == b->path_len && memcmp(a->path, b->path, (size_t)a->path_len) == 0;
+}
+
+/* Cuts one file into passages and keeps those with a match. hits[h0..h1) are the matches of this file, by line.
+ * A passage is a Markdown section or a block of code, at most 24 lines; longer ones are split at blank lines. */
+static bool add_file_passages(FolderSearch *s, int h0, int h1, const char *content, size_t clen, uint32_t in_path) {
+    char path[512];
+    snprintf(path, sizeof(path), "%.*s", s->hits[h0].path_len, s->hits[h0].path);
+    bool md = path_has_ext_ci(path, ".md"), code = is_code_path(path);
+    bool fenced = false;
+    const char *head = NULL, *next_head = NULL;
+    size_t head_len = 0, next_head_len = 0;
+    const char *p = content, *end = content ? content + clen : NULL;
+    int line = 1, h = h0;
+
+    while (h < h1) {
+        /* One passage: lines [line..last], text [p..q) */
+        const char *q = p;
+        int last = line - 1;
+        size_t bytes = 0;
+        bool prev_blank = false;
+        while (q && q < end) {
+            const char *nl = memchr(q, '\n', (size_t)(end - q));
+            size_t len = (size_t)((nl ? nl : end) - q);
+            bool blank = strspn(q, " \t\r") >= len;
+            bool starts = false;
+            if (md && len >= 3 && memcmp(q, "```", 3) == 0) fenced = !fenced;
+            else if (md && !fenced && q[0] == '#' && q[strspn(q, "#")] == ' ') starts = true;
+            else if (code && (isalpha((unsigned char)q[0]) || q[0] == '_')) starts = last < line || prev_blank;
+            int n = last - line + 1;
+            if (n > 0 && ((starts && (md || n >= 4)) || n >= 24 || bytes > 1500 || (n >= 12 && prev_blank))) {
+                if (md && len >= 3 && memcmp(q, "```", 3) == 0) fenced = !fenced; /* read again by the next passage */
+                break;
             }
-        } else if (llen > 0 && emitting && shown_matches < max_results && out->len < grep_budget) {
-            /* Context line (`path-lineno-text`) or hunk separator `--` */
-            const char *emit = p;
-            size_t elen = llen;
-            if (elen >= 2 && emit[0] == '.' && emit[1] == '/') { emit += 2; elen -= 2; }
-            pr_buf_append(out, emit, elen);
-            pr_buf_append(out, "\n", 1);
+            if (starts) { next_head = q; next_head_len = len; if (n == 0) { head = q; head_len = len; } }
+            bytes += (len > 400) ? 400 : len;
+            prev_blank = blank;
+            last++;
+            q = nl ? nl + 1 : end;
+        }
+        bool from_file = last >= line;
+        if (from_file && s->hits[h].line > last) {
+            p = q; line = last + 1;
+            if (next_head) { head = next_head; head_len = next_head_len; }
+            continue;
         }
 
+        if (s->n_passages == s->cap_passages) {
+            int cap = s->cap_passages ? s->cap_passages * 2 : 64;
+            SearchPassage *np = realloc(s->passages, (size_t)cap * sizeof(*np));
+            if (!np) return false;
+            s->passages = np; s->cap_passages = cap;
+        }
+        SearchPassage *ps = &s->passages[s->n_passages];
+        memset(ps, 0, sizeof(*ps));
+        ps->first_hit = h;
+        ps->around = in_path;
+        ps->line0 = ps->line1 = s->hits[h].line;
+        if (!from_file) { /* file too big, or changed since grep read it: the line alone */
+            ps->terms = match_search_terms(s, s->hits[h].text, (size_t)s->hits[h].text_len, NULL);
+            pr_buf_printf(&ps->text, "L%d: %.*s\n", s->hits[h].line, s->hits[h].text_len, s->hits[h].text);
+            s->hits[h++].passage = s->n_passages;
+            ps->n_hits = 1;
+            s->n_passages++;
+            continue;
+        }
+        if (head) {
+            ps->around |= match_search_terms(s, head, head_len, NULL);
+            if (head < p) append_trimmed_snippet(&ps->heading, head, head_len, 100);
+        }
+        const char *l = p;
+        int shown0 = 0;
+        for (int ln = line; ln <= last; ln++) {
+            const char *nl = memchr(l, '\n', (size_t)(end - l));
+            size_t len = (size_t)((nl ? nl : end) - l);
+            while (len > 0 && l[len - 1] == '\r') len--;
+            size_t off = 0;
+            bool hit = h < h1 && s->hits[h].line == ln;
+            if (hit) {
+                ps->terms |= match_search_terms(s, l, len, &off);
+                s->hits[h++].passage = s->n_passages;
+                ps->n_hits++;
+            }
+            if (strspn(l, " \t\r") < len) {
+                pr_buf_printf(&ps->text, "L%d: ", ln);
+                append_line_around(&ps->text, l, len, off, 400);
+                pr_buf_append(&ps->text, "\n", 1);
+                if (!shown0) shown0 = ln;
+                ps->line1 = ln;
+            }
+            l = nl ? nl + 1 : end;
+        }
+        ps->line0 = shown0 ? shown0 : line;
+        s->n_passages++;
+        p = q; line = last + 1;
+        if (next_head) { head = next_head; head_len = next_head_len; }
+    }
+    return true;
+}
+
+/* A term counts more the fewer passages contain it, so "ROCm" outweighs "the". */
+static void rank_passages(FolderSearch *s) {
+    double weight[PR_SEARCH_MAX_TERMS];
+    for (int t = 0; t < s->n_terms; t++) {
+        int df = 0;
+        for (int i = 0; i < s->n_passages; i++) df += (s->passages[i].terms >> t) & 1u;
+        weight[t] = log(1.0 + (double)s->n_passages / (df + 0.5));
+    }
+    for (int i = 0; i < s->n_passages; i++) {
+        SearchPassage *p = &s->passages[i];
+        p->score = 0.05 * ((p->n_hits < 6) ? p->n_hits : 6);
+        for (int t = 0; t < s->n_terms; t++) {
+            if ((p->terms >> t) & 1u) p->score += weight[t];
+            if ((p->around >> t) & 1u) p->score += 0.5 * weight[t];
+        }
+    }
+    qsort(s->passages, (size_t)s->n_passages, sizeof(*s->passages), cmp_search_passage);
+}
+
+/* False: out of memory. No hits: s->raw holds what grep printed, if anything. */
+static bool folder_search(PrTools *t, const char *pat, bool ignore_case, const char *rel, const char *glob,
+                          FolderSearch *s) {
+    memset(s, 0, sizeof(*s));
+    const char *rg_bin = NULL;
+    if (access("/opt/homebrew/bin/rg", X_OK) == 0) rg_bin = "/opt/homebrew/bin/rg";
+    else if (access("/usr/local/bin/rg", X_OK) == 0) rg_bin = "/usr/local/bin/rg";
+
+    bool icase = ignore_case;
+    const char *bare = strip_pcre_inline_flags(pat, &icase);
+    char per_file[16], glob_flag[280];
+    snprintf(per_file, sizeof(per_file), "%d", PR_SEARCH_PER_FILE);
+    bool has_glob = glob && glob[0];
+    const char *argv[22];
+    int ac = 0;
+    if (rg_bin) {
+        argv[ac++] = rg_bin;
+        argv[ac++] = "--no-heading";
+        argv[ac++] = "--with-filename";
+        argv[ac++] = "--line-number";
+        argv[ac++] = "--color=never";
+        argv[ac++] = "--max-count";
+        argv[ac++] = per_file;
+        if (has_glob) { argv[ac++] = "-g"; argv[ac++] = glob; }
+    } else {
+        argv[ac++] = "/usr/bin/grep";
+        argv[ac++] = "-rnEI";
+        argv[ac++] = "-m";
+        argv[ac++] = per_file;
+        argv[ac++] = "--exclude-dir=.git";
+        argv[ac++] = "--exclude-dir=build";
+        argv[ac++] = "--exclude-dir=weights";
+        if (has_glob) {
+            if (glob[0] == '!' && glob[1]) snprintf(glob_flag, sizeof(glob_flag), "--exclude=%s", glob + 1);
+            else                           snprintf(glob_flag, sizeof(glob_flag), "--include=%s", glob);
+            argv[ac++] = glob_flag;
+        }
+    }
+    if (icase) argv[ac++] = "-i";
+    argv[ac++] = "--";
+    argv[ac++] = bare;
+    argv[ac++] = rel[0] ? rel : ".";
+    argv[ac] = NULL;
+
+    int ec = 0;
+    s->partial = !run_capture_argv_ex(argv, t->workspace_real, 12, t->is_cancelled, t->cancel_ud, &s->raw, &ec, 240u) ||
+                 s->raw.len >= PR_SEARCH_PIPE_BYTES;
+    if (!s->raw.data) return true;
+
+    const char *end = s->raw.data + s->raw.len;
+    for (const char *p = s->raw.data; p < end; ) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t len = (size_t)((nl ? nl : end) - p), plen = 0;
+        const char *path = NULL;
+        int line = 0;
+        if (parse_grep_match_line(p, len, &path, &plen, &line)) {
+            if (s->n_hits == s->cap_hits) {
+                int cap = s->cap_hits ? s->cap_hits * 2 : 256;
+                SearchHit *nh = realloc(s->hits, (size_t)cap * sizeof(*nh));
+                if (!nh) return false;
+                s->hits = nh; s->cap_hits = cap;
+            }
+            const char *text = memchr(path + plen + 1, ':', (size_t)(p + len - (path + plen + 1))) + 1;
+            s->hits[s->n_hits++] = (SearchHit){ .path = path, .path_len = (int)plen, .line = line,
+                                                .text = text, .text_len = (int)(p + len - text) };
+        }
         if (!nl) break;
         p = nl + 1;
     }
+    if (s->n_hits == 0) return true;
+    qsort(s->hits, (size_t)s->n_hits, sizeof(*s->hits), cmp_search_hit);
+    split_search_terms(s, bare, icase);
 
-    if (total_matches == 0) {
-        /* Pass through stderr / regex errors if any, otherwise report clean zero-match */
-        size_t cp = (raw->len < 1500) ? raw->len : 1500;
-        pr_buf_append(out, raw->data, cp);
-        return;
+    size_t loaded = 0;
+    for (int h0 = 0, h1; h0 < s->n_hits; h0 = h1) {
+        for (h1 = h0 + 1; h1 < s->n_hits && same_search_file(&s->hits[h0], &s->hits[h1]); h1++) {}
+        char abs_p[1400];
+        snprintf(abs_p, sizeof(abs_p), "%s/%.*s", t->workspace_real, s->hits[h0].path_len, s->hits[h0].path);
+        struct stat st;
+        size_t clen = 0;
+        char *content = NULL;
+        if (stat(abs_p, &st) == 0 && S_ISREG(st.st_mode) && st.st_size <= 2 * 1024 * 1024 && loaded < 64u * 1024 * 1024) {
+            content = read_entire_file(abs_p, 2 * 1024 * 1024, &clen);
+            loaded += clen;
+        }
+        uint32_t in_path = match_search_terms(s, s->hits[h0].path, (size_t)s->hits[h0].path_len, NULL);
+        bool ok = add_file_passages(s, h0, h1, content, clen, in_path);
+        free(content);
+        if (!ok) return false;
     }
+    rank_passages(s);
+    return true;
+}
 
-    bool any_per_file_cap = false;
-    DirGrepFile more_list[256];
-    int n_more = 0;
-    for (int i = 0; i < n_files; i++) {
-        if (files[i].total >= per_file) any_per_file_cap = true;
-        if (files[i].total > files[i].shown || files[i].total >= per_file) {
-            more_list[n_more++] = files[i];
+typedef struct {
+    const SearchHit *hit;
+    int total, shown;
+} SearchFileCount;
+
+static int cmp_search_file_left(const void *a, const void *b) {
+    const SearchFileCount *x = a, *y = b;
+    int lx = x->total - x->shown, ly = y->total - y->shown;
+    return (lx != ly) ? (ly - lx) : cmp_search_hit(x->hit, y->hit);
+}
+
+/* The best passages in full, then single lines of the next ones, then which files have more. */
+static void format_folder_search(const FolderSearch *s, int max_results, PrBuf *out) {
+    const size_t passage_budget = 4500, total_budget = 6500;
+    int shown = 0, full = 0;
+    bool *hit_shown = calloc((size_t)s->n_hits, sizeof(bool));
+    if (!hit_shown) { pr_buf_puts(out, "Error: out of memory."); return; }
+
+    for (; full < s->n_passages && full < 5 && shown < max_results; full++) {
+        const SearchPassage *p = &s->passages[full];
+        if (full > 0 && (p->score < 0.4 * s->passages[0].score || out->len + p->text.len > passage_budget)) break;
+        const SearchHit *h = &s->hits[p->first_hit];
+        pr_buf_printf(out, "== %.*s L%d-L%d", h->path_len, h->path, p->line0, p->line1);
+        if (p->heading.len) pr_buf_printf(out, " (in: %s)", p->heading.data);
+        pr_buf_printf(out, "\n%s", p->text.data ? p->text.data : "");
+        for (int i = 0; i < p->n_hits; i++) hit_shown[p->first_hit + i] = true;
+        shown += p->n_hits;
+    }
+    bool titled = false;
+    for (int i = full; i < s->n_passages && shown < max_results && out->len < total_budget; i++) {
+        const SearchPassage *p = &s->passages[i];
+        for (int k = 0; k < p->n_hits && shown < max_results && out->len < total_budget; k++) {
+            const SearchHit *h = &s->hits[p->first_hit + k];
+            if (!titled) pr_buf_puts(out, "== Other matching lines\n");
+            titled = true;
+            pr_buf_printf(out, "%.*s:%d: ", h->path_len, h->path, h->line);
+            append_trimmed_snippet(out, h->text, (size_t)h->text_len, 160);
+            pr_buf_append(out, "\n", 1);
+            hit_shown[p->first_hit + k] = true;
+            shown++;
         }
     }
 
-    if (total_matches > shown_matches || any_per_file_cap || extra_files > 0) {
-        if (n_more > 1) qsort(more_list, (size_t)n_more, sizeof(DirGrepFile), cmp_dir_grep_file_desc);
-        pr_buf_printf(out, "[Showing %d of %d%s matches across %d%s file%s (max %d/file).",
-                      shown_matches, total_matches, any_per_file_cap ? "+" : "",
-                      n_files + extra_files, extra_files > 0 ? "+" : "",
-                      (n_files + extra_files == 1) ? "" : "s", per_file);
-        if (n_more > 0) {
-            pr_buf_puts(out, " More in: ");
-            int lim = (n_more < 10) ? n_more : 10;
-            for (int i = 0; i < lim; i++) {
-                if (i > 0) pr_buf_puts(out, ", ");
-                pr_buf_printf(out, "%s (%d%s)", more_list[i].path, more_list[i].total,
-                              more_list[i].total >= per_file ? "+" : "");
-            }
-            if (n_more > lim || extra_files > 0) {
-                pr_buf_printf(out, ", +%d more", (n_more - lim) + extra_files);
-            }
-            pr_buf_puts(out, ".");
-        }
-        pr_buf_puts(out, " Narrow with path= or glob= (e.g. glob=\"*.md\").]");
-    } else {
-        pr_buf_printf(out, "[%d match%s across %d file%s]",
-                      total_matches, total_matches == 1 ? "" : "es",
-                      n_files, n_files == 1 ? "" : "s");
+    SearchFileCount *files = calloc((size_t)s->n_hits, sizeof(*files));
+    int n_files = 0;
+    bool capped = s->partial;
+    for (int i = 0; files && i < s->n_hits; i++) {
+        if (i == 0 || !same_search_file(&s->hits[i - 1], &s->hits[i])) files[n_files++].hit = &s->hits[i];
+        files[n_files - 1].total++;
+        files[n_files - 1].shown += hit_shown[i];
+        if (files[n_files - 1].total >= PR_SEARCH_PER_FILE) capped = true;
     }
+    pr_buf_printf(out, "[Showing %d of %d%s matching line%s in %d file%s, best first.", shown, s->n_hits, capped ? "+" : "",
+                  s->n_hits == 1 ? "" : "s", n_files, n_files == 1 ? "" : "s");
+    if (shown < s->n_hits && files) {
+        qsort(files, (size_t)n_files, sizeof(*files), cmp_search_file_left);
+        pr_buf_puts(out, " More in:");
+        int i = 0;
+        for (; i < n_files && i < 10 && files[i].total > files[i].shown; i++) {
+            pr_buf_printf(out, "%s %.*s (%d)", i ? "," : "", files[i].hit->path_len, files[i].hit->path,
+                          files[i].total - files[i].shown);
+        }
+        int rest = 0;
+        for (; i < n_files; i++) rest += files[i].total > files[i].shown;
+        if (rest > 0) pr_buf_printf(out, ", +%d more files", rest);
+        pr_buf_puts(out, ".");
+    }
+    if (s->partial) pr_buf_puts(out, " The search was stopped early, so matches may be missing: narrow it with path= or glob=.");
+    pr_buf_puts(out, "]");
+    free(files);
+    free(hit_shown);
+}
+
+int pr_tools_search(PrTools *t, const char *pattern, PrSearchHit *out, int max_hits) {
+    FolderSearch s;
+    int n = 0;
+    if (!strip_pcre_inline_flags(pattern, NULL)[0]) return 0;
+    if (folder_search(t, pattern, true, "", NULL, &s)) {
+        for (int i = 0; i < s.n_passages; i++) {
+            for (int k = 0; k < s.passages[i].n_hits && n < max_hits; k++) {
+                const SearchHit *h = &s.hits[s.passages[i].first_hit + k];
+                PrSearchHit *o = &out[n];
+                if ((size_t)h->path_len >= sizeof(o->rel)) continue;
+                snprintf(o->rel, sizeof(o->rel), "%.*s", h->path_len, h->path);
+                o->line = h->line;
+                PrBuf text = {0};
+                append_trimmed_snippet(&text, h->text, (size_t)h->text_len, sizeof(o->text) - 4);
+                snprintf(o->text, sizeof(o->text), "%s", text.data ? text.data : "");
+                pr_buf_free(&text);
+                n++;
+            }
+        }
+    }
+    folder_search_free(&s);
+    return n;
 }
 
 static void exec_grep(PrTools *t, const char *args_json, PrToolResult *res) {
@@ -2003,88 +2230,21 @@ static void exec_grep(PrTools *t, const char *args_json, PrToolResult *res) {
         goto done;
     }
 
-    /* Directory search: ripgrep first, else macOS /usr/bin/grep -rnEI, else native walker.
-     * Cap per-file matches (<=10) and trim long lines on the pipe so 1 noisy HTML/JSON file
-     * never starves the rest of the workspace. */
-    const char *rg_bin = NULL;
-    if (access("/opt/homebrew/bin/rg", X_OK) == 0) rg_bin = "/opt/homebrew/bin/rg";
-    else if (access("/usr/local/bin/rg", X_OK) == 0) rg_bin = "/usr/local/bin/rg";
-
-    int per_file = (max_results < 10) ? max_results : 10;
-    char per_file_arg[32], ctx_arg[16];
-    snprintf(per_file_arg, sizeof(per_file_arg), "%d", per_file);
-    snprintf(ctx_arg, sizeof(ctx_arg), "%d", context);
-
-    PrBuf raw_out = {0};
-    if (rg_bin) {
-        const char *argv[24];
-        int ac = 0;
-        argv[ac++] = rg_bin;
-        argv[ac++] = "--no-heading";
-        argv[ac++] = "--line-number";
-        argv[ac++] = "--color=never";
-        argv[ac++] = "--max-columns";
-        argv[ac++] = "220";
-        argv[ac++] = "--max-columns-preview";
-        argv[ac++] = "--max-count";
-        argv[ac++] = per_file_arg;
-        if (glob_arg.data && glob_arg.data[0]) {
-            argv[ac++] = "-g";
-            argv[ac++] = glob_arg.data;
-        }
-        if (context > 0) { argv[ac++] = "-C"; argv[ac++] = ctx_arg; }
-        if (ignore_case) argv[ac++] = "-i";
-        argv[ac++] = "--";
-        argv[ac++] = pat.data;
-        argv[ac++] = norm_rel[0] ? norm_rel : ".";
-        argv[ac] = NULL;
-
-        int ec = 0;
-        run_capture_argv_ex(argv, t->workspace_real, 12, t->is_cancelled, t->cancel_ud, &raw_out, &ec, 240u);
-        res->ok = true;
-    } else if (access("/usr/bin/grep", X_OK) == 0) {
-        bool eff_icase = ignore_case;
-        const char *eff_pat = strip_pcre_inline_flags(pat.data, &eff_icase);
-        char glob_flag[280] = {0};
-        const char *argv[22];
-        int ac = 0;
-        argv[ac++] = "/usr/bin/grep";
-        argv[ac++] = "-rnEI";
-        argv[ac++] = "-m";
-        argv[ac++] = per_file_arg;
-        if (context > 0) { argv[ac++] = "-C"; argv[ac++] = ctx_arg; }
-        argv[ac++] = "--exclude-dir=.git";
-        argv[ac++] = "--exclude-dir=build";
-        argv[ac++] = "--exclude-dir=weights";
-        if (glob_arg.data && glob_arg.data[0]) {
-            if (glob_arg.data[0] == '!' && glob_arg.data[1]) {
-                snprintf(glob_flag, sizeof(glob_flag), "--exclude=%s", glob_arg.data + 1);
-            } else {
-                snprintf(glob_flag, sizeof(glob_flag), "--include=%s", glob_arg.data);
-            }
-            argv[ac++] = glob_flag;
-        }
-        if (eff_icase) argv[ac++] = "-i";
-        argv[ac++] = "--";
-        argv[ac++] = eff_pat;
-        argv[ac++] = norm_rel[0] ? norm_rel : ".";
-        argv[ac] = NULL;
-
-        int ec = 0;
-        run_capture_argv_ex(argv, t->workspace_real, 12, t->is_cancelled, t->cancel_ud, &raw_out, &ec, 240u);
-        res->ok = true;
+    FolderSearch s;
+    res->ok = folder_search(t, pat.data, ignore_case, norm_rel, glob_arg.data, &s);
+    if (!res->ok) {
+        pr_buf_puts(&res->output, "Error: out of memory.");
+    } else if (s.n_hits > 0) {
+        format_folder_search(&s, max_results, &res->output);
+        const SearchHit *best = &s.hits[s.passages[0].first_hit];
+        snprintf(res->jump_path, sizeof(res->jump_path), "%.*s", best->path_len, best->path);
+        res->jump_line = best->line;
+    } else if (s.raw.len > 0) { /* what grep complained about, e.g. a broken pattern */
+        pr_buf_append(&res->output, s.raw.data, (s.raw.len < 1500) ? s.raw.len : 1500);
     } else {
-        int matches = 0;
-        bool eff_icase = ignore_case;
-        const char *eff_pat = strip_pcre_inline_flags(pat.data, &eff_icase);
-        grep_walk(t->workspace_real, abs_p, eff_pat, eff_icase, &raw_out, &matches, max_results);
-        res->ok = true;
+        pr_buf_printf(&res->output, "No matches for '%s'.", pat.data);
     }
-
-    format_dir_grep_output(&raw_out, pat.data, max_results, per_file,
-                           &res->output, res->jump_path, sizeof(res->jump_path), &res->jump_line);
-    pr_buf_free(&raw_out);
-
+    folder_search_free(&s);
     snprintf(res->summary, sizeof(res->summary), "grep \"%s\"%s%s",
              pat.data, norm_rel[0] ? " in " : "", norm_rel);
 

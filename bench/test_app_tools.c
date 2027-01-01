@@ -272,7 +272,7 @@ int main(void) {
     pr_tool_result_free(&r);
 
     exec_helper(&tools, "grep", "{\"pattern\":\"gamma\"}", &r);
-    assert(r.ok && strstr(r.output.data, "sub/demo.txt:3:") != NULL);
+    assert(r.ok && strstr(r.output.data, "== sub/demo.txt L") != NULL && strstr(r.output.data, "\nL3: ") != NULL);
     pr_tool_result_free(&r);
     printf("[OK] write_file, list_dir, grep\n");
 
@@ -1032,7 +1032,7 @@ int main(void) {
          * and must include per-file summary footer */
         exec_helper(&tools, "grep", "{\"pattern\":\"NEEDLE_TOKEN\",\"path\":\"grep_box\",\"max_results\":12}", &r);
         assert(r.ok && !r.truncated);
-        assert(strstr(r.output.data, "Showing 12 of") != NULL);
+        assert(strstr(r.output.data, "best first") != NULL);
         assert(strstr(r.output.data, "More in:") != NULL);
         assert(strstr(r.output.data, "note_") != NULL);
         pr_tool_result_free(&r);
@@ -1061,7 +1061,59 @@ int main(void) {
         assert(r.ok && strstr(r.output.data, "NEEDLE_TOKEN") != NULL);
         pr_tool_result_free(&r);
 
-        printf("[OK] directory grep (line-trim pipe, per-file/global caps, glob filter, (?i) parity)\n");
+        printf("[OK] directory grep (long lines, output budget, glob filter, (?i) parity)\n");
+    }
+
+    /* 21b. Folder search puts the best passage first and shows it whole, however late it comes in its file */
+    {
+        char sdir[512], spath[600];
+        snprintf(sdir, sizeof(sdir), "%s/rank_box", tmp_dir);
+        mkdir(sdir, 0755);
+        for (int fi = 0; fi < 5; fi++) {
+            snprintf(spath, sizeof(spath), "%s/%c_common.md", sdir, 'a' + fi);
+            FILE *sf = fopen(spath, "wb");
+            assert(sf != NULL);
+            for (int k = 0; k < 30; k++) fprintf(sf, "Flash is mentioned here, row %d.\n\n", k);
+            if (fi == 3) {
+                fprintf(sf, "## Limits\n\nThis part has no searched word.\nVision on Flash does not work with ROCm,\n"
+                            "but text does.\n\n```sh\n# ROCm comment, not a heading\n```\n\n## Next\n\nUnrelated.\n");
+            }
+            fclose(sf);
+        }
+        snprintf(spath, sizeof(spath), "%s/engine.c", sdir);
+        FILE *sf = fopen(spath, "wb");
+        assert(sf != NULL);
+        fprintf(sf, "int other(void) {\n    return 1;\n}\n\nint grow_cache(int n) {\n    int room = 3;\n"
+                    "    if (n > room)\n        return 0;\n    return n;\n}\n\nint last(void) {\n    return 2;\n}\n");
+        fclose(sf);
+
+        exec_helper(&tools, "grep", "{\"pattern\":\"Flash|ROCm\",\"path\":\"rank_box\"}", &r);
+        assert(r.ok && !r.truncated);
+        assert(strncmp(r.output.data, "== rank_box/d_common.md L61-L69\nL61: ## Limits\nL63: This part has no searched word.\n", 81) == 0);
+        assert(strstr(r.output.data, "L65: but text does.\n") != NULL);
+        assert(strstr(r.output.data, "L68: # ROCm comment, not a heading\n") != NULL);
+        assert(strcmp(r.jump_path, "rank_box/d_common.md") == 0 && r.jump_line == 64);
+        assert(strstr(r.output.data, "== Other matching lines") != NULL);
+        assert(strstr(r.output.data, " of 152 matching lines in 5 files, best first. More in:") != NULL);
+        pr_tool_result_free(&r);
+
+        /* Code: the whole function with its indentation. A group around all alternatives is opened. */
+        exec_helper(&tools, "grep", "{\"pattern\":\"(room|nothing_like_this)\",\"path\":\"rank_box\"}", &r);
+        assert(r.ok && strstr(r.output.data, "== rank_box/engine.c L5-L10\nL5: int grow_cache(int n) {\nL6:     int room = 3;\n") != NULL);
+        assert(strstr(r.output.data, "L10: }\n[Showing 2 of 2") != NULL);
+        pr_tool_result_free(&r);
+
+        exec_helper(&tools, "grep", "{\"pattern\":\"(unclosed\",\"path\":\"rank_box\"}", &r);
+        assert(strstr(r.output.data, "parentheses") != NULL);
+        pr_tool_result_free(&r);
+
+        /* The search box of the app uses the same order */
+        PrSearchHit sh[8];
+        int ns = pr_tools_search(&tools, "Flash|ROCm", sh, 8);
+        assert(ns == 8 && strcmp(sh[0].rel, "rank_box/d_common.md") == 0 && sh[0].line == 64);
+        assert(strncmp(sh[0].text, "Vision on Flash", 15) == 0);
+        assert(pr_tools_search(&tools, "(?i)", sh, 8) == 0);
+        printf("[OK] folder search: best passage first, whole function or section, same order in the search box\n");
     }
 
     /* 22. Data-loss, security & functional regression suite (#1, #3, #4, #7, #9, #10, #11, #12) */

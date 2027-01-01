@@ -220,46 +220,7 @@ void pr_app_run_search(PrApp *app, const char *query) {
     app->search_ran = true;
     if (!query || !query[0]) return;
 
-    PrToolCall tc = {0};
-    snprintf(tc.name, sizeof(tc.name), "grep");
-    pr_buf_puts(&tc.args_json, "{\"pattern\":");
-    pr_buf_json_str(&tc.args_json, query, strlen(query));
-    pr_buf_puts(&tc.args_json, "}");
-    tc.complete = true;
-
-    PrToolResult res;
-    pr_tools_execute(&app->ipc.tools, &tc, &res);
-    pr_tool_call_free(&tc);
-
-    if (res.ok && res.output.data) {
-        const char *p = res.output.data;
-        while (*p && app->n_search_hits < PR_MAX_SEARCH_HITS) {
-            const char *nl = strchr(p, '\n');
-            size_t ll = nl ? (size_t)(nl - p) : strlen(p);
-            const char *c1 = memchr(p, ':', ll);
-            if (c1) {
-                const char *c2 = memchr(c1 + 1, ':', (size_t)((p + ll) - (c1 + 1)));
-                if (c2) {
-                    int ln = atoi(c1 + 1);
-                    if (ln > 0 && (size_t)(c1 - p) < sizeof(app->search_hits[0].rel)) {
-                        PrSearchHit *h = &app->search_hits[app->n_search_hits++];
-                        memcpy(h->rel, p, (size_t)(c1 - p));
-                        h->rel[c1 - p] = '\0';
-                        h->line = ln;
-                        const char *tx = c2 + 1;
-                        while (tx < p + ll && (*tx == ' ' || *tx == '\t')) tx++;
-                        size_t tl = (size_t)((p + ll) - tx);
-                        if (tl >= sizeof(h->text)) tl = sizeof(h->text) - 1;
-                        memcpy(h->text, tx, tl);
-                        h->text[tl] = '\0';
-                    }
-                }
-            }
-            if (!nl) break;
-            p = nl + 1;
-        }
-    }
-    pr_tool_result_free(&res);
+    app->n_search_hits = pr_tools_search(&app->ipc.tools, query, app->search_hits, PR_MAX_SEARCH_HITS);
 }
 
 static bool has_ext_ci(const char *path, const char *ext) {

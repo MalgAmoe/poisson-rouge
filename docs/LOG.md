@@ -308,3 +308,21 @@ Slower when nothing changed, because the list is now read with every first messa
 | After | `2/2` | `350 s`, `334 s` | `21`, `21` |
 
 In the failed run Nano read the same files again and again and never wrote the result. The old code removed earlier tool results in the middle of the task to make room; that step is gone.
+
+### M12 — Folder Search Shows the Best Passages First (Real 95.2B)
+
+The old `grep` over a folder took the first 10 matching lines of each file and showed 35 in file order, so a later answer never appeared. Now matches are grouped into passages (a Markdown section, a function), ranked, and the best are shown whole.
+
+Without the model, 14 searches Nano had made, with 18 places that hold an answer: `10/18` shown before, `15/18` after; average result `2.7 KB` before, `4.4 KB` after.
+
+With Nano: 20 Markdown files (`152 KB`), 12 questions, new chat each, `T=0`, effort `low`, `--max-seq 65536`, one run per version.
+
+| | Before | After |
+| --- | --- | --- |
+| Right answers | `12/12` | `12/12` |
+| Median time | `70 s` | `55 s` |
+| 11 questions without "list all machines" | `757 s` | `712 s` |
+| "List all machines" | `1,033 s` | `1,024 s` |
+| Tool calls | `95` | `95` |
+
+The time difference is small enough to be chance. "List all machines" used the limit of 48 tool calls both times. After the change `12,170` of the `18,870` tokens Nano wrote were thinking, so writing, not searching, takes most of the time.

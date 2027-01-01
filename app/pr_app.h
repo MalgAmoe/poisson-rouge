@@ -76,12 +76,6 @@ typedef enum {
 } PrDropTargetKind;
 
 typedef struct {
-    char rel[256];
-    int  line;
-    char text[160];
-} PrSearchHit;
-
-typedef struct {
     const char *workspace_root;
     const char *sock_path;
     bool        auto_connect;
