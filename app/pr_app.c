@@ -29,6 +29,17 @@ static const char *VIEW_LABELS[VIEW_COUNT] = {
 
 /* ---------- Workspace Collapsible Tree Scanning ---------- */
 
+/* Makes room for one more item. Returns false when out of memory; the list stays as it was. */
+static bool grow(void **items, int *cap, int n, size_t item_size) {
+    if (n < *cap) return true;
+    int ncap = *cap ? *cap * 2 : 64;
+    void *p = realloc(*items, (size_t)ncap * item_size);
+    if (!p) return false;
+    *items = p;
+    *cap = ncap;
+    return true;
+}
+
 static bool app_is_dir_expanded(const PrApp *app, const char *rel) {
     if (!rel || !rel[0]) return false;
     uint64_t h = pr_ui_hash(rel);
@@ -46,9 +57,9 @@ static void app_set_dir_expanded(PrApp *app, const char *rel, bool expanded) {
         if (app->expanded_dirs[i] == h) { idx = i; break; }
     }
     if (expanded) {
-        if (idx < 0 && app->n_expanded_dirs < PR_MAX_EXPANDED_DIRS) {
-            app->expanded_dirs[app->n_expanded_dirs++] = h;
-        }
+        if (idx >= 0) return;
+        if (!grow((void **)&app->expanded_dirs, &app->cap_expanded_dirs, app->n_expanded_dirs, sizeof(uint64_t))) return;
+        app->expanded_dirs[app->n_expanded_dirs++] = h;
     } else if (idx >= 0) {
         memmove(&app->expanded_dirs[idx], &app->expanded_dirs[idx + 1],
                 (size_t)(app->n_expanded_dirs - idx - 1) * sizeof(uint64_t));
@@ -76,48 +87,47 @@ static int cmp_dir_entries(const void *a, const void *b) {
     return strcasecmp(ea->name, eb->name);
 }
 
-static void scan_dir_tree(PrApp *app, const char *abs_dir, const char *rel_prefix, int depth) {
-    if (depth > 8 || app->n_entries >= PR_MAX_DIR_ENTRIES) return;
-    DIR *d = opendir(abs_dir);
+static void scan_dir_tree(PrApp *app, const char *rel_prefix, int depth) {
+    char dir[1280];
+    snprintf(dir, sizeof(dir), "%s%s%s", app->workspace_root, rel_prefix[0] ? "/" : "", rel_prefix);
+    DIR *d = opendir(dir);
     if (!d) return;
 
-    PrDirEntry local[256];
-    int n_loc = 0;
+    PrDirEntry *local = NULL;
+    int n_loc = 0, cap_loc = 0;
     struct dirent *de = NULL;
-    while ((de = readdir(d)) != NULL && n_loc < 256) {
+    while ((de = readdir(d)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
         if (strcmp(de->d_name, ".DS_Store") == 0 || strcmp(de->d_name, ".git") == 0) continue;
-        char ep[1280];
-        snprintf(ep, sizeof(ep), "%s/%s", abs_dir, de->d_name);
         struct stat st;
-        if (stat(ep, &st) != 0) continue;
-        PrDirEntry *e = &local[n_loc++];
+        if (fstatat(dirfd(d), de->d_name, &st, 0) != 0) continue;
+        if (!grow((void **)&local, &cap_loc, n_loc, sizeof(PrDirEntry))) break;
+        PrDirEntry *e = &local[n_loc];
         memset(e, 0, sizeof(*e));
         snprintf(e->name, sizeof(e->name), "%s", de->d_name);
-        if (rel_prefix[0]) snprintf(e->rel, sizeof(e->rel), "%s/%s", rel_prefix, de->d_name);
-        else               snprintf(e->rel, sizeof(e->rel), "%s", de->d_name);
+        int rl = snprintf(e->rel, sizeof(e->rel), "%s%s%s", rel_prefix, rel_prefix[0] ? "/" : "", de->d_name);
+        if (rl < 0 || (size_t)rl >= sizeof(e->rel)) continue; /* a cut path would name another file */
         e->is_dir = S_ISDIR(st.st_mode);
         e->expanded = e->is_dir ? app_is_dir_expanded(app, e->rel) : false;
         e->depth = depth;
         e->size = (size_t)st.st_size;
+        n_loc++;
     }
     closedir(d);
 
     if (n_loc > 1) qsort(local, (size_t)n_loc, sizeof(PrDirEntry), cmp_dir_entries);
 
-    for (int i = 0; i < n_loc && app->n_entries < PR_MAX_DIR_ENTRIES; i++) {
+    for (int i = 0; i < n_loc; i++) {
+        if (!grow((void **)&app->entries, &app->cap_entries, app->n_entries, sizeof(PrDirEntry))) break;
         app->entries[app->n_entries++] = local[i];
-        if (local[i].is_dir && local[i].expanded && depth < 8) {
-            char child_abs[1280];
-            snprintf(child_abs, sizeof(child_abs), "%s/%s", abs_dir, local[i].name);
-            scan_dir_tree(app, child_abs, local[i].rel, depth + 1);
-        }
+        if (local[i].expanded) scan_dir_tree(app, local[i].rel, depth + 1);
     }
+    free(local);
 }
 
 void pr_app_refresh_dir(PrApp *app) {
     app->n_entries = 0;
-    scan_dir_tree(app, app->workspace_root, "", 0);
+    scan_dir_tree(app, "", 0);
 }
 
 void pr_app_refresh_memories(PrApp *app) {
@@ -4397,6 +4407,8 @@ void pr_app_destroy(PrApp *app) {
     pr_plat_free_image(app->logo_img);
     pr_plat_free_image(app->viewer_img);
     free(app->viewer_bin);
+    free(app->entries);
+    free(app->expanded_dirs);
     app_free_proj_index(app);
     pr_text_edit_free(&app->composer);
     pr_text_edit_free(&app->palette_input);

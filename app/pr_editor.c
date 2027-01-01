@@ -12,22 +12,48 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static void undo_clear(PrEditor *ed) {
-    for (int i = 0; i < ed->n_undo; i++) free(ed->undo[i].text);
-    ed->n_undo = 0;
+static void undo_clear(PrUndoStack *st) {
+    for (int i = 0; i < st->n; i++) free(st->v[i].text);
+    st->n = 0;
 }
 
-static void undo_push(PrEditor *ed) {
-    if (!ed->buf) return;
-    if (ed->n_undo >= PR_EDITOR_UNDO_MAX) {
-        free(ed->undo[0].text);
-        memmove(&ed->undo[0], &ed->undo[1], (PR_EDITOR_UNDO_MAX - 1) * sizeof(PrUndoSnap));
-        ed->n_undo = PR_EDITOR_UNDO_MAX - 1;
+static void undo_drop(PrUndoStack *st, int i) {
+    free(st->v[i].text);
+    memmove(&st->v[i], &st->v[i + 1], (size_t)(st->n - i - 1) * sizeof(PrUndoSnap));
+    st->n--;
+}
+
+/* Adds the current text to `st` */
+static bool undo_push(const PrEditor *ed, PrUndoStack *st) {
+    if (!ed->buf) return false;
+    if (st->n == st->cap) {
+        int ncap = st->cap ? st->cap * 2 : 32;
+        PrUndoSnap *v = realloc(st->v, (size_t)ncap * sizeof(PrUndoSnap));
+        if (!v) return false;
+        st->v = v;
+        st->cap = ncap;
     }
     char *cp = malloc(ed->len + 1);
-    if (!cp) return;
+    if (!cp) return false;
     memcpy(cp, ed->buf, ed->len + 1);
-    ed->undo[ed->n_undo++] = (PrUndoSnap){ .text = cp, .len = ed->len, .cursor = ed->cursor };
+    st->v[st->n++] = (PrUndoSnap){ .text = cp, .len = ed->len, .cursor = ed->cursor };
+    size_t bytes = 0;
+    for (int i = 0; i < st->n; i++) bytes += st->v[i].len;
+    while (st->n > 1 && bytes > PR_EDITOR_UNDO_BYTES) {
+        bytes -= st->v[0].len;
+        undo_drop(st, 0);
+    }
+    return true;
+}
+
+/* Call before every change. Typing (or deleting) on from the same place without a pause is one step. */
+static void undo_step(PrEditor *ed, PrEditKind kind, double now_sec) {
+    undo_clear(&ed->redo);
+    bool goes_on = kind != PR_EDIT_OTHER && kind == ed->edit_kind && ed->undo.n > 0 &&
+                   ed->cursor == ed->edit_cursor && ed->sel_anchor == ed->cursor &&
+                   now_sec - ed->last_edit_t < 1.0;
+    if (!goes_on) (void)undo_push(ed, &ed->undo);
+    ed->edit_kind = kind;
 }
 
 static bool ed_reserve(PrEditor *ed, size_t need) {
@@ -57,6 +83,20 @@ static void ed_mark_dirty(PrEditor *ed, double now_sec) {
     ed->save_failed = false;
     ed->save_err[0] = '\0';
     ed->last_edit_t = now_sec;
+    ed->edit_cursor = ed->cursor;
+}
+
+/* Puts back the last text of `from` and keeps the current one in `to` */
+static void undo_swap(PrEditor *ed, PrUndoStack *from, PrUndoStack *to, double now_sec) {
+    if (ed->read_only || from->n == 0) return;
+    PrUndoSnap snap = from->v[from->n - 1];
+    if (!ed_reserve(ed, snap.len) || !undo_push(ed, to)) return;
+    memcpy(ed->buf, snap.text, snap.len + 1);
+    ed->len = snap.len;
+    ed->cursor = ed->sel_anchor = (snap.cursor <= ed->len) ? snap.cursor : ed->len;
+    undo_drop(from, from->n - 1);
+    ed->edit_kind = PR_EDIT_OTHER;
+    ed_mark_dirty(ed, now_sec);
 }
 
 static void ed_insert(PrEditor *ed, const char *s, size_t n, double now_sec) {
@@ -86,7 +126,10 @@ void pr_editor_init(PrEditor *ed) {
 
 void pr_editor_free(PrEditor *ed) {
     if (!ed) return;
-    undo_clear(ed);
+    undo_clear(&ed->undo);
+    undo_clear(&ed->redo);
+    free(ed->undo.v);
+    free(ed->redo.v);
     free(ed->buf);
     memset(ed, 0, sizeof(*ed));
 }
@@ -106,14 +149,29 @@ bool pr_editor_load_file(PrEditor *ed, const char *abs_path, const char *rel_pat
     bool oversized = (sz > max_edit_bytes);
     if (oversized) sz = max_edit_bytes;
 
-    if (!ed_reserve(ed, (size_t)sz + 64)) { fclose(f); return false; }
+    /* The same file again, for example after Nano changed it: undo brings the text from before back */
+    bool same_file = (ed->abs_path[0] && strcmp(ed->abs_path, abs_path) == 0);
+    bool kept = same_file && !ed->read_only && undo_push(ed, &ed->undo);
+
+    if (!ed_reserve(ed, (size_t)sz + 64)) {
+        if (kept) undo_drop(&ed->undo, ed->undo.n - 1);
+        fclose(f);
+        return false;
+    }
     size_t nr = (sz > 0) ? fread(ed->buf, 1, (size_t)sz, f) : 0;
     ed->buf[nr] = '\0';
     ed->len = nr;
     fclose(f);
 
-    bool same_file = (ed->abs_path[0] && strcmp(ed->abs_path, abs_path) == 0);
-    undo_clear(ed);
+    if (kept) {
+        const PrUndoSnap *before = &ed->undo.v[ed->undo.n - 1];
+        if (before->len == nr && memcmp(before->text, ed->buf, nr) == 0) undo_drop(&ed->undo, ed->undo.n - 1);
+        else undo_clear(&ed->redo);
+    } else {
+        undo_clear(&ed->undo);
+        undo_clear(&ed->redo);
+    }
+    ed->edit_kind = PR_EDIT_OTHER;
     snprintf(ed->abs_path, sizeof(ed->abs_path), "%s", abs_path);
     snprintf(ed->rel_path, sizeof(ed->rel_path), "%s", rel_path ? rel_path : abs_path);
     ed->is_markdown = has_md_ext(abs_path);
@@ -379,7 +437,7 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
             PrEvent *e = &ui->events[i];
             if (e->kind == PR_EV_TEXT) {
                 if (!ed->read_only) {
-                    undo_push(ed);
+                    undo_step(ed, PR_EDIT_TYPE, now_sec);
                     ed_insert(ed, e->text, strlen(e->text), now_sec);
                 }
                 ui->events_taken[i] = true;
@@ -395,16 +453,8 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
                     }
                     ui->events_taken[i] = true;
                 } else if (e->key == PR_KEY_Z && cmd) {
-                    if (!ed->read_only && ed->n_undo > 0) {
-                        PrUndoSnap snap = ed->undo[--ed->n_undo];
-                        if (ed_reserve(ed, snap.len)) {
-                            memcpy(ed->buf, snap.text, snap.len + 1);
-                            ed->len = snap.len;
-                            ed->cursor = ed->sel_anchor = (snap.cursor <= ed->len) ? snap.cursor : ed->len;
-                            ed_mark_dirty(ed, now_sec);
-                        }
-                        free(snap.text);
-                    }
+                    if (shift) undo_swap(ed, &ed->redo, &ed->undo, now_sec);
+                    else       undo_swap(ed, &ed->undo, &ed->redo, now_sec);
                     ui->events_taken[i] = true;
                 } else if (e->key == PR_KEY_A && cmd) {
                     ed->sel_anchor = 0;
@@ -416,7 +466,7 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
                     if (b > a) {
                         pr_plat_clipboard_set(ed->buf + a, b - a);
                         if (e->key == PR_KEY_X && !ed->read_only) {
-                            undo_push(ed);
+                            undo_step(ed, PR_EDIT_OTHER, now_sec);
                             ed_delete_selection(ed);
                             ed_mark_dirty(ed, now_sec);
                         }
@@ -426,7 +476,7 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
                     if (!ed->read_only) {
                         char *ct = pr_plat_clipboard_get();
                         if (ct) {
-                            undo_push(ed);
+                            undo_step(ed, PR_EDIT_OTHER, now_sec);
                             ed_insert(ed, ct, strlen(ct), now_sec);
                             free(ct);
                         }
@@ -434,24 +484,24 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
                     ui->events_taken[i] = true;
                 } else if (e->key == PR_KEY_ENTER) {
                     if (!ed->read_only) {
-                        undo_push(ed);
+                        undo_step(ed, PR_EDIT_OTHER, now_sec);
                         ed_insert(ed, "\n", 1, now_sec);
                     }
                     ui->events_taken[i] = true;
                 } else if (e->key == PR_KEY_TAB) {
                     if (!ed->read_only) {
-                        undo_push(ed);
+                        undo_step(ed, PR_EDIT_OTHER, now_sec);
                         ed_insert(ed, "  ", 2, now_sec);
                     }
                     ui->events_taken[i] = true;
                 } else if (e->key == PR_KEY_BACKSPACE) {
                     if (!ed->read_only) {
                         if (ed->sel_anchor != ed->cursor) {
-                            undo_push(ed);
+                            undo_step(ed, PR_EDIT_OTHER, now_sec);
                             ed_delete_selection(ed);
                             ed_mark_dirty(ed, now_sec);
                         } else if (ed->cursor > 0) {
-                            undo_push(ed);
+                            undo_step(ed, PR_EDIT_DELETE, now_sec);
                             size_t prev = ed->cursor - 1;
                             if (cmd) {
                                 prev = line_start_of(ed->buf, ed->cursor);
@@ -471,11 +521,11 @@ static void draw_source_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, PrR
                 } else if (e->key == PR_KEY_DELETE) {
                     if (!ed->read_only) {
                         if (ed->sel_anchor != ed->cursor) {
-                            undo_push(ed);
+                            undo_step(ed, PR_EDIT_OTHER, now_sec);
                             ed_delete_selection(ed);
                             ed_mark_dirty(ed, now_sec);
                         } else if (ed->cursor < ed->len) {
-                            undo_push(ed);
+                            undo_step(ed, PR_EDIT_DELETE, now_sec);
                             size_t nxt = ed->cursor + 1;
                             if (cmd) {
                                 nxt = line_end_of(ed->buf, ed->len, ed->cursor);
@@ -726,7 +776,7 @@ static void draw_preview_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, Pr
     if (!ed->read_only && mds.toggled_check_off >= 0 && (size_t)mds.toggled_check_off < ed->len) {
         size_t co = (size_t)mds.toggled_check_off;
         if (ed->buf[co] == ' ' || ed->buf[co] == 'x' || ed->buf[co] == 'X') {
-            undo_push(ed);
+            undo_step(ed, PR_EDIT_OTHER, pr_plat_time_sec());
             ed->buf[co] = (ed->buf[co] == ' ') ? 'x' : ' ';
             ed_mark_dirty(ed, pr_plat_time_sec());
         }
@@ -751,7 +801,7 @@ static void draw_preview_pane(PrEditor *ed, PrUi *ui, uint64_t key, PrRect r, Pr
 
 void pr_editor_insert_text(PrEditor *ed, const char *utf8, size_t len) {
     if (!ed || ed->read_only || !ed->buf || !utf8 || len == 0) return;
-    undo_push(ed);
+    undo_step(ed, PR_EDIT_OTHER, pr_plat_time_sec());
     ed_delete_selection(ed);
     ed_insert(ed, utf8, len, pr_plat_time_sec());
 }

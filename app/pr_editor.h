@@ -24,7 +24,7 @@
 extern "C" {
 #endif
 
-#define PR_EDITOR_UNDO_MAX 24
+#define PR_EDITOR_UNDO_BYTES (64u * 1024u * 1024u) /* the oldest steps are dropped above this */
 
 typedef enum {
     PR_EDIT_SPLIT = 0,
@@ -37,6 +37,18 @@ typedef struct {
     size_t len;
     size_t cursor;
 } PrUndoSnap;
+
+typedef struct {
+    PrUndoSnap *v;
+    int         n;
+    int         cap;
+} PrUndoStack;
+
+typedef enum {
+    PR_EDIT_OTHER = 0, /* always its own undo step */
+    PR_EDIT_TYPE,
+    PR_EDIT_DELETE,
+} PrEditKind;
 
 typedef struct {
     char       abs_path[1024];
@@ -62,8 +74,10 @@ typedef struct {
     size_t     disk_size;
     double     last_stat_t;
 
-    PrUndoSnap undo[PR_EDITOR_UNDO_MAX];
-    int        n_undo;
+    PrUndoStack undo;              /* text before each step, oldest first */
+    PrUndoStack redo;
+    PrEditKind  edit_kind;         /* the last edit, to join typing into one step */
+    size_t      edit_cursor;       /* where it left the cursor */
 
     int        highlight_line;              /* 1-based start line highlight (jump target) */
     int        highlight_end_line;          /* 1-based inclusive end line highlight (0 = single line) */

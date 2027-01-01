@@ -39,8 +39,6 @@ typedef enum {
     PR_VIEWER_DIFF,
 } PrViewerMode;
 
-#define PR_MAX_DIR_ENTRIES    512
-#define PR_MAX_EXPANDED_DIRS  128
 #define PR_MAX_PROJ_FILES     2048
 #define PR_MAX_SEARCH_HITS    128
 
@@ -114,10 +112,12 @@ typedef struct {
 
     /* Workspace & Collapsible File Tree */
     char         workspace_root[512];
-    PrDirEntry   entries[PR_MAX_DIR_ENTRIES];
+    PrDirEntry  *entries;       /* visible rows: children follow their open folder */
     int          n_entries;
-    uint64_t     expanded_dirs[PR_MAX_EXPANDED_DIRS];
+    int          cap_entries;
+    uint64_t    *expanded_dirs;
     int          n_expanded_dirs;
+    int          cap_expanded_dirs;
 
     /* Files panel right-click / '+' context menu & unified drag-and-drop */
     PrFileMenuKind   file_menu_kind;

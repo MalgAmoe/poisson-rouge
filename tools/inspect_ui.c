@@ -238,6 +238,68 @@ static void focus_panel_view(PrApp *app, int view_id) {
     }
 }
 
+static void press(PrPlatform *plat, PrApp *app, PrKey key, uint32_t mods) {
+    pr_plat_inject_event(plat, (PrEvent){ .kind = PR_EV_KEY_DOWN, .key = key, .mods = mods });
+    pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+}
+
+static void type_letters(PrPlatform *plat, PrApp *app, const char *s) {
+    for (; *s; s++) {
+        PrEvent t = { .kind = PR_EV_TEXT };
+        t.text[0] = *s;
+        pr_plat_inject_event(plat, t);
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+    }
+}
+
+static bool text_is(const PrApp *app, const char *step, const char *want) {
+    if (app->editor.buf && strcmp(app->editor.buf, want) == 0) return true;
+    fprintf(stderr, "[inspect_ui] FAIL undo, %s: got '%.120s', want '%s'\n", step, app->editor.buf ? app->editor.buf : "", want);
+    return false;
+}
+
+static bool write_text(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return false;
+    bool ok = fputs(text, f) >= 0;
+    return fclose(f) == 0 && ok;
+}
+
+/* Keys go through the app's own frame, like the user's */
+static bool check_undo(PrPlatform *plat, PrApp *app, const char *note) {
+    const char *typed = "one two three four five six seven eight nine ten";
+    char two_lines[128];
+    snprintf(two_lines, sizeof(two_lines), "%s\nx", typed);
+    app->ui.focus_key = pr_ui_hash("md_editor");
+    bool ok = text_is(app, "before", "");
+    type_letters(plat, app, typed);
+    press(plat, app, PR_KEY_ENTER, 0);
+    type_letters(plat, app, "x");
+    ok = ok && text_is(app, "typed", two_lines);
+    press(plat, app, PR_KEY_Z, PR_MOD_CMD);
+    press(plat, app, PR_KEY_Z, PR_MOD_CMD);
+    ok = ok && text_is(app, "undo line 2", typed);
+    press(plat, app, PR_KEY_Z, PR_MOD_CMD);
+    ok = ok && text_is(app, "undo line 1", "");
+    press(plat, app, PR_KEY_Z, PR_MOD_CMD); /* nothing left */
+    for (int i = 0; i < 4; i++) press(plat, app, PR_KEY_Z, PR_MOD_CMD | PR_MOD_SHIFT);
+    ok = ok && text_is(app, "redo", two_lines);
+    for (int i = 0; i < 60; i++) press(plat, app, PR_KEY_ENTER, 0);
+    for (int i = 0; i < 60; i++) press(plat, app, PR_KEY_Z, PR_MOD_CMD);
+    ok = ok && text_is(app, "60 steps back", two_lines);
+
+    /* Nano changes the open note */
+    ok = ok && pr_editor_save(&app->editor) && write_text(note, "by Nano");
+    app->editor.last_stat_t = 0.0;
+    pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+    ok = ok && text_is(app, "Nano's edit", "by Nano");
+    press(plat, app, PR_KEY_Z, PR_MOD_CMD);
+    ok = ok && text_is(app, "undo Nano's edit", two_lines);
+    press(plat, app, PR_KEY_Z, PR_MOD_CMD | PR_MOD_SHIFT);
+    ok = ok && text_is(app, "redo Nano's edit", "by Nano");
+    return ok && pr_editor_save(&app->editor);
+}
+
 static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name, float scale) {
     bool smallest = strncmp(name, "smallest-window", 15) == 0;
     int w = smallest ? PR_MIN_WINDOW_W : (strcmp(name, "narrow") == 0) ? 960 : 1480;
@@ -683,6 +745,31 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         pr_ipc_note_tool_mutation(&app->ipc, tc.name, &tres);
         pr_tool_call_free(&tc);
         pr_tool_result_free(&tres);
+    } else if (strcmp(name, "big-folder") == 0) {
+        char vdir[256], p[600];
+        snprintf(vdir, sizeof(vdir), "%s/big_vault", out_dir);
+        snprintf(p, sizeof(p), "rm -rf '%s'", vdir);
+        (void)system(p);
+        pr_vault_create_new(&app->vault_cfg, vdir, false);
+        snprintf(p, sizeof(p), "%s/a", vdir);
+        mkdir(p, 0755);
+        for (int i = 0; i < 700; i++) {
+            snprintf(p, sizeof(p), "%s/a/file_%03d.md", vdir, i);
+            (void)write_text(p, "");
+        }
+        snprintf(app->workspace_root, sizeof(app->workspace_root), "%s", vdir);
+        pr_ipc_set_workspace(&app->ipc, vdir);
+        pr_app_refresh_dir(app);
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+        /* Open folder a, the first row */
+        PrEvent click = { .kind = PR_EV_MOUSE_DOWN, .pos = { 90.0f, 122.0f }, .button = 0, .clicks = 1 };
+        pr_plat_inject_event(plat, click);
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+        click.kind = PR_EV_MOUSE_UP;
+        pr_plat_inject_event(plat, click);
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+        snprintf(p, sizeof(p), "%s/a/file_699.md", vdir);
+        pr_app_open_file(app, p, "a/file_699.md");
     } else if (strcmp(name, "md-link-line-jump") == 0) {
         /* Switch to Conversation with an assistant message linking to SPEC.md#L95 and SPEC.md:95 */
         populate_telemetry(&app->ipc);
@@ -842,6 +929,17 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
             ok = false;
         }
     }
+    if (ok && strcmp(name, "big-folder") == 0) {
+        int files = 0;
+        for (int i = 0; i < app->n_entries; i++) files += strncmp(app->entries[i].rel, "a/file_", 7) == 0;
+        if (files != 700) {
+            fprintf(stderr, "[inspect_ui] FAIL big-folder: the tree shows %d of 700 files\n", files);
+            ok = false;
+        }
+        char note[600];
+        snprintf(note, sizeof(note), "%s/a/file_699.md", app->workspace_root);
+        ok = check_undo(plat, app, note) && ok;
+    }
     if (ok && strcmp(name, "md-link-line-jump") == 0) {
         PrWidgetSlot *prev_sl = pr_ui_slot(&app->ui, pr_ui_hash("md_editor") ^ 0x98371EULL);
         if (strcmp(app->editor.rel_path, "SPEC.md") != 0 ||
@@ -905,6 +1003,7 @@ int main(int argc, char **argv) {
         "unified-drag-drop",
         "move-folder-picker",
         "nano-created-file",
+        "big-folder",
         "md-link-line-jump",
     };
     const int n_sc = (int)(sizeof(SCENARIOS) / sizeof(SCENARIOS[0]));
