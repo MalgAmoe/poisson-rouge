@@ -374,6 +374,15 @@ def run_server_test(
             ck = c1.checkpoint(name="base")
             assert ck["pos"] == len(prompt)
 
+            # Guessing ahead must not change the text
+            plain = token_ids(c1.generate_stream(max_tokens=48, temp=0.0, spec_draft=0))
+            c1.restore(name="base")
+            events = list(c1.generate_stream(max_tokens=48, temp=0.0, spec_draft=4))
+            guessed = token_ids(events)
+            assert guessed == plain, f"Drafting changed the text: {guessed} != {plain}"
+            assert events[-1]["spec_accepted"] > 0, "No guess was accepted, so nothing was checked"
+            c1.restore(name="base")
+
             # Reference: generate 4 greedy tokens in one go
             ref_toks = token_ids(c1.generate_stream(max_tokens=4, temp=0.0, spec_draft=0))
             assert len(ref_toks) == 4, ref_toks

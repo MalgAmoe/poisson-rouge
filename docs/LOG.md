@@ -370,3 +370,17 @@ Replaying the expert use of 11 recorded questions showed nothing more to gain fr
 | ... and start counts taken from the saved profile | `85.6` |
 | ... and uses while reading counted too | `84.9` |
 | Perfect knowledge of the future | `35.9` |
+
+### M15 — Fewer Guesses at the Start of a Repeated Passage (Real 95.2B)
+
+Guesses copied from earlier text always came four at a time. In `42` of `145` such steps none was right, but after a step where all were right, the next averaged `3.3` of `4`. Now the engine guesses `1`, then `2`, then `4` tokens as long as all are right.
+
+Two questions about a folder of notes, `T=0`, `1,532` tokens, the same text in every run:
+
+| | Always 4, run 1 | Always 4, run 2 | 1, 2, 4 |
+| --- | --- | --- | --- |
+| Question 1 | `14.8 tok/s` | `15.4 tok/s` | `16.0 tok/s` |
+| Question 2 | `14.0 tok/s` | `14.6 tok/s` | `15.2 tok/s` |
+| Steps with copied guesses | `145`, `29.6 s` | `145`, `26.7 s` | `183`, `24.3 s` |
+
+About `4–8%` faster, with one run of the new rule. The same engine varied by `4%` between runs. Before this change a step took `74 ms` without a guess, `101 ms` with one and `204 ms` with four; the MTP guess itself takes about `11 ms` more.

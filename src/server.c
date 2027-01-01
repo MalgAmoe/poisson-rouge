@@ -1532,6 +1532,9 @@ typedef struct {
     uint32_t    generated;
     const char *reason;
 
+    /* Guesses copied from earlier text: 1, then 2, then 4 as long as all of them are right */
+    uint32_t ngram_len;
+
     /* Pause MTP when too few of its drafts are accepted */
     uint32_t mtp_win_acc;
     uint32_t mtp_win_tot;
@@ -1671,7 +1674,7 @@ static uint32_t limit_draft(const GenRun *g, uint32_t want) {
 /* Draft candidate tokens: free prompt-lookup n-gram first, else the native MTP head */
 static uint32_t draft_tokens(GenRun *g, uint32_t *draft, bool *used_mtp) {
     PrServer *s = g->s;
-    uint32_t max_ng  = limit_draft(g, g->spec_d);
+    uint32_t max_ng  = limit_draft(g, g->ngram_len < g->spec_d ? g->ngram_len : g->spec_d);
     uint32_t max_mtp = limit_draft(g, g->mtp_d);
     uint32_t dlen = 0;
     *used_mtp = false;
@@ -1679,7 +1682,9 @@ static uint32_t draft_tokens(GenRun *g, uint32_t *draft, bool *used_mtp) {
         s->hist[s->hist_len] = s->pending_tok;
         dlen = find_ngram_draft(s->hist, s->hist_len + 1u, g->eos_id, g->vocab, draft, max_ng);
     }
-    if (dlen > 0 || max_mtp == 0) return dlen;
+    if (dlen > 0) return dlen;
+    g->ngram_len = 1u;
+    if (max_mtp == 0) return 0;
     if (g->mtp_cooldown > 0) {
         g->mtp_cooldown--;
         return 0;
@@ -1744,6 +1749,7 @@ static bool decode_draft(GenRun *g, const uint32_t *draft, uint32_t dlen, bool u
         (void)hist_push(s, chosen);
     }
     if (used_mtp) note_mtp_result(g, dlen, keep_n);
+    else          g->ngram_len = (keep_n == B) ? dlen * 2u : 1u;
 
     if (stopped) return false;
     if (keep_n < B) return true;
@@ -1850,6 +1856,7 @@ static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
         .temp     = cmd->has_temp ? (float)cmd->temp : 1.0f,
         .min_p    = cmd->has_min_p ? (float)cmd->min_p : 0.005f,
         .eos_id   = cmd->has_eos_id ? cmd->eos_id : s->eos_id,
+        .ngram_len = 1u,
         .spec_d   = cmd->has_spec_draft ? cmd->spec_draft : s->default_spec_draft,
         .mtp_d    = cmd->has_mtp_depth ? cmd->mtp_depth : s->default_mtp_depth,
         .seed     = cmd->has_seed ? cmd->seed : s->seed,
