@@ -9,6 +9,7 @@
 /* Stubs so we can exercise the REAL pr_ipc.c + pr_tools.c
  * end-to-end against a live `build/poisson_rouge --serve-sock` daemon. */
 void pr_plat_wakeup(PrPlatform *p) { (void)p; }
+bool   pr_plat_trash_file(const char *path) { return unlink(path) == 0; }
 double pr_plat_time_sec(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);

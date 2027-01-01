@@ -1367,6 +1367,8 @@ static bool is_loaded_memory_tool(const char *name) {
     if (!name || !name[0]) return false;
     return strcmp(name, "load_memory") == 0 ||
            strcmp(name, "unload_memory") == 0 ||
+           strcmp(name, "edit_memory") == 0 ||
+           strcmp(name, "delete_memory") == 0 ||
            strcmp(name, "save_memory") == 0;
 }
 
@@ -2360,7 +2362,7 @@ static bool run_tool_call(PrIpc *ipc, AgentTurn *t, int i, int step,
     } else {
         pr_tools_execute(&ipc->tools, call, &res);
     }
-    if (strcmp(call->name, "save_memory") == 0 && res.ok) t->saved_memory = true;
+    if ((strcmp(call->name, "save_memory") == 0 || strcmp(call->name, "edit_memory") == 0) && res.ok) t->saved_memory = true;
     pr_ipc_note_tool_mutation(ipc, call->name, &res);
 
     /* Line-boundary batch pacing so parallel tool bursts stay lean. Memories are never cut (see pr_tools_execute) */
@@ -2516,7 +2518,7 @@ static bool push_results_with_notice(PrIpc *ipc, const AgentTurn *t, const TokVe
     pr_buf_append(&res.output, t->last_output.data ? t->last_output.data : "", t->last_output.len);
     pr_buf_puts(&res.output,
                 "\n\n[Context notice: the chat will be compacted soon. Exact numbers, sources and decisions you still need: "
-                "save them now with save_memory (append=true for an existing memory). Then go on with the task.]");
+                "save them now with save_memory (append=true adds to an existing memory, edit_memory corrects what changed). Then go on with the task.]");
     bool ok = push_tool_result(ipc, t->calls[t->n_calls - 1].call_id, &res, ids);
     pr_tool_result_free(&res);
     return ok;
@@ -3607,6 +3609,8 @@ void pr_ipc_note_tool_mutation(PrIpc *ipc, const char *tool_name, const PrToolRe
         strcmp(tool_name, "edit_file") == 0 ||
         strcmp(tool_name, "bash") == 0 ||
         strcmp(tool_name, "bash_status") == 0 ||
+        strcmp(tool_name, "edit_memory") == 0 ||
+        strcmp(tool_name, "delete_memory") == 0 ||
         strcmp(tool_name, "save_memory") == 0;
     if (!may_mutate) return;
 

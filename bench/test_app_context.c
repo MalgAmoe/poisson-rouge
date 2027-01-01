@@ -17,6 +17,7 @@
 #include "pr_sessions.h"
 
 void   pr_plat_wakeup(PrPlatform *p) { (void)p; }
+bool   pr_plat_trash_file(const char *path) { return unlink(path) == 0; }
 double pr_plat_time_sec(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);

@@ -15,6 +15,7 @@
 
 /* Minimal platform stubs for linking pr_ipc.o in unit tests */
 void   pr_plat_wakeup(PrPlatform *p) { (void)p; }
+bool   pr_plat_trash_file(const char *path) { return unlink(path) == 0; }
 double pr_plat_time_sec(void) { return 0.0; }
 
 static void set_turns(PrIpc *ipc, int n) {
@@ -1545,6 +1546,59 @@ int main(void) {
         assert(!r.ok && strstr(r.output.data, "modified on disk") != NULL);
         pr_tool_result_free(&r);
 
+        /* Adding to a memory is not reading it: no replacing, editing or deleting afterwards */
+        pr_tools_clear_read_stamps(&tools);
+        pr_tools_clear_loaded_memories(&tools, true);
+        exec_helper(&tools, "save_memory",
+                    "{\"name\":\"preexisting\",\"content\":\"Added\",\"append\":true,\"load\":false}", &r);
+        assert(r.ok);
+        pr_tool_result_free(&r);
+        const char *unread[3][2] = {
+            { "save_memory",   "{\"name\":\"preexisting\",\"content\":\"Wiped!\",\"load\":false}" },
+            { "edit_memory",   "{\"name\":\"preexisting\",\"old\":\"Added\",\"new\":\"Wiped!\"}" },
+            { "delete_memory", "{\"name\":\"preexisting\"}" },
+        };
+        for (int k = 0; k < 3; k++) {
+            exec_helper(&tools, unread[k][0], unread[k][1], &r);
+            assert(!r.ok && strstr(r.output.data, "load_memory('preexisting')") != NULL);
+            pr_tool_result_free(&r);
+        }
+
+        /* Once read, a passage can be corrected or removed. An edit that does not fit changes nothing. */
+        static const struct { const char *args, *expect; bool ok; } EDITS[] = {
+            { "{\"name\":\"preexisting\",\"old\":\"User edited concurrently!\",\"new\":\"774 files, 774 inodes\"}", "edited", true },
+            { "{\"name\":\"preexisting\",\"old\":\"774\",\"new\":\"1\"}", "more than once", false },
+            { "{\"name\":\"preexisting\",\"old\":\"791 files\",\"new\":\"1\"}", "not found", false },
+            { "{\"name\":\"preexisting\",\"old\":\"Added\"}", "requires", false },
+            { "{\"name\":\"preexisting\",\"old\":\"\\n\\nAdded\",\"new\":\"\"}", "edited", true },
+            { "{\"name\":\"preexisting\",\"old\":\"# Preexisting\\n\\n774 files, 774 inodes\\n\",\"new\":\"\"}", "delete_memory", false },
+            { "{\"name\":\"no-such\",\"old\":\"a\",\"new\":\"b\"}", "not found", false },
+        };
+        exec_helper(&tools, "load_memory", "{\"name\":\"preexisting\"}", &r);
+        assert(r.ok);
+        pr_tool_result_free(&r);
+        for (size_t k = 0; k < sizeof(EDITS) / sizeof(EDITS[0]); k++) {
+            exec_helper(&tools, "edit_memory", EDITS[k].args, &r);
+            assert(r.ok == EDITS[k].ok && strstr(r.output.data, EDITS[k].expect) != NULL);
+            pr_tool_result_free(&r);
+        }
+        exec_helper(&tools, "load_memory", "{\"name\":\"preexisting\"}", &r);
+        assert(r.ok && strstr(r.output.data, "# Preexisting\n\n774 files, 774 inodes\n") != NULL);
+        assert(strstr(r.output.data, "Added") == NULL);
+        pr_tool_result_free(&r);
+
+        /* Deleting: the text leaves the chat too */
+        int li = pr_tools_find_loaded_memory(&tools, "preexisting");
+        assert(li >= 0);
+        tools.loaded_memories[li].in_context = true;
+        tools.loaded_memories[li].kv_start = 10;
+        tools.loaded_memories[li].kv_end = 20;
+        int pending = tools.n_pending_unloads;
+        exec_helper(&tools, "delete_memory", "{\"name\":\"preexisting\"}", &r);
+        assert(r.ok && access(ext_mem, F_OK) != 0 && tools.n_pending_unloads == pending + 1);
+        assert(pr_tools_find_loaded_memory(&tools, "preexisting") < 0);
+        pr_tool_result_free(&r);
+
         /* Oversized existing memory (> 32 KiB) refuses append=true without silently clamping/truncating */
         char big_mem[640];
         snprintf(big_mem, sizeof(big_mem), "%s/oversized.md", tools.memories_dir);
@@ -1563,9 +1617,8 @@ int main(void) {
         struct stat bst;
         assert(stat(big_mem, &bst) == 0 && (size_t)bst.st_size == over_sz);
 
-        assert(pr_tools_delete_memory(&tools, "preexisting"));
         assert(pr_tools_delete_memory(&tools, "oversized"));
-        printf("[OK] save_memory Rule 1 (unread/concurrent edit) & Rule 2 (> 32 KiB append) guards\n");
+        printf("[OK] save_memory Rule 1 (unread/concurrent edit), edit_memory, delete_memory & Rule 2 (> 32 KiB append) guards\n");
     }
 
     /* 27. Compaction rollback restore failure marks the context lost & honest warning (Rule 3) */

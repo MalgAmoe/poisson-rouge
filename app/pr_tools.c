@@ -2,6 +2,7 @@
 
 #include "pr_tools.h"
 #include "pr_fs.h"
+#include "pr_platform.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -793,6 +794,18 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
         "\"load\":{\"type\":\"boolean\",\"description\":\"Keep this memory loaded (default true; set false to only save it)\"}},"
         "\"required\":[\"name\",\"content\"]}}},"
 
+        "{\"type\":\"function\",\"function\":{\"name\":\"edit_memory\","
+        "\"description\":\"Correct a memory in place: replace an exact unique passage, or remove it with an empty new. Load the memory first.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"name\":{\"type\":\"string\",\"description\":\"Memory slug name\"},"
+        "\"old\":{\"type\":\"string\",\"description\":\"Exact unique text to replace\"},"
+        "\"new\":{\"type\":\"string\",\"description\":\"Replacement text\"}},"
+        "\"required\":[\"name\",\"old\",\"new\"]}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"delete_memory\","
+        "\"description\":\"Delete a memory that is no longer needed (it goes to the macOS Trash). Load it first.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Memory slug name\"}},\"required\":[\"name\"]}}},"
+
         "{\"type\":\"function\",\"function\":{\"name\":\"load_memory\","
         "\"description\":\"Load a saved memory: returns its text, and keeps it in this chat, also after compaction, until you call unload_memory.\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Memory slug name\"}},\"required\":[\"name\"]}}},"
@@ -915,7 +928,7 @@ void pr_tools_build_system_prompt(const PrTools *t, bool with_tools, PrBuf *out)
             "- For large files (>24 KB — code, transcripts, logs, CSV, JSON), call file_map(path) FIRST to get an instant structural map, then use grep(pattern, path, context=1, start_line=...) or targeted read_file(path, start_line, end_line) instead of reading sequentially from line 1. Use run_python for bulk aggregation/parsing.\n"
         );
         pr_buf_puts(out,
-            "- Memory (save_memory, load_memory, unload_memory, list_memories) is your operational context across runs (stored in app data, NOT workspace files, always available even in read-only mode): put substantive facts, counts, decisions, and next steps directly inside memories — not just links to workspace files (you do not see the content of linked files). Before re-exploring this workspace, check the list of saved memories in the chat and call load_memory(name) for any relevant entry (its text then stays in this chat, also after compaction, until you call unload_memory).\n"
+            "- Memory (save_memory, edit_memory, delete_memory, load_memory, unload_memory, list_memories) is your operational context across runs (stored in app data, NOT workspace files, always available even in read-only mode): put substantive facts, counts, decisions, and next steps directly inside memories — not just links to workspace files (you do not see the content of linked files). Before re-exploring this workspace, check the list of saved memories in the chat and call load_memory(name) for any relevant entry (its text then stays in this chat, also after compaction, until you call unload_memory).\n"
         );
     }
 }
@@ -3282,10 +3295,10 @@ bool pr_tools_delete_memory(PrTools *t, const char *name_or_slug) {
     if (!t || !name_or_slug || !name_or_slug[0]) return false;
     char slug[96];
     sanitize_slug(name_or_slug, slug);
-    (void)pr_tools_unload_memory(t, slug);
     char md_path[640];
     snprintf(md_path, sizeof(md_path), "%s/%s.md", t->memories_dir, slug);
-    if (unlink(md_path) != 0) return false;
+    if (!pr_plat_trash_file(md_path)) return false;
+    (void)pr_tools_unload_memory(t, slug);
     t->memories_dirty = true;
     return true;
 }
@@ -3312,6 +3325,7 @@ static bool save_memory_file_checked(PrTools *t, const char *slug, const char *t
     PrFileStamp exp_stamp = {0};
     struct stat mst;
     bool exists = (stat(md_path, &mst) == 0 && S_ISREG(mst.st_mode));
+    bool seen = !exists || inspect_read_stamp(t, md_path) == 1;
     if (exists) {
         if (append && (size_t)mst.st_size > PR_MEMORY_MAX_BYTES) {
             if (err && err_cap > 0) {
@@ -3404,7 +3418,7 @@ static bool save_memory_file_checked(PrTools *t, const char *slug, const char *t
         return false;
     }
 
-    record_read_stamp(t, md_path);
+    if (seen) record_read_stamp(t, md_path); /* adding to an unread memory doesn't count as having read it */
     if (out_appended) *out_appended = appended_existing;
     if (out_len) *out_len = final_len;
     return true;
@@ -3483,6 +3497,28 @@ bool pr_tools_extract_compaction_memory(PrTools *t, char *summary_in_out, size_t
     return true;
 }
 
+/* After a memory was written: keeps it loaded, or says why not */
+static void report_memory_saved(PrTools *t, const char *slug, const char *verb, size_t len, bool load_now,
+                                PrToolResult *res) {
+    t->memories_dirty = true;
+    char lerr[192] = {0};
+    bool loaded = pr_tools_find_loaded_memory(t, slug) >= 0;
+    if (loaded && loaded_memory_bytes(t) > PR_MEMORY_MAX_BYTES) {
+        pr_tools_unload_memory(t, slug);
+        loaded = false;
+        snprintf(lerr, sizeof(lerr), "it was unloaded, because loaded memories can hold %u KB together.",
+                 (unsigned)(PR_MEMORY_MAX_BYTES / 1024));
+    } else if (!loaded && load_now) {
+        loaded = pr_tools_load_memory(t, slug, lerr, sizeof(lerr));
+    }
+
+    res->ok = true;
+    snprintf(res->summary, sizeof(res->summary), "%s memory '%s' (%zu B%s)", verb, slug, len, loaded ? ", loaded" : "");
+    pr_buf_printf(&res->output, "Memory '%s' %s (%zu B, ~%zu tok).%s", slug, verb, len, (len + 3u) / 4u,
+                  loaded ? " It is loaded: you get its new text with the next message." : " It is not loaded.");
+    if (!loaded && lerr[0]) pr_buf_printf(&res->output, " Reason: %s", lerr);
+}
+
 static void exec_save_memory(PrTools *t, const char *args_json, PrToolResult *res) {
     PrBuf name = {0}, title = {0}, content = {0};
     bool append = false, load_now = true;
@@ -3514,32 +3550,113 @@ static void exec_save_memory(PrTools *t, const char *args_json, PrToolResult *re
         goto done;
     }
 
-    t->memories_dirty = true;
-    char lerr[192] = {0};
-    bool loaded = pr_tools_find_loaded_memory(t, slug) >= 0;
-    if (loaded && loaded_memory_bytes(t) > PR_MEMORY_MAX_BYTES) {
-        pr_tools_unload_memory(t, slug);
-        loaded = false;
-        snprintf(lerr, sizeof(lerr), "it was unloaded, because loaded memories can hold %u KB together.",
-                 (unsigned)(PR_MEMORY_MAX_BYTES / 1024));
-    } else if (!loaded && load_now) {
-        loaded = pr_tools_load_memory(t, slug, lerr, sizeof(lerr));
-    }
-
-    res->ok = true;
-    snprintf(res->summary, sizeof(res->summary), "%s memory '%s' (%zu B%s)",
-             appended_existing ? "appended" : "saved", slug, final_len,
-             loaded ? ", loaded" : "");
-    pr_buf_printf(&res->output, "%s memory '%s' (%zu B, ~%zu tok).%s",
-                  appended_existing ? "Appended to" : "Saved",
-                  slug, final_len, (final_len + 3u) / 4u,
-                  loaded ? " It is loaded: you get its new text with the next message." : " It is not loaded.");
-    if (!loaded && lerr[0]) pr_buf_printf(&res->output, " Reason: %s", lerr);
+    report_memory_saved(t, slug, appended_existing ? "appended" : "saved", final_len, load_now, res);
 
 done:
     pr_buf_free(&name);
     pr_buf_free(&title);
     pr_buf_free(&content);
+}
+
+static void memory_error(PrToolResult *res, const char *tool, const char *slug, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    char msg[512];
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    res->ok = false;
+    snprintf(res->summary, sizeof(res->summary), "%s(%s) -> failed", tool, slug);
+    pr_buf_printf(&res->output, "Error: %s", msg);
+}
+
+/* Nano may only change or delete a memory as it is now, not one it never read */
+static bool memory_was_read(PrTools *t, const char *tool, const char *slug, const char *path, PrToolResult *res) {
+    if (access(path, F_OK) != 0) {
+        memory_error(res, tool, slug, "memory '%s' not found. Call list_memories() to see available memories.", slug);
+        return false;
+    }
+    int seen = inspect_read_stamp(t, path);
+    if (seen == 1) return true;
+    memory_error(res, tool, slug, seen == 0 ? "memory '%s' has not been loaded in this chat. Call load_memory('%s') first."
+                                            : "memory '%s' changed since you last read it. Call load_memory('%s') to see it as it is now.",
+                 slug, slug);
+    return false;
+}
+
+static void exec_edit_memory(PrTools *t, const char *args_json, PrToolResult *res) {
+    PrBuf name = {0}, old_arg = {0}, new_arg = {0}, updated = {0};
+    char *text = NULL;
+    pr_json_get_str(args_json, "name", &name);
+    pr_json_get_str(args_json, "old", &old_arg);
+    bool has_new = pr_json_get_str(args_json, "new", &new_arg);
+    char slug[96] = "", path[640], err[256] = {0};
+    if (!name.data || !name.data[0] || !old_arg.data || !old_arg.data[0] || !has_new) {
+        memory_error(res, "edit_memory", "", "edit_memory requires 'name', 'old' and 'new' (empty to remove the passage).");
+        goto done;
+    }
+    sanitize_slug(name.data, slug);
+    snprintf(path, sizeof(path), "%s/%s.md", t->memories_dir, slug);
+    if (!memory_was_read(t, "edit_memory", slug, path, res)) goto done;
+
+    size_t len = 0;
+    text = read_entire_file(path, PR_MEMORY_MAX_BYTES, &len);
+    if (!text) {
+        memory_error(res, "edit_memory", slug, "could not read memory '%s'.", slug);
+        goto done;
+    }
+    const char *at = strstr(text, old_arg.data);
+    if (!at) {
+        memory_error(res, "edit_memory", slug, "exact 'old' text not found in memory '%s'. Nothing was changed.", slug);
+        goto done;
+    }
+    if (strstr(at + 1, old_arg.data)) {
+        memory_error(res, "edit_memory", slug, "'old' is in memory '%s' more than once; include more text around it. Nothing was changed.", slug);
+        goto done;
+    }
+    size_t before = (size_t)(at - text);
+    pr_buf_append(&updated, text, before);
+    if (new_arg.len > 0) pr_buf_append(&updated, new_arg.data, new_arg.len);
+    pr_buf_append(&updated, at + old_arg.len, len - before - old_arg.len);
+    while (updated.len > 0 && isspace((unsigned char)updated.data[updated.len - 1])) updated.data[--updated.len] = '\0';
+    if (updated.len == 0) {
+        memory_error(res, "edit_memory", slug, "this would leave memory '%s' empty. Call delete_memory('%s') to delete it.", slug, slug);
+        goto done;
+    }
+    size_t final_len = 0;
+    if (!save_memory_file_checked(t, slug, NULL, updated.data, updated.len, false, true, NULL, &final_len, err, sizeof(err))) {
+        memory_error(res, "edit_memory", slug, "%s", err);
+        goto done;
+    }
+    report_memory_saved(t, slug, "edited", final_len, false, res);
+
+done:
+    free(text);
+    pr_buf_free(&name);
+    pr_buf_free(&old_arg);
+    pr_buf_free(&new_arg);
+    pr_buf_free(&updated);
+}
+
+static void exec_delete_memory(PrTools *t, const char *args_json, PrToolResult *res) {
+    PrBuf name = {0};
+    pr_json_get_str(args_json, "name", &name);
+    char slug[96], path[640];
+    if (!name.data || !name.data[0]) {
+        memory_error(res, "delete_memory", "", "delete_memory requires 'name'.");
+        pr_buf_free(&name);
+        return;
+    }
+    sanitize_slug(name.data, slug);
+    pr_buf_free(&name);
+    snprintf(path, sizeof(path), "%s/%s.md", t->memories_dir, slug);
+    if (!memory_was_read(t, "delete_memory", slug, path, res)) return;
+    if (!pr_tools_delete_memory(t, slug)) {
+        memory_error(res, "delete_memory", slug, "could not move memory '%s' to the Trash.", slug);
+        return;
+    }
+    res->ok = true;
+    snprintf(res->summary, sizeof(res->summary), "deleted memory '%s'", slug);
+    pr_buf_printf(&res->output, "Memory '%s' was moved to the Trash.", slug);
 }
 
 static void exec_load_memory(PrTools *t, const char *args_json, PrToolResult *res) {
@@ -3834,6 +3951,8 @@ void pr_tools_execute(PrTools *t, const PrToolCall *call, PrToolResult *out) {
     else if (strcmp(call->name, "bash_stop") == 0)          exec_bash_stop(t, args, out);
     else if (strcmp(call->name, "run_python") == 0)         exec_run_python(t, args, out);
     else if (strcmp(call->name, "save_memory") == 0)        exec_save_memory(t, args, out);
+    else if (strcmp(call->name, "edit_memory") == 0)        exec_edit_memory(t, args, out);
+    else if (strcmp(call->name, "delete_memory") == 0)      exec_delete_memory(t, args, out);
     else if (strcmp(call->name, "load_memory") == 0)        exec_load_memory(t, args, out);
     else if (strcmp(call->name, "unload_memory") == 0)      exec_unload_memory(t, args, out);
     else if (strcmp(call->name, "list_memories") == 0)      exec_list_memories(t, out);
