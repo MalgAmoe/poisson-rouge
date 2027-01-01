@@ -12,7 +12,6 @@
 
 #define PR_SPARK_LEN      48
 #define PR_MAX_TURNS      512
-#define PR_MAX_TURN_TOOLS 48
 
 typedef struct {
     char  *data;

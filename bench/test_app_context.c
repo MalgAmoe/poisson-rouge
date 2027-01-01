@@ -924,6 +924,18 @@ static void s_cache_graph(void) {
     if (g_ipc->n_spark_tok_s != speeds + 2) fail("speed points", "another number", "2 more");
     if (g_ipc->n_spark_hit != 1 || g_ipc->spark_hit[0] != 90.0f) fail("cache points", "something else", "one, at 90%");
 }
+static void s_long_trace(void) {
+    /* A long task: every tool call stays in the trace, also after opening the chat again */
+    use_tools("[TOOL_CALLS]list_memories[ARGS]{}[TOOL_CALLS]list_memories[ARGS]{}[TOOL_CALLS]list_memories[ARGS]{}", 90);
+    ask("msg-A3");
+    const PrTurn *t = &g_ipc->turns[g_ipc->n_turns - 1];
+    if (t->n_tool_execs != 273 || t->n_trace < 273) fail("calls in the trace", "some missing", "all 273");
+    char B[48];
+    new_chat("B", B);
+    open_chat(A);
+    t = &g_ipc->turns[g_ipc->n_turns - 1];
+    if (t->n_tool_execs != 273 || t->n_trace < 273) fail("calls after opening the chat", "some missing", "all 273");
+}
 static void s_think_room(void) {
     F.thinks = true;
     set_max_seq(4096, 0); /* less room than the usual limit on thinking */
@@ -1101,6 +1113,7 @@ static const struct { const char *name; void (*run)(void); } SCENARIOS[] = {
     { "compaction keeps the latest steps", s_compact_keeps_steps },
     { "compaction again in the same task", s_compact_again },
     { "one point in the cache graph per step", s_cache_graph },
+    { "every tool call of a long task", s_long_trace },
     { "told before a compaction", s_notice_then_compact },
     { "compacted after it was told", s_told_then_compact },
     { "no room to save before a compaction", s_no_room_for_notice },

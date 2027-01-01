@@ -458,7 +458,7 @@ bool pr_sessions_load(PrSessionStore *st, const char *id, PrIpc *ipc) {
             if (tlp && *tlp == '[') {
                 tlp++;
                 char *eobj = NULL;
-                while ((tlp = next_json_obj(tlp, &eobj)) != NULL && t->n_tool_execs < PR_MAX_TURN_TOOLS) {
+                while ((tlp = next_json_obj(tlp, &eobj)) != NULL) {
                     if (t->n_tool_execs >= t->cap_tool_execs) {
                         int nc = t->cap_tool_execs ? t->cap_tool_execs * 2 : 8;
                         PrToolExec *ne = realloc(t->tool_execs, (size_t)nc * sizeof(PrToolExec));
@@ -491,7 +491,7 @@ bool pr_sessions_load(PrSessionStore *st, const char *id, PrIpc *ipc) {
             if (trp && *trp == '[') {
                 trp++;
                 char *robj = NULL;
-                while ((trp = next_json_obj(trp, &robj)) != NULL && t->n_trace < 256) {
+                while ((trp = next_json_obj(trp, &robj)) != NULL) {
                     if (t->n_trace >= t->cap_trace) {
                         int nc = t->cap_trace ? t->cap_trace * 2 : 16;
                         PrTraceItem *ni = realloc(t->trace, (size_t)nc * sizeof(PrTraceItem));

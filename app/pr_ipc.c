@@ -89,7 +89,6 @@ static void turn_free(PrTurn *t) {
 }
 
 static PrToolExec *turn_add_tool_exec(PrTurn *t) {
-    if (t->n_tool_execs >= PR_MAX_TURN_TOOLS) return NULL;
     if (t->n_tool_execs >= t->cap_tool_execs) {
         int ncap = t->cap_tool_execs ? t->cap_tool_execs * 2 : 8;
         PrToolExec *ne = realloc(t->tool_execs, (size_t)ncap * sizeof(PrToolExec));
@@ -103,7 +102,6 @@ static PrToolExec *turn_add_tool_exec(PrTurn *t) {
 }
 
 static PrTraceItem *turn_add_trace_item(PrTurn *t, PrTraceKind kind, int step) {
-    if (t->n_trace >= 256) return NULL;
     if (t->n_trace >= t->cap_trace) {
         int ncap = t->cap_trace ? t->cap_trace * 2 : 16;
         PrTraceItem *ni = realloc(t->trace, (size_t)ncap * sizeof(PrTraceItem));

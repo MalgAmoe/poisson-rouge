@@ -2813,7 +2813,7 @@ static void draw_view_trace(PrApp *app, PrRect r, PrRect clip) {
                     pr_plat_push_rect(ui->plat, tc, ui->theme.bg_card, sc.clip, 4.0f, 0.0f, 0.5f);
                     pr_plat_push_rect(ui->plat, pr_rect(tc.x0, tc.y0, tc.x0 + 2.5f, tc.y1), ui->theme.amber, sc.clip, 0.0f, 0.0f, 0.5f);
                     PrRect hhit = pr_rect(tc.x0, tc.y0, tc.x1, tc.y0 + 22.0f);
-                    uint64_t hk = pr_ui_hash("tr_th") ^ ((uint64_t)(cur_turn * 300 + k + 1) * 0x9E3779B97F4A7C15ULL);
+                    uint64_t hk = pr_ui_hash("tr_th") ^ ((uint64_t)(cur_turn * 4096 + k + 1) * 0x9E3779B97F4A7C15ULL);
                     PrUiSignal hsig = pr_ui_interact(ui, hk, hhit, sc.clip);
                     if (hsig.hovered) pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
                     if (hsig.clicked) it->expanded = !it->expanded;
@@ -2851,7 +2851,7 @@ static void draw_view_trace(PrApp *app, PrRect r, PrRect clip) {
 
                     float open_w = te->jump_path[0] ? 44.0f : 0.0f;
                     PrRect hhit = pr_rect(tc.x0, tc.y0, tc.x1 - open_w - 4.0f, tc.y0 + 24.0f);
-                    uint64_t hk = pr_ui_hash("tr_tl") ^ ((uint64_t)(cur_turn * 300 + k + 1) * 0x9E3779B97F4A7C15ULL);
+                    uint64_t hk = pr_ui_hash("tr_tl") ^ ((uint64_t)(cur_turn * 4096 + k + 1) * 0x9E3779B97F4A7C15ULL);
                     PrUiSignal hsig = pr_ui_interact(ui, hk, hhit, sc.clip);
                     if (hsig.hovered) pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
                     if (hsig.clicked) te->expanded = !te->expanded;
