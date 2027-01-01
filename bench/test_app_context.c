@@ -21,11 +21,12 @@ double pr_plat_time_sec(void) { return 0.0; }
 
 /* ---------- Fake engine ---------- */
 
-#define MAX_CTX   4096
+#define MAX_CTX   20000
 #define MAX_TEXTS 8192
 #define FIRST_TEXT_ID 1000u /* below: control tokens; the same text always gets the same id */
 #define FILLER_ID 999u
 #define T_BOS 1u
+#define T_EOS 2u
 #define T_INST_END 4u
 #define T_TOOLS 5u
 #define T_TOOLS_END 6u
@@ -76,6 +77,13 @@ typedef struct {
     bool            open_result;  /* some reply started inside a tool result */
     bool            thinks;       /* think before every reply and tool call */
     int             saw_thoughts; /* earlier thoughts in the context at the last reply */
+    int             notices_told;   /* compactions after Nano was told to save what it needs */
+    int             notices_missed; /* compactions without that */
+    bool            saw_notice;     /* at the last reply */
+    bool            old_notice;     /* a notice came back after a compaction */
+    bool            just_compacted;
+    int             kept_thoughts;  /* earlier thoughts right after the last compaction */
+    bool            no_end_mark;    /* some tool result did not follow the end of Nano's calls or another result */
     bool            bad_limits;   /* some reply got less room than there was, or none left after thinking */
 } Fake;
 
@@ -183,7 +191,8 @@ static bool wait_for_stop(FILE *rf, char *line, size_t cap) {
 
 /* Returns false when the engine "process" ends */
 static bool handle(char *line, FILE *rf, size_t cap) {
-    char op[32] = { 0 }, out[1024], path[1024];
+    static char out[1u << 16];
+    char op[32] = { 0 }, path[1024];
     const char *o = strstr(line, "\"op\":\"");
     if (o) sscanf(o + 6, "%31[a-z_]", op);
     FaultKind fault = take_fault(op);
@@ -215,9 +224,10 @@ static bool handle(char *line, FILE *rf, size_t cap) {
         F.n = 0;
         reply_line("{\"ev\":\"ok\",\"op\":\"reset\",\"pos\":0}\n");
     } else if (strcmp(op, "tokenize") == 0) {
-        /* One id per text; BIGTEXT is 100 */
+        /* One id per text; BIGTEXT is 100, and "WEIGHS 500" says how many */
         size_t w = (size_t)snprintf(out, sizeof(out), "{\"ev\":\"ok\",\"op\":\"tokenize\",\"ids\":[%u", intern(line));
-        for (int i = strstr(line, "BIGTEXT") ? 1 : 100; i < 100; i++) w += (size_t)snprintf(out + w, sizeof(out) - w, ",%u", FILLER_ID);
+        uint32_t size = strstr(line, "BIGTEXT") ? 100u : num(line, "WEIGHS ");
+        for (uint32_t i = 1; i < size; i++) w += (size_t)snprintf(out + w, sizeof(out) - w, ",%u", FILLER_ID);
         snprintf(out + w, sizeof(out) - w, "]}\n");
         reply_line(out);
     } else if (strcmp(op, "append") == 0) {
@@ -267,18 +277,25 @@ static bool handle(char *line, FILE *rf, size_t cap) {
             for (uint32_t i = 0; i < F.n; i++) F.saw_memory += strstr(text_of(F.ctx[i]), "[Loaded memory: facts]") != NULL;
             F.saw_new_memory = ctx_has("[Loaded memory: facts]\\nnew memory text");
             F.saw_question = F.n > 0 && F.ctx[F.n - 1] == T_INST_END;
+            F.saw_notice = ctx_has("[Context notice:");
+            if (F.just_compacted && F.saw_notice) F.old_notice = true;
+            for (uint32_t i = 1; i < F.n; i++)
+                if (F.ctx[i] == T_TOOL_RES && F.ctx[i - 1] != T_EOS && F.ctx[i - 1] != T_TOOL_RES_END) F.no_end_mark = true;
             F.saw_thoughts = 0;
             for (uint32_t i = 0; i < F.n; i++) F.saw_thoughts += strcmp(text_of(F.ctx[i]), "<thought>") == 0;
+            if (F.just_compacted) F.kept_thoughts = F.saw_thoughts;
+            F.just_compacted = false;
             uint32_t room = F.max_seq > F.n + 64u ? F.max_seq - F.n - 64u : 64u;
             if (num(line, "\"max_tokens\":") != room || num(line, "\"think_budget\":") > room / 2u) F.bad_limits = true;
             if (F.thinks) {
-                reply_line("{\"ev\":\"tok\",\"id\":9,\"cls\":\"think\",\"s\":\"thought\"}\n");
+                snprintf(out, sizeof(out), "{\"ev\":\"tok\",\"id\":%u,\"cls\":\"think\",\"s\":\"thought\"}\n", intern("<thought>"));
+                reply_line(out);
                 /* Like the real engine: gc_think removes it at the end, unless the reply calls a tool */
                 if (F.tool_calls[0] || !strstr(line, "\"gc_think\":true")) F.ctx[F.n++] = intern("<thought>");
             }
         }
         if (!compacting && F.tool_calls[0]) {
-            snprintf(out, sizeof(out), "{\"ev\":\"tok\",\"id\":9,\"cls\":\"tool\",\"s\":\"%s\"}\n", F.tool_calls);
+            snprintf(out, sizeof(out), "{\"ev\":\"tok\",\"id\":%u,\"cls\":\"tool\",\"s\":\"%s\"}\n", intern(F.tool_calls), F.tool_calls);
             reply_line(out);
             F.ctx[F.n++] = intern(F.tool_calls);
             if (F.more_tool_calls-- <= 0) F.tool_calls[0] = '\0';
@@ -288,6 +305,9 @@ static bool handle(char *line, FILE *rf, size_t cap) {
         }
         char text[640] = { 0 };
         if (compacting) {
+            if (ctx_has("[Context notice:")) F.notices_told++;
+            else F.notices_missed++;
+            F.just_compacted = true;
             /* Summarize by naming every message, so later checks can find them */
             size_t w = 0;
             for (char *t = strtok(list, " "); t; t = strtok(NULL, " "))
@@ -815,8 +835,8 @@ static void s_compact_keeps_result(void) {
     ask("msg-A9");
     pthread_mutex_lock(&F.mu);
     if (strcmp(F.saw, "A1 A2 A3 A4 A5 A6 A7 A8 A9") != 0) fail("messages in context", F.saw, "all");
-    /* ... msg-A9 [/INST] [TOOL_CALLS] name [ARGS] args [EOS] [TOOL_RESULTS] text [/TOOL_RESULTS] reply */
-    const uint32_t want[] = { T_INST_END, 9u, 0u, 32u, 0u, 2u, 7u, 0u, 8u, 0u };
+    /* ... msg-A9 [/INST] the call as Nano wrote it [EOS] [TOOL_RESULTS] text [/TOOL_RESULTS] reply */
+    const uint32_t want[] = { T_INST_END, 0u, T_EOS, T_TOOL_RES, 0u, T_TOOL_RES_END, 0u };
     const uint32_t n = sizeof(want) / sizeof(want[0]);
     for (uint32_t i = 0; i < n && F.n > n; i++)
         if (want[i] ? F.ctx[F.n - n + i] != want[i] : F.ctx[F.n - n + i] < FIRST_TEXT_ID) fail("end of context", "something else", "call and result");
@@ -838,6 +858,43 @@ static void s_thinking_during_task(void) {
     expect("msg-A5", "A1 A2 A3 A4 A5");
     if (F.saw_thoughts != 0) fail("thoughts after the results are removed", "still there", "none");
     expect("msg-A6", "A1 A2 A3 A4 A5 A6");
+}
+#define READ_BIG "[TOOL_CALLS]read_file[ARGS]{\\\"path\\\":\\\"big.md\\\"}"
+/* A task that reads the same file again and again in a context of 20,000 tokens: notice from 14,000,
+ * compaction from 16,800, and up to 17,500 there is room to save something */
+static void read_big(const char *size, const char *calls, int again) {
+    write_vault_file("big.md", size);
+    set_engine_size(20000);
+    use_tools(calls, again);
+    ask("msg-A3");
+}
+static void s_compact_keeps_steps(void) {
+    /* Steps of 505 tokens: a fifth of the context holds 7 of them, thinking included */
+    F.thinks = true;
+    read_big("WEIGHS 500\n", READ_BIG, 40);
+    if (n_compactions() != 1) fail("compactions", "another number", "1");
+    if (F.kept_thoughts != 7) fail("steps kept word for word", "another number", "7");
+    if (F.notices_told != 1) fail("notice before the compaction", "missing", "there");
+    F.thinks = false;
+    expect("msg-A4", "A1 A2 A3 A4");
+    if (ctx_has("<thought>")) fail("thoughts after the results are removed", "still there", "none");
+}
+static void s_notice_then_compact(void) {
+    /* The second step jumps from 8,500 past the compaction limit: Nano is told first */
+    read_big("WEIGHS 2130\n", READ_BIG READ_BIG READ_BIG READ_BIG, 1);
+    if (n_compactions() != 0 || !F.saw_notice) fail("first time over the limit", "compacted", "told");
+}
+static void s_told_then_compact(void) {
+    read_big("WEIGHS 2130\n", READ_BIG READ_BIG READ_BIG READ_BIG, 2);
+    if (n_compactions() != 1 || F.notices_told != 1) fail("second time over the limit", "something else", "compacted");
+}
+static void s_no_room_for_notice(void) {
+    read_big("WEIGHS 3000\n", READ_BIG READ_BIG READ_BIG, 1);
+    if (n_compactions() != 1 || F.notices_missed != 1) fail("no room to save", "something else", "compacted right away");
+}
+static void s_no_notice(void) {
+    read_big("WEIGHS 2130\n", READ_BIG, 5);
+    if (n_compactions() != 0 || F.saw_notice) fail("context below 70%", "notice or compaction", "neither");
 }
 static void s_think_room(void) {
     F.thinks = true;
@@ -1013,6 +1070,11 @@ static const struct { const char *name; void (*run)(void); } SCENARIOS[] = {
     { "no room for a loaded memory", s_memory_no_room },
     { "thinking stays while tools run", s_thinking_during_task },
     { "room to answer after thinking", s_think_room },
+    { "compaction keeps the latest steps", s_compact_keeps_steps },
+    { "told before a compaction", s_notice_then_compact },
+    { "compacted after it was told", s_told_then_compact },
+    { "no room to save before a compaction", s_no_room_for_notice },
+    { "no notice while there is room", s_no_notice },
     { "loaded memory and a compaction that was undone", s_memory_undone },
     { "message with a new memory too long", s_memory_too_long },
     { "stop while Nano reads a new memory", s_memory_stop },
@@ -1064,6 +1126,8 @@ int main(int argc, char **argv) {
         F.repeated_effort = false;
         F.thinks = false;
         F.bad_limits = false;
+        F.notices_told = F.notices_missed = F.kept_thoughts = 0;
+        F.old_notice = F.just_compacted = F.no_end_mark = false;
         atomic_store(&F.quit, false);
         pthread_create(&F.th, NULL, fake_main, NULL);
 
@@ -1075,6 +1139,8 @@ int main(int argc, char **argv) {
         SCENARIOS[i].run();
         quit_app();
         if (F.open_result) fail("tool result", "left open", "closed");
+        if (F.old_notice) fail("notice after a compaction", "came back", "gone");
+        if (F.no_end_mark) fail("end of Nano's calls", "not marked", "marked");
         if (F.bad_limits) fail("limits for a reply", "wrong", "all the room, at most half for thinking");
         if (F.repeated_effort) fail("effort", "written again unchanged", "written once");
 

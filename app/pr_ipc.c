@@ -39,6 +39,9 @@
 #define PR_COMPACT_TASK_PCT    84u /* during a task */
 #define PR_MAX_AGENT_STEPS     100
 #define PR_MAX_THINK_TOKENS    8192  /* per step: ends the thinking if Nano gets stuck repeating itself */
+#define PR_KEEP_STEPS_PCT      20u   /* of the context: the latest steps that a compaction during a task keeps word for word */
+#define PR_SAVE_ROOM           4096u /* free tokens Nano needs to save something before a compaction */
+#define PR_SUMMARY_TOKENS      4096u /* at most a quarter of it for thinking */
 
 /* ---------- Growable String ---------- */
 
@@ -326,12 +329,6 @@ static void push_spark(float arr[PR_SPARK_LEN], int *count, float v) {
 }
 
 /* ---------- Token ID Dynamic Array ---------- */
-
-typedef struct {
-    uint32_t *data;
-    size_t    len;
-    size_t    cap;
-} TokVec;
 
 static void tokvec_push(TokVec *v, uint32_t id) {
     if (v->len + 1 > v->cap) {
@@ -1007,7 +1004,8 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
     if (strcmp(ev.data, "tok") == 0) {
         ipc->state = PR_CONN_STREAMING;
         /* No "id": leftover bytes of a cut-off character, not a token */
-        int n_tok = json_find_key(line, "id") ? 1 : 0;
+        uint32_t tok_id = 0;
+        int n_tok = json_get_u32(line, "id", &tok_id) ? 1 : 0;
         json_get_str(line, "cls", &cls);
         json_get_str(line, "s", &s);
         bool is_special = (json_find_key(line, "special") != NULL);
@@ -1044,6 +1042,7 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
             PrTurn *t = &ipc->turns[ipc->n_turns - 1];
             t->generated += (uint32_t)n_tok;
             ipc->pos += (uint32_t)n_tok;
+            if (n_tok > 0) tokvec_push(&ipc->step_ids, tok_id);
             if (cls.data && strcmp(cls.data, "think") == 0) {
                 ipc->active_think_tokens += (uint32_t)n_tok;
                 t->think_toks += (uint32_t)n_tok;
@@ -1624,11 +1623,13 @@ static void build_compaction_prompt(PrIpc *ipc, bool allow_mem_capture, PrBuf *o
         pr_buf_printf(out, "[Original Turn-1 user request: %s]\n", root_goal);
     }
     pr_buf_puts(out,
-        "Write a concise handoff for continuing this session. Start with 3 short lines in this order:\n"
-        "1. Original overarching user goal (preserve intent from the Turn-1 request above — do NOT narrow it to only the latest sub-task) + current active sub-task & binding constraints\n"
-        "2. Latest verified evidence, file paths, or changes (and anything still unverified)\n"
-        "3. Exact next step or blocker\n\n"
-        "Then keep only earlier durable facts/decisions needed to continue without re-reading everything.\n");
+        "Write a handoff, so that you can go on without reading everything again. Use these headings:\n"
+        "Goal: the original overarching user goal (preserve intent from the Turn-1 request above — do NOT narrow it to only the latest sub-task), the current sub-task and its binding constraints.\n"
+        "Done: files changed and how, and what was verified. If nothing was changed yet, say so.\n"
+        "Still to do: every remaining change, one line each: the file, what to replace, and with what. Copy exact paths, names and values, not just \"update the references\". If you already decided how to do something, write the decision down.\n"
+        "Facts: only what is needed for that, and what is still unverified.\n"
+        "Next step: the exact next action, or the blocker.\n"
+        "Leave out everything that is finished and no longer needed.\n");
     if (allow_mem_capture) {
         pr_buf_puts(out,
             "If you discovered durable, reusable operational facts about this workspace (substantive structure, counts, rules, architecture, or persistent decisions — NOT bare file links or transient step state), optionally append ONE concise block at the very end:\n"
@@ -1699,11 +1700,13 @@ static bool generate_summary(PrIpc *ipc, bool allow_mem_capture, PrStr *summary)
         pthread_mutex_lock(&ipc->mu);
         pr_str_clear(&ipc->compact_buf);
         ipc->compact_capturing = true;
+        uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
+        uint32_t sum_cap = (mseq > ipc->pos + 64u) ? (mseq - ipc->pos - 64u) : 64u;
+        if (sum_cap > PR_SUMMARY_TOKENS) sum_cap = PR_SUMMARY_TOKENS;
+        if (ipc->max_tokens > 0 && ipc->max_tokens < sum_cap) sum_cap = ipc->max_tokens;
+        uint32_t th_cap = sum_cap / 4u;
         pthread_mutex_unlock(&ipc->mu);
 
-        uint32_t max_sum = allow_mem_capture ? 1024u : 896u;
-        uint32_t sum_cap = (ipc->max_tokens >= 16u && ipc->max_tokens < max_sum) ? ipc->max_tokens : max_sum;
-        uint32_t th_cap  = (ipc->think_budget < 128u) ? ipc->think_budget : 128u;
         ok = rpc_generate_ex(ipc, sum_cap, th_cap, 0.15f, true, TOK_TOOL_CALLS);
 
         pthread_mutex_lock(&ipc->mu);
@@ -1781,7 +1784,7 @@ static void build_handoff(PrIpc *ipc, const char *summary, int transcript_id,
     }
     pthread_mutex_unlock(&ipc->mu);
     pr_buf_puts(out, has_tail && mid_task
-        ? "[End summary. The last message below is the one you were already working on: go on with the next step from the summary, do not start over.]"
+        ? "[End summary. The last message below is the one you were already working on, and after it come your latest steps, if they fit: go on from there, do not start over.]"
         : has_tail
         ? "[End summary. Most recent conversation continues verbatim below.]"
         : "[End summary. Continue from here.]");
@@ -1837,7 +1840,7 @@ static void insert_compaction_note_locked(PrIpc *ipc, const char *header, const 
  *   1. Snapshots rollback .prckpt BEFORE sending internal compaction prompt (zero leakage on cancel/fail)
  *   2. Captures recent 1-2 completed turns verbatim so Nano keeps immediate context
  *   3. Stops summary generation on [TOOL_CALLS] and filters [THINK] tokens
- *   4. Rebuilds KV = base_state + 3-line-first summary + verbatim recent tail
+ *   4. Rebuilds KV = base_state + summary + verbatim recent tail (append_tool_results adds the latest steps)
  * The last skip_tail_turns turns are not part of the summary: 0 for a manual /compact, 1 (Nano's reply)
  * during a task, 2 (that and the message it answers) before the message went in. */
 static bool perform_compaction(PrIpc *ipc, const char *reason, int skip_tail_turns) {
@@ -1950,6 +1953,11 @@ typedef struct {
     bool     warned_full;  /* told Nano that the context is filling up */
     bool     saved_memory;
     bool     image_sent;   /* this step's results are partly in the context already */
+    PrBuf    last_output;  /* this step's last result, and where it starts in the step's results */
+    size_t   last_start;
+    /* Earlier steps as they stand in the context, without notices: a compaction keeps the latest ones */
+    TokVec   steps[PR_MAX_AGENT_STEPS];
+    int      n_steps;
     int      output_ids[PR_MAX_PARSED_CALLS]; /* where this step's full results are saved; 0 = nowhere */
     PrBuf    receipt;      /* one short entry per tool call, shown once the outputs are evicted */
 } AgentTurn;
@@ -2146,23 +2154,6 @@ static void show_tool_result(PrIpc *ipc, int exec_idx, const PrToolResult *res) 
     pr_plat_wakeup(ipc->plat);
 }
 
-/* Once per compaction cycle, add a gentle context-pressure hint when KV >= 70%
- * INSIDE the tool result content so [TOOL_RESULTS] JSON stays strictly valid. */
-static void warn_context_filling(PrIpc *ipc, AgentTurn *t, PrToolResult *res) {
-    pthread_mutex_lock(&ipc->mu);
-    uint32_t pos = ipc->pos;
-    uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
-    bool has_memories = (ipc->tools.n_loaded_memories > 0);
-    pthread_mutex_unlock(&ipc->mu);
-    if (pos < (mseq * PR_WARN_CTX_PCT / 100u)) return;
-    pr_buf_printf(&res->output,
-                  "\n\n[Context notice: %u / %u tokens (%u%%). Before auto-compaction (~84%%), "
-                  "save any key findings you'll need with save_memory (append=true for running entries)%s.]",
-                  pos, mseq, (uint32_t)((pos * 100u) / mseq),
-                  has_memories ? ", or call unload_memory on finished memories to free space" : "");
-    t->warned_full = true;
-}
-
 /* Encode [TOOL_RESULTS] ... [/TOOL_RESULTS] into batched TokVec */
 static bool push_tool_result(PrIpc *ipc, const char *call_id, const PrToolResult *res, TokVec *ids) {
     PrBuf body = {0};
@@ -2227,9 +2218,13 @@ static bool run_tool_call(PrIpc *ipc, AgentTurn *t, const PrToolCall *calls, int
 
     add_receipt_entry(&t->receipt, call->name, &res);
     show_tool_result(ipc, exec_idx, &res);
-    if (i == n_calls - 1 && !t->warned_full) warn_context_filling(ipc, t, &res);
     t->output_ids[i] = res.output_id;
     if (res.attach_image_path[0]) t->image_sent = true;
+    if (i == n_calls - 1) {
+        t->last_start = ids->len;
+        t->last_output.len = 0;
+        pr_buf_append(&t->last_output, res.output.data ? res.output.data : "", res.output.len);
+    }
     bool ok = push_tool_result(ipc, call->call_id, &res, ids);
     pr_tool_result_free(&res);
     return ok;
@@ -2244,6 +2239,7 @@ static bool run_tool_calls(PrIpc *ipc, AgentTurn *t, const PrToolCall *calls, in
 
     size_t batch_chars = 0;
     t->image_sent = false;
+    tokvec_push(ids, TOK_EOS); /* ends Nano's calls */
     for (int i = 0; i < n_calls && !ipc_is_cancelled_cb(ipc); i++) {
         if (!run_tool_call(ipc, t, calls, n_calls, i, step, &batch_chars, ids)) {
             pr_ipc_notice(ipc, "Error: failed to tokenize tool result — turn stopped");
@@ -2285,21 +2281,36 @@ static void show_context_full(PrIpc *ipc, uint32_t pos, uint32_t mseq) {
     pr_plat_wakeup(ipc->plat);
 }
 
-/* The calls Nano made, as it wrote them */
-static bool push_tool_calls(PrIpc *ipc, const PrToolCall *calls, int n_calls, TokVec *ids) {
-    bool ok = true;
-    for (int i = 0; i < n_calls && ok; i++) {
-        const PrToolCall *c = &calls[i];
-        tokvec_push(ids, TOK_TOOL_CALLS);
-        ok = rpc_tokenize(ipc, c->name, strlen(c->name), ids);
-        if (ok && c->call_id[0]) {
-            tokvec_push(ids, TOK_CALL_ID);
-            ok = rpc_tokenize(ipc, c->call_id, strlen(c->call_id), ids);
-        }
-        tokvec_push(ids, TOK_ARGS);
-        ok = ok && rpc_tokenize(ipc, c->args_json.data, c->args_json.len, ids);
-    }
-    tokvec_push(ids, TOK_EOS);
+static void tokvec_add(TokVec *v, const TokVec *more) {
+    for (size_t i = 0; i < more->len; i++) tokvec_push(v, more->data[i]);
+}
+
+static void forget_steps(AgentTurn *t, int n) {
+    for (int i = 0; i < n; i++) tokvec_free(&t->steps[i]);
+    t->n_steps -= n;
+    memmove(t->steps, t->steps + n, (size_t)t->n_steps * sizeof(TokVec));
+}
+
+/* After a compaction: put back the latest steps that fit, as they were, and forget the rest */
+static void push_latest_steps(AgentTurn *t, size_t newest_len, size_t room, TokVec *ids) {
+    int from = t->n_steps;
+    size_t total = newest_len;
+    while (from > 0 && total + t->steps[from - 1].len <= room) total += t->steps[--from].len;
+    forget_steps(t, from);
+    for (int i = 0; i < t->n_steps; i++) tokvec_add(ids, &t->steps[i]);
+}
+
+/* The same results, with a notice inside the last one so that the format stays valid */
+static bool push_results_with_notice(PrIpc *ipc, const AgentTurn *t, const char *last_call_id,
+                                     const TokVec *results, TokVec *ids) {
+    for (size_t i = 0; i < t->last_start; i++) tokvec_push(ids, results->data[i]);
+    PrToolResult res = {0};
+    pr_buf_append(&res.output, t->last_output.data ? t->last_output.data : "", t->last_output.len);
+    pr_buf_puts(&res.output,
+                "\n\n[Context notice: the chat will be compacted soon. Exact numbers, sources and decisions you still need: "
+                "save them now with save_memory (append=true for an existing memory). Then go on with the task.]");
+    bool ok = push_tool_result(ipc, last_call_id, &res, ids);
+    pr_tool_result_free(&res);
     return ok;
 }
 
@@ -2319,42 +2330,66 @@ static bool push_results_too_long(PrIpc *ipc, const AgentTurn *t, const PrToolCa
     return ok;
 }
 
-/* Feed the results to Nano. If the context gets too full, compact first and then add the calls together with
- * their results, so that Nano goes on from what it just read. */
-static StepResult append_tool_results(PrIpc *ipc, AgentTurn *t, const PrToolCall *calls, int n_calls, const TokVec *ids) {
+/* Feed the results to Nano. `said` is what it wrote in this step. When the context fills up, Nano is told
+ * first and gets a step to save what it needs; after that, or if there is no room for it, compact. Then
+ * the latest steps and these results are added again, so that Nano goes on from what it just read. */
+static StepResult append_tool_results(PrIpc *ipc, AgentTurn *t, const PrToolCall *calls, int n_calls,
+                                      const TokVec *said, const TokVec *results) {
     pthread_mutex_lock(&ipc->mu);
     uint32_t pos = ipc->pos;
     uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
     uint32_t sys_t = ipc->sys_tokens;
     pthread_mutex_unlock(&ipc->mu);
     uint32_t limit = (mseq > 1536u) ? (mseq - 1536u) : mseq;
-    uint32_t want = pos + (uint32_t)ids->len;
+    uint32_t want = pos + (uint32_t)results->len;
+    uint32_t save_room = PR_SAVE_ROOM < mseq / 8u ? PR_SAVE_ROOM : mseq / 8u;
 
-    TokVec step = {0};
+    TokVec before = {0}, changed = {0}; /* goes in ahead of the results; results that differ from `results` */
+    const TokVec *send = results;
     bool ok = true;
     bool above_soft = want >= mseq * PR_COMPACT_TASK_PCT / 100u && want > sys_t + 2048u;
-    if (above_soft || want > limit) {
+    if (!t->warned_full && !t->image_sent && want >= mseq * PR_WARN_CTX_PCT / 100u && want + save_room <= mseq) {
+        ok = push_results_with_notice(ipc, t, calls[n_calls - 1].call_id, results, &changed);
+        send = &changed;
+        t->warned_full = true;
+    } else if (above_soft || want > limit) {
         if (perform_compaction(ipc, "tool results fill the context", 1)) {
             restart_tool_trace(ipc, t);
-            if (t->image_sent) return STEP_RESTART; /* the image is gone: Nano has to look again */
-            ok = push_tool_calls(ipc, calls, n_calls, &step);
+            if (t->image_sent) { /* the image is gone: Nano has to look again */
+                forget_steps(t, t->n_steps);
+                return STEP_RESTART;
+            }
+            pos = ipc_get_pos(ipc);
+            size_t room = mseq * PR_KEEP_STEPS_PCT / 100u;
+            if (pos + room > limit) room = limit > pos ? limit - pos : 0;
+            push_latest_steps(t, said->len + results->len, room, &before);
+            tokvec_add(&before, said);
         } else if (ctx_is_lost(ipc)) {
             return STEP_STOP;
         }
     }
     pos = ipc_get_pos(ipc);
-    size_t n_before = step.len;
-    for (size_t i = 0; i < ids->len; i++) tokvec_push(&step, ids->data[i]);
-    if (ok && pos + step.len > limit && !t->image_sent) {
-        step.len = n_before;
-        ok = push_results_too_long(ipc, t, calls, n_calls, &step);
+    if (ok && pos + before.len + send->len > limit && !t->image_sent) {
+        changed.len = 0;
+        tokvec_push(&changed, TOK_EOS);
+        ok = push_results_too_long(ipc, t, calls, n_calls, &changed);
+        send = results = &changed;
     }
 
     StepResult r = STEP_STOP;
+    tokvec_add(&before, send);
     if (!ok) pr_ipc_notice(ipc, "Error: failed to tokenize tool step — turn stopped");
-    else if (pos + step.len > limit) show_context_full(ipc, pos, mseq);
-    else if (step.len == 0 || rpc_append_ids(ipc, step.data, step.len, false)) r = STEP_OK;
-    tokvec_free(&step);
+    else if (pos + before.len > limit) show_context_full(ipc, pos, mseq);
+    else if (before.len == 0 || rpc_append_ids(ipc, before.data, before.len, false)) r = STEP_OK;
+    if (r == STEP_OK && t->image_sent) {
+        forget_steps(t, t->n_steps); /* an image can't be put back, and neither can the steps before it */
+    } else if (r == STEP_OK) {
+        TokVec *step = &t->steps[t->n_steps++];
+        tokvec_add(step, said);
+        tokvec_add(step, results);
+    }
+    tokvec_free(&before);
+    tokvec_free(&changed);
     return r;
 }
 
@@ -2364,6 +2399,7 @@ static int generate_step(PrIpc *ipc, const AgentTurn *t, int step, PrToolCall *c
     uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
     uint32_t room = (mseq > ipc->pos + 64u) ? (mseq - ipc->pos - 64u) : 64u;
     if (t->max_toks > 0 && t->max_toks < room) room = t->max_toks;
+    ipc->step_ids.len = 0;
     /* Leave at least half for the answer or the tool call */
     uint32_t think = t->think_budget < room / 2u ? t->think_budget : room / 2u;
     PrTurn *at = reply_turn_locked(ipc);
@@ -2400,11 +2436,15 @@ static void run_agent_steps(PrIpc *ipc, AgentTurn *t) {
         if (n_calls <= 0) return;
 
         t->tool_steps++;
-        TokVec ids = {0};
-        bool ran = run_tool_calls(ipc, t, calls, n_calls, step, &ids);
-        StepResult fed = ran ? append_tool_results(ipc, t, calls, n_calls, &ids) : STEP_STOP;
+        TokVec said = {0}, results = {0};
+        pthread_mutex_lock(&ipc->mu);
+        tokvec_add(&said, &ipc->step_ids);
+        pthread_mutex_unlock(&ipc->mu);
+        bool ran = run_tool_calls(ipc, t, calls, n_calls, step, &results);
+        StepResult fed = ran ? append_tool_results(ipc, t, calls, n_calls, &said, &results) : STEP_STOP;
         for (int i = 0; i < n_calls; i++) pr_tool_call_free(&calls[i]);
-        tokvec_free(&ids);
+        tokvec_free(&said);
+        tokvec_free(&results);
         if (fed == STEP_STOP) return;
         if (fed == STEP_RESTART) continue;
         t->trace_end = ipc_get_pos(ipc);
@@ -2526,6 +2566,8 @@ static bool run_user_turn(PrIpc *ipc, const AgentJob *job) {
         clean_up_tool_outputs(ipc, &t);
     }
     pr_buf_free(&t.receipt);
+    pr_buf_free(&t.last_output);
+    forget_steps(&t, t.n_steps);
     return true;
 }
 
@@ -2599,6 +2641,7 @@ void pr_ipc_destroy(PrIpc *ipc) {
     pr_tools_destroy(&ipc->tools);
     for (int i = 0; i < ipc->n_turns; i++) turn_free(&ipc->turns[i]);
     pr_str_free(&ipc->kv_history_dump);
+    tokvec_free(&ipc->step_ids);
     pr_str_free(&ipc->rpc_last_line);
     pr_str_free(&ipc->compact_buf);
     pthread_cond_destroy(&ipc->rpc_cv);

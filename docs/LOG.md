@@ -430,3 +430,14 @@ In a real cleanup task Nano took `66` steps and `8` compactions without editing 
 - The limit of `2,560` tokens per step is gone: a step may use all the room there is.
 
 Same small task before and after (`4` duplicate files, `9` links, a manifest and checksums to update), one run each: both did everything right in `10` steps. Before: done after `185 s`, `1,070` tokens of thinking. After: all edits done and verified, stopped at the `200 s` limit during a last check, `1,058` tokens of thinking. No thought came near `512` tokens and nothing was compacted, so this shows that nothing broke, not that long tasks go better.
+
+### M20 — Compaction Keeps the Latest Steps (Real 95.2B)
+
+In the same failed cleanup task ([M19](#m19--nano-keeps-its-thinking-while-a-task-runs-real-952b)) every compaction went from about `52,000` to `5,000` tokens. The summaries said "update those references" without naming one change, so Nano read everything again, eight times.
+
+- **Latest steps stay:** up to `20%` of the context, token for token, with thinking and results.
+- **Summary:** up to `4,096` tokens instead of `1,024`, a quarter of it for thinking instead of `128` tokens. It asks for every remaining change with file, old and new value.
+- **Notice before a compaction:** decided with the size of the new results, without numbers, and always followed by one step to save something if there is room. It no longer comes back after the compaction.
+- **Bug fixed:** the end marker `</s>` between Nano's tool calls and the results was only written after a compaction. Mistral's format has it in every step.
+
+One real run with a small context (`20,480`), reading four reports and then changing `8` links: compacted once in the middle. The summary listed the changes still to do with line numbers and both paths. Nano went on at the exact line where it was, read nothing twice, and saved its findings when told. It had not started the edits when the run was stopped at `330 s`.

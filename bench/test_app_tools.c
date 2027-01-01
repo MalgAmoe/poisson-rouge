@@ -150,10 +150,10 @@ static void *mock_restore_fail_server(void *arg) {
                 mock_write_all(cfd, resp);
             } else if (ctx->mode_midturn_compact_lost) {
                 if (ctx->saw_gen_calls == 1) {
-                    /* Step 0: emit a tool call, and bump pos near 88% of max_seq so step 1 triggers mid-loop compaction */
+                    /* Step 0: emit a tool call, and fill the context so far that there is no room for a notice: compaction right away */
                     mock_write_all(cfd,
                         "{\"ev\":\"tok\",\"id\":9,\"cls\":\"tool\",\"s\":\"[TOOL_CALLS]list_dir[ARGS]{\\\"path\\\":\\\".\\\"}\"}\n");
-                    pos = 58000;
+                    pos = 62500;
                     char resp[256];
                     snprintf(resp, sizeof(resp),
                              "{\"ev\":\"done\",\"reason\":\"eos\",\"pos\":%u,\"generated\":10,\"think_toks\":0,\"think_gc_evicted\":0,\"tok_s\":20.0,\"hits\":10,\"misses\":0,\"spec_proposed\":0,\"spec_accepted\":0,\"phys_mib\":100.0,\"pressure\":1}\n",

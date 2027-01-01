@@ -52,6 +52,12 @@ typedef enum {
 } PrTraceKind;
 
 typedef struct {
+    uint32_t *data;
+    size_t    len;
+    size_t    cap;
+} TokVec;
+
+typedef struct {
     PrTraceKind kind;
     int         step;        /* 1-based step index within the assistant turn */
     int         tool_idx;    /* index into PrTurn.tool_execs[] when kind == PR_TRACE_TOOL */
@@ -197,6 +203,8 @@ typedef struct {
     /* Real-time decode rate sampling window (for live sparklines during streaming) */
     double          stream_win_t0;
     uint32_t        stream_win_toks;
+
+    TokVec          step_ids; /* what Nano wrote in the running step, token by token */
 
     /* Conversation turns */
     PrTurn          turns[PR_MAX_TURNS];
