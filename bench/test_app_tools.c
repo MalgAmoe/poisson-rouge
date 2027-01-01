@@ -332,6 +332,16 @@ int main(void) {
     assert(r.ok);
     pr_tool_result_free(&r);
     assert(pr_tools_active_jobs(&tools) == 0);
+
+    /* Long output of a background job: says what is left out and where all of it is */
+    exec_helper(&tools, "bash", "{\"command\":\"seq 1 5000; echo the_end\",\"background\":true}", &r);
+    assert(r.ok);
+    pr_tool_result_free(&r);
+    usleep(200000);
+    exec_helper(&tools, "bash_status", "{\"job_id\":2}", &r);
+    assert(r.ok && strstr(r.output.data, "the_end") && strstr(r.output.data, "bytes before this are in ") &&
+           strstr(r.output.data, "bg_job_2.log"));
+    pr_tool_result_free(&r);
     printf("[OK] bash foreground + background job lifecycle\n");
 
     /* 9. Dynamic workspace memory: index-only prompt, append, no duplicate H1, load/unload, delete */
@@ -437,6 +447,25 @@ int main(void) {
         assert(sysp.data && strstr(sysp.data, "folder-rules: \"Folder Cleanup Rules\" — target dirs, duplicate policy, archive naming") != NULL);
         pr_buf_free(&sysp);
         assert(pr_tools_delete_memory(&tools, "folder-rules"));
+    }
+
+    { /* Every memory is listed, however many there are */
+        for (int k = 0; k < 100; k++) {
+            char args[128];
+            snprintf(args, sizeof(args), "{\"name\":\"many-%03d\",\"content\":\"x\",\"load\":false}", k);
+            exec_helper(&tools, "save_memory", args, &r);
+            assert(r.ok);
+            pr_tool_result_free(&r);
+        }
+        PrBuf list = {0};
+        pr_tools_build_memory_list(&tools, &list);
+        for (int k = 0; k < 100; k++) {
+            char slug[32];
+            snprintf(slug, sizeof(slug), "  - many-%03d", k);
+            assert(strstr(list.data, slug) != NULL);
+            assert(pr_tools_delete_memory(&tools, slug + 4));
+        }
+        pr_buf_free(&list);
     }
 
     /* load_memory / unload_memory + default save_memory (auto-loads!) + compaction vs reset clear */
@@ -1159,23 +1188,47 @@ int main(void) {
         snprintf(cut_p, sizeof(cut_p), "%s/should_not_exist.txt", tmp_dir);
         assert(access(cut_p, F_OK) != 0);
 
-        /* #3 edit_file rejects files > 8 MiB without truncating them */
+        /* #3 a file above the limit is refused by every tool, never cut; 9 MB is fine */
         char big_p[512];
-        snprintf(big_p, sizeof(big_p), "%s/big_9m.txt", tmp_dir);
+        snprintf(big_p, sizeof(big_p), "%s/big_file.txt", tmp_dir);
         FILE *bf = fopen(big_p, "wb");
         assert(bf != NULL);
         fprintf(bf, "START_MARKER\n");
         char blk[4096];
         memset(blk, 'A', sizeof(blk));
         blk[sizeof(blk) - 1] = '\n';
-        for (int k = 0; k < 2304; k++) fwrite(blk, 1, sizeof(blk), bf); /* ~9 MiB */
+        for (int k = 0; k < 2304; k++) fwrite(blk, 1, sizeof(blk), bf); /* 9 MiB */
+        fprintf(bf, "END_MARKER\n");
         fclose(bf);
-        struct stat st_before, st_after;
-        assert(stat(big_p, &st_before) == 0 && st_before.st_size > 8 * 1024 * 1024);
-        exec_helper(&tools, "edit_file", "{\"path\":\"big_9m.txt\",\"old\":\"START_MARKER\",\"new\":\"CHANGED\"}", &r);
-        assert(!r.ok && strstr(r.output.data, "8.0 MiB") != NULL);
+        exec_helper(&tools, "grep", "{\"pattern\":\"END_MARKER\",\"path\":\"big_file.txt\"}", &r);
+        assert(r.ok && strstr(r.output.data, "END_MARKER") != NULL);
         pr_tool_result_free(&r);
-        assert(stat(big_p, &st_after) == 0 && st_after.st_size == st_before.st_size);
+        exec_helper(&tools, "read_file", "{\"path\":\"big_file.txt\",\"start_line\":2306}", &r);
+        assert(r.ok && strstr(r.output.data, "END_MARKER") != NULL);
+        pr_tool_result_free(&r);
+        exec_helper(&tools, "edit_file", "{\"path\":\"big_file.txt\",\"old\":\"START_MARKER\",\"new\":\"CHANGED\"}", &r);
+        assert(r.ok);
+        pr_tool_result_free(&r);
+        struct stat big_st;
+        assert(stat(big_p, &big_st) == 0 && big_st.st_size == 13 + 2304 * 4096 + 11 - 5);
+
+        off_t too_big = (off_t)PR_MAX_FILE_BYTES + 1;
+        assert(truncate(big_p, too_big) == 0);
+        static const char *const BIG_CALLS[][2] = {
+            { "read_file", "{\"path\":\"big_file.txt\"}" },
+            { "file_map",  "{\"path\":\"big_file.txt\"}" },
+            { "grep",      "{\"pattern\":\"START\",\"path\":\"big_file.txt\"}" },
+            { "edit_file", "{\"path\":\"big_file.txt\",\"old\":\"CHANGED\",\"new\":\"X\"}" },
+        };
+        for (int k = 0; k < 4; k++) {
+            exec_helper(&tools, BIG_CALLS[k][0], BIG_CALLS[k][1], &r);
+            if (r.ok || !strstr(r.output.data, "too large")) {
+                fprintf(stderr, "[FAIL] %s on a file above the limit: %.200s\n", BIG_CALLS[k][0], r.output.data);
+                return 1;
+            }
+            pr_tool_result_free(&r);
+        }
+        assert(stat(big_p, &big_st) == 0 && big_st.st_size == too_big);
         unlink(big_p);
 
         /* #4 write_file refuses to clobber a file modified on disk since last read */

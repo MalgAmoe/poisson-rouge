@@ -15,6 +15,8 @@ extern "C" {
 #define PR_MEMORY_MAX_BYTES      (32 * 1024) /* one memory, and all loaded memories together */
 #define PR_MAX_TOOL_CHARS    12000
 #define PR_MAX_OUTPUT_BYTES  (4u * 1024u * 1024u) /* of a command, kept for read_tool_output; Nano is told if there was more */
+#define PR_MAX_FILE_BYTES    (64u * 1024u * 1024u) /* read into memory whole, next to the engine; larger files are refused */
+#define PR_MAX_COMMAND_SECONDS 600 /* Nano waits for the command, so one that hangs must end; longer ones can run in the background */
 #define PR_MAX_BATCH_CHARS   24000
 
 typedef struct {

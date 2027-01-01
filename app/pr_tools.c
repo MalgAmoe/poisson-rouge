@@ -22,6 +22,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#define PR_STR_(x) #x
+#define PR_STR(x)  PR_STR_(x) /* a number from a #define, as text */
+
 /* ---------- Timing ---------- */
 
 static double tools_now_ms(void) {
@@ -545,6 +548,7 @@ static bool is_binary_sample(const char *data, size_t n) {
     return false;
 }
 
+/* The whole file or NULL, never a part of it: errno is EFBIG above max_bytes (0 = no limit) */
 static char *read_entire_file(const char *path, size_t max_bytes, size_t *out_len) {
     FILE *fp = fopen(path, "rb");
     if (!fp) return NULL;
@@ -553,14 +557,25 @@ static char *read_entire_file(const char *path, size_t max_bytes, size_t *out_le
     if (sz < 0) { fclose(fp); return NULL; }
     fseek(fp, 0, SEEK_SET);
     size_t n = (size_t)sz;
-    if (max_bytes > 0 && n > max_bytes) n = max_bytes;
+    if (max_bytes > 0 && n > max_bytes) { fclose(fp); errno = EFBIG; return NULL; }
     char *buf = malloc(n + 1);
     if (!buf) { fclose(fp); return NULL; }
     size_t got = fread(buf, 1, n, fp);
+    bool failed = ferror(fp) != 0;
     fclose(fp);
+    if (failed) { free(buf); errno = EIO; return NULL; }
     buf[got] = '\0';
     if (out_len) *out_len = got;
     return buf;
+}
+
+/* Says why load_text_or_pdf returned NULL. Call it before anything that changes errno */
+static void put_read_error(PrBuf *out, const char *rel, bool is_binary) {
+    int err = errno;
+    if (is_binary)         pr_buf_printf(out, "'%s' is a binary file. Use run_python or view_image.", rel);
+    else if (err == EFBIG) pr_buf_printf(out, "Error: '%s' is too large for this tool (max %u MB). Use bash or run_python for it.",
+                                         rel, PR_MAX_FILE_BYTES / (1024u * 1024u));
+    else                   pr_buf_printf(out, "Error: cannot read '%s': %s", rel, strerror(err));
 }
 
 /* ---------- Lifecycle ---------- */
@@ -750,7 +765,7 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
         "\"command\":{\"type\":\"string\",\"description\":\"Shell command to execute\"},"
         "\"background\":{\"type\":\"boolean\",\"description\":\"Run detached in background (default false)\"},"
-        "\"timeout_s\":{\"type\":\"integer\",\"description\":\"Foreground timeout in seconds (default 20, max 60)\"}},"
+        "\"timeout_s\":{\"type\":\"integer\",\"description\":\"Foreground timeout in seconds (default 20, max " PR_STR(PR_MAX_COMMAND_SECONDS) ")\"}},"
         "\"required\":[\"command\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"bash_status\","
@@ -765,7 +780,7 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
         "\"description\":\"Run a Python 3 snippet in a read-only macOS kernel sandbox (no network; DATA_DIR=workspace, SCRATCH_DIR=writable scratch). Ideal for bulk analysis, hashing, CSV/XLSX/JSON parsing.\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
         "\"code\":{\"type\":\"string\",\"description\":\"Python 3 source code\"},"
-        "\"timeout_s\":{\"type\":\"integer\",\"description\":\"Timeout in seconds (default 20, max 45)\"}},"
+        "\"timeout_s\":{\"type\":\"integer\",\"description\":\"Timeout in seconds (default 20, max " PR_STR(PR_MAX_COMMAND_SECONDS) ")\"}},"
         "\"required\":[\"code\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"save_memory\","
@@ -934,19 +949,28 @@ void pr_tools_build_workspace_info(const PrTools *t, PrBuf *out) {
 
 /* One line per saved memory */
 void pr_tools_build_memory_list(const PrTools *t, PrBuf *out) {
-    char *names[64];
-    int n_mems = 0;
+    char **names = NULL;
+    int n_mems = 0, cap = 0;
+    bool complete = true;
     DIR *d = opendir(t->memories_dir);
     struct dirent *de;
-    while (d && (de = readdir(d)) != NULL && n_mems < 64) {
+    while (d && (de = readdir(d)) != NULL) {
         size_t l = strlen(de->d_name);
-        if (l > 3 && strcmp(de->d_name + l - 3, ".md") == 0) {
-            names[n_mems++] = strdup(de->d_name);
+        if (l <= 3 || strcmp(de->d_name + l - 3, ".md") != 0) continue;
+        if (n_mems == cap) {
+            int grown_cap = cap ? cap * 2 : 64;
+            char **grown = realloc(names, (size_t)grown_cap * sizeof(*names));
+            if (!grown) { complete = false; break; }
+            names = grown;
+            cap = grown_cap;
         }
+        char *name = strdup(de->d_name);
+        if (!name) { complete = false; break; }
+        names[n_mems++] = name;
     }
     if (d) closedir(d);
 
-    if (n_mems == 0) {
+    if (n_mems == 0 && complete) {
         pr_buf_puts(out, "[Saved memories for this workspace now: none]\n");
     } else {
         qsort(names, (size_t)n_mems, sizeof(char *), cmp_str_ptr);
@@ -1024,9 +1048,11 @@ void pr_tools_build_memory_list(const PrTools *t, PrBuf *out) {
                 pr_buf_printf(out, "  - %s (~%zu tok)\n", slug, est_tok);
             }
         }
+        if (!complete) pr_buf_puts(out, "  (not complete: out of memory)\n");
         pr_buf_puts(out, "]\n");
     }
     for (int i = 0; i < n_mems; i++) free(names[i]);
+    free(names);
 }
 
 /* ---------- Individual Tool Implementations ---------- */
@@ -1358,12 +1384,11 @@ static void exec_file_map(PrTools *t, const char *args_json, PrToolResult *res) 
 
     size_t clen = 0;
     bool is_bin = false;
-    char *content = load_text_or_pdf(t, abs_p, 8 * 1024 * 1024, &clen, &is_bin);
+    char *content = load_text_or_pdf(t, abs_p, PR_MAX_FILE_BYTES, &clen, &is_bin);
     if (!content) {
         res->ok = false;
+        put_read_error(&res->output, norm_rel, is_bin);
         snprintf(res->summary, sizeof(res->summary), "file_map(%s) -> %s", norm_rel, is_bin ? "binary" : "error");
-        if (is_bin) pr_buf_printf(&res->output, "'%s' is a binary file. Use run_python or view_image.", norm_rel);
-        else        pr_buf_printf(&res->output, "Error: cannot read '%s': %s", norm_rel, strerror(errno));
         pr_buf_free(&path_arg);
         return;
     }
@@ -1583,10 +1608,10 @@ static void grep_single_file_smart(PrTools *t, const char *abs_p, const char *no
                                    int start_line, int end_line, int max_results, PrToolResult *res) {
     size_t clen = 0;
     bool is_bin = false;
-    char *content = load_text_or_pdf(t, abs_p, 8 * 1024 * 1024, &clen, &is_bin);
+    char *content = load_text_or_pdf(t, abs_p, PR_MAX_FILE_BYTES, &clen, &is_bin);
     if (!content) {
         res->ok = false;
-        pr_buf_printf(&res->output, is_bin ? "'%s' is binary." : "Error reading '%s'.", norm_rel);
+        put_read_error(&res->output, norm_rel, is_bin);
         return;
     }
 
@@ -2340,12 +2365,11 @@ static void read_file_range(PrTools *t, const char *rel, int start_line, int end
 
     size_t clen = 0;
     bool is_bin = false;
-    char *content = load_text_or_pdf(t, abs_p, 8 * 1024 * 1024, &clen, &is_bin);
+    char *content = load_text_or_pdf(t, abs_p, PR_MAX_FILE_BYTES, &clen, &is_bin);
     if (!content) {
         res->ok = false;
+        put_read_error(&res->output, norm_rel, is_bin);
         snprintf(res->summary, sizeof(res->summary), "read(%s) -> %s", norm_rel, is_bin ? "binary" : "error");
-        if (is_bin) pr_buf_printf(&res->output, "'%s' is a binary file. Use run_python or view_image.", norm_rel);
-        else        pr_buf_printf(&res->output, "Error: cannot read '%s': %s", norm_rel, strerror(errno));
         return;
     }
 
@@ -2541,7 +2565,6 @@ static void exec_edit_file(PrTools *t, const char *args_json, PrToolResult *res)
         goto done;
     }
 
-    /* Refuse to edit files > 8 MiB so read_entire_file never truncates and overwrites them */
     struct stat est;
     if (stat(abs_p, &est) != 0 || !S_ISREG(est.st_mode)) {
         res->ok = false;
@@ -2549,13 +2572,11 @@ static void exec_edit_file(PrTools *t, const char *args_json, PrToolResult *res)
         pr_buf_printf(&res->output, "Error: could not stat '%s'.", norm_rel);
         goto done;
     }
-    if (est.st_size > 8 * 1024 * 1024) {
+    if (est.st_size > (off_t)PR_MAX_FILE_BYTES) { /* before asking Nano to read it, which would fail too */
         res->ok = false;
+        errno = EFBIG;
+        put_read_error(&res->output, norm_rel, false);
         snprintf(res->summary, sizeof(res->summary), "edit(%s) -> too large", norm_rel);
-        pr_buf_printf(&res->output,
-                      "Error: '%s' is %.1f MiB (max 8.0 MiB for edit_file to prevent truncation). "
-                      "Use bash for large files.",
-                      norm_rel, (double)est.st_size / (1024.0 * 1024.0));
         goto done;
     }
 
@@ -2588,7 +2609,7 @@ static void exec_edit_file(PrTools *t, const char *args_json, PrToolResult *res)
     };
 
     size_t flen = 0;
-    char *content = read_entire_file(abs_p, 8 * 1024 * 1024, &flen);
+    char *content = read_entire_file(abs_p, PR_MAX_FILE_BYTES, &flen);
     if (!content) {
         res->ok = false;
         snprintf(res->summary, sizeof(res->summary), "edit(%s) -> read error", norm_rel);
@@ -2871,7 +2892,7 @@ static void exec_bash(PrTools *t, const char *args_json, PrToolResult *res) {
         return;
     }
     if (timeout_s < 2) timeout_s = 2;
-    if (timeout_s > 60) timeout_s = 60;
+    if (timeout_s > PR_MAX_COMMAND_SECONDS) timeout_s = PR_MAX_COMMAND_SECONDS;
 
     if (background) {
         poll_bg_jobs(t);
@@ -3008,12 +3029,16 @@ static void exec_bash_status(PrTools *t, const char *args_json, PrToolResult *re
             if (fseek(lf, 0, SEEK_END) == 0) {
                 long fsz = ftell(lf);
                 if (fsz > 0) {
-                    long want = (fsz > 2000) ? 2000 : fsz;
+                    long want = (fsz > 2000) ? 2000 : fsz; /* all jobs may be listed together */
                     if (fseek(lf, fsz - want, SEEK_SET) == 0) {
                         char tail_buf[2001];
                         size_t got = fread(tail_buf, 1, (size_t)want, lf);
                         tail_buf[got] = '\0';
-                        pr_buf_printf(&res->output, "--- output ---\n%s\n", tail_buf);
+                        pr_buf_puts(&res->output, "--- output ---\n");
+                        if (want < fsz) {
+                            pr_buf_printf(&res->output, "[%ld bytes before this are in %s]\n", fsz - want, j->log_path);
+                        }
+                        pr_buf_printf(&res->output, "%s\n", tail_buf);
                     }
                 }
             }
@@ -3073,7 +3098,7 @@ static void exec_run_python(PrTools *t, const char *args_json, PrToolResult *res
         return;
     }
     if (timeout_s < 2) timeout_s = 2;
-    if (timeout_s > 45) timeout_s = 45;
+    if (timeout_s > PR_MAX_COMMAND_SECONDS) timeout_s = PR_MAX_COMMAND_SECONDS;
 
     PrBuf prof = {0};
     build_seatbelt_profile(t, &prof);

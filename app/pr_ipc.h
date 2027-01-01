@@ -11,6 +11,8 @@
 #include "pr_tools.h"
 
 #define PR_SPARK_LEN      48
+#define PR_RECEIPT_CHARS  2000 /* list of removed tool results: goes into the next message, so about 500 tokens */
+#define PR_RECEIPT_CAP    (PR_RECEIPT_CHARS + 400) /* with the notes around it */
 #define PR_MAX_TURNS      512
 
 typedef struct {
@@ -139,13 +141,13 @@ typedef struct {
     PrTools         tools;
     bool            tools_enabled;
     bool            gc_tools;
-    char            last_tool_receipt[768];
+    char            last_tool_receipt[PR_RECEIPT_CAP];
     bool            has_pending_gc;
     bool            pending_gc_heavy;
     uint32_t        pending_gc_start;
     uint32_t        pending_gc_end;
     int             pending_gc_turn_idx;
-    char            pending_gc_receipt[768];
+    char            pending_gc_receipt[PR_RECEIPT_CAP];
     bool            ephemeral_session;    /* true in Quick Ask (disables auto memory capture on compact) */
     char            active_note_rel[256]; /* currently open editor file (auto-hinted to Nano) */
     bool            turn_finished_flag;   /* set on turn completion for session auto-save */

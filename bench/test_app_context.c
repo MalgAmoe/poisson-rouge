@@ -959,6 +959,17 @@ static void s_many_calls(void) {
     for (uint32_t i = 0; i < F.n; i++) results += F.ctx[i] == T_TOOL_RES;
     if (results != 20) fail("results of 20 calls in one step", "some missing", "20");
 }
+static void s_removed_results(void) {
+    /* Once the results of 120 calls are removed, the list has the latest ones and says how many it leaves out */
+    char calls[1200] = "";
+    for (int i = 0; i < 20; i++) strcat(calls, "[TOOL_CALLS]list_memories[ARGS]{}");
+    use_tools(calls, 5);
+    ask("msg-A3");
+    ask("msg-A4"); /* still sees the results */
+    ask("msg-A5");
+    if (!ctx_has("#120 list_memories")) fail("latest call in the list of removed results", "missing", "listed");
+    if (!ctx_has("earlier calls not listed")) fail("calls left out of the list", "not mentioned", "mentioned");
+}
 static void s_step_limit(void) {
     use_tools("[TOOL_CALLS]list_memories[ARGS]{}", 200);
     ask("msg-A3");
@@ -1163,6 +1174,7 @@ static const struct { const char *name; void (*run)(void); } SCENARIOS[] = {
     { "every tool call of a long task", s_long_trace },
     { "results stay for the next message", s_results_stay },
     { "20 tool calls in one step", s_many_calls },
+    { "list of removed results", s_removed_results },
     { "step limit", s_step_limit },
     { "long message and compaction", s_long_message },
     { "told before a compaction", s_notice_then_compact },

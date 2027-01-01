@@ -599,7 +599,7 @@ typedef struct {
     uint32_t        gc_start;
     uint32_t        gc_end;
     int             gc_turn_idx;
-    char            gc_receipt[768];
+    char            gc_receipt[PR_RECEIPT_CAP];
 } CtxBackup;
 
 static CtxBackup *ctx_backup(PrIpc *ipc, const char *name) {
@@ -1961,7 +1961,8 @@ typedef struct {
     PrToolCall *calls;     /* of this step */
     int      *output_ids;  /* where their full results are saved; 0 = nowhere */
     int      n_calls;
-    PrBuf    receipt;      /* one short entry per tool call, shown once the outputs are evicted */
+    PrBuf    receipt;      /* one line per tool call, the latest ones, shown once the outputs are evicted */
+    int      n_unlisted;   /* earlier calls that no longer fit in it */
 } AgentTurn;
 
 static PrTurn *reply_turn_locked(PrIpc *ipc) {
@@ -2093,9 +2094,9 @@ static bool send_user_message(PrIpc *ipc, AgentTurn *t, const char *user_msg,
     return ok;
 }
 
-/* Record honest compact receipt entry with artifact #id, truncation flag & observed tail */
-static void add_receipt_entry(PrBuf *receipt, const char *name, const PrToolResult *res) {
-    char entry[320];
+/* Adds one line: id of the saved output, what the call did, and the last line of a command's output */
+static void add_receipt_entry(AgentTurn *t, const char *name, const PrToolResult *res) {
+    char entry[512];
     bool show_tail = (res->tail_line[0] != '\0') &&
                      (strcmp(name, "bash") == 0 || strcmp(name, "run_python") == 0 || strcmp(name, "grep") == 0);
     if (res->output_id > 0 && show_tail) {
@@ -2107,10 +2108,25 @@ static void add_receipt_entry(PrBuf *receipt, const char *name, const PrToolResu
     } else {
         snprintf(entry, sizeof(entry), "%s(%s)", name, res->summary);
     }
-    if (receipt->len + strlen(entry) + 4 < 680) {
-        if (receipt->len > 0) pr_buf_puts(receipt, "; ");
-        pr_buf_puts(receipt, entry);
+    for (char *c = entry; *c; c++) if (*c == '\n') *c = ' ';
+    PrBuf *list = &t->receipt;
+    pr_buf_puts(list, entry);
+    pr_buf_puts(list, "\n");
+    while (list->data && list->len > PR_RECEIPT_CHARS) {
+        size_t line = (size_t)(strchr(list->data, '\n') - list->data) + 1;
+        memmove(list->data, list->data + line, list->len - line + 1);
+        list->len -= line;
+        t->n_unlisted++;
     }
+}
+
+static void format_receipt(const AgentTurn *t, char out[PR_RECEIPT_CAP]) {
+    out[0] = '\0';
+    if (t->receipt.len == 0) return;
+    size_t n = 0;
+    if (t->n_unlisted > 0) n = (size_t)snprintf(out, PR_RECEIPT_CAP, "(%d earlier calls not listed) ", t->n_unlisted);
+    snprintf(out + n, PR_RECEIPT_CAP - n, "%.*s", (int)t->receipt.len - 1, t->receipt.data);
+    for (char *c = out; *c; c++) if (*c == '\n') *c = ';';
 }
 
 /* Adds the running tool to the chat. Returns its index, or -1 */
@@ -2218,7 +2234,7 @@ static bool run_tool_call(PrIpc *ipc, AgentTurn *t, int i, int step,
         *batch_chars += res.output.len;
     }
 
-    add_receipt_entry(&t->receipt, call->name, &res);
+    add_receipt_entry(t, call->name, &res);
     show_tool_result(ipc, exec_idx, &res);
     t->output_ids[i] = res.output_id;
     if (res.attach_image_path[0]) t->image_sent = true;
@@ -2476,7 +2492,7 @@ static void set_tool_receipt_locked(PrIpc *ipc, const char *receipt, bool sugges
     if (!receipt || !receipt[0]) return;
     if (suggest_saving) {
         snprintf(ipc->last_tool_receipt, sizeof(ipc->last_tool_receipt),
-                 "%.580s (Heavy exploration outputs evicted — if you discovered a reusable workspace map or rules, call save_memory.)",
+                 "%s (Heavy exploration outputs evicted — if you discovered a reusable workspace map or rules, call save_memory.)",
                  receipt);
     } else {
         snprintf(ipc->last_tool_receipt, sizeof(ipc->last_tool_receipt), "%s", receipt);
@@ -2485,7 +2501,7 @@ static void set_tool_receipt_locked(PrIpc *ipc, const char *receipt, bool sugges
 
 /* Evict the tool outputs that the previous turn left in the context */
 static void evict_previous_tool_trace(PrIpc *ipc, AgentTurn *t) {
-    char receipt[768];
+    char receipt[PR_RECEIPT_CAP];
     pthread_mutex_lock(&ipc->mu);
     uint32_t start = ipc->pending_gc_start, end = ipc->pending_gc_end;
     int turn_idx = ipc->pending_gc_turn_idx;
@@ -2534,7 +2550,9 @@ static void clean_up_tool_outputs(PrIpc *ipc, AgentTurn *t) {
         uint32_t evicted = evict_tool_trace(ipc, t);
         if (evicted == 0) return;
         pthread_mutex_lock(&ipc->mu);
-        set_tool_receipt_locked(ipc, t->receipt.data, heavy && evicted >= 6000u);
+        char receipt[PR_RECEIPT_CAP];
+        format_receipt(t, receipt);
+        set_tool_receipt_locked(ipc, receipt, heavy && evicted >= 6000u);
         pthread_mutex_unlock(&ipc->mu);
         return;
     }
@@ -2545,7 +2563,7 @@ static void clean_up_tool_outputs(PrIpc *ipc, AgentTurn *t) {
     ipc->pending_gc_start = t->trace_start;
     ipc->pending_gc_end = t->trace_end;
     ipc->pending_gc_turn_idx = ipc->n_turns - 1;
-    snprintf(ipc->pending_gc_receipt, sizeof(ipc->pending_gc_receipt), "%s", t->receipt.data ? t->receipt.data : "");
+    format_receipt(t, ipc->pending_gc_receipt);
     pthread_mutex_unlock(&ipc->mu);
 }
 
