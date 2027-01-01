@@ -6,6 +6,7 @@
  *
  * Stored in durable app data (~/Library/Application Support/poisson-rouge/workspaces/<hash>/):
  *   - sessions/<id>.json   : human-readable metadata, turns, diffs & chronological Trace (readable offline!)
+ *   - logs/<id>.txt        : what happened, written while Nano works (only for reading; see pr_ipc.c)
  *   - kv/sess_<id>.prckpt  : exact 40-GDN + 8-SparseMQA binary snapshot (~25 ms hot resume when Nano wakes!)
  */
 
@@ -33,6 +34,7 @@ typedef struct {
 typedef struct {
     char          sessions_dir[768];
     char          kv_dir[768];
+    char          logs_dir[800];
     PrSessionMeta list[PR_MAX_SESSIONS];
     int           count;
 
@@ -55,14 +57,15 @@ bool pr_sessions_save_active(PrSessionStore *st, PrIpc *ipc, char *out_ckpt_path
  * The engine is not touched: the worker restores or replays the chat with the next message. */
 bool pr_sessions_load(PrSessionStore *st, const char *id, PrIpc *ipc);
 
-/* Fork current active thread (.json + .prckpt) into a new branch thread */
+/* Fork current active thread (.json + .prckpt + log) into a new branch thread */
 bool pr_sessions_fork_active(PrSessionStore *st, PrIpc *ipc, char *out_new_id, size_t id_cap);
 
-/* Delete a saved thread (.json + .prckpt) */
+/* Delete a saved thread (.json + .prckpt + log) */
 bool pr_sessions_delete(PrSessionStore *st, const char *id);
 
 /* Build checkpoint path for a given session id */
 void pr_sessions_ckpt_path(const PrSessionStore *st, const char *id, char *out, size_t cap);
+void pr_sessions_log_path(const PrSessionStore *st, const char *id, char *out, size_t cap);
 
 #ifdef __cplusplus
 }

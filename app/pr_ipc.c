@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Native Mistral v15 Tekken special token IDs */
@@ -471,12 +472,75 @@ static bool rpc_restore(PrIpc *ipc, const char *path) {
 
 /* ---------- What the top bar shows ---------- */
 
+/* ---------- The Log: what happened in the chat, readable while Nano works and after a crash ----------
+ * Only for reading: the app never restores anything from it. Every write goes to the file right away. */
+
+typedef enum { LOG_OTHER, LOG_THINK, LOG_REPLY, LOG_CALLS } LogPart;
+
+static void log_write_locked(PrIpc *ipc, const char *data, size_t len) {
+    if (!ipc->active_log_path[0] || len == 0) return;
+    int fd = open(ipc->active_log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    bool ok = fd >= 0;
+    for (size_t done = 0; ok && done < len; ) {
+        ssize_t n = write(fd, data + done, len - done);
+        if (n > 0) done += (size_t)n;
+        else if (n == 0 || errno != EINTR) ok = false;
+    }
+    int err = errno;
+    if (fd >= 0) close(fd);
+    ipc->log_midline = data[len - 1] != '\n';
+    bool tell = !ok && !ipc->log_failed;
+    ipc->log_failed = !ok;
+    if (tell) pr_ipc_notice_locked(ipc, "Warning: cannot write the log of this chat: %s", strerror(err));
+}
+
+static void log_heading_locked(PrIpc *ipc, const char *title) {
+    if (!ipc->active_log_path[0]) return;
+    char when[32] = "";
+    time_t now = time(NULL);
+    struct tm tm;
+    if (localtime_r(&now, &tm)) strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", &tm);
+    PrBuf b = {0};
+    pr_buf_printf(&b, "%s\n=== %s  %s\n", ipc->log_midline ? "\n" : "", when, title);
+    log_write_locked(ipc, b.data ? b.data : "", b.len);
+    pr_buf_free(&b);
+    ipc->log_part = LOG_OTHER;
+}
+
+static void log_entry_locked(PrIpc *ipc, const char *title, const char *text, size_t len) {
+    log_heading_locked(ipc, title);
+    log_write_locked(ipc, text ? text : "", text ? len : 0);
+}
+
+/* A piece of what Nano writes now */
+static void log_stream_locked(PrIpc *ipc, LogPart part, int step, const char *s, size_t len) {
+    if (ipc->log_part != (int)part) {
+        char title[64];
+        snprintf(title, sizeof(title), "%s (step %d)",
+                 part == LOG_THINK ? "Nano thinks" : part == LOG_CALLS ? "Nano calls tools" : "Nano writes",
+                 step > 0 ? step : 1);
+        log_heading_locked(ipc, title);
+        ipc->log_part = part;
+    } else if (part == LOG_CALLS && len == 12 && memcmp(s, "[TOOL_CALLS]", 12) == 0) {
+        log_write_locked(ipc, "\n", 1); /* one call per line */
+    }
+    log_write_locked(ipc, s, len);
+}
+
+/* A sentence of the app in Nano's reply */
+static void add_app_note_locked(PrIpc *ipc, PrTurn *at, const char *note) {
+    log_entry_locked(ipc, "Note of the app", note, strlen(note));
+    if (at->text.len > 0) pr_str_append(&at->text, "\n\n", 2);
+    pr_str_append(&at->text, note, strlen(note));
+}
+
 void pr_ipc_notice_locked(PrIpc *ipc, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(ipc->notice, sizeof(ipc->notice), fmt, ap);
     va_end(ap);
     ipc->notice_t = pr_plat_time_sec();
+    if (ipc->agent_busy) log_entry_locked(ipc, "Shown to the user", ipc->notice, strlen(ipc->notice));
     pr_plat_wakeup(ipc->plat);
 }
 
@@ -1051,9 +1115,15 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
                         pr_str_append(&t->trace[t->active_think_idx].text, s.data, s.len);
                     }
                 }
-                if (!is_special && s.data) pr_str_append(&t->think, s.data, s.len);
+                if (!is_special && s.data) {
+                    pr_str_append(&t->think, s.data, s.len);
+                    log_stream_locked(ipc, LOG_THINK, t->cur_step, s.data, s.len);
+                }
             } else if (cls.data && strcmp(cls.data, "tool") == 0) {
-                if (s.data) pr_str_append(&t->streaming_tools, s.data, s.len);
+                if (s.data) {
+                    pr_str_append(&t->streaming_tools, s.data, s.len);
+                    log_stream_locked(ipc, LOG_CALLS, t->cur_step, s.data, s.len);
+                }
             } else {
                 if (!is_special && s.data && s.len > 0) {
                     if (t->need_step_sep && t->text.len > 0) {
@@ -1062,6 +1132,7 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
                         t->need_step_sep = false;
                     }
                     pr_str_append(&t->text, s.data, s.len);
+                    log_stream_locked(ipc, LOG_REPLY, t->cur_step, s.data, s.len);
                 }
             }
         }
@@ -1909,6 +1980,8 @@ static bool perform_compaction(PrIpc *ipc, const char *reason, int skip_tail_tur
                  reason, old_pos, ipc->pos, n_tail);
     }
     insert_compaction_note_locked(ipc, header, &summary, saved_slug, skip_tail_turns);
+    log_entry_locked(ipc, "Chat compacted", header, strlen(header));
+    log_write_locked(ipc, summary.data, summary.len);
     ipc->last_tool_receipt[0] = '\0';
     pthread_mutex_unlock(&ipc->mu);
     pr_plat_wakeup(ipc->plat);
@@ -2151,8 +2224,12 @@ static int show_tool_running(PrIpc *ipc, const PrToolCall *call, int step) {
     return exec_idx;
 }
 
-static void show_tool_result(PrIpc *ipc, int exec_idx, const PrToolResult *res) {
+static void show_tool_result(PrIpc *ipc, int exec_idx, const char *name, const PrToolResult *res) {
+    char title[400];
+    snprintf(title, sizeof(title), "%s of %s: %s (%.1f s)", res->ok ? "Result" : "Error", name, res->summary,
+             res->elapsed_ms / 1000.0);
     pthread_mutex_lock(&ipc->mu);
+    log_entry_locked(ipc, title, res->output.data, res->output.len);
     PrTurn *at = reply_turn_locked(ipc);
     if (at && exec_idx >= 0 && exec_idx < at->n_tool_execs) {
         PrToolExec *te = &at->tool_execs[exec_idx];
@@ -2235,7 +2312,7 @@ static bool run_tool_call(PrIpc *ipc, AgentTurn *t, int i, int step,
     }
 
     add_receipt_entry(t, call->name, &res);
-    show_tool_result(ipc, exec_idx, &res);
+    show_tool_result(ipc, exec_idx, call->name, &res);
     t->output_ids[i] = res.output_id;
     if (res.attach_image_path[0]) t->image_sent = true;
     if (i == t->n_calls - 1) {
@@ -2289,10 +2366,10 @@ static void show_context_full(PrIpc *ipc, uint32_t pos, uint32_t mseq) {
     if (at) {
         char warn[320];
         snprintf(warn, sizeof(warn),
-                 "\n[Context window full (%u / %u tokens) — cannot feed tool results back to Nano. "
+                 "[Context window full (%u / %u tokens) — cannot feed tool results back to Nano. "
                  "Click Compact Now below (or type /compact) to free space and continue.]",
                  pos, mseq);
-        pr_str_append(&at->text, warn, strlen(warn));
+        add_app_note_locked(ipc, at, warn);
     }
     pr_ipc_notice_locked(ipc, "Context full (%u/%u) — click Compact Now", pos, mseq);
     pthread_mutex_unlock(&ipc->mu);
@@ -2426,6 +2503,7 @@ static bool generate_step(PrIpc *ipc, AgentTurn *t, int step) {
     uint32_t room = (mseq > ipc->pos + 64u) ? (mseq - ipc->pos - 64u) : 64u;
     if (t->max_toks > 0 && t->max_toks < room) room = t->max_toks;
     ipc->step_ids.len = 0;
+    ipc->log_part = LOG_OTHER;
     /* Leave at least half for the answer or the tool call */
     uint32_t think = t->think_budget < room / 2u ? t->think_budget : room / 2u;
     PrTurn *at = reply_turn_locked(ipc);
@@ -2482,9 +2560,8 @@ static void run_agent_steps(PrIpc *ipc, AgentTurn *t) {
     pthread_mutex_lock(&ipc->mu);
     PrTurn *at = reply_turn_locked(ipc);
     char note[96];
-    snprintf(note, sizeof(note), "%s[Stopped after %d steps. Write \"continue\" to go on.]",
-             at && at->text.len > 0 ? "\n\n" : "", PR_MAX_AGENT_STEPS);
-    if (at) pr_str_append(&at->text, note, strlen(note));
+    snprintf(note, sizeof(note), "[Stopped after %d steps. Write \"continue\" to go on.]", PR_MAX_AGENT_STEPS);
+    if (at) add_app_note_locked(ipc, at, note);
     pthread_mutex_unlock(&ipc->mu);
 }
 
@@ -2588,7 +2665,7 @@ static void explain_empty_reply_locked(PrIpc *ipc) {
                  "Inspect Trace or run /compact.]",
                  ipc->pos, mseq, ipc->notice[0] ? "; " : "", ipc->notice);
     }
-    pr_str_append(&at->text, diag, strlen(diag));
+    add_app_note_locked(ipc, at, diag);
 }
 
 /* Returns false if the message never reached the engine because the chat could not be loaded */
@@ -2622,6 +2699,9 @@ static void *agent_worker_main(void *arg) {
 
     pthread_mutex_lock(&ipc->mu);
     if (finished && !job->is_compact) explain_empty_reply_locked(ipc);
+    if (!job->is_compact) {
+        log_heading_locked(ipc, !finished ? "The message did not reach Nano" : ipc->cancel_requested ? "Stopped by the user" : "End of the reply");
+    }
     if (finished) ipc->turn_finished_flag = true;
     ipc->agent_busy = false;
     ipc->cancel_requested = false;
@@ -3042,6 +3122,7 @@ bool pr_ipc_send_user_message_ex(PrIpc *ipc, const char *text, const char *image
     ipc->read_total = 0;
     ipc->notice[0] = '\0';
     ipc->active_think_tokens = 0;
+    log_entry_locked(ipc, "Message of the user", ut->text.data, ut->text.len);
     pthread_mutex_unlock(&ipc->mu);
     pr_plat_wakeup(ipc->plat);
 
@@ -3194,14 +3275,11 @@ void pr_ipc_request_history(PrIpc *ipc) {
     pthread_mutex_unlock(&ipc->mu);
 }
 
-void pr_ipc_set_session_ckpt(PrIpc *ipc, const char *path) {
+void pr_ipc_set_session_paths(PrIpc *ipc, const char *ckpt, const char *log) {
     if (!ipc) return;
     pthread_mutex_lock(&ipc->mu);
-    if (path && path[0]) {
-        snprintf(ipc->active_ckpt_path, sizeof(ipc->active_ckpt_path), "%s", path);
-    } else {
-        ipc->active_ckpt_path[0] = '\0';
-    }
+    snprintf(ipc->active_ckpt_path, sizeof(ipc->active_ckpt_path), "%s", ckpt ? ckpt : "");
+    snprintf(ipc->active_log_path, sizeof(ipc->active_log_path), "%s", log ? log : "");
     pthread_mutex_unlock(&ipc->mu);
 }
 

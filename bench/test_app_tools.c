@@ -1732,7 +1732,7 @@ int main(void) {
         ipc8->pending_gc_end = 90;
         ipc8->pending_gc_turn_idx = 0;
         pthread_mutex_unlock(&ipc8->mu);
-        pr_ipc_set_session_ckpt(ipc8, mctx.sess_ckpt_path);
+        pr_ipc_set_session_paths(ipc8, mctx.sess_ckpt_path, NULL);
 
         assert(pr_ipc_send_user_message(ipc8, "list dir and hit mid-turn compact failure"));
         for (int wait_i = 0; wait_i < 200; wait_i++) {
@@ -1797,7 +1797,7 @@ int main(void) {
         ipc9->pending_gc_start = 40;
         ipc9->pending_gc_end = 90;
         pthread_mutex_unlock(&ipc9->mu);
-        pr_ipc_set_session_ckpt(ipc9, mctx.sess_ckpt_path);
+        pr_ipc_set_session_paths(ipc9, mctx.sess_ckpt_path, NULL);
 
         assert(pr_ipc_send_user_message(ipc9, "trigger generation error"));
         for (int wait_i = 0; wait_i < 200; wait_i++) {
@@ -2063,7 +2063,7 @@ int main(void) {
         ipc13->pos = 500;
         pthread_mutex_unlock(&ipc13->mu);
 
-        pr_ipc_set_session_ckpt(ipc13, "/tmp/unused_fpf.prckpt");
+        pr_ipc_set_session_paths(ipc13, "/tmp/unused_fpf.prckpt", NULL);
         assert(pr_ipc_send_user_message(ipc13, "flush fails"));
         for (int wait_i = 0; wait_i < 100; wait_i++) {
             pthread_mutex_lock(&ipc13->mu);

@@ -553,16 +553,29 @@ static bool app_block_if_busy(PrApp *app, const char *action) {
 }
 
 static void app_sync_session_ckpt(PrApp *app, bool ensure_id) {
-    char ckpt[1024] = {0};
+    char ckpt[1024] = {0}, log[1024] = {0};
     if (!app->sessions.is_quick_ask) {
         if (ensure_id && !app->sessions.active_id[0]) {
             pr_sessions_new_thread(&app->sessions, NULL);
         }
         if (app->sessions.active_id[0]) {
             pr_sessions_ckpt_path(&app->sessions, app->sessions.active_id, ckpt, sizeof(ckpt));
+            pr_sessions_log_path(&app->sessions, app->sessions.active_id, log, sizeof(log));
         }
     }
-    pr_ipc_set_session_ckpt(&app->ipc, ckpt);
+    pr_ipc_set_session_paths(&app->ipc, ckpt, log);
+}
+
+/* If there is none, shows the folder: after a crash in the first reply only the log of that chat is left */
+static void app_show_log(PrApp *app, const char *id) {
+    char log[1024] = {0};
+    if (id[0]) pr_sessions_log_path(&app->sessions, id, log, sizeof(log));
+    if (log[0] && access(log, F_OK) == 0) {
+        pr_plat_reveal_in_finder(log);
+    } else {
+        pr_ipc_notice(&app->ipc, "This chat has no log. Showing the folder with all logs");
+        pr_plat_reveal_in_finder(app->sessions.logs_dir);
+    }
 }
 
 static void app_set_workspace(PrApp *app, const char *new_path) {
@@ -3043,7 +3056,7 @@ static void draw_view_sessions(PrApp *app, PrRect r, PrRect clip) {
             PrRect row = pr_rect(list_r.x0 + 6.0f, y, list_r.x1 - 8.0f, y + 38.0f);
             if (row.y1 >= sc.clip.y0 && row.y0 <= sc.clip.y1) {
                 uint64_t rk = pr_ui_hash("srow") ^ ((uint64_t)(i + 1) * 0x9E3779B97F4A7C15ULL);
-                PrRect hit = pr_rect(row.x0, row.y0, row.x1 - 24.0f, row.y1);
+                PrRect hit = pr_rect(row.x0, row.y0, row.x1 - 60.0f, row.y1);
                 PrUiSignal sig = pr_ui_interact(ui, rk, hit, sc.clip);
                 if (sig.hovered) pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
                 if (sig.clicked) snprintf(load_id, sizeof(load_id), "%s", m->id);
@@ -3055,16 +3068,20 @@ static void draw_view_sessions(PrApp *app, PrRect r, PrRect clip) {
                 }
                 pr_plat_push_rect(ui->plat, row, ui->theme.border, sc.clip, 6.0f, 1.0f, 0.5f);
 
-                PrRect tclip = pr_rect_intersect(pr_rect(row.x0 + 8.0f, row.y0, row.x1 - 26.0f, row.y0 + 20.0f), sc.clip);
+                PrRect tclip = pr_rect_intersect(pr_rect(row.x0 + 8.0f, row.y0, row.x1 - 62.0f, row.y0 + 20.0f), sc.clip);
                 pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 11.5f, (PrVec2){row.x0 + 8.0f, row.y0 + 4.0f},
                                   is_act ? ui->theme.text : pr_rgb(0xC9D1D9), tclip, m->title, strlen(m->title));
 
                 char meta[96];
                 snprintf(meta, sizeof(meta), "%d turns | %u tok%s", m->n_turns, m->pos, m->has_ckpt ? " | HOT" : "");
-                PrRect mclip = pr_rect_intersect(pr_rect(row.x0 + 8.0f, row.y0 + 19.0f, row.x1 - 26.0f, row.y1), sc.clip);
+                PrRect mclip = pr_rect_intersect(pr_rect(row.x0 + 8.0f, row.y0 + 19.0f, row.x1 - 62.0f, row.y1), sc.clip);
                 pr_plat_draw_text(ui->plat, PR_FONT_MONO, 9.5f, (PrVec2){row.x0 + 8.0f, row.y0 + 21.0f},
                                   m->has_ckpt ? ui->theme.green : ui->theme.text_dim, mclip, meta, strlen(meta));
 
+                if (pr_ui_button(ui, rk ^ 0x106ULL, pr_rect(row.x1 - 58.0f, row.y0 + 8.0f, row.x1 - 26.0f, row.y0 + 28.0f),
+                                 sc.clip, "Log", false)) {
+                    app_show_log(app, m->id);
+                }
                 if (pr_ui_button(ui, rk ^ 0xDE1EULL, pr_rect(row.x1 - 22.0f, row.y0 + 8.0f, row.x1 - 4.0f, row.y0 + 28.0f),
                                  sc.clip, "x", false)) {
                     snprintf(del_id, sizeof(del_id), "%s", m->id);
@@ -3077,7 +3094,7 @@ static void draw_view_sessions(PrApp *app, PrRect r, PrRect clip) {
 
     if (del_id[0]) {
         if (strcmp(del_id, app->sessions.active_id) != 0 || !app_block_if_busy(app, "deleting active thread")) {
-            pr_sessions_delete(&app->sessions, del_id);
+            if (!pr_sessions_delete(&app->sessions, del_id)) pr_ipc_notice(&app->ipc, "Error: could not delete all files of this chat");
             app_sync_session_ckpt(app, false);
         }
     } else if (load_id[0]) {
@@ -3488,7 +3505,7 @@ typedef enum {
     CMD_VAULTS, CMD_OPEN_FOLDER,
     CMD_WAKE, CMD_SLEEP, CMD_QUICK_ASK, CMD_NEW_THREAD, CMD_COMPACT, CMD_READ_ONLY, CMD_TOOLS,
     CMD_ZOOM, CMD_LEFT_SIDEBAR, CMD_XRAY, CMD_RESET_LAYOUT,
-    CMD_SHOW_EDITOR, CMD_SHOW_CHAT, CMD_SHOW_FILES, CMD_SHOW_SESSIONS, CMD_SHOW_TRACE, CMD_WRITE,
+    CMD_SHOW_EDITOR, CMD_SHOW_CHAT, CMD_SHOW_FILES, CMD_SHOW_SESSIONS, CMD_SHOW_TRACE, CMD_SHOW_LOG, CMD_WRITE,
     CMD_DUMP_KV, CMD_RESET_KV, CMD_EFFORT_LOW, CMD_EFFORT_HIGH, CMD_EFFORT_MAX, CMD_CTX_32K, CMD_CTX_64K, CMD_CTX_128K,
 } PrCommand;
 
@@ -3526,6 +3543,7 @@ static const struct {
     { CMD_SHOW_FILES,    "Show Files",                      PR_KEY_3,     PR_MOD_CMD, NULL },
     { CMD_SHOW_SESSIONS, "Show Sessions",                   PR_KEY_4,     PR_MOD_CMD, NULL },
     { CMD_SHOW_TRACE,    "Show Trace",                      PR_KEY_5,     PR_MOD_CMD, NULL },
+    { CMD_SHOW_LOG,      "Show Chat Log in Finder",         PR_KEY_NONE,  0, NULL },
     { CMD_WRITE,         "Write to Nano",                   PR_KEY_L,     PR_MOD_CMD, NULL },
     { CMD_DUMP_KV,       "Dump Live KV History",            PR_KEY_NONE,  0, NULL },
     { CMD_RESET_KV,      "Reset KV Context",                PR_KEY_NONE,  0, NULL },
@@ -3638,6 +3656,7 @@ static void app_run_command(PrApp *app, PrCommand cmd) {
         case CMD_SHOW_FILES:    app_focus_view(app, VIEW_FILES); break;
         case CMD_SHOW_SESSIONS: app_focus_view(app, VIEW_SESSIONS); break;
         case CMD_SHOW_TRACE:    app_focus_view(app, VIEW_TRACE); break;
+        case CMD_SHOW_LOG:      app_show_log(app, app->sessions.is_quick_ask ? "" : app->sessions.active_id); break;
         case CMD_WRITE:
             app->palette_open = false;
             app->quick_open_open = false;

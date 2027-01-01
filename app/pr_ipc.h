@@ -164,6 +164,10 @@ typedef struct {
     char            ctx_effort[16];             /* effort last written in the context ("" = unknown) */
     char            ctx_memory_list[65];        /* hash of the last memory list in the context ("" = none yet) */
     char            active_ckpt_path[1024];     /* where the worker saves the context after each reply */
+    char            active_log_path[1024];      /* text file that grows while Nano works ("" = none) */
+    int             log_part;                   /* LogPart being written, so its heading comes only once */
+    bool            log_midline;
+    bool            log_failed;                 /* the user was told; cleared by the next write that works */
 
     char            sock_path[256];
     char            effort[16]; /* "low" | "high" | "max" */
@@ -245,7 +249,8 @@ void pr_ipc_request_history(PrIpc *ipc);
 void pr_ipc_ctx_open_locked(PrIpc *ipc, const char *ckpt, uint32_t pos);
 /* Token count in a .prckpt header; false if it is missing or not a checkpoint */
 bool pr_ipc_ckpt_tokens(const char *path, uint32_t *out_n_tokens);
-void pr_ipc_set_session_ckpt(PrIpc *ipc, const char *path);
+/* Where this chat's context and its log are saved ("" = not saved) */
+void pr_ipc_set_session_paths(PrIpc *ipc, const char *ckpt, const char *log);
 bool pr_ipc_sleep_engine(PrIpc *ipc);
 void pr_ipc_set_active_note(PrIpc *ipc, const char *rel_path);
 bool pr_ipc_is_effort(const char *effort);

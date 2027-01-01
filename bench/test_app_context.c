@@ -440,9 +440,12 @@ static void wait_offline(void) {
 }
 
 static void sync_ckpt_path(void) {
-    char p[1024] = { 0 };
-    if (g_store.active_id[0]) pr_sessions_ckpt_path(&g_store, g_store.active_id, p, sizeof(p));
-    pr_ipc_set_session_ckpt(g_ipc, p);
+    char p[1024] = { 0 }, log[1024] = { 0 };
+    if (g_store.active_id[0]) {
+        pr_sessions_ckpt_path(&g_store, g_store.active_id, p, sizeof(p));
+        pr_sessions_log_path(&g_store, g_store.active_id, log, sizeof(log));
+    }
+    pr_ipc_set_session_paths(g_ipc, p, log);
 }
 
 /* One UI frame after something happened */
@@ -1116,8 +1119,71 @@ static void s_fork_not_loaded(void) {
     open_chat(A); expect("msg-A3", "A1 A2 A3");
     open_chat(id); expect("msg-C2", "A1 A2 C1 C2");
 }
+/* The log has these texts, in this order ("" ends the list) */
+static void expect_log(const char *id, const char *const *texts) {
+    char p[1024];
+    static char log[65536];
+    pr_sessions_log_path(&g_store, id, p, sizeof(p));
+    FILE *f = fopen(p, "rb");
+    size_t n = f ? fread(log, 1, sizeof(log) - 1, f) : 0;
+    if (f) fclose(f);
+    log[n] = '\0';
+    const char *at = log;
+    for (; **texts; texts++) {
+        const char *hit = strstr(at, *texts);
+        if (!hit) { fail("log", at, *texts); return; }
+        at = hit + strlen(*texts);
+    }
+}
+static void s_log(void) {
+    F.thinks = true;
+    use_tools("[TOOL_CALLS]list_memories[ARGS]{}", 0);
+    ask("msg-A3");
+    const char *const whole[] = { "Message of the user\nmsg-A3\n", "Nano thinks (step 1)\nthought\n", "Nano calls tools (step 1)\n[TOOL_CALLS]list_memories",
+                                  "Result of list_memories: ", "Saved memories", "Nano thinks (step 2)\n", "Nano writes (step 2)\nreply",
+                                  "End of the reply", "" };
+    expect_log(A, whole);
+    /* It is there while Nano still works */
+    break_next("generate", 0, F_WAIT_FOR_STOP); send_msg("msg-A4");
+    for (int i = 0; i < 5000 && !atomic_load(&F.waiting_for_stop); i++) usleep(1000);
+    usleep(20000); /* the reader thread handles the last piece */
+    const char *const running[] = { "msg-A4", "Nano thinks (step 1)", "Nano writes (step 1)\nreply", "" };
+    expect_log(A, running);
+    stop_when_engine_waits();
+    const char *const stopped[] = { "msg-A4", "Stopped by the user", "" };
+    expect_log(A, stopped);
+    break_next("generate", 0, F_CRASH); ask("msg-A5"); wait_offline(); frame();
+    const char *const crashed[] = { "msg-A5", "Shown to the user\n", "End of the reply", "" };
+    expect_log(A, crashed);
+}
+static void s_log_compact(void) {
+    compact();
+    const char *const want[] = { "Chat compacted\n", "msg-A1", "" };
+    expect_log(A, want);
+}
+static void s_log_files(void) {
+    /* A copy of the chat has its own log; deleting the chat deletes it; a log that fails is told and stops nothing */
+    char id[48], p[1024];
+    if (!pr_sessions_fork_active(&g_store, g_ipc, id, sizeof(id))) fail("fork", "failed", "forked");
+    sync_ckpt_path();
+    ask("msg-A3");
+    const char *const both[] = { "msg-A1", "msg-A2", "msg-A3", "" };
+    expect_log(id, both);
+    open_chat(A);
+    if (!pr_sessions_delete(&g_store, id)) fail("delete", "failed", "deleted");
+    pr_sessions_log_path(&g_store, id, p, sizeof(p));
+    if (access(p, F_OK) == 0) fail("log of a deleted chat", "still there", "deleted");
+    pr_sessions_log_path(&g_store, A, p, sizeof(p));
+    unlink(p); mkdir(p, 0700);
+    expect("msg-A4", "A1 A2 A4");
+    if (!strstr(g_ipc->notice, "cannot write the log")) fail("log that fails", g_ipc->notice, "a warning");
+    rmdir(p);
+}
 
 static const struct { const char *name; void (*run)(void); } SCENARIOS[] = {
+    { "log of the chat", s_log },
+    { "compaction in the log", s_log_compact },
+    { "log files", s_log_files },
     { "plain chat", s_plain },
     { "new chat", s_new_chat },
     { "switch between chats", s_switch_chats },

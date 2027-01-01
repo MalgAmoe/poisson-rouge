@@ -6,6 +6,7 @@
 
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +17,10 @@
 void pr_sessions_ckpt_path(const PrSessionStore *st, const char *id, char *out, size_t cap) {
     if (!st || !id || !id[0] || !out || cap == 0) { if (out && cap) out[0] = '\0'; return; }
     snprintf(out, cap, "%s/sess_%s.prckpt", st->kv_dir, id);
+}
+
+void pr_sessions_log_path(const PrSessionStore *st, const char *id, char *out, size_t cap) {
+    snprintf(out, cap, "%s/%s.txt", st->logs_dir, id);
 }
 
 static void sess_json_path(const PrSessionStore *st, const char *id, char *out, size_t cap) {
@@ -60,9 +65,12 @@ static char *read_file_head(const char *path, size_t max_bytes) {
 
 void pr_sessions_init(PrSessionStore *st, const char *workspace_real) {
     memset(st, 0, sizeof(*st));
-    pr_vault_workspace_dirs(workspace_real, NULL, 0,
+    char base[768];
+    pr_vault_workspace_dirs(workspace_real, base, sizeof(base),
                             st->sessions_dir, sizeof(st->sessions_dir),
                             st->kv_dir, sizeof(st->kv_dir));
+    snprintf(st->logs_dir, sizeof(st->logs_dir), "%s/logs", base);
+    (void)mkdir(st->logs_dir, 0700); /* if this fails, the first write to a log tells the user */
     st->is_quick_ask = false;
     pr_sessions_refresh(st);
 }
@@ -550,9 +558,10 @@ bool pr_sessions_fork_active(PrSessionStore *st, PrIpc *ipc, char *out_new_id, s
     snprintf(prev_id, sizeof(prev_id), "%s", st->active_id);
     snprintf(prev_title, sizeof(prev_title), "%s", st->active_title);
 
-    char old_ckpt[1024] = {0};
+    char old_ckpt[1024] = {0}, old_log[1024] = {0}, new_log[1024];
     if (!st->is_quick_ask && st->active_id[0]) {
         pr_sessions_ckpt_path(st, st->active_id, old_ckpt, sizeof(old_ckpt));
+        pr_sessions_log_path(st, st->active_id, old_log, sizeof(old_log));
     }
     char fork_title[96];
     snprintf(fork_title, sizeof(fork_title), "%.80s (fork)", st->active_title[0] ? st->active_title : "Thread");
@@ -565,17 +574,20 @@ bool pr_sessions_fork_active(PrSessionStore *st, PrIpc *ipc, char *out_new_id, s
         snprintf(st->active_title, sizeof(st->active_title), "%s", prev_title);
         return false;
     }
-    if (old_ckpt[0] && access(old_ckpt, R_OK) == 0 && new_ckpt[0]) {
-        if (!pr_fs_copy_file_atomic(old_ckpt, new_ckpt, true)) {
-            char new_jpath[1024];
-            sess_json_path(st, st->active_id, new_jpath, sizeof(new_jpath));
-            unlink(new_jpath);
-            st->is_quick_ask = prev_quick;
-            snprintf(st->active_id, sizeof(st->active_id), "%s", prev_id);
-            snprintf(st->active_title, sizeof(st->active_title), "%s", prev_title);
-            pr_sessions_refresh(st);
-            return false;
-        }
+    pr_sessions_log_path(st, st->active_id, new_log, sizeof(new_log));
+    bool copied = true;
+    if (old_ckpt[0] && access(old_ckpt, F_OK) == 0) copied = pr_fs_copy_file_atomic(old_ckpt, new_ckpt, true);
+    if (copied && old_log[0] && access(old_log, F_OK) == 0) copied = pr_fs_copy_file_atomic(old_log, new_log, true);
+    if (!copied) {
+        char new_jpath[1024];
+        sess_json_path(st, st->active_id, new_jpath, sizeof(new_jpath));
+        unlink(new_jpath);
+        unlink(new_ckpt);
+        st->is_quick_ask = prev_quick;
+        snprintf(st->active_id, sizeof(st->active_id), "%s", prev_id);
+        snprintf(st->active_title, sizeof(st->active_title), "%s", prev_title);
+        pr_sessions_refresh(st);
+        return false;
     }
     if (out_new_id && id_cap > 0) snprintf(out_new_id, id_cap, "%s", st->active_id);
     pr_sessions_refresh(st);
@@ -584,11 +596,13 @@ bool pr_sessions_fork_active(PrSessionStore *st, PrIpc *ipc, char *out_new_id, s
 
 bool pr_sessions_delete(PrSessionStore *st, const char *id) {
     if (!st || !id || !id[0]) return false;
-    char jpath[1024], ckpt[1024];
+    char jpath[1024], ckpt[1024], log[1024];
     sess_json_path(st, id, jpath, sizeof(jpath));
     pr_sessions_ckpt_path(st, id, ckpt, sizeof(ckpt));
+    pr_sessions_log_path(st, id, log, sizeof(log));
     bool ok = (unlink(jpath) == 0);
     (void)unlink(ckpt);
+    if (unlink(log) != 0 && errno != ENOENT) ok = false;
     if (strcmp(st->active_id, id) == 0) {
         st->active_id[0] = '\0';
         st->active_title[0] = '\0';
