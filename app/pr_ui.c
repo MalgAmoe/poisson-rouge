@@ -236,12 +236,13 @@ bool pr_ui_pill(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char *label
     return sig.clicked;
 }
 
+/* Returns the segment clicked in this frame, or -1 */
 int pr_ui_segmented(PrUi *ui, uint64_t key, PrRect r, PrRect clip, const char **labels, int count, int active_idx) {
-    if (count <= 0) return active_idx;
+    if (count <= 0) return -1;
     pr_plat_push_rect(ui->plat, r, ui->theme.bg_input, clip, 6.0f, 0.0f, 0.5f);
     pr_plat_push_rect(ui->plat, r, ui->theme.border, clip, 6.0f, 1.0f, 0.5f);
 
-    int out_idx = active_idx;
+    int out_idx = -1;
     float pad = 2.0f;
     float seg_w = (pr_rect_w(r) - 2.0f * pad) / (float)count;
     float pt = 11.0f;

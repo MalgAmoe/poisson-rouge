@@ -185,7 +185,6 @@ typedef struct {
     float           phys_mib;
     int             os_pressure;
     float           last_tok_s;
-    float           last_hit_pct;
     float           last_prefill_tok_s;
     uint32_t        last_spec_acc;
     uint32_t        last_spec_prop;
@@ -198,7 +197,8 @@ typedef struct {
     /* Rolling telemetry sparklines */
     float           spark_tok_s[PR_SPARK_LEN];
     float           spark_hit[PR_SPARK_LEN];
-    int             spark_count;
+    int             n_spark_tok_s;
+    int             n_spark_hit; /* one per finished step: the engine only counts then */
 
     /* Real-time decode rate sampling window (for live sparklines during streaming) */
     double          stream_win_t0;

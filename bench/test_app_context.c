@@ -17,7 +17,11 @@
 #include "pr_sessions.h"
 
 void   pr_plat_wakeup(PrPlatform *p) { (void)p; }
-double pr_plat_time_sec(void) { return 0.0; }
+double pr_plat_time_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+}
 
 /* ---------- Fake engine ---------- */
 
@@ -76,6 +80,7 @@ typedef struct {
     bool            repeated_effort; /* some reply had the same effort written twice in a row */
     bool            open_result;  /* some reply started inside a tool result */
     bool            thinks;       /* think before every reply and tool call */
+    bool            slow;         /* replies take 0.4 s and end with cache counts */
     int             saw_thoughts; /* earlier thoughts in the context at the last reply */
     int             notices_told;   /* compactions after Nano was told to save what it needs */
     int             notices_missed; /* compactions without that */
@@ -322,12 +327,17 @@ static bool handle(char *line, FILE *rf, size_t cap) {
             reply_line(out);
             F.ctx[F.n++] = intern(text);
         }
+        if (F.slow && !compacting) {
+            usleep(400000); /* long enough for a new speed while writing */
+            reply_line("{\"ev\":\"tok\",\"id\":9,\"cls\":\"content\",\"s\":\".\"}\n");
+        }
         const char *reason = "eos";
         if (fault == F_WAIT_FOR_STOP) {
             if (!wait_for_stop(rf, line, cap)) return false;
             reason = "cancelled";
         }
-        snprintf(out, sizeof(out), "{\"ev\":\"done\",\"reason\":\"%s\",\"pos\":%u,\"generated\":1}\n", reason, F.n);
+        snprintf(out, sizeof(out), "{\"ev\":\"done\",\"reason\":\"%s\",\"pos\":%u,\"generated\":1%s}\n", reason, F.n,
+                 F.slow ? ",\"hits\":90,\"misses\":10" : "");
         reply_line(out);
     } else if (strcmp(op, "checkpoint") == 0) {
         path_arg(line, path, sizeof(path));
@@ -905,6 +915,15 @@ static void s_no_notice(void) {
     read_big("WEIGHS 2130\n", READ_BIG, 5);
     if (n_compactions() != 0 || F.saw_notice) fail("context below 70%", "notice or compaction", "neither");
 }
+static void s_cache_graph(void) {
+    /* The speed moves while Nano writes; the cache only gets a point when a step ends and brings its counts */
+    if (g_ipc->n_spark_hit != 0) fail("cache points without counts", "some", "none");
+    int speeds = g_ipc->n_spark_tok_s;
+    F.slow = true;
+    ask("msg-A3");
+    if (g_ipc->n_spark_tok_s != speeds + 2) fail("speed points", "another number", "2 more");
+    if (g_ipc->n_spark_hit != 1 || g_ipc->spark_hit[0] != 90.0f) fail("cache points", "something else", "one, at 90%");
+}
 static void s_think_room(void) {
     F.thinks = true;
     set_max_seq(4096, 0); /* less room than the usual limit on thinking */
@@ -1081,6 +1100,7 @@ static const struct { const char *name; void (*run)(void); } SCENARIOS[] = {
     { "room to answer after thinking", s_think_room },
     { "compaction keeps the latest steps", s_compact_keeps_steps },
     { "compaction again in the same task", s_compact_again },
+    { "one point in the cache graph per step", s_cache_graph },
     { "told before a compaction", s_notice_then_compact },
     { "compacted after it was told", s_told_then_compact },
     { "no room to save before a compaction", s_no_room_for_notice },
@@ -1134,7 +1154,7 @@ int main(int argc, char **argv) {
         F.max_seq = 65536;
         F.open_result = false;
         F.repeated_effort = false;
-        F.thinks = false;
+        F.thinks = F.slow = false;
         F.bad_limits = false;
         F.notices_told = F.notices_missed = F.kept_thoughts = 0;
         F.old_notice = F.just_compacted = F.no_end_mark = false;

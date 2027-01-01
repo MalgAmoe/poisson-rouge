@@ -2,6 +2,7 @@
 // Runs the EXACT production PrApp + PrUi + Metal shader + CoreText atlas without opening a window,
 // emitting paired Retina PNG + JSON layout/state snapshots and asserting geometry invariants.
 
+#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -121,7 +122,6 @@ static void populate_telemetry(PrIpc *ipc) {
     ipc->phys_mib = 18420.0f;
     ipc->os_pressure = 1;
     ipc->last_tok_s = 16.4f;
-    ipc->last_hit_pct = 96.0f;
     ipc->last_prefill_tok_s = 392.0f;
     ipc->last_spec_acc = 28;
     ipc->last_spec_prop = 36;
@@ -129,7 +129,7 @@ static void populate_telemetry(PrIpc *ipc) {
 
     static const float toks[] = { 12.1f, 13.4f, 14.8f, 15.2f, 15.9f, 16.1f, 15.7f, 16.4f, 16.8f, 16.4f };
     static const float hits[] = { 82.0f, 88.0f, 91.0f, 94.0f, 95.0f, 96.0f, 95.0f, 97.0f, 96.0f, 96.0f };
-    ipc->spark_count = 10;
+    ipc->n_spark_tok_s = ipc->n_spark_hit = 10;
     for (int i = 0; i < 10; i++) {
         ipc->spark_tok_s[i] = toks[i];
         ipc->spark_hit[i] = hits[i];
@@ -369,6 +369,35 @@ static int count_panels(const PrUiObs *obs) {
 
 static void frames(PrPlatform *plat, PrApp *app, int n) {
     for (int i = 0; i < n; i++) pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+}
+
+/* The size only changes with a click, and a size picked while Nano is busy stays picked */
+static bool check_context_size(PrPlatform *plat, PrApp *app, const PrUiObs *obs) {
+    app->ipc.sock_fd = open("/dev/null", O_RDWR); /* connected to an engine that runs with 64K */
+    app->ipc.state = PR_CONN_STREAMING;
+    app->ipc.agent_busy = true;
+    app->ipc.max_seq = 65536;
+    app->vault_cfg.context_size = 131072;
+    app->ipc.notice[0] = '\0';
+    frames(plat, app, 3);
+    bool ok = app->vault_cfg.context_size == 131072 && !find_obs(obs, "notice");
+    if (!ok) fprintf(stderr, "[inspect_ui] FAIL context size: saved again without a click\n");
+    PrEvent click = { .kind = PR_EV_MOUSE_DOWN, .button = 0, .clicks = 1 };
+    if (!find_widget_center(obs, "button", "32K", &click.pos)) return false;
+    pr_plat_inject_event(plat, click);
+    frames(plat, app, 1);
+    click.kind = PR_EV_MOUSE_UP;
+    pr_plat_inject_event(plat, click);
+    frames(plat, app, 3);
+    if (app->vault_cfg.context_size != 32768 || !find_obs(obs, "notice")) {
+        fprintf(stderr, "[inspect_ui] FAIL context size: the click was not kept (%u)\n", app->vault_cfg.context_size);
+        ok = false;
+    }
+    close(app->ipc.sock_fd);
+    app->ipc.sock_fd = -1;
+    app->ipc.state = PR_CONN_READY;
+    app->ipc.agent_busy = false;
+    return ok;
 }
 
 static void open_note(PrPlatform *plat, PrApp *app, const char *name) {
@@ -1159,6 +1188,7 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
     if (ok && strcmp(name, "small-panels") == 0) ok = check_small_panels(plat, app, obs, out_dir);
     if (ok && nav) ok = check_navigation(plat, app, obs, nav_ws);
     if (ok && strcmp(name, "notice") == 0) ok = check_status(plat, app, obs);
+    if (ok && strcmp(name, "kv-inspector") == 0) ok = check_context_size(plat, app, obs);
     if (ok && strcmp(name, "big-folder") == 0) {
         int files = 0;
         for (int i = 0; i < app->n_entries; i++) files += strncmp(app->entries[i].rel, "a/file_", 7) == 0;

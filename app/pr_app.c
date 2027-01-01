@@ -2472,7 +2472,6 @@ static void draw_view_telemetry(PrApp *app, PrRect r, PrRect clip) {
     PrUi *ui = &app->ui;
     pthread_mutex_lock(&app->ipc.mu);
     float tok_s = app->ipc.last_tok_s;
-    float hit_p = app->ipc.last_hit_pct;
     float pre_ts = app->ipc.last_prefill_tok_s;
     float phys = app->ipc.phys_mib;
     int press = app->ipc.os_pressure;
@@ -2480,7 +2479,7 @@ static void draw_view_telemetry(PrApp *app, PrRect r, PrRect clip) {
     uint32_t ch = app->ipc.cache_chunks, ch_max = app->ipc.cache_max_chunks;
     bool has_vis = app->ipc.has_vision;
     float sp_tok[PR_SPARK_LEN], sp_hit[PR_SPARK_LEN];
-    int sp_n = app->ipc.spark_count;
+    int n_tok = app->ipc.n_spark_tok_s, n_hit = app->ipc.n_spark_hit;
     memcpy(sp_tok, app->ipc.spark_tok_s, sizeof(sp_tok));
     memcpy(sp_hit, app->ipc.spark_hit, sizeof(sp_hit));
     pthread_mutex_unlock(&app->ipc.mu);
@@ -2493,14 +2492,14 @@ static void draw_view_telemetry(PrApp *app, PrRect r, PrRect clip) {
     char v1[32];
     snprintf(v1, sizeof(v1), "%.1f tok/s", tok_s);
     pr_ui_sparkline(ui, pr_rect(r.x0 + pad, y, r.x0 + pad + w, y + 66.0f), clip,
-                    sp_tok, sp_n, 0.0f, 26.0f, ui->theme.accent, "DECODE SPEED", v1);
+                    sp_tok, n_tok, 0.0f, 26.0f, ui->theme.accent, "DECODE SPEED", v1);
     y += 74.0f;
 
     /* 2. Tier-2 Cache Hit% sparkline */
-    char v2[32];
-    snprintf(v2, sizeof(v2), "%.0f%% hit", hit_p);
+    char v2[32] = "";
+    if (n_hit > 0) snprintf(v2, sizeof(v2), "%.0f%% hit", sp_hit[n_hit - 1]);
     pr_ui_sparkline(ui, pr_rect(r.x0 + pad, y, r.x0 + pad + w, y + 66.0f), clip,
-                    sp_hit, sp_n, 0.0f, 100.0f, ui->theme.green, "TIER-2 CACHE HIT", v2);
+                    sp_hit, n_hit, 0.0f, 100.0f, ui->theme.green, "TIER-2 CACHE HIT", v2);
     y += 76.0f;
 
     /* 3. Compact metric rows (adaptive for narrow panels so labels never collide with values) */
@@ -2559,7 +2558,7 @@ static void app_set_context_size(PrApp *app, uint32_t new_ctx) {
     int cur_turns = app->ipc.n_turns;
     if (st == PR_CONN_OFFLINE) {
         pr_ipc_notice_locked(&app->ipc, "Context set to %uK — click Wake Nano to launch", new_ctx / 1024u);
-    } else if (busy) {
+    } else if (busy && running_ctx != new_ctx) {
         pr_ipc_notice_locked(&app->ipc, "Saved %uK context — applies on next Sleep/Wake Nano", new_ctx / 1024u);
     } else if (!owned && running_ctx != new_ctx) {
         pr_ipc_notice_locked(&app->ipc, "Saved %uK (restart external daemon with --max-seq %u)", new_ctx / 1024u, new_ctx);

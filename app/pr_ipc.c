@@ -1022,11 +1022,7 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
             float live_ts = (float)((double)ipc->stream_win_toks / dt_win);
             if (live_ts > 0.1f && live_ts < 200.0f) {
                 ipc->last_tok_s = live_ts;
-                int c1 = ipc->spark_count;
-                push_spark(ipc->spark_tok_s, &c1, live_ts);
-                int c2 = ipc->spark_count;
-                push_spark(ipc->spark_hit, &c2, ipc->last_hit_pct);
-                ipc->spark_count = c1;
+                push_spark(ipc->spark_tok_s, &ipc->n_spark_tok_s, live_ts);
             }
             ipc->stream_win_t0 = now;
             ipc->stream_win_toks = 0;
@@ -1094,15 +1090,11 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
 
         float hit_pct = (hits + misses > 0) ? (100.0f * (float)hits / (float)(hits + misses)) : 0.0f;
         ipc->last_tok_s = (float)tok_s;
-        ipc->last_hit_pct = hit_pct;
         ipc->last_spec_acc = sp_acc;
         ipc->last_spec_prop = sp_prop;
 
-        int cnt = ipc->spark_count;
-        push_spark(ipc->spark_tok_s, &cnt, (float)tok_s);
-        int cnt2 = ipc->spark_count;
-        push_spark(ipc->spark_hit, &cnt2, hit_pct);
-        ipc->spark_count = cnt;
+        push_spark(ipc->spark_tok_s, &ipc->n_spark_tok_s, (float)tok_s);
+        if (hits + misses > 0) push_spark(ipc->spark_hit, &ipc->n_spark_hit, hit_pct);
 
         if (!ipc->compact_capturing &&
             ipc->n_turns > 0 && ipc->turns[ipc->n_turns - 1].role == PR_TURN_ASSISTANT) {
