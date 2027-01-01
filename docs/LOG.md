@@ -384,3 +384,9 @@ Two questions about a folder of notes, `T=0`, `1,532` tokens, the same text in e
 | Steps with copied guesses | `145`, `29.6 s` | `145`, `26.7 s` | `183`, `24.3 s` |
 
 About `4–8%` faster, with one run of the new rule. The same engine varied by `4%` between runs. Before this change a step took `74 ms` without a guess, `101 ms` with one and `204 ms` with four; the MTP guess itself takes about `11 ms` more.
+
+### M16 — The Stops Between CPU and GPU Cost Little (Real 95.2B, Not Kept)
+
+The GPU stops `28` times per step so the CPU can look up the experts. It was idle for about `7%` of the writing time. Skipping the stop when all ten experts are in RAM cannot help: none of `195` single-token steps had all its experts in RAM.
+
+Tried instead: sending each layer's mixer, which doesn't depend on the chosen experts, together with the router, so the GPU works while the CPU looks up. Switched on and off at every other step of the same run (`911` steps), the text stayed the same and a step took `1.7%` less time, no more than the measurement error. Not kept.
