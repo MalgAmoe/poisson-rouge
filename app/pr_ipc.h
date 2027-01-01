@@ -154,6 +154,7 @@ typedef struct {
     char            ctx_ckpt[1024];             /* if not: saved state that restores it ("" = replay the text) */
     bool            ctx_read_only;              /* settings the context's system prompt was built with */
     bool            ctx_with_tools;
+    char            ctx_memory_list[65];        /* hash of the last memory list in the context ("" = none yet) */
     char            active_ckpt_path[1024];     /* where the worker saves the context after each reply */
 
     char            sock_path[256];

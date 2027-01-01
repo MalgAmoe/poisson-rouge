@@ -287,3 +287,24 @@ Each question needs one fact that is only in the memory. `T=0`, effort `low`, `-
 | Text, loaded for Nano | | `8/8` |
 | Text, Nano calls `load_memory` | | `8/8` |
 | Text, loaded, then compaction before the question | | `8/8` |
+
+### M11 — First Message, Memory List and Compaction During a Task (Real 95.2B)
+
+**The system prompt holds only stable text; git, notes and the memory list go in with the first message.** Time to answer a first message:
+
+| First message | Before | After |
+| --- | --- | --- |
+| "Hi", something changed since the last chat (cache 16–32 chunks) | `10.8–11.2 s` | `4.3–5.4 s` |
+| "Hi", nothing changed (cache 16–32 chunks) | `2.2–2.6 s` | `4.4 s` |
+| Normal length, nothing changed | `3.4–4.6 s` | `4.5–4.8 s` |
+
+Slower when nothing changed, because the list is now read with every first message. Nano finds a memory that was added during the chat: `5/8` before, `8/8` after.
+
+**Compaction during a task keeps the running message and the newest tool result.** Task: read 12 files, write the 12 codes to one file. `--max-seq 16384`, two runs per version, so a small sample.
+
+| | Runs that finished | Time | Tool calls |
+| --- | --- | --- | --- |
+| Before | `1/2` | `248 s`; the failed run `1,069 s` | `14`; `48` (the limit) |
+| After | `2/2` | `350 s`, `334 s` | `21`, `21` |
+
+In the failed run Nano read the same files again and again and never wrote the result. The old code removed earlier tool results in the middle of the task to make room; that step is gone.

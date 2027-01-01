@@ -27,12 +27,15 @@
 #define TOK_TOOL_RES_END       8u
 #define TOK_TOOL_CALLS         9u
 #define TOK_SYS                17u
+#define TOK_ARGS               32u
+#define TOK_CALL_ID            33u
 #define TOK_SYS_END            18u
 #define TOK_MODEL_SETTINGS     36u
 #define TOK_MODEL_SETTINGS_END 37u
 
 #define PR_WARN_CTX_PCT        70u
-#define PR_COMPACT_SOFT_PCT    80u
+#define PR_COMPACT_SOFT_PCT    80u /* before a message */
+#define PR_COMPACT_TASK_PCT    84u /* during a task */
 #define PR_MAX_AGENT_STEPS     100
 
 /* ---------- Growable String ---------- */
@@ -473,6 +476,7 @@ static bool rpc_restore(PrIpc *ipc, const char *path) {
 static void ctx_lost_locked(PrIpc *ipc, const char *msg) {
     ipc->ctx_ready = false;
     ipc->ctx_ckpt[0] = '\0';
+    ipc->ctx_memory_list[0] = '\0';
     ipc->pos = 0;
     ipc->sys_tokens = 0;
     ipc->has_pending_gc = false;
@@ -529,6 +533,7 @@ typedef struct {
     bool            ready;
     bool            read_only;
     bool            with_tools;
+    char            memory_list[65];
     uint32_t        sys_tokens;
     PrLoadedMemory  memories[PR_MAX_LOADED_MEMORIES];
     int             n_memories;
@@ -552,6 +557,7 @@ static CtxBackup *ctx_backup(PrIpc *ipc, const char *name) {
     b->ready = ipc->ctx_ready;
     b->read_only = ipc->ctx_read_only;
     b->with_tools = ipc->ctx_with_tools;
+    memcpy(b->memory_list, ipc->ctx_memory_list, sizeof(b->memory_list));
     b->sys_tokens = ipc->sys_tokens;
     memcpy(b->memories, ipc->tools.loaded_memories, sizeof(b->memories));
     b->n_memories = ipc->tools.n_loaded_memories;
@@ -587,6 +593,7 @@ static bool ctx_rollback(PrIpc *ipc, CtxBackup *b, const char *ok_msg, const cha
     if (b->ready) ctx_ready_locked(ipc);
     ipc->ctx_read_only = b->read_only;
     ipc->ctx_with_tools = b->with_tools;
+    memcpy(ipc->ctx_memory_list, b->memory_list, sizeof(b->memory_list));
     ipc->sys_tokens = b->sys_tokens;
     memcpy(ipc->tools.loaded_memories, b->memories, sizeof(b->memories));
     ipc->tools.n_loaded_memories = b->n_memories;
@@ -835,6 +842,30 @@ static void mark_memories_in_context(PrIpc *ipc) {
     pthread_mutex_unlock(&ipc->mu);
 }
 
+/* Add what changes between chats: git commit and notes once per context, the memory list again whenever it
+ * changed. Call mark_workspace_told with `list_hash` once the engine has read it. */
+static void push_workspace_info(PrIpc *ipc, PrBuf *out, char list_hash[65]) {
+    pthread_mutex_lock(&ipc->mu);
+    bool with_tools = ipc->ctx_with_tools;
+    pthread_mutex_unlock(&ipc->mu);
+    PrBuf list = {0};
+    if (with_tools) pr_tools_build_memory_list(&ipc->tools, &list); /* tools load the memories */
+    pr_sha256_hex(list.data ? list.data : "", list.len, list_hash);
+    pthread_mutex_lock(&ipc->mu);
+    bool first = !ipc->ctx_memory_list[0];
+    bool changed = strcmp(ipc->ctx_memory_list, list_hash) != 0;
+    pthread_mutex_unlock(&ipc->mu);
+    if (first) pr_tools_build_workspace_info(&ipc->tools, out);
+    if (changed && list.data) pr_buf_append(out, list.data, list.len);
+    pr_buf_free(&list);
+}
+
+static void mark_workspace_told(PrIpc *ipc, const char *list_hash) {
+    pthread_mutex_lock(&ipc->mu);
+    snprintf(ipc->ctx_memory_list, sizeof(ipc->ctx_memory_list), "%s", list_hash);
+    pthread_mutex_unlock(&ipc->mu);
+}
+
 /* ---------- Base Context Init with Full GDN+MQA `.prckpt` Caching ---------- */
 
 static bool base_ready(PrIpc *ipc) {
@@ -857,7 +888,7 @@ static bool rebuild_base_context(PrIpc *ipc) {
     pthread_mutex_unlock(&ipc->mu);
 
     PrBuf sys_p = {0}, tools_j = {0};
-    pr_tools_build_system_prompt(&ipc->tools, &sys_p);
+    pr_tools_build_system_prompt(&ipc->tools, use_tools, &sys_p);
     if (use_tools) pr_tools_build_schema_json(&ipc->tools, &tools_j);
 
     /* Hash (system_prompt + effort + tools_json) for exact .prckpt cache key */
@@ -1589,7 +1620,7 @@ static void build_compaction_prompt(PrIpc *ipc, bool allow_mem_capture, PrBuf *o
 }
 
 /* Copy up to 2 recent completed exchanges verbatim (<= 5500 chars) from the turns before hist_end */
-static TailTurnSnap *copy_recent_turns_locked(PrIpc *ipc, int hist_end, int *n_out, int *start_out) {
+static TailTurnSnap *copy_recent_turns_locked(PrIpc *ipc, int hist_end, bool mid_task, int *n_out, int *start_out) {
     *n_out = 0;
     *start_out = hist_end;
     int start = hist_end;
@@ -1605,6 +1636,12 @@ static TailTurnSnap *copy_recent_turns_locked(PrIpc *ipc, int hist_end, int *n_o
         if (ipc->turns[i].role == PR_TURN_USER) pairs++;
     }
     while (start < hist_end && ipc->turns[start].role == PR_TURN_ASSISTANT) start++;
+    if (mid_task && start == hist_end) {
+        /* Compacted before during this task: the message Nano works on is behind that note */
+        while (start > 0 && ipc->turns[start - 1].role != PR_TURN_USER) start--;
+        if (start == 0) return NULL;
+        hist_end = start--;
+    }
     if (hist_end <= start) return NULL;
     TailTurnSnap *tail = calloc((size_t)(hist_end - start), sizeof(TailTurnSnap));
     if (!tail) return NULL;
@@ -1698,7 +1735,7 @@ static int save_transcript(PrIpc *ipc, int hist_end) {
 
 /* The message that replaces the earlier conversation */
 static void build_handoff(PrIpc *ipc, const char *summary, int transcript_id,
-                          const char *saved_slug, int tail_start, bool has_tail, PrBuf *out) {
+                          const char *saved_slug, int tail_start, bool has_tail, bool mid_task, PrBuf *out) {
     pr_buf_printf(out, "[The earlier conversation was compacted. Durable task-state summary:]\n%s\n", summary);
     if (strstr(summary, "[MEMORY:")) {
         pr_buf_puts(out, "(The [MEMORY] block above is NOT saved: that memory already exists or saving failed. "
@@ -1706,7 +1743,7 @@ static void build_handoff(PrIpc *ipc, const char *summary, int transcript_id,
     }
     if (transcript_id > 0) {
         pr_buf_printf(out,
-                      "(Full pre-compaction chat transcript saved as output #%d — call read_tool_output(id=%d, start_line=1, end_line=200) if an earlier detail is needed.)\n",
+                      "(Full pre-compaction chat transcript saved as output #%d — if an earlier detail is needed, call read_tool_output(id=%d, pattern=\"...\") to search it, or with start_line/end_line to read it.)\n",
                       transcript_id, transcript_id);
     }
     pthread_mutex_lock(&ipc->mu);
@@ -1721,7 +1758,9 @@ static void build_handoff(PrIpc *ipc, const char *summary, int transcript_id,
                       saved_slug, saved_slug);
     }
     pthread_mutex_unlock(&ipc->mu);
-    pr_buf_puts(out, has_tail
+    pr_buf_puts(out, has_tail && mid_task
+        ? "[End summary. The last message below is the one you were already working on: go on with the next step from the summary, do not start over.]"
+        : has_tail
         ? "[End summary. Most recent conversation continues verbatim below.]"
         : "[End summary. Continue from here.]");
 }
@@ -1729,10 +1768,12 @@ static void build_handoff(PrIpc *ipc, const char *summary, int transcript_id,
 /* Rebuild clean KV: base_state + loaded memories and handoff + verbatim recent tail */
 static bool rebuild_compacted_context(PrIpc *ipc, const char *summary, int transcript_id,
                                       const char *saved_slug, int tail_start,
-                                      const TailTurnSnap *tail, int n_tail) {
+                                      const TailTurnSnap *tail, int n_tail, bool mid_task) {
     if (!rebuild_base_context(ipc)) return false;
     PrBuf handoff = {0};
-    build_handoff(ipc, summary, transcript_id, saved_slug, tail_start, n_tail > 0, &handoff);
+    char list_hash[65];
+    push_workspace_info(ipc, &handoff, list_hash);
+    build_handoff(ipc, summary, transcript_id, saved_slug, tail_start, n_tail > 0, mid_task, &handoff);
     TokVec ids = {0};
     tokvec_push(&ids, TOK_INST);
     bool ok = push_loaded_memories(ipc, &ids) && rpc_tokenize(ipc, handoff.data, handoff.len, &ids);
@@ -1742,7 +1783,10 @@ static bool rebuild_compacted_context(PrIpc *ipc, const char *summary, int trans
         ok = push_turn_tokens(ipc, tail[i].role, tail[i].text, tail[i].len, &ids);
     }
     ok = ok && append_turns(ipc, &ids);
-    if (ok) mark_memories_in_context(ipc);
+    if (ok) {
+        mark_memories_in_context(ipc);
+        mark_workspace_told(ipc, list_hash);
+    }
     tokvec_free(&ids);
     return ok;
 }
@@ -1772,19 +1816,21 @@ static void insert_compaction_note_locked(PrIpc *ipc, const char *header, const 
  *   2. Captures recent 1-2 completed turns verbatim so Nano keeps immediate context
  *   3. Stops summary generation on [TOOL_CALLS] and filters [THINK] tokens
  *   4. Rebuilds KV = base_state + 3-line-first summary + verbatim recent tail
- * The last skip_tail_turns turns (the running one) are not part of the summary; 0 for a manual /compact. */
+ * The last skip_tail_turns turns are not part of the summary: 0 for a manual /compact, 1 (Nano's reply)
+ * during a task, 2 (that and the message it answers) before the message went in. */
 static bool perform_compaction(PrIpc *ipc, const char *reason, int skip_tail_turns) {
     CtxBackup *backup = ctx_backup(ipc, "compact_rollback.prckpt");
 
     pthread_mutex_lock(&ipc->mu);
     bool manual = (skip_tail_turns == 0);
+    bool mid_task = (skip_tail_turns == 1);
     bool allow_mem_capture = (!ipc->ephemeral_session && ipc->tools_enabled);
     uint32_t old_pos = ipc->pos;
     uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
     uint32_t sys_t = ipc->sys_tokens;
     int hist_end = ipc->n_turns > skip_tail_turns ? ipc->n_turns - skip_tail_turns : 0;
     int n_tail = 0, tail_start = 0;
-    TailTurnSnap *tail = copy_recent_turns_locked(ipc, hist_end, &n_tail, &tail_start);
+    TailTurnSnap *tail = copy_recent_turns_locked(ipc, hist_end, mid_task, &n_tail, &tail_start);
     ipc->state = PR_CONN_PREFILLING;
     snprintf(ipc->status_msg, sizeof(ipc->status_msg), "Compacting (%s)...", reason);
     pthread_mutex_unlock(&ipc->mu);
@@ -1818,7 +1864,7 @@ static bool perform_compaction(PrIpc *ipc, const char *reason, int skip_tail_tur
         pthread_mutex_unlock(&ipc->mu);
     }
     int transcript_id = save_transcript(ipc, hist_end);
-    ok = rebuild_compacted_context(ipc, summary.data, transcript_id, saved_slug, tail_start, tail, n_tail);
+    ok = rebuild_compacted_context(ipc, summary.data, transcript_id, saved_slug, tail_start, tail, n_tail, mid_task);
     if (!ok) {
         ctx_rollback(ipc, backup, "Compaction rebuild failed — kept previous KV",
                      "Warning: compaction and KV rollback failed — will resync context");
@@ -1879,6 +1925,8 @@ typedef struct {
     int      tool_steps;
     bool     warned_full;  /* told Nano that the context is filling up */
     bool     saved_memory;
+    bool     image_sent;   /* this step's results are partly in the context already */
+    int      output_ids[PR_MAX_PARSED_CALLS]; /* where this step's full results are saved; 0 = nowhere */
     PrBuf    receipt;      /* one short entry per tool call, shown once the outputs are evicted */
 } AgentTurn;
 
@@ -1966,6 +2014,8 @@ static bool push_message_start(PrIpc *ipc, bool first_after_base, const char *ef
 static bool send_user_message(PrIpc *ipc, AgentTurn *t, const char *user_msg,
                               const char *image_path, int image_page) {
     PrBuf text = {0};
+    char list_hash[65];
+    push_workspace_info(ipc, &text, list_hash);
     pthread_mutex_lock(&ipc->mu);
     push_message_notes_locked(ipc, &text);
     bool first_after_base = (ipc->pos == ipc->sys_tokens);
@@ -1997,7 +2047,10 @@ static bool send_user_message(PrIpc *ipc, AgentTurn *t, const char *user_msg,
     ok = ok && rpc_tokenize(ipc, text.data, text.len, &ids);
     tokvec_push(&ids, TOK_INST_END);
     ok = ok && rpc_append_ids(ipc, ids.data, ids.len, false);
-    if (ok) mark_memories_in_context(ipc);
+    if (ok) {
+        mark_memories_in_context(ipc);
+        mark_workspace_told(ipc, list_hash);
+    }
     tokvec_free(&ids);
     pr_buf_free(&text);
     return ok;
@@ -2098,7 +2151,8 @@ static bool push_tool_result(PrIpc *ipc, const char *call_id, const PrToolResult
     bool ok = rpc_tokenize(ipc, body.data, body.len, ids);
     pr_buf_free(&body);
     if (ok && res->attach_image_path[0]) {
-        /* Flush accumulated tokens, inject native Pixtral visual tokens, then close [/TOOL_RESULTS] */
+        /* The image goes in on its own. Close the result right away: whatever stops the turn later, the
+         * context never ends inside it */
         if (!rpc_append_ids(ipc, ids->data, ids->len, false)) return false;
         ids->len = 0;
         if (!rpc_append_image(ipc, res->attach_image_path, res->attach_image_page, 896u)) {
@@ -2106,13 +2160,21 @@ static bool push_tool_result(PrIpc *ipc, const char *call_id, const PrToolResult
             const char *vfail = "\n[Error: vision encoder unavailable on engine (run make repack-vision)]";
             ok = rpc_tokenize(ipc, vfail, strlen(vfail), ids);
         }
+        tokvec_push(ids, TOK_TOOL_RES_END);
+        if (!rpc_append_ids(ipc, ids->data, ids->len, false)) {
+            ctx_lost(ipc, "Error: could not add the image — context will resync");
+            ok = false;
+        }
+        ids->len = 0;
+        return ok;
     }
     if (ok) tokvec_push(ids, TOK_TOOL_RES_END);
     return ok;
 }
 
-static bool run_tool_call(PrIpc *ipc, AgentTurn *t, const PrToolCall *call, int step, bool last_call,
+static bool run_tool_call(PrIpc *ipc, AgentTurn *t, const PrToolCall *calls, int n_calls, int i, int step,
                           size_t *batch_chars, TokVec *ids) {
+    const PrToolCall *call = &calls[i];
     int exec_idx = show_tool_running(ipc, call, step);
 
     PrToolResult res;
@@ -2138,7 +2200,9 @@ static bool run_tool_call(PrIpc *ipc, AgentTurn *t, const PrToolCall *call, int 
 
     add_receipt_entry(&t->receipt, call->name, &res);
     show_tool_result(ipc, exec_idx, &res);
-    if (last_call && !t->warned_full) warn_context_filling(ipc, t, &res);
+    if (i == n_calls - 1 && !t->warned_full) warn_context_filling(ipc, t, &res);
+    t->output_ids[i] = res.output_id;
+    if (res.attach_image_path[0]) t->image_sent = true;
     bool ok = push_tool_result(ipc, call->call_id, &res, ids);
     pr_tool_result_free(&res);
     return ok;
@@ -2154,8 +2218,9 @@ static bool run_tool_calls(PrIpc *ipc, AgentTurn *t, const PrToolCall *calls, in
     pr_plat_wakeup(ipc->plat);
 
     size_t batch_chars = 0;
+    t->image_sent = false;
     for (int i = 0; i < n_calls && !ipc_is_cancelled_cb(ipc); i++) {
-        if (!run_tool_call(ipc, t, &calls[i], step, i == n_calls - 1, &batch_chars, ids)) {
+        if (!run_tool_call(ipc, t, calls, n_calls, i, step, &batch_chars, ids)) {
             set_status(ipc, "Error: failed to tokenize tool result — turn stopped");
             return false;
         }
@@ -2196,41 +2261,77 @@ static void show_context_full(PrIpc *ipc, uint32_t pos, uint32_t mseq) {
     pr_plat_wakeup(ipc->plat);
 }
 
-/* Feed the results to Nano, making room first if they don't fit
- * (NEVER emit an orphan [/TOOL_RESULTS] when pos is high!). */
-static StepResult append_tool_results(PrIpc *ipc, AgentTurn *t, TokVec *ids) {
-    if (ids->len == 0) return STEP_OK;
+/* The calls Nano made, as it wrote them */
+static bool push_tool_calls(PrIpc *ipc, const PrToolCall *calls, int n_calls, TokVec *ids) {
+    bool ok = true;
+    for (int i = 0; i < n_calls && ok; i++) {
+        const PrToolCall *c = &calls[i];
+        tokvec_push(ids, TOK_TOOL_CALLS);
+        ok = rpc_tokenize(ipc, c->name, strlen(c->name), ids);
+        if (ok && c->call_id[0]) {
+            tokvec_push(ids, TOK_CALL_ID);
+            ok = rpc_tokenize(ipc, c->call_id, strlen(c->call_id), ids);
+        }
+        tokvec_push(ids, TOK_ARGS);
+        ok = ok && rpc_tokenize(ipc, c->args_json.data, c->args_json.len, ids);
+    }
+    tokvec_push(ids, TOK_EOS);
+    return ok;
+}
+
+/* Sent when the results don't fit, not even after a compaction. Nano has to know, or it asks for the same again. */
+static bool push_results_too_long(PrIpc *ipc, const AgentTurn *t, const PrToolCall *calls, int n_calls, TokVec *ids) {
+    bool ok = true;
+    for (int i = 0; i < n_calls && ok; i++) {
+        PrToolResult note = {0};
+        pr_buf_puts(&note.output, "[The tool ran, but its result does not fit in the context. Don't repeat the same call: ");
+        if (t->output_ids[i] > 0)
+            pr_buf_printf(&note.output, "read a small part with read_tool_output(id=%d, start_line, end_line) or its pattern.]", t->output_ids[i]);
+        else
+            pr_buf_puts(&note.output, "ask for a smaller part.]");
+        ok = push_tool_result(ipc, calls[i].call_id, &note, ids);
+        pr_tool_result_free(&note);
+    }
+    return ok;
+}
+
+/* Feed the results to Nano. If the context gets too full, compact first and then add the calls together with
+ * their results, so that Nano goes on from what it just read. */
+static StepResult append_tool_results(PrIpc *ipc, AgentTurn *t, const PrToolCall *calls, int n_calls, const TokVec *ids) {
     pthread_mutex_lock(&ipc->mu);
     uint32_t pos = ipc->pos;
     uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
+    uint32_t sys_t = ipc->sys_tokens;
     pthread_mutex_unlock(&ipc->mu);
     uint32_t limit = (mseq > 1536u) ? (mseq - 1536u) : mseq;
+    uint32_t want = pos + (uint32_t)ids->len;
 
-    /* If earlier tool steps in THIS turn fill KV, evict them mid-turn to make room! */
-    if (pos + ids->len > limit && t->gc_tools && t->tool_steps > 1 && t->trace_end > t->trace_start &&
-        evict_tool_trace(ipc, t) > 0) {
-        pos = ipc_get_pos(ipc);
-        t->trace_end = t->trace_start;
-    }
-    /* If still tight after mid-turn tool_gc, auto-compact and continue from fresh KV
-     * (never append a dangling [TOOL_RESULTS] after compaction removes [TOOL_CALLS]!). */
-    if (pos + ids->len > limit) {
-        if (perform_compaction(ipc, "tool result would exceed context", 1)) {
+    TokVec step = {0};
+    bool ok = true;
+    bool above_soft = want >= mseq * PR_COMPACT_TASK_PCT / 100u && want > sys_t + 2048u;
+    if (above_soft || want > limit) {
+        if (perform_compaction(ipc, "tool results fill the context", 1)) {
             restart_tool_trace(ipc, t);
-            return STEP_RESTART;
-        }
-        if (ctx_is_lost(ipc)) return STEP_STOP;
-
-        size_t allow = (limit > pos + 32u) ? (limit - pos - 32u) : 0;
-        if (allow < 96u) {
-            show_context_full(ipc, pos, mseq);
+            if (t->image_sent) return STEP_RESTART; /* the image is gone: Nano has to look again */
+            ok = push_tool_calls(ipc, calls, n_calls, &step);
+        } else if (ctx_is_lost(ipc)) {
             return STEP_STOP;
         }
-        /* Keep opening TOK_TOOL_RES + prefix intact and close cleanly with TOK_TOOL_RES_END */
-        ids->len = allow;
-        tokvec_push(ids, TOK_TOOL_RES_END);
     }
-    return rpc_append_ids(ipc, ids->data, ids->len, false) ? STEP_OK : STEP_STOP;
+    pos = ipc_get_pos(ipc);
+    size_t n_before = step.len;
+    for (size_t i = 0; i < ids->len; i++) tokvec_push(&step, ids->data[i]);
+    if (ok && pos + step.len > limit && !t->image_sent) {
+        step.len = n_before;
+        ok = push_results_too_long(ipc, t, calls, n_calls, &step);
+    }
+
+    StepResult r = STEP_STOP;
+    if (!ok) set_status(ipc, "Error: failed to tokenize tool step — turn stopped");
+    else if (pos + step.len > limit) show_context_full(ipc, pos, mseq);
+    else if (step.len == 0 || rpc_append_ids(ipc, step.data, step.len, false)) r = STEP_OK;
+    tokvec_free(&step);
+    return r;
 }
 
 /* Generate once. Returns the number of tool calls Nano made; 0 ends the turn. */
@@ -2268,12 +2369,6 @@ static void run_agent_steps(PrIpc *ipc, AgentTurn *t) {
     for (int step = 0; step < PR_MAX_AGENT_STEPS; step++) {
         if (ipc_is_cancelled_cb(ipc)) return;
 
-        /* Auto-compact mid-loop before next step if KV >= 84% (loaded memories go back in after it) */
-        if (step > 0 && context_above(ipc, 84u)) {
-            if (perform_compaction(ipc, "soft limit during tool loop", 1)) restart_tool_trace(ipc, t);
-            else if (ctx_is_lost(ipc)) return;
-        }
-
         PrToolCall calls[PR_MAX_PARSED_CALLS];
         int n_calls = generate_step(ipc, t, step, calls);
         if (n_calls <= 0) return;
@@ -2281,8 +2376,8 @@ static void run_agent_steps(PrIpc *ipc, AgentTurn *t) {
         t->tool_steps++;
         TokVec ids = {0};
         bool ran = run_tool_calls(ipc, t, calls, n_calls, step, &ids);
+        StepResult fed = ran ? append_tool_results(ipc, t, calls, n_calls, &ids) : STEP_STOP;
         for (int i = 0; i < n_calls; i++) pr_tool_call_free(&calls[i]);
-        StepResult fed = ran ? append_tool_results(ipc, t, &ids) : STEP_STOP;
         tokvec_free(&ids);
         if (fed == STEP_STOP) return;
         if (fed == STEP_RESTART) continue;
@@ -2510,7 +2605,6 @@ void pr_ipc_set_read_only(PrIpc *ipc, bool read_only) {
 void pr_ipc_set_tools_enabled(PrIpc *ipc, bool enabled) {
     pthread_mutex_lock(&ipc->mu);
     ipc->tools_enabled = enabled; /* sync_session_kv notices the old prompt */
-    ipc->tools.tools_enabled = enabled;
     pthread_mutex_unlock(&ipc->mu);
 }
 

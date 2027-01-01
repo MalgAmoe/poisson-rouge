@@ -110,8 +110,7 @@ typedef struct PrTools {
     char   kv_dir[512];         /* durable <AppData>/workspaces/<hash>/kv (.prckpt) */
     char   scratch_dir[512];    /* ephemeral /tmp/pr_research/<hash>/scratch (Seatbelt safe) */
 
-    bool   read_only_mode;      /* when true: hides edit/write, sandboxes bash */
-    bool   tools_enabled;       /* when true: tool instructions & memory index shown in system prompt */
+    _Atomic bool read_only_mode; /* when true: hides edit/write, sandboxes bash */
     bool   memories_dirty;      /* set when save_memory/delete_memory modifies memories on disk */
 
     /* `more()` read cursor state (ds4 byte-offset + mid-line pattern) */
@@ -151,7 +150,9 @@ void pr_tools_destroy(PrTools *t);
 void pr_tools_build_schema_json(const PrTools *t, PrBuf *out);
 
 /* Build system prompt including workspace info & saved memories index */
-void pr_tools_build_system_prompt(const PrTools *t, PrBuf *out);
+void pr_tools_build_system_prompt(const PrTools *t, bool with_tools, PrBuf *out);
+void pr_tools_build_workspace_info(const PrTools *t, PrBuf *out);
+void pr_tools_build_memory_list(const PrTools *t, PrBuf *out);
 
 /* Compute 16-hex SHA-256 of arbitrary bytes (for .prckpt prefix keys & folder hashes) */
 void pr_sha256_hex(const void *data, size_t len, char out_hex[65]);

@@ -72,6 +72,14 @@ static bool check_invariants(const char *scenario, const PrApp *app, const PrUiO
                 ok = false;
             }
         }
+        /* Header texts never overlap each other */
+        for (int j = i + 1; strcmp(a->kind, "label") == 0 && j < obs->count; j++) {
+            const PrUiObsItem *b = &obs->items[j];
+            if (strcmp(b->kind, "label") == 0 && rects_overlap(a->rect, b->rect)) {
+                fprintf(stderr, "[inspect_ui] FAIL %s: '%s' overlaps '%s'\n", scenario, a->label, b->label);
+                ok = false;
+            }
+        }
         /* Check top-bar controls (y1 <= 40) never overlap each other */
         if ((strcmp(a->kind, "button") == 0 || strcmp(a->kind, "pill") == 0) && a->rect.y1 <= 40.0f) {
             for (int j = i + 1; j < obs->count; j++) {
@@ -231,8 +239,9 @@ static void focus_panel_view(PrApp *app, int view_id) {
 }
 
 static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name, float scale) {
-    int w = (strcmp(name, "narrow") == 0) ? 960 : 1480;
-    int h = (strcmp(name, "narrow") == 0) ? 640 : 920;
+    bool smallest = strncmp(name, "smallest-window", 15) == 0;
+    int w = smallest ? PR_MIN_WINDOW_W : (strcmp(name, "narrow") == 0) ? 960 : 1480;
+    int h = smallest ? PR_MIN_WINDOW_H : (strcmp(name, "narrow") == 0) ? 640 : 920;
     pr_plat_set_viewport(plat, (float)w, (float)h, scale);
 
     /* Isolate headless inspect app data so tests never touch user's real config/sessions */
@@ -255,6 +264,24 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
     if (strcmp(name, "narrow") == 0) {
         populate_telemetry(&app->ipc);
         focus_panel_view(app, VIEW_TELEMETRY);
+    } else if (smallest) {
+        /* The widest the top bar gets: long vault name, Nano replying, background job */
+        populate_telemetry(&app->ipc);
+        app->ipc.tools.jobs[0].active = true;
+        snprintf(app->vault_cfg.vaults[0].name, sizeof(app->vault_cfg.vaults[0].name), "A vault with a long name");
+        static const char *MEMS[] = { "build-settings", "european-compute", "open-questions" };
+        for (int i = 0; i < 3; i++) {
+            char mp[1200];
+            snprintf(mp, sizeof(mp), "%s/%s.md", app->ipc.tools.memories_dir, MEMS[i]);
+            FILE *mf = fopen(mp, "wb");
+            if (mf) { fprintf(mf, "# Memory %d\n", i); fclose(mf); }
+        }
+        (void)pr_ipc_toggle_memory_load(&app->ipc, MEMS[0]);
+        (void)pr_ipc_toggle_memory_load(&app->ipc, MEMS[1]);
+        app->ipc.tools.loaded_memories[0].in_context = strcmp(name, "smallest-window-next") != 0;
+        pr_app_refresh_memories(app);
+        app->ipc.state = PR_CONN_STREAMING;
+        focus_panel_view(app, VIEW_MEMORY);
     } else if (strcmp(name, "editor-preview") == 0) {
         /* Create a realistic mini vault in /tmp so Split Markdown Preview + [[links]] shine */
         char vdir[256];
@@ -855,6 +882,8 @@ int main(int argc, char **argv) {
     static const char *SCENARIOS[] = {
         "welcome",
         "narrow",
+        "smallest-window",
+        "smallest-window-next",
         "editor-preview",
         "sessions-panel",
         "conversation-tools-diff",

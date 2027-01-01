@@ -990,6 +990,7 @@ PrPlatform *pr_plat_create(const PrWindowConfig *cfg) {
         p->window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
         p->window.backgroundColor = [NSColor colorWithRed:0.051 green:0.082 blue:0.137 alpha:1.0];
         p->window.acceptsMouseMovedEvents = YES;
+        p->window.contentMinSize = NSMakeSize(PR_MIN_WINDOW_W, PR_MIN_WINDOW_H);
         [p->window center];
 
         p->view = [[PrMetalView alloc] initWithFrame:frame];

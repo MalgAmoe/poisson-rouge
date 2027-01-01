@@ -1255,10 +1255,10 @@ static void draw_view_memory(PrApp *app, PrRect r, PrRect clip) {
     float pad = 10.0f;
 
     /* Snapshot loaded-memory state under IPC mutex */
-    int n_in_kv = 0, n_queued = 0;
+    int n_in_chat = 0, n_queued = 0;
     pthread_mutex_lock(&app->ipc.mu);
     for (int i = 0; i < app->ipc.tools.n_loaded_memories; i++) {
-        if (app->ipc.tools.loaded_memories[i].in_context) n_in_kv++;
+        if (app->ipc.tools.loaded_memories[i].in_context) n_in_chat++;
         else n_queued++;
     }
     pthread_mutex_unlock(&app->ipc.mu);
@@ -1266,13 +1266,16 @@ static void draw_view_memory(PrApp *app, PrRect r, PrRect clip) {
     pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 11.5f, (PrVec2){r.x0 + pad, r.y0 + 8.0f}, ui->theme.text_muted, clip,
                       "Memory", 6);
     char badge[48];
-    if (n_in_kv > 0)       snprintf(badge, sizeof(badge), "%d IN KV", n_in_kv);
-    else if (n_queued > 0) snprintf(badge, sizeof(badge), "%d QUEUED", n_queued);
+    if (n_in_chat > 0)       snprintf(badge, sizeof(badge), "%d in chat", n_in_chat);
+    else if (n_queued > 0) snprintf(badge, sizeof(badge), pr_rect_w(r) < 240.0f ? "%d next" : "%d with next message", n_queued);
     else                   snprintf(badge, sizeof(badge), "on demand");
     float bw = pr_plat_measure_text(ui->plat, PR_FONT_MONO, 10.0f, badge, strlen(badge));
     pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.0f, (PrVec2){r.x1 - pad - bw, r.y0 + 9.0f},
-                      n_in_kv > 0 ? ui->theme.green : (n_queued > 0 ? ui->theme.blue : ui->theme.text_dim),
+                      n_in_chat > 0 ? ui->theme.green : (n_queued > 0 ? ui->theme.blue : ui->theme.text_dim),
                       clip, badge, strlen(badge));
+    float tw = pr_plat_measure_text(ui->plat, PR_FONT_UI_BOLD, 11.5f, "Memory", 6);
+    pr_ui_obs_record(ui, "label", "Memory", pr_rect(r.x0 + pad, r.y0 + 8.0f, r.x0 + pad + tw, r.y0 + 24.0f), clip, false);
+    pr_ui_obs_record(ui, "label", badge, pr_rect(r.x1 - pad - bw, r.y0 + 8.0f, r.x1 - pad, r.y0 + 24.0f), clip, false);
 
     PrRect list_r = pr_rect(r.x0, r.y0 + 30.0f, r.x1, r.y1);
     PrScrollCtx sc = pr_ui_scroll_begin(ui, pr_ui_hash("scroll_memories"), list_r, clip, false);
@@ -1292,18 +1295,20 @@ static void draw_view_memory(PrApp *app, PrRect r, PrRect clip) {
                 uint64_t k = pr_ui_hash("memory_row") ^ ((uint64_t)(i + 1) * 0x517CC1B727220A95ULL);
 
                 bool is_loaded = false, in_context = false;
-                uint32_t mtoks = 0;
                 pthread_mutex_lock(&app->ipc.mu);
                 int midx = pr_tools_find_loaded_memory(&app->ipc.tools, e->name);
                 if (midx >= 0) {
                     is_loaded = true;
                     in_context = app->ipc.tools.loaded_memories[midx].in_context;
-                    mtoks = app->ipc.tools.loaded_memories[midx].tokens;
                 }
                 pthread_mutex_unlock(&app->ipc.mu);
 
                 PrRect del_r  = pr_rect(rr.x1 - 20.0f, rr.y0 + 4.0f, rr.x1 - 2.0f, rr.y1 - 4.0f);
-                PrRect pill_r = pr_rect(del_r.x0 - 60.0f, rr.y0 + 4.0f, del_r.x0 - 4.0f, rr.y1 - 4.0f);
+                const char *plbl = in_context ? "In chat"
+                                 : !is_loaded ? "Saved"
+                                 : pr_rect_w(rr) < 240.0f ? "Next" : "Next message";
+                float pw = pr_plat_measure_text(ui->plat, PR_FONT_MONO, 9.5f, plbl, strlen(plbl));
+                PrRect pill_r = pr_rect(del_r.x0 - 18.0f - pw, rr.y0 + 4.0f, del_r.x0 - 4.0f, rr.y1 - 4.0f);
                 PrRect hit_r  = pr_rect(rr.x0, rr.y0, pill_r.x0 - 4.0f, rr.y1);
 
                 PrUiSignal sig = pr_ui_interact(ui, k, hit_r, sc.clip);
@@ -1326,20 +1331,11 @@ static void draw_view_memory(PrApp *app, PrRect r, PrRect clip) {
                 pr_plat_draw_text(ui->plat, PR_FONT_MONO_BOLD, 11.5f, (PrVec2){rr.x0 + 8.0f, rr.y0 + 6.0f},
                                   in_context ? ui->theme.green : ui->theme.text, tclip, e->name, nlen);
 
-                /* Interactive IN KV / QUEUED / DISK pill */
+                /* Click to load or unload: its text is in the chat, goes in with the next message, or is only saved */
                 PrUiSignal psig = pr_ui_interact(ui, k ^ 0xA11CEULL, pill_r, sc.clip);
                 if (psig.hovered) pr_plat_set_cursor(ui->plat, PR_CURSOR_POINTER);
                 if (psig.clicked) {
                     (void)pr_ipc_toggle_memory_load(&app->ipc, e->name);
-                }
-                char plbl[24];
-                if (in_context) {
-                    if (mtoks > 0) snprintf(plbl, sizeof(plbl), "KV %ut", mtoks);
-                    else           snprintf(plbl, sizeof(plbl), "IN KV");
-                } else if (is_loaded) {
-                    snprintf(plbl, sizeof(plbl), "QUEUED");
-                } else {
-                    snprintf(plbl, sizeof(plbl), "DISK");
                 }
                 PrColor pbg = in_context ? pr_rgba(0x3FB950, psig.hovered ? 0.28f : 0.16f)
                             : is_loaded  ? pr_rgba(0x58A6FF, psig.hovered ? 0.26f : 0.16f)
@@ -1350,7 +1346,6 @@ static void draw_view_memory(PrApp *app, PrRect r, PrRect clip) {
                             : is_loaded  ? ui->theme.blue : ui->theme.text_dim;
                 pr_plat_push_rect(ui->plat, pill_r, pbg, sc.clip, 4.0f, 0.0f, 0.5f);
                 pr_plat_push_rect(ui->plat, pill_r, pbd, sc.clip, 4.0f, 1.0f, 0.5f);
-                float pw = pr_plat_measure_text(ui->plat, PR_FONT_MONO, 9.5f, plbl, strlen(plbl));
                 pr_plat_draw_text(ui->plat, PR_FONT_MONO, 9.5f,
                                   (PrVec2){pill_r.x0 + (pr_rect_w(pill_r) - pw) * 0.5f, pill_r.y0 + 4.5f},
                                   pfg, sc.clip, plbl, strlen(plbl));
@@ -3083,6 +3078,9 @@ static void draw_top_bar(PrApp *app, PrRect r, PrRect clip) {
     pr_plat_push_rect(ui->plat, r, ui->theme.bg_header, clip, 0.0f, 0.0f, 0.5f);
     pr_plat_push_rect(ui->plat, pr_rect(r.x0, r.y1 - 1.0f, r.x1, r.y1), ui->theme.border, clip, 0.0f, 0.0f, 0.5f);
 
+    /* Narrow window: leave out the texts, so that every control stays in reach (see PR_MIN_WINDOW_W) */
+    bool compact = pr_rect_w(r) < 1000.0f;
+
     /* Leave 78px on left for macOS window traffic lights */
     float x = r.x0 + 80.0f;
     float cy = r.y0 + 9.0f;
@@ -3092,15 +3090,22 @@ static void draw_top_bar(PrApp *app, PrRect r, PrRect clip) {
         pr_plat_push_image(ui->plat, app->logo_img, lr, clip, 0.0f);
         x += 27.0f;
     }
-    pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 13.0f, (PrVec2){x, cy + 3.0f}, ui->theme.text, clip, "Poisson Rouge", 13);
-    x += 102.0f;
+    if (!compact) {
+        pr_plat_draw_text(ui->plat, PR_FONT_UI_BOLD, 13.0f, (PrVec2){x, cy + 3.0f}, ui->theme.text, clip, "Poisson Rouge", 13);
+        x += 102.0f;
+    }
 
     /* Quiet neutral Vault switcher pill */
     const char *vname = (app->vault_cfg.n_vaults > 0) ? app->vault_cfg.vaults[0].name : "Vault";
     char vlbl[64];
-    snprintf(vlbl, sizeof(vlbl), "%.20s", vname);
+    size_t vlen = strlen(vname), vmax = compact ? 11u : 20u;
+    if (vlen > vmax) {
+        vlen = vmax;
+        while (vlen > 0 && ((unsigned char)vname[vlen] & 0xC0) == 0x80) vlen--;
+    }
+    snprintf(vlbl, sizeof(vlbl), "%.*s%s", (int)vlen, vname, vname[vlen] ? "…" : "");
     float vw = pr_plat_measure_text(ui->plat, PR_FONT_UI_BOLD, 11.0f, vlbl, strlen(vlbl)) + 18.0f;
-    if (vw > 140.0f) vw = 140.0f;
+    vw = fminf(vw, compact ? 100.0f : 150.0f);
     if (pr_ui_pill(ui, pr_ui_hash("top_vault_btn"), pr_rect(x, cy + 1.0f, x + vw, cy + 21.0f), clip,
                    vlbl, ui->theme.bg_card, ui->theme.text_muted)) {
         app->vault_modal_open = !app->vault_modal_open;
@@ -3136,9 +3141,11 @@ static void draw_top_bar(PrApp *app, PrRect r, PrRect clip) {
     if (st == PR_CONN_TOOL_EXEC)  { dot_col = ui->theme.purple; st_lbl = "Tools"; }
     pr_plat_push_rect(ui->plat, pr_rect(x, cy + 7.5f, x + 7.0f, cy + 14.5f), dot_col, clip, 3.5f, 0.0f, 0.5f);
     x += 12.0f;
-    pr_plat_draw_text(ui->plat, PR_FONT_UI, 11.5f, (PrVec2){x, cy + 4.0f},
-                      (st == PR_CONN_OFFLINE) ? ui->theme.text_dim : ui->theme.text_muted, clip, st_lbl, strlen(st_lbl));
-    x += pr_plat_measure_text(ui->plat, PR_FONT_UI, 11.5f, st_lbl, strlen(st_lbl)) + 10.0f;
+    if (!compact) {
+        pr_plat_draw_text(ui->plat, PR_FONT_UI, 11.5f, (PrVec2){x, cy + 4.0f},
+                          (st == PR_CONN_OFFLINE) ? ui->theme.text_dim : ui->theme.text_muted, clip, st_lbl, strlen(st_lbl));
+        x += pr_plat_measure_text(ui->plat, PR_FONT_UI, 11.5f, st_lbl, strlen(st_lbl)) + 10.0f;
+    }
 
     if (st == PR_CONN_OFFLINE) {
         if (pr_ui_button(ui, pr_ui_hash("top_spawn"), pr_rect(x, cy, x + 84.0f, cy + 22.0f), clip, "Wake Nano", true)) {

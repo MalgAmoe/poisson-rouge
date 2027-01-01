@@ -9,6 +9,10 @@ typedef struct PrImage    PrImage;
 typedef void (*PrFrameCallback)(PrPlatform *plat, void *userdata, float dt_sec);
 typedef void (*PrQuitCallback)(void *userdata);
 
+/* Smaller than this, the controls in the top bar no longer fit next to each other */
+#define PR_MIN_WINDOW_W 800
+#define PR_MIN_WINDOW_H 500
+
 typedef struct {
     const char *title;
     int         width;

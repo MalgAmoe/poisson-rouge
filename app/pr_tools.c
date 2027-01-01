@@ -190,7 +190,7 @@ void pr_trim_line_boundary_id(PrBuf *b, size_t max_chars, int output_id, size_t 
     b->len = cut;
     b->data[b->len] = '\0';
     if (output_id > 0) {
-        pr_buf_printf(b, "\n[TRUNCATED: showing %zu / %zu bytes — call read_tool_output(id=%d) for full output]",
+        pr_buf_printf(b, "\n[TRUNCATED: showing %zu / %zu bytes — call read_tool_output(id=%d) for full output, or add pattern to search it]",
                       cut, total, output_id);
     } else {
         pr_buf_printf(b, "\n[TRUNCATED: showing %zu / %zu bytes — narrow range or path to see more]",
@@ -629,7 +629,6 @@ void pr_tools_set_workspace(PrTools *t, const char *workspace_root) {
 void pr_tools_init(PrTools *t, const char *workspace_root, bool read_only_mode) {
     memset(t, 0, sizeof(*t));
     t->read_only_mode = read_only_mode;
-    t->tools_enabled = true;
     t->next_job_id = 1;
     pr_tools_set_workspace(t, workspace_root ? workspace_root : ".");
 }
@@ -783,9 +782,10 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
         "\"parameters\":{\"type\":\"object\",\"properties\":{}}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"read_tool_output\","
-        "\"description\":\"Read lines from a saved full tool output artifact by its numeric id (used when an earlier tool output was truncated or removed from this chat).\","
+        "\"description\":\"Read or search a saved full tool output by its numeric id (used when an earlier tool output was truncated or removed from this chat). With pattern: only the matching lines and their line numbers.\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
         "\"id\":{\"type\":\"integer\",\"description\":\"Numeric tool output artifact id (e.g. 2)\"},"
+        "\"pattern\":{\"type\":\"string\",\"description\":\"Optional text or POSIX extended regex to search for (ignores case)\"},"
         "\"start_line\":{\"type\":\"integer\",\"description\":\"1-indexed start line (default 1)\"},"
         "\"end_line\":{\"type\":\"integer\",\"description\":\"1-indexed inclusive end line (default start+199, at most 220 lines)\"}},"
         "\"required\":[\"id\"]}}}"
@@ -837,7 +837,7 @@ static void read_git_head_short(const char *ws_real, char *out, size_t out_cap) 
     }
 }
 
-/* Walk workspace (depth <= 3) for compact Vault Markdown note list in [SYSTEM_PROMPT] */
+/* Walk workspace (depth <= 3) for the compact list of Markdown notes */
 static void collect_vault_md(const char *abs_dir, const char *rel_prefix, int depth,
                              char **out_list, int *io_count, int max_count) {
     if (depth > 3 || *io_count >= max_count) return;
@@ -867,26 +867,23 @@ static void collect_vault_md(const char *abs_dir, const char *rel_prefix, int de
     closedir(d);
 }
 
-void pr_tools_build_system_prompt(const PrTools *t, PrBuf *out) {
+/* Only what stays the same between chats: the engine state after reading it is saved and reused.
+ * What changes goes in with a message (pr_tools_build_workspace_info, pr_tools_build_memory_list). */
+void pr_tools_build_system_prompt(const PrTools *t, bool with_tools, PrBuf *out) {
     pr_buf_clear(out);
     const char *base = strrchr(t->workspace_real, '/');
     base = base ? (base + 1) : t->workspace_real;
-    char git_info[128];
-    read_git_head_short(t->workspace_real, git_info, sizeof(git_info));
-
     pr_buf_printf(out,
         "You are Poisson Rouge, a concise, technically rigorous local coding & research companion running on Apple Silicon.\n"
-        "Workspace: '%s' (cwd: %s%s%s | %s mode).\n"
+        "Workspace: '%s' (cwd: %s | %s mode).\n"
         "- Never invent facts, symbols, numbers, or paths.\n"
         "- Only cite file lines, counts, or command output directly visible in your current context.\n"
         "- Link vault notes with Obsidian-style [[Note]] (no .md extension) for whole notes, and [[Note#L42|short label]] or [[Note#L42-L60|short label]] (or [short label](path#L42-L60) for non-Markdown files) whenever citing a specific line or range — works in both Chat and vault .md notes with hover Quick-Peek and full-range highlight/jump. Avoid verbose parentheticals like '(file.md, lines X-Y)'.\n",
         base,
         t->workspace_real,
-        git_info[0] ? " | git: " : "",
-        git_info[0] ? git_info : "",
         t->read_only_mode ? "READ-ONLY SANDBOX" : "READ-WRITE"
     );
-    if (!t->tools_enabled) {
+    if (!with_tools) {
         pr_buf_puts(out, "- Your tools are switched off: you cannot open files or run commands now.\n");
     } else {
         pr_buf_puts(out,
@@ -899,45 +896,52 @@ void pr_tools_build_system_prompt(const PrTools *t, PrBuf *out) {
             );
         }
         pr_buf_puts(out,
-            "- Memory (save_memory, load_memory, unload_memory, list_memories) is your operational context across runs (stored in app data, NOT workspace files, always available even in read-only mode): put substantive facts, counts, decisions, and next steps directly inside memories — not just links to workspace files (you do not see the content of linked files). Before re-exploring this workspace, check Saved memories below and call load_memory(name) for any relevant entry (its text then stays in this chat, also after compaction, until you call unload_memory).\n"
+            "- Memory (save_memory, load_memory, unload_memory, list_memories) is your operational context across runs (stored in app data, NOT workspace files, always available even in read-only mode): put substantive facts, counts, decisions, and next steps directly inside memories — not just links to workspace files (you do not see the content of linked files). Before re-exploring this workspace, check the list of saved memories in the chat and call load_memory(name) for any relevant entry (its text then stays in this chat, also after compaction, until you call unload_memory).\n"
             "- When making parallel tool calls, prefer 2-4 focused calls per step so results stay untruncated.\n"
         );
     }
+}
 
-    /* Compact Vault Markdown map (up to 40 notes, sorted; cached inside base_state.prckpt!) */
+/* Git commit and up to 40 Markdown notes, sorted. Adds nothing if there are none. */
+void pr_tools_build_workspace_info(const PrTools *t, PrBuf *out) {
+    char git_info[128];
+    read_git_head_short(t->workspace_real, git_info, sizeof(git_info));
+    if (git_info[0]) pr_buf_printf(out, "[Git: %s]\n", git_info);
+
     char *md_list[40];
     int n_md = 0;
     collect_vault_md(t->workspace_real, "", 0, md_list, &n_md, 40);
     if (n_md > 0) {
         qsort(md_list, (size_t)n_md, sizeof(char *), cmp_str_ptr);
-        pr_buf_printf(out, "\nVault Markdown notes (%d%s): ", n_md, n_md == 40 ? "+" : "");
+        pr_buf_printf(out, "[Vault Markdown notes (%d%s): ", n_md, n_md == 40 ? "+" : "");
         for (int i = 0; i < n_md; i++) {
             if (i > 0) pr_buf_puts(out, ", ");
             pr_buf_puts(out, md_list[i]);
             free(md_list[i]);
         }
-        pr_buf_puts(out, "\n");
+        pr_buf_puts(out, "]\n");
     }
+}
 
-    /* Compact 1-line-per-memory index (memories are loaded on demand per session via load_memory) */
-    if (!t->tools_enabled) return;
-    DIR *d = opendir(t->memories_dir);
-    if (!d) return;
-
+/* One line per saved memory */
+void pr_tools_build_memory_list(const PrTools *t, PrBuf *out) {
     char *names[64];
     int n_mems = 0;
+    DIR *d = opendir(t->memories_dir);
     struct dirent *de;
-    while ((de = readdir(d)) != NULL && n_mems < 64) {
+    while (d && (de = readdir(d)) != NULL && n_mems < 64) {
         size_t l = strlen(de->d_name);
         if (l > 3 && strcmp(de->d_name + l - 3, ".md") == 0) {
             names[n_mems++] = strdup(de->d_name);
         }
     }
-    closedir(d);
+    if (d) closedir(d);
 
-    if (n_mems > 0) {
+    if (n_mems == 0) {
+        pr_buf_puts(out, "[Saved memories for this workspace now: none]\n");
+    } else {
         qsort(names, (size_t)n_mems, sizeof(char *), cmp_str_ptr);
-        pr_buf_puts(out, "\nSaved memories for this workspace (stored in app data, NOT inside the workspace folder — call load_memory(name) to read one, never read_file/grep/bash):\n");
+        pr_buf_puts(out, "[Saved memories for this workspace now (stored in app data, NOT inside the workspace folder — call load_memory(name) to read one, never read_file/grep/bash):\n");
         for (int i = 0; i < n_mems; i++) {
             char p[1024];
             snprintf(p, sizeof(p), "%s/%s", t->memories_dir, names[i]);
@@ -1011,6 +1015,7 @@ void pr_tools_build_system_prompt(const PrTools *t, PrBuf *out) {
                 pr_buf_printf(out, "  - %s (~%zu tok)\n", slug, est_tok);
             }
         }
+        pr_buf_puts(out, "]\n");
     }
     for (int i = 0; i < n_mems; i++) free(names[i]);
 }
@@ -1632,10 +1637,16 @@ static void grep_single_file_smart(PrTools *t, const char *abs_p, const char *no
     }
 
     pat = strip_pcre_inline_flags(pat, &ignore_case);
+    if (!pat[0]) { /* only flags, such as "(?i)" */
+        free(content);
+        res->ok = false;
+        pr_buf_puts(&res->output, "Error: the pattern is empty.");
+        return;
+    }
     regex_t rx;
     bool use_rx = false;
     int rflags = REG_EXTENDED | (ignore_case ? REG_ICASE : 0);
-    if (pat[0] && regcomp(&rx, pat, rflags) == 0) use_rx = true;
+    if (regcomp(&rx, pat, rflags) == 0) use_rx = true;
 
     /* Index lines once */
     int cap_l = 256, n_lines = 0;
@@ -1960,7 +1971,7 @@ static void exec_grep(PrTools *t, const char *args_json, PrToolResult *res) {
     if (max_results < 1) max_results = 35;
     if (max_results > 150) max_results = 150;
 
-    if (!pat.data || !pat.data[0]) {
+    if (!strip_pcre_inline_flags(pat.data, NULL)[0]) {
         res->ok = false;
         snprintf(res->summary, sizeof(res->summary), "grep -> missing pattern");
         pr_buf_puts(&res->output, "Error: grep requires a non-empty 'pattern'.");
@@ -2055,7 +2066,7 @@ static void exec_grep(PrTools *t, const char *args_json, PrToolResult *res) {
         }
         if (eff_icase) argv[ac++] = "-i";
         argv[ac++] = "--";
-        argv[ac++] = eff_pat[0] ? eff_pat : pat.data;
+        argv[ac++] = eff_pat;
         argv[ac++] = norm_rel[0] ? norm_rel : ".";
         argv[ac] = NULL;
 
@@ -2066,7 +2077,7 @@ static void exec_grep(PrTools *t, const char *args_json, PrToolResult *res) {
         int matches = 0;
         bool eff_icase = ignore_case;
         const char *eff_pat = strip_pcre_inline_flags(pat.data, &eff_icase);
-        grep_walk(t->workspace_real, abs_p, eff_pat[0] ? eff_pat : pat.data, eff_icase, &raw_out, &matches, max_results);
+        grep_walk(t->workspace_real, abs_p, eff_pat, eff_icase, &raw_out, &matches, max_results);
         res->ok = true;
     }
 
@@ -3520,12 +3531,26 @@ static void exec_read_tool_output(PrTools *t, const char *args_json, PrToolResul
         pr_buf_puts(&res->output, "Error: read_tool_output requires a positive integer 'id'.");
         return;
     }
+    char path[640];
+    snprintf(path, sizeof(path), "%s/tool_%04d.txt", t->scratch_dir, id);
+
+    PrBuf pat = {0};
+    pr_json_get_str(args_json, "pattern", &pat);
+    if (pat.len > 0 && access(path, R_OK) == 0) {
+        char name[32];
+        snprintf(name, sizeof(name), "output #%d", id);
+        grep_single_file_smart(t, path, name, pat.data, true, 1, start_line, end_line, 35, res);
+        res->jump_path[0] = '\0'; /* not a workspace file */
+        res->jump_line = 0;
+        snprintf(res->summary, sizeof(res->summary), "tool #%d search '%.60s'", id, pat.data);
+        pr_buf_free(&pat);
+        return;
+    }
+    pr_buf_free(&pat);
+
     if (start_line < 1) start_line = 1;
     if (end_line < start_line) end_line = start_line + 199;
     if (end_line - start_line + 1 > 220) end_line = start_line + 219;
-
-    char path[640];
-    snprintf(path, sizeof(path), "%s/tool_%04d.txt", t->scratch_dir, id);
     size_t flen = 0;
     char *txt = read_entire_file(path, 4 * 1024 * 1024, &flen);
     if (!txt) {

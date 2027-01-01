@@ -376,23 +376,20 @@ int main(void) {
     assert(!r.ok && strstr(r.output.data, "load_memory('overview')") != NULL);
     pr_tool_result_free(&r);
 
-    /* System prompt carries compact 1-line index with title + 1-line preview (no full body dump!) */
+    /* The memory list has one line per memory with title + 1-line preview (no full body dump!) */
     PrBuf sysp = {0};
-    pr_tools_build_system_prompt(&tools, &sysp);
+    pr_tools_build_memory_list(&tools, &sysp);
     assert(sysp.data && strstr(sysp.data, "Saved memories for this workspace") != NULL);
     assert(strstr(sysp.data, "overview: \"Test Overview\" — Key fact: BETA_DELTA") != NULL);
     assert(strstr(sysp.data, "GAMMA_OMEGA") == NULL);
     pr_buf_free(&sysp);
 
-    /* When tools are disabled, hide memory-tool instructions and index cleanly */
-    tools.tools_enabled = false;
-    pr_tools_build_system_prompt(&tools, &sysp);
-    assert(sysp.data && strstr(sysp.data, "Saved memories for this workspace") == NULL);
+    /* When tools are disabled, hide the tool instructions */
+    pr_tools_build_system_prompt(&tools, false, &sysp);
     assert(strstr(sysp.data, "save_memory") == NULL);
     assert(strstr(sysp.data, "file_map") == NULL && strstr(sysp.data, "read_tool_output") == NULL);
     assert(strstr(sysp.data, "Your tools are switched off") != NULL);
     pr_buf_free(&sysp);
-    tools.tools_enabled = true;
 
     /* Compaction [MEMORY: slug | Title] ... [/MEMORY] extraction (complete succeeds, truncated ignored) */
     {
@@ -436,7 +433,7 @@ int main(void) {
         assert(mr > 0 && strstr(mbuf, "Keep originals in Archive/") != NULL);
 
         /* Verify Summary: prefix is stripped cleanly in the 1-line index preview */
-        pr_tools_build_system_prompt(&tools, &sysp);
+        pr_tools_build_memory_list(&tools, &sysp);
         assert(sysp.data && strstr(sysp.data, "folder-rules: \"Folder Cleanup Rules\" — target dirs, duplicate policy, archive naming") != NULL);
         pr_buf_free(&sysp);
         assert(pr_tools_delete_memory(&tools, "folder-rules"));
@@ -595,9 +592,38 @@ int main(void) {
         pr_tool_result_free(&r);
         pr_tool_call_free(&rc);
 
+        /* Search it: line number, any case, and only within the asked lines */
+        struct { const char *args, *want, *not_want; } finds[] = {
+            { "\"pattern\":\"line_0234\"",                    "output #%d:234: LINE_0234", "LINE_0300" },
+            { "\"pattern\":\"LINE_0(100|300)\",\"start_line\":200", "output #%d:300: LINE_0300", "LINE_0100" },
+            { "\"pattern\":\"not in there\"",                 "No matches for",            "LINE_" },
+        };
+        for (int i = 0; i < 3; i++) {
+            char fargs[160], want[80];
+            snprintf(fargs, sizeof(fargs), "{\"id\":%d,%s}", saved_id, finds[i].args);
+            snprintf(want, sizeof(want), finds[i].want, saved_id);
+            exec_helper(&tools, "read_tool_output", fargs, &r);
+            assert(r.ok && strstr(r.output.data, want) != NULL);
+            assert(strstr(r.output.data, finds[i].not_want) == NULL);
+            assert(r.jump_path[0] == '\0' && r.jump_line == 0);
+            pr_tool_result_free(&r);
+        }
+        /* A pattern with only flags would match every line */
+        char fargs[80];
+        snprintf(fargs, sizeof(fargs), "{\"id\":%d,\"pattern\":\"(?i)\"}", saved_id);
+        exec_helper(&tools, "read_tool_output", fargs, &r);
+        assert(!r.ok && strstr(r.output.data, "pattern is empty") != NULL);
+        pr_tool_result_free(&r);
+        exec_helper(&tools, "grep", "{\"pattern\":\"(?i)\"}", &r);
+        assert(!r.ok && strstr(r.output.data, "non-empty 'pattern'") != NULL);
+        pr_tool_result_free(&r);
+        exec_helper(&tools, "read_tool_output", "{\"id\":9999,\"pattern\":\"x\"}", &r);
+        assert(!r.ok && strstr(r.output.data, "not found") != NULL);
+        pr_tool_result_free(&r);
+
         /* Verify system prompt includes cwd + epistemic discipline */
         PrBuf sp = {0};
-        pr_tools_build_system_prompt(&tools, &sp);
+        pr_tools_build_system_prompt(&tools, true, &sp);
         assert(strstr(sp.data, "cwd: ") != NULL);
         assert(strstr(sp.data, "read_tool_output(id)") != NULL);
         pr_buf_free(&sp);
@@ -855,9 +881,9 @@ int main(void) {
         assert(strstr(tools.kv_dir, test_app_data) != NULL);
         assert(strstr(tools.scratch_dir, "/tmp/pr_research/") != NULL);
 
-        /* System prompt includes the Vault Markdown map */
+        /* Nano is told which Markdown notes there are */
         PrBuf sp = {0};
-        pr_tools_build_system_prompt(&tools, &sp);
+        pr_tools_build_workspace_info(&tools, &sp);
         assert(strstr(sp.data, "Vault Markdown notes") != NULL);
         assert(strstr(sp.data, "chatgpt_long.md") != NULL);
         pr_buf_free(&sp);

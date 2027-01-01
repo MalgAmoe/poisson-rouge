@@ -24,8 +24,11 @@ double pr_plat_time_sec(void) { return 0.0; }
 #define MAX_CTX   4096
 #define MAX_TEXTS 8192
 #define FIRST_TEXT_ID 1000u /* below: control tokens; one id per tokenized text */
+#define FILLER_ID 999u
 #define T_BOS 1u
 #define T_INST_END 4u
+#define T_TOOL_RES 7u
+#define T_TOOL_RES_END 8u
 #define CKPT_MAGIC 0x54504B43u
 
 typedef enum { F_NONE, F_REJECT, F_BREAK, F_CRASH, F_WAIT_FOR_STOP } FaultKind;
@@ -59,7 +62,9 @@ typedef struct {
     uint32_t        max_seq;
     bool            forgetful;   /* summaries say nothing useful */
     char            tool_calls[256]; /* what the next reply asks for, JSON-escaped */
+    int             more_tool_calls; /* ask for the same again this many times */
     bool            saw_question; /* context ended with a complete user message */
+    bool            open_result;  /* some reply started inside a tool result */
 } Fake;
 
 static Fake F;
@@ -185,7 +190,10 @@ static bool handle(char *line, FILE *rf, size_t cap) {
         F.n = 0;
         reply_line("{\"ev\":\"ok\",\"op\":\"reset\",\"pos\":0}\n");
     } else if (strcmp(op, "tokenize") == 0) {
-        snprintf(out, sizeof(out), "{\"ev\":\"ok\",\"op\":\"tokenize\",\"ids\":[%u]}\n", intern(line));
+        /* One id per text; BIGTEXT is 100 */
+        size_t w = (size_t)snprintf(out, sizeof(out), "{\"ev\":\"ok\",\"op\":\"tokenize\",\"ids\":[%u", intern(line));
+        for (int i = strstr(line, "BIGTEXT") ? 1 : 100; i < 100; i++) w += (size_t)snprintf(out + w, sizeof(out) - w, ",%u", FILLER_ID);
+        snprintf(out + w, sizeof(out) - w, "]}\n");
         reply_line(out);
     } else if (strcmp(op, "append") == 0) {
         uint32_t ids[MAX_CTX], n = 0;
@@ -211,6 +219,9 @@ static bool handle(char *line, FILE *rf, size_t cap) {
         char list[512];
         list_messages(F.ctx, F.n, list, sizeof(list));
         bool compacting = strstr(line, "stop_ids") != NULL;
+        int open = 0;
+        for (uint32_t i = 0; i < F.n; i++) open += (F.ctx[i] == T_TOOL_RES) - (F.ctx[i] == T_TOOL_RES_END);
+        if (open != 0) F.open_result = true;
         if (!compacting) {
             snprintf(F.saw, sizeof(F.saw), "%s", list);
             /* [BOS][SYS] prompt [/SYS][SETTINGS] effort [/SETTINGS] */
@@ -228,7 +239,7 @@ static bool handle(char *line, FILE *rf, size_t cap) {
             snprintf(out, sizeof(out), "{\"ev\":\"tok\",\"id\":9,\"cls\":\"tool\",\"s\":\"%s\"}\n", F.tool_calls);
             reply_line(out);
             F.ctx[F.n++] = intern(F.tool_calls);
-            F.tool_calls[0] = '\0';
+            if (F.more_tool_calls-- <= 0) F.tool_calls[0] = '\0';
             snprintf(out, sizeof(out), "{\"ev\":\"done\",\"reason\":\"eos\",\"pos\":%u,\"generated\":1}\n", F.n);
             reply_line(out);
             return true;
@@ -515,7 +526,7 @@ static void s_stop_replay(void) {
     expect("msg-A4", "A1 A2 A3 A4");
 }
 static void s_read_only(void)        { pr_ipc_set_read_only(g_ipc, true); expect("msg-A3", "A1 A2 A3"); pr_ipc_set_read_only(g_ipc, false); expect("msg-A4", "A1 A2 A3 A4"); }
-static void s_tools_off(void)        { pr_ipc_set_tools_enabled(g_ipc, false); expect("msg-A3", "A1 A2 A3"); reopen(A); }
+static void s_tools_off(void)        { pr_ipc_set_tools_enabled(g_ipc, false); expect("msg-A3", "A1 A2 A3"); if (ctx_has("Saved memories for this workspace")) fail("memory list", "sent", "left out"); reopen(A); }
 static void compact(void)            { pr_ipc_compact(g_ipc); frame(); }
 static void s_compact(void)          { compact(); expect("msg-A3", "A1 A2 A3"); reopen(A); expect("msg-A4", "A1 A2 A3 A4"); }
 static void s_compact_empty(void)    { F.empty_summary = true; compact(); expect("msg-A3", "A1 A2 A3"); }
@@ -524,6 +535,91 @@ static void s_compact_no_save(void)  { F.empty_summary = true; break_next("check
 static void s_compact_breaks(void)   { break_next("generate", 0, F_BREAK); compact(); expect("msg-A3", "A1 A2 A3"); }
 static void s_compact_crashes(void)  { break_next("generate", 0, F_CRASH); compact(); wait_offline(); wake_nano(); expect("msg-A3", "A1 A2 A3"); }
 static void s_compact_rebuild(void)  { break_next("append", 1, F_BREAK); compact(); expect("msg-A3", "A1 A2 A3"); }
+static int n_compactions(void) {
+    int notes = 0;
+    for (int i = 0; i < g_ipc->n_turns; i++) notes += g_ipc->turns[i].role == PR_TURN_SYSTEM_NOTE;
+    return notes;
+}
+/* Nano's next reply asks for these tools, and for the same again `more` times */
+static void use_tools(const char *calls, int more) {
+    pthread_mutex_lock(&F.mu);
+    snprintf(F.tool_calls, sizeof(F.tool_calls), "%s", calls);
+    F.more_tool_calls = more;
+    pthread_mutex_unlock(&F.mu);
+}
+static void set_engine_size(uint32_t max_seq) {
+    pthread_mutex_lock(&F.mu);
+    F.max_seq = max_seq;
+    pthread_mutex_unlock(&F.mu);
+    frame();
+}
+static void write_vault_file(const char *name, const char *text) {
+    char p[400];
+    snprintf(p, sizeof(p), "%s/%s", g_vault, name);
+    FILE *f = fopen(p, "wb");
+    if (!f || fputs(text, f) < 0 || fclose(f) != 0) fail("vault file", "failed", "written");
+}
+static void s_compact_in_task(void) {
+    /* After a compaction there is room for one tool result, not for two: one task needs several compactions */
+    set_engine_size(32);
+    use_tools("[TOOL_CALLS]list_memories[ARGS]{}", 3);
+    ask("msg-A3");
+    if (strcmp(F.saw, "A1 A2 A3") != 0) fail("messages in context", F.saw, "A1 A2 A3");
+    if (n_compactions() != 3) fail("compactions", "another number", "3");
+}
+static void check_too_long(void) {
+    write_vault_file("big.md", "BIGTEXT\n");
+    set_engine_size(60);
+    use_tools("[TOOL_CALLS]read_file[ARGS]{\\\"path\\\":\\\"big.md\\\"}", 0);
+    ask("msg-A3");
+    pthread_mutex_lock(&F.mu);
+    if (strcmp(F.saw, "A1 A2 A3") != 0) fail("messages in context", F.saw, "A1 A2 A3");
+    if (!ctx_has("its result does not fit in the context") || !ctx_has("read_tool_output(id=")) fail("too long result", "not mentioned", "mentioned");
+    if (ctx_has("BIGTEXT")) fail("too long result", "sent", "left out");
+    pthread_mutex_unlock(&F.mu);
+}
+static void s_result_too_long(void) {
+    check_too_long();
+    if (n_compactions() != 1) fail("compactions", "another number", "1");
+}
+static void s_result_too_long_no_compact(void) { F.empty_summary = true; check_too_long(); if (n_compactions()) fail("compactions", "some", "0"); }
+#define VIEW_AND_LIST "[TOOL_CALLS]view_image[ARGS]{\\\"path\\\":\\\"p.png\\\"}[TOOL_CALLS]list_memories[ARGS]{}"
+static void s_image_then_full(void) {
+    /* No room and nothing to compact: the turn stops, but the image's result was closed */
+    write_vault_file("p.png", "x");
+    F.empty_summary = true;
+    set_engine_size(19);
+    use_tools(VIEW_AND_LIST, 0);
+    ask("msg-A3");
+    if (!strstr(g_ipc->turns[g_ipc->n_turns - 1].text.data, "Context window full")) fail("reply", "goes on", "Context window full");
+    set_engine_size(65536);
+    expect("msg-A4", "A1 A2 A3 A4");
+    if (!F.saw_image) fail("image", "gone", "still there");
+}
+static void s_image_then_failure(void) {
+    /* One tokenizer failure per round, each time one step later: before, at and after the image */
+    write_vault_file("p.png", "x");
+    for (int i = 0; i < 9; i++) {
+        break_next("tokenize", i, F_REJECT);
+        use_tools(VIEW_AND_LIST, 0);
+        ask("msg-A3");
+        F.fault = F_NONE; F.tool_calls[0] = '\0';
+        ask("msg-A4");
+    }
+}
+static void s_switches_while_busy(void) {
+    use_tools("[TOOL_CALLS]edit_file[ARGS]{}", 20); /* looks at the read-only switch */
+    send_msg("msg-A3");
+    for (int i = 0; i < 100; i++) {
+        pr_ipc_set_tools_enabled(g_ipc, i & 1);
+        pr_ipc_set_read_only(g_ipc, i & 1);
+        usleep(100);
+    }
+    pr_ipc_set_read_only(g_ipc, false);
+    frame();
+    use_tools("", 0); /* not asked for if the tools were off when the turn began */
+    expect("msg-A4", "A1 A2 A3 A4");
+}
 static void s_compact_stop(void)     { break_next("generate", 0, F_WAIT_FOR_STOP); pr_ipc_compact(g_ipc); stop_when_engine_waits(); expect("msg-A3", "A1 A2 A3"); }
 static void s_compact_after_wake(void) { kill_engine(); frame(); wake_nano(); compact(); expect("msg-A3", "A1 A2 A3"); }
 /* A loaded memory is in the context as text, once, in its latest version */
@@ -556,6 +652,61 @@ static void s_memory_changed(void) {
     load_facts(); write_memory("new memory text");
     expect_memory("msg-A4", "A1 A2 A3 A4", 1);
     if (!F.saw_new_memory) fail("memory version", "old", "new");
+}
+static uint32_t count_ctx(const char *needle) {
+    uint32_t n = 0;
+    pthread_mutex_lock(&F.mu);
+    for (uint32_t i = 0; i < F.n; i++) n += strstr(text_of(F.ctx[i]), needle) != NULL;
+    pthread_mutex_unlock(&F.mu);
+    return n;
+}
+static void expect_count(const char *needle, uint32_t want) {
+    char got[16], w[16];
+    snprintf(got, sizeof(got), "%u", count_ctx(needle));
+    snprintf(w, sizeof(w), "%u", want);
+    if (strcmp(got, w) != 0) fail(needle, got, w);
+}
+static void write_note(const char *name) {
+    char p[800];
+    snprintf(p, sizeof(p), "%s/%s.md", g_vault, name);
+    FILE *f = fopen(p, "w");
+    if (!f) { fail("note", "failed", "written"); return; }
+    fclose(f);
+}
+static void s_memory_list(void) {
+    /* Chat A started without memories. A new one is listed with the next message, and only once */
+    expect_count("Saved memories for this workspace now: none", 1);
+    write_memory("memory text");
+    expect("msg-A3", "A1 A2 A3"); expect_count("  - facts", 1);
+    expect("msg-A4", "A1 A2 A3 A4"); expect_count("  - facts", 1);
+    write_memory("other memory text");
+    expect("msg-A5", "A1 A2 A3 A4 A5"); expect_count("  - facts — other", 1);
+    /* Compaction and a chat rebuilt from its text start over: listed once, also before the next message */
+    compact(); expect_count("  - facts", 1);
+    expect("msg-A6", "A1 A2 A3 A4 A5 A6"); expect_count("  - facts", 1);
+    damage_ckpt(A); reopen(A);
+    expect("msg-A7", "A1 A2 A3 A4 A5 A6 A7"); expect_count("  - facts", 1);
+    /* A compaction that was undone, and a message that never went in */
+    break_next("append", 1, F_BREAK); compact();
+    expect("msg-A8", "A1 A2 A3 A4 A5 A6 A7 A8"); expect_count("  - facts", 1);
+    write_memory("third memory text");
+    break_next("append", 0, F_REJECT); ask("msg-A9");
+    expect("msg-B1", "A1 A2 A3 A4 A5 A6 A7 A8 B1"); expect_count("  - facts — third", 1);
+    pr_ipc_set_tools_enabled(g_ipc, false);
+    ask("msg-B2"); expect_count("Saved memories", 0);
+}
+static void s_same_start(void) {
+    /* New notes, memories and commits do not make Nano read the instructions again */
+    write_note("fresh-note"); write_memory("memory text");
+    pthread_mutex_lock(&F.mu);
+    uint32_t from = F.n_texts;
+    pthread_mutex_unlock(&F.mu);
+    new_chat("B", NULL); expect("msg-B1", "B1");
+    expect_count("fresh-note.md", 1); expect_count("  - facts", 1);
+    pthread_mutex_lock(&F.mu);
+    for (uint32_t i = from; i < F.n_texts; i++)
+        if (strstr(F.texts[i], "You are Poisson Rouge")) fail("system prompt", "read again", "reused");
+    pthread_mutex_unlock(&F.mu);
 }
 static void s_memory_deleted(void) {
     load_facts();
@@ -592,6 +743,27 @@ static void s_memory_no_room(void) {
     expect_memory("msg-A4", "A1 A2 A3 A4", 0);
     set_max_seq(65536, 0);
     expect_memory("msg-A5", "A1 A2 A3 A4 A5", 1);
+}
+static void s_compact_keeps_result(void) {
+    /* The result that no longer fitted comes after the summary, together with the call */
+    for (int i = 3; i < 9; i++) { char m[16]; snprintf(m, sizeof(m), "msg-A%d", i); ask(m); }
+    write_memory("memory text");
+    set_max_seq(0, 8);
+    pthread_mutex_lock(&F.mu);
+    snprintf(F.tool_calls, sizeof(F.tool_calls), "[TOOL_CALLS]list_memories[ARGS]{}");
+    pthread_mutex_unlock(&F.mu);
+    ask("msg-A9");
+    pthread_mutex_lock(&F.mu);
+    if (strcmp(F.saw, "A1 A2 A3 A4 A5 A6 A7 A8 A9") != 0) fail("messages in context", F.saw, "all");
+    /* ... msg-A9 [/INST] [TOOL_CALLS] name [ARGS] args [EOS] [TOOL_RESULTS] text [/TOOL_RESULTS] reply */
+    const uint32_t want[] = { T_INST_END, 9u, 0u, 32u, 0u, 2u, 7u, 0u, 8u, 0u };
+    const uint32_t n = sizeof(want) / sizeof(want[0]);
+    for (uint32_t i = 0; i < n && F.n > n; i++)
+        if (want[i] ? F.ctx[F.n - n + i] != want[i] : F.ctx[F.n - n + i] < FIRST_TEXT_ID) fail("end of context", "something else", "call and result");
+    if (!strstr(text_of(F.ctx[F.n - n - 1]), "msg-A9")) fail("before the call", "something else", "msg-A9");
+    if (!strstr(text_of(F.ctx[F.n - 3]), "facts")) fail("tool result", "missing", "there");
+    pthread_mutex_unlock(&F.mu);
+    if (n_compactions() != 1) fail("compactions", "another number", "1");
 }
 static void s_memory_undone(void)    { load_facts(); break_next("append", 1, F_BREAK); compact(); expect_memory("msg-A4", "A1 A2 A3 A4", 1); toggle_memory(); expect_memory("msg-A5", "A1 A2 A3 A4 A5", 0); }
 static void s_memory_too_long(void)  { write_memory("memory text"); toggle_memory(); break_next("append", 0, F_REJECT); ask("msg-A3"); expect_memory("msg-A4", "A1 A2 A4", 1); }
@@ -742,9 +914,18 @@ static const struct { const char *name; void (*run)(void); } SCENARIOS[] = {
     { "engine crashes during compaction", s_compact_crashes },
     { "engine error after compaction", s_compact_rebuild },
     { "stop during compaction", s_compact_stop },
+    { "several compactions during one task", s_compact_in_task },
+    { "tool result that needs a compaction", s_compact_keeps_result },
+    { "tool result that never fits", s_result_too_long },
+    { "tool result that never fits, compaction fails", s_result_too_long_no_compact },
+    { "context full after an image", s_image_then_full },
+    { "tool step fails around an image", s_image_then_failure },
+    { "switching tools and read-only while Nano is busy", s_switches_while_busy },
     { "compaction right after an engine crash", s_compact_after_wake },
     { "load, reopen, unload and reload a memory", s_memory },
     { "loaded memory edited", s_memory_changed },
+    { "memory list follows the saved memories", s_memory_list },
+    { "new notes and memories, same instructions", s_same_start },
     { "loaded memory deleted", s_memory_deleted },
     { "loaded memory and compaction", s_memory_compact },
     { "memory loaded just before a compaction", s_memory_queued },
@@ -793,7 +974,10 @@ int main(int argc, char **argv) {
         F.fault = F_NONE;
         F.empty_summary = false;
         F.forgetful = false;
+        F.tool_calls[0] = '\0';
+        F.more_tool_calls = 0;
         F.max_seq = 65536;
+        F.open_result = false;
         atomic_store(&F.quit, false);
         pthread_create(&F.th, NULL, fake_main, NULL);
 
@@ -804,6 +988,7 @@ int main(int argc, char **argv) {
         expect("msg-A2", "A1 A2");
         SCENARIOS[i].run();
         quit_app();
+        if (F.open_result) fail("tool result", "left open", "closed");
 
         /* One last connection lets accept() return */
         atomic_store(&F.quit, true);
