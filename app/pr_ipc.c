@@ -2289,6 +2289,7 @@ static void forget_steps(AgentTurn *t, int n) {
     for (int i = 0; i < n; i++) tokvec_free(&t->steps[i]);
     t->n_steps -= n;
     memmove(t->steps, t->steps + n, (size_t)t->n_steps * sizeof(TokVec));
+    memset(t->steps + t->n_steps, 0, (size_t)n * sizeof(TokVec)); /* moved: a new step must not share their memory */
 }
 
 /* After a compaction: put back the latest steps that fit, as they were, and forget the rest */

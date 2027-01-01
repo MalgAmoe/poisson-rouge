@@ -439,5 +439,6 @@ In the same failed cleanup task ([M19](#m19--nano-keeps-its-thinking-while-a-tas
 - **Summary:** up to `4,096` tokens instead of `1,024`, a quarter of it for thinking instead of `128` tokens. It asks for every remaining change with file, old and new value.
 - **Notice before a compaction:** decided with the size of the new results, without numbers, and always followed by one step to save something if there is room. It no longer comes back after the compaction.
 - **Bug fixed:** the end marker `</s>` between Nano's tool calls and the results was only written after a compaction. Mistral's format has it in every step.
+- **Bug fixed later:** the app crashed at a second compaction in the same task. Steps kept by the first one shared their memory with newer steps. The tests had only compacted once with steps to keep.
 
 One real run with a small context (`20,480`), reading four reports and then changing `8` links: compacted once in the middle. The summary listed the changes still to do with line numbers and both paths. Nano went on at the exact line where it was, read nothing twice, and saved its findings when told. It had not started the edits when the run was stopped at `330 s`.

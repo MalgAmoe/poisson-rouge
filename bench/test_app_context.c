@@ -879,6 +879,15 @@ static void s_compact_keeps_steps(void) {
     expect("msg-A4", "A1 A2 A3 A4");
     if (ctx_has("<thought>")) fail("thoughts after the results are removed", "still there", "none");
 }
+static void s_compact_again(void) {
+    /* A long task: the steps kept by one compaction are still whole and their own at the next ones */
+    F.thinks = true;
+    read_big("WEIGHS 500\n", READ_BIG, 90);
+    if (n_compactions() != 3) fail("compactions", "another number", "3");
+    if (F.kept_thoughts != 7) fail("steps kept word for word", "another number", "7");
+    F.thinks = false;
+    expect("msg-A4", "A1 A2 A3 A4");
+}
 static void s_notice_then_compact(void) {
     /* The second step jumps from 8,500 past the compaction limit: Nano is told first */
     read_big("WEIGHS 2130\n", READ_BIG READ_BIG READ_BIG READ_BIG, 1);
@@ -1071,6 +1080,7 @@ static const struct { const char *name; void (*run)(void); } SCENARIOS[] = {
     { "thinking stays while tools run", s_thinking_during_task },
     { "room to answer after thinking", s_think_room },
     { "compaction keeps the latest steps", s_compact_keeps_steps },
+    { "compaction again in the same task", s_compact_again },
     { "told before a compaction", s_notice_then_compact },
     { "compacted after it was told", s_told_then_compact },
     { "no room to save before a compaction", s_no_room_for_notice },
