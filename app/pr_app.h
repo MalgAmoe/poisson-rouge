@@ -122,6 +122,7 @@ typedef struct {
     /* Files panel right-click / '+' context menu & unified drag-and-drop */
     PrFileMenuKind   file_menu_kind;
     PrVec2           file_menu_pos;
+    PrRect           notice_rect;   /* notice card of the last frame; empty = none */
     char             file_menu_target[512];
     bool             file_drag_armed;
     bool             file_drag_active;

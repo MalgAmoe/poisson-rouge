@@ -159,7 +159,11 @@ typedef struct {
 
     char            sock_path[256];
     char            effort[16]; /* "low" | "high" | "max" */
-    char            status_msg[256];
+    char            notice[256];     /* last error or warning ("" = none); see pr_ipc_notice */
+    double          notice_t;
+    const char     *doing;           /* longer job that the state doesn't tell, e.g. compacting; NULL = none */
+    uint32_t        read_done;       /* tokens of the text that is being read */
+    uint32_t        read_total;
 
     PrConnState     state;
     uint32_t        pos;
@@ -203,6 +207,12 @@ typedef struct {
 
 void pr_ipc_init(PrIpc *ipc, PrPlatform *plat, const char *sock_path, const char *workspace_root);
 void pr_ipc_destroy(PrIpc *ipc);
+
+/* Errors and warnings the user has to see; they never say what Nano is doing */
+void pr_ipc_notice(PrIpc *ipc, const char *msg);
+void pr_ipc_notice_locked(PrIpc *ipc, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+/* "Reading · 1,200 / 3,400 tokens", "Running grep", ... Hold ipc->mu. */
+void pr_ipc_activity_locked(const PrIpc *ipc, char *out, size_t cap);
 
 bool pr_ipc_set_workspace(PrIpc *ipc, const char *workspace_root);
 void pr_ipc_set_read_only(PrIpc *ipc, bool read_only);

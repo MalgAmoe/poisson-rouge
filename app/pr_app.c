@@ -482,7 +482,7 @@ static bool app_block_if_busy(PrApp *app, const char *action) {
     pthread_mutex_lock(&app->ipc.mu);
     bool busy = app->ipc.agent_busy || app->ipc.turn_finished_flag;
     if (busy && action) {
-        snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg), "Stop Nano before %s", action);
+        pr_ipc_notice_locked(&app->ipc, "Stop Nano before %s", action);
     }
     pthread_mutex_unlock(&app->ipc.mu);
     return busy;
@@ -506,7 +506,7 @@ static void app_set_workspace(PrApp *app, const char *new_path) {
     if (app_block_if_busy(app, "switching workspace")) return;
     if (app->editor.dirty && !pr_editor_save(&app->editor)) {
         pthread_mutex_lock(&app->ipc.mu);
-        snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg), "%s",
+        pr_ipc_notice_locked(&app->ipc, "%s",
                  app->editor.conflict_on_disk
                      ? "File changed on disk — resolve Reload/Force before switching workspace"
                      : "Failed to save editor file — workspace switch cancelled");
@@ -519,10 +519,7 @@ static void app_set_workspace(PrApp *app, const char *new_path) {
     pthread_mutex_unlock(&app->ipc.mu);
     if (!app->sessions.is_quick_ask && cur_turns > 0) {
         if (!pr_sessions_save_active(&app->sessions, &app->ipc, NULL, 0)) {
-            pthread_mutex_lock(&app->ipc.mu);
-            snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg),
-                     "Error: failed to save current thread — workspace switch cancelled");
-            pthread_mutex_unlock(&app->ipc.mu);
+            pr_ipc_notice(&app->ipc, "Error: failed to save current thread — workspace switch cancelled");
             return;
         }
     }
@@ -538,10 +535,7 @@ static void app_set_workspace(PrApp *app, const char *new_path) {
     app->n_search_hits = 0;
     app->search_ran = false;
     if (!pr_vault_register(&app->vault_cfg, app->workspace_root)) {
-        pthread_mutex_lock(&app->ipc.mu);
-        snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg),
-                 "Warning: switched workspace, but failed to save vault config");
-        pthread_mutex_unlock(&app->ipc.mu);
+        pr_ipc_notice(&app->ipc, "Warning: switched workspace, but failed to save vault config");
     }
     pr_vault_index_rebuild(&app->vault_idx, app->workspace_root);
     (void)pr_ipc_set_workspace(&app->ipc, app->workspace_root);
@@ -1690,7 +1684,7 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
                     preview_len = ti->text.len;
                 } else if (app->ipc.state == PR_CONN_PREFILLING) {
                     stripe = ui->theme.blue;
-                    snprintf(live_hdr, sizeof(live_hdr), "%s", app->ipc.status_msg);
+                    pr_ipc_activity_locked(&app->ipc, live_hdr, sizeof(live_hdr));
                 }
 
                 /* Show compact tail of live thought / tool args (max ~150 chars so chat stays steady) */
@@ -1951,7 +1945,7 @@ static void draw_view_conversation(PrApp *app, PrRect r, PrRect clip) {
         if (app->editor.dirty) {
             if (!pr_editor_save(&app->editor)) {
                 pthread_mutex_lock(&app->ipc.mu);
-                snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg), "%s",
+                pr_ipc_notice_locked(&app->ipc, "%s",
                          app->editor.conflict_on_disk
                              ? "File changed on disk — click Reload or Force before sending"
                              : "Failed to save open note — fix save error before sending");
@@ -2481,10 +2475,7 @@ static void app_set_context_size(PrApp *app, uint32_t new_ctx) {
     app->vault_cfg.context_size = new_ctx;
     if (!pr_vault_config_save(&app->vault_cfg)) {
         app->vault_cfg.context_size = old_ctx;
-        pthread_mutex_lock(&app->ipc.mu);
-        snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg),
-                 "Error: failed to save context size to config");
-        pthread_mutex_unlock(&app->ipc.mu);
+        pr_ipc_notice(&app->ipc, "Error: failed to save context size to config");
         return;
     }
     pr_ipc_set_spawn_max_seq(&app->ipc, new_ctx);
@@ -2496,14 +2487,11 @@ static void app_set_context_size(PrApp *app, uint32_t new_ctx) {
     uint32_t running_ctx = app->ipc.max_seq;
     int cur_turns = app->ipc.n_turns;
     if (st == PR_CONN_OFFLINE) {
-        snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg),
-                 "Context set to %uK — click Wake Nano to launch", new_ctx / 1024u);
+        pr_ipc_notice_locked(&app->ipc, "Context set to %uK — click Wake Nano to launch", new_ctx / 1024u);
     } else if (busy) {
-        snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg),
-                 "Saved %uK context — applies on next Sleep/Wake Nano", new_ctx / 1024u);
+        pr_ipc_notice_locked(&app->ipc, "Saved %uK context — applies on next Sleep/Wake Nano", new_ctx / 1024u);
     } else if (!owned && running_ctx != new_ctx) {
-        snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg),
-                 "Saved %uK (restart external daemon with --max-seq %u)", new_ctx / 1024u, new_ctx);
+        pr_ipc_notice_locked(&app->ipc, "Saved %uK (restart external daemon with --max-seq %u)", new_ctx / 1024u, new_ctx);
     }
     pthread_mutex_unlock(&app->ipc.mu);
 
@@ -2511,10 +2499,7 @@ static void app_set_context_size(PrApp *app, uint32_t new_ctx) {
     if (st == PR_CONN_READY && !busy && owned && running_ctx != new_ctx) {
         if (!app->sessions.is_quick_ask && cur_turns > 0) {
             if (!pr_sessions_save_active(&app->sessions, &app->ipc, NULL, 0)) {
-                pthread_mutex_lock(&app->ipc.mu);
-                snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg),
-                         "Error: failed to save thread — cancelled daemon restart");
-                pthread_mutex_unlock(&app->ipc.mu);
+                pr_ipc_notice(&app->ipc, "Error: failed to save thread — cancelled daemon restart");
                 return;
             }
         }
@@ -2948,10 +2933,7 @@ static void draw_view_sessions(PrApp *app, PrRect r, PrRect clip) {
             if (pr_sessions_fork_active(&app->sessions, &app->ipc, nid, sizeof(nid))) {
                 app_sync_session_ckpt(app, false);
             } else {
-                pthread_mutex_lock(&app->ipc.mu);
-                snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg),
-                         "Error: failed to fork thread");
-                pthread_mutex_unlock(&app->ipc.mu);
+                pr_ipc_notice(&app->ipc, "Error: failed to fork thread");
             }
         }
     }
@@ -3083,6 +3065,42 @@ static void render_panel_tree(PrApp *app, PrPanel *p, PrRect clip) {
 
 /* ---------- Top Bar & RAD Command Palette ---------- */
 
+#define PR_NOTICE_SEC 8.0
+
+/* Before the panels, so that a click on the card doesn't reach what is below it */
+static void close_notice_on_click(PrApp *app, PrRect clip) {
+    if (pr_rect_w(app->notice_rect) <= 0.0f) return;
+    if (!pr_ui_interact(&app->ui, pr_ui_hash("notice"), app->notice_rect, clip).clicked) return;
+    pthread_mutex_lock(&app->ipc.mu);
+    app->ipc.notice[0] = '\0';
+    pthread_mutex_unlock(&app->ipc.mu);
+}
+
+/* The last error or warning, in a card under the top bar. Click to close. */
+static void draw_notice(PrApp *app, PrRect top, PrRect clip) {
+    PrUi *ui = &app->ui;
+    char text[256];
+    pthread_mutex_lock(&app->ipc.mu);
+    snprintf(text, sizeof(text), "%s", app->ipc.notice);
+    double left = app->ipc.notice_t + PR_NOTICE_SEC - pr_plat_time_sec();
+    pthread_mutex_unlock(&app->ipc.mu);
+    app->notice_rect = pr_rect(0, 0, 0, 0);
+    if (!text[0] || left <= 0.0) return;
+
+    float max_w = fminf(pr_rect_w(top) - 40.0f, 640.0f) - 28.0f;
+    float tw = fminf(pr_plat_measure_text(ui->plat, PR_FONT_UI, 12.0f, text, strlen(text)) + 2.0f, max_w);
+    float th = pr_ui_measure_wrapped(ui, PR_FONT_UI, 12.0f, tw, text, strlen(text));
+    float cx = 0.5f * (top.x0 + top.x1);
+    PrRect card = pr_rect(cx - 0.5f * tw - 14.0f, top.y1 + 8.0f, cx + 0.5f * tw + 14.0f, top.y1 + 24.0f + th);
+    app->notice_rect = card;
+    pr_ui_obs_record(ui, "notice", text, card, clip, true);
+    pr_plat_push_rect(ui->plat, card, ui->theme.bg_card, clip, 6.0f, 0.0f, 0.5f);
+    pr_plat_push_rect(ui->plat, card, ui->theme.amber, clip, 6.0f, 1.0f, 0.5f);
+    pr_ui_draw_wrapped(ui, PR_FONT_UI, 12.0f, (PrVec2){card.x0 + 14.0f, card.y0 + 8.0f}, tw,
+                       ui->theme.amber, clip, text, strlen(text));
+    pr_plat_request_anim(ui->plat); /* until it goes away */
+}
+
 static void draw_top_bar(PrApp *app, PrRect r, PrRect clip) {
     PrUi *ui = &app->ui;
     pr_plat_push_rect(ui->plat, r, ui->theme.bg_header, clip, 0.0f, 0.0f, 0.5f);
@@ -3135,27 +3153,21 @@ static void draw_top_bar(PrApp *app, PrRect r, PrRect clip) {
     char eff[16];
     snprintf(eff, sizeof(eff), "%s", app->ipc.effort);
     char smsg[256];
-    snprintf(smsg, sizeof(smsg), "%s", app->ipc.status_msg);
+    pr_ipc_activity_locked(&app->ipc, smsg, sizeof(smsg));
     bool ro_mode = app->ipc.tools.read_only_mode;
     bool tools_on = app->ipc.tools_enabled;
     int bg_jobs = pr_tools_active_jobs(&app->ipc.tools);
     pthread_mutex_unlock(&app->ipc.mu);
 
-    /* Subtle 7px semantic status dot + Wake/Sleep/Stop action */
+    /* Status dot, one button, then the text: nothing moves when the text changes */
     PrColor dot_col = ui->theme.text_dim;
-    const char *st_lbl = "Asleep";
-    if (st == PR_CONN_READY)      { dot_col = ui->theme.green;  st_lbl = "Ready"; }
-    if (st == PR_CONN_SPAWNING)   { dot_col = ui->theme.amber;  st_lbl = "Waking..."; }
-    if (st == PR_CONN_PREFILLING) { dot_col = ui->theme.blue;   st_lbl = "Prefill"; }
-    if (st == PR_CONN_STREAMING)  { dot_col = ui->theme.accent; st_lbl = "Streaming"; }
-    if (st == PR_CONN_TOOL_EXEC)  { dot_col = ui->theme.purple; st_lbl = "Tools"; }
+    if (st == PR_CONN_READY)      dot_col = ui->theme.green;
+    if (st == PR_CONN_SPAWNING)   dot_col = ui->theme.amber;
+    if (st == PR_CONN_PREFILLING) dot_col = ui->theme.blue;
+    if (st == PR_CONN_STREAMING)  dot_col = ui->theme.accent;
+    if (st == PR_CONN_TOOL_EXEC)  dot_col = ui->theme.purple;
     pr_plat_push_rect(ui->plat, pr_rect(x, cy + 7.5f, x + 7.0f, cy + 14.5f), dot_col, clip, 3.5f, 0.0f, 0.5f);
     x += 12.0f;
-    if (!compact) {
-        pr_plat_draw_text(ui->plat, PR_FONT_UI, 11.5f, (PrVec2){x, cy + 4.0f},
-                          (st == PR_CONN_OFFLINE) ? ui->theme.text_dim : ui->theme.text_muted, clip, st_lbl, strlen(st_lbl));
-        x += pr_plat_measure_text(ui->plat, PR_FONT_UI, 11.5f, st_lbl, strlen(st_lbl)) + 10.0f;
-    }
 
     if (st == PR_CONN_OFFLINE) {
         if (pr_ui_button(ui, pr_ui_hash("top_spawn"), pr_rect(x, cy, x + 84.0f, cy + 22.0f), clip, "Wake Nano", true)) {
@@ -3166,22 +3178,15 @@ static void draw_top_bar(PrApp *app, PrRect r, PrRect clip) {
         }
         x += 92.0f;
     } else if (st == PR_CONN_READY) {
-        if (pr_ui_button(ui, pr_ui_hash("top_sleep"), pr_rect(x, cy, x + 52.0f, cy + 22.0f), clip, "Sleep", false)) {
+        if (pr_ui_button(ui, pr_ui_hash("top_sleep"), pr_rect(x, cy, x + 80.0f, cy + 22.0f), clip, "Sleep", false)) {
             pr_ipc_sleep_engine(&app->ipc);
         }
-        x += 60.0f;
+        x += 88.0f;
     } else if (st == PR_CONN_STREAMING || st == PR_CONN_PREFILLING || st == PR_CONN_TOOL_EXEC) {
         if (pr_ui_button(ui, pr_ui_hash("top_cancel"), pr_rect(x, cy, x + 80.0f, cy + 22.0f), clip, "Stop (Esc)", true)) {
             pr_ipc_cancel(&app->ipc);
         }
         x += 88.0f;
-    }
-
-    if (bg_jobs > 0) {
-        char jb[24];
-        snprintf(jb, sizeof(jb), "%d bg", bg_jobs);
-        pr_ui_pill(ui, 0, pr_rect(x, cy + 1.0f, x + 44.0f, cy + 21.0f), clip, jb, pr_rgba(0x7DA9D8, 0.16f), ui->theme.blue);
-        x += 50.0f;
     }
 
     /* Right side: Cmd+K, X-Ray drawer toggle, and (only when Nano is awake) quiet engine controls */
@@ -3227,10 +3232,18 @@ static void draw_top_bar(PrApp *app, PrRect r, PrRect clip) {
         rx -= 86.0f;
     }
 
-    /* Quiet status line in remaining middle space (only when Nano is awake or actively waking) */
-    if (nano_awake && rx > x + 60.0f && smsg[0]) {
+    if (bg_jobs > 0) {
+        char jb[24];
+        snprintf(jb, sizeof(jb), "%d bg", bg_jobs);
+        pr_ui_pill(ui, 0, pr_rect(rx - 44.0f, cy + 1.0f, rx, cy + 21.0f), clip, jb, pr_rgba(0x7DA9D8, 0.16f), ui->theme.blue);
+        rx -= 52.0f;
+    }
+
+    if (rx > x + 60.0f) {
         PrRect sclip = pr_rect_intersect(pr_rect(x, r.y0, rx - 8.0f, r.y1), clip);
-        pr_plat_draw_text(ui->plat, PR_FONT_MONO, 10.5f, (PrVec2){x, cy + 5.0f}, ui->theme.text_dim, sclip, smsg, strlen(smsg));
+        pr_plat_draw_text(ui->plat, PR_FONT_UI, 11.5f, (PrVec2){x, cy + 4.0f},
+                          nano_awake ? ui->theme.text_muted : ui->theme.text_dim, sclip, smsg, strlen(smsg));
+        pr_ui_obs_record(ui, "status", smsg, sclip, clip, false);
     }
 }
 
@@ -3837,8 +3850,7 @@ static void draw_file_modal(PrApp *app) {
                     const char *bn = strrchr(cpath, '/');
                     bn = bn ? (bn + 1) : cpath;
                     pthread_mutex_lock(&app->ipc.mu);
-                    snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg),
-                             "Disk changed — saved your edits to %s", bn);
+                    pr_ipc_notice_locked(&app->ipc, "Disk changed — saved your edits to %s", bn);
                     pthread_mutex_unlock(&app->ipc.mu);
                     app->proj_index_dirty = true;
                     pr_app_refresh_dir(app);
@@ -3896,8 +3908,7 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
             app->vault_idx.dirty = true;
         } else if (!was_save_failed && app->editor.save_failed) {
             pthread_mutex_lock(&app->ipc.mu);
-            snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg),
-                     "Error: auto-save failed for %s (%s)",
+            pr_ipc_notice_locked(&app->ipc, "Error: auto-save failed for %s (%s)",
                      app->viewer_title[0] ? app->viewer_title : "note",
                      app->editor.save_err[0] ? app->editor.save_err : "I/O error");
             pthread_mutex_unlock(&app->ipc.mu);
@@ -3946,10 +3957,7 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
         app->vault_idx.dirty = true;
         if (!app->sessions.is_quick_ask) {
             if (!pr_sessions_save_active(&app->sessions, &app->ipc, NULL, 0)) {
-                pthread_mutex_lock(&app->ipc.mu);
-                snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg),
-                         "Warning: failed to save thread to disk");
-                pthread_mutex_unlock(&app->ipc.mu);
+                pr_ipc_notice(&app->ipc, "Warning: failed to save thread to disk");
             }
         }
     }
@@ -4052,6 +4060,7 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
         pr_ui_set_blacklist(ui, app->peek_card_rect);
     }
 
+    close_notice_on_click(app, vp);
     draw_top_bar(app, top_r, vp);
     /* Pick active subtree cleanly when left/right sidebars are toggled via Cmd+B / Cmd+I */
     bool standard_layout = (app->root_panel && app->root_panel->split_axis == PR_SPLIT_X &&
@@ -4257,6 +4266,7 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
         else if (app->file_modal_kind != PR_FMODAL_NONE) draw_file_modal(app);
         else if (app->file_menu_kind != PR_FMENU_NONE) draw_file_menu(app);
     }
+    draw_notice(app, top_r, vp);
 
     pr_ui_end_frame(ui);
 
@@ -4280,7 +4290,7 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
             uint32_t pos = app->ipc.pos;
             int nt = app->ipc.n_turns;
             char smsg[256];
-            snprintf(smsg, sizeof(smsg), "%s", app->ipc.status_msg);
+            snprintf(smsg, sizeof(smsg), "%s", app->ipc.notice);
             pthread_mutex_unlock(&app->ipc.mu);
             if (!app->auto_prompt_sent || busy) {
                 pr_plat_request_anim(plat);

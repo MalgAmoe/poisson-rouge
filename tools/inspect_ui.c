@@ -25,8 +25,12 @@ static void write_snapshot_json(const PrApp *app, const PrUiObs *obs,
     pr_buf_printf(&j, "  \"pos\": %u,\n  \"max_seq\": %u,\n", app->ipc.pos, app->ipc.max_seq);
     pr_buf_printf(&j, "  \"n_turns\": %d,\n", app->ipc.n_turns);
     pr_buf_printf(&j, "  \"palette_open\": %s,\n", app->palette_open ? "true" : "false");
-    pr_buf_puts(&j, "  \"status_msg\": ");
-    pr_buf_json_str(&j, app->ipc.status_msg, strlen(app->ipc.status_msg));
+    char activity[256];
+    pr_ipc_activity_locked(&app->ipc, activity, sizeof(activity));
+    pr_buf_puts(&j, "  \"activity\": ");
+    pr_buf_json_str(&j, activity, strlen(activity));
+    pr_buf_puts(&j, ",\n  \"notice\": ");
+    pr_buf_json_str(&j, app->ipc.notice, strlen(app->ipc.notice));
     pr_buf_puts(&j, ",\n  \"widgets\": [\n");
 
     for (int i = 0; i < obs->count; i++) {
@@ -118,8 +122,6 @@ static void populate_telemetry(PrIpc *ipc) {
     ipc->last_spec_acc = 28;
     ipc->last_spec_prop = 36;
     ipc->has_vision = true;
-    snprintf(ipc->status_msg, sizeof(ipc->status_msg),
-             "Ready | 16.4 tok/s | hit 96%% | pos 7420/32768");
 
     static const float toks[] = { 12.1f, 13.4f, 14.8f, 15.2f, 15.9f, 16.1f, 15.7f, 16.4f, 16.8f, 16.4f };
     static const float hits[] = { 82.0f, 88.0f, 91.0f, 94.0f, 95.0f, 96.0f, 95.0f, 97.0f, 96.0f, 96.0f };
@@ -300,6 +302,56 @@ static bool check_undo(PrPlatform *plat, PrApp *app, const char *note) {
     return ok && pr_editor_save(&app->editor);
 }
 
+static const PrUiObsItem *find_obs(const PrUiObs *obs, const char *kind) {
+    for (int i = 0; i < obs->count; i++) if (strcmp(obs->items[i].kind, kind) == 0) return &obs->items[i];
+    return NULL;
+}
+
+/* The text in the top bar always starts at the same place, and a notice has its own */
+static bool check_status(PrPlatform *plat, PrApp *app, const PrUiObs *obs) {
+    static const struct { PrConnState st; bool busy; const char *want; } STEPS[] = {
+        { PR_CONN_READY, false, "Ready · context 22% full" },
+        { PR_CONN_PREFILLING, true, "Reading · 1,200 / 3,400 tokens" },
+        { PR_CONN_STREAMING, true, "Writing · 16 tok/s" },
+    };
+    bool ok = true;
+    float x0 = 0.0f;
+    pr_ipc_notice(&app->ipc, "Error: failed to save the thread");
+    for (int i = 0; i < 3; i++) {
+        app->ipc.state = STEPS[i].st;
+        app->ipc.agent_busy = STEPS[i].busy;
+        app->ipc.tools.jobs[0].active = (i == 2);
+        app->ipc.read_done = 1200;
+        app->ipc.read_total = 3400;
+        pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+        const PrUiObsItem *st = find_obs(obs, "status"), *no = find_obs(obs, "notice");
+        if (!st || strcmp(st->label, STEPS[i].want) != 0 || !no || strstr(no->label, "failed to save") == NULL) {
+            fprintf(stderr, "[inspect_ui] FAIL status: '%s', want '%s'; notice '%s'\n", st ? st->label : "", STEPS[i].want, no ? no->label : "");
+            return false;
+        }
+        if (i == 0) x0 = st->rect.x0;
+        if (st->rect.x0 != x0) { fprintf(stderr, "[inspect_ui] FAIL status: the text moved\n"); ok = false; }
+    }
+    app->ipc.state = PR_CONN_READY;
+    app->ipc.agent_busy = false;
+    app->ipc.tools.jobs[0].active = false;
+    /* A click closes the notice and does nothing below it; time does the same */
+    const PrUiObsItem *no = find_obs(obs, "notice");
+    PrEvent click = { .kind = PR_EV_MOUSE_DOWN, .button = 0, .clicks = 1,
+                      .pos = { 0.5f * (no->rect.x0 + no->rect.x1), 0.5f * (no->rect.y0 + no->rect.y1) } };
+    pr_plat_inject_event(plat, click);
+    pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+    click.kind = PR_EV_MOUSE_UP;
+    pr_plat_inject_event(plat, click);
+    pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+    if (find_obs(obs, "notice")) { fprintf(stderr, "[inspect_ui] FAIL notice: still there after a click\n"); ok = false; }
+    pr_ipc_notice(&app->ipc, "Old");
+    app->ipc.notice_t -= 9.0;
+    pr_plat_step_headless(plat, pr_app_frame, app, 1.0f / 60.0f, NULL);
+    if (find_obs(obs, "notice")) { fprintf(stderr, "[inspect_ui] FAIL notice: still there after 9 seconds\n"); ok = false; }
+    return ok;
+}
+
 static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name, float scale) {
     bool smallest = strncmp(name, "smallest-window", 15) == 0;
     int w = smallest ? PR_MIN_WINDOW_W : (strcmp(name, "narrow") == 0) ? 960 : 1480;
@@ -390,7 +442,6 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         focus_panel_view(app, VIEW_TELEMETRY);
         app->ipc.state = PR_CONN_TOOL_EXEC;
         app->ipc.agent_busy = true;
-        snprintf(app->ipc.status_msg, sizeof(app->ipc.status_msg), "Running tools (step 2)...");
         PrTurn *u = &app->ipc.turns[app->ipc.n_turns++];
         u->role = PR_TURN_USER;
         const char *up = "Hash all files in this workspace with Python and find duplicates.";
@@ -745,6 +796,9 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
         pr_ipc_note_tool_mutation(&app->ipc, tc.name, &tres);
         pr_tool_call_free(&tc);
         pr_tool_result_free(&tres);
+    } else if (strcmp(name, "notice") == 0) {
+        populate_telemetry(&app->ipc);
+        pr_ipc_notice(&app->ipc, "Error: auto-save failed for Research Notes.md (No space left on device)");
     } else if (strcmp(name, "big-folder") == 0) {
         char vdir[256], p[600];
         snprintf(vdir, sizeof(vdir), "%s/big_vault", out_dir);
@@ -929,6 +983,7 @@ static bool run_scenario(PrPlatform *plat, const char *out_dir, const char *name
             ok = false;
         }
     }
+    if (ok && strcmp(name, "notice") == 0) ok = check_status(plat, app, obs);
     if (ok && strcmp(name, "big-folder") == 0) {
         int files = 0;
         for (int i = 0; i < app->n_entries; i++) files += strncmp(app->entries[i].rel, "a/file_", 7) == 0;
@@ -1003,6 +1058,7 @@ int main(int argc, char **argv) {
         "unified-drag-drop",
         "move-folder-picker",
         "nano-created-file",
+        "notice",
         "big-folder",
         "md-link-line-jump",
     };

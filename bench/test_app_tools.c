@@ -1157,7 +1157,7 @@ int main(void) {
         assert(ipc2 != NULL);
         pr_ipc_init(ipc2, NULL, "/tmp/pr_test_unused2.sock", tmp_dir);
         assert(!pr_ipc_send_user_message(ipc2, "hello while asleep"));
-        assert(strstr(ipc2->status_msg, "asleep") != NULL);
+        assert(strstr(ipc2->notice, "asleep") != NULL);
         pr_ipc_destroy(ipc2);
         free(ipc2);
 
@@ -1375,7 +1375,7 @@ int main(void) {
         pthread_mutex_lock(&ipc4->mu);
         assert(!ipc4->agent_busy);
         assert(!ipc4->ctx_ready);
-        assert(strstr(ipc4->status_msg, "rollback failed") != NULL);
+        assert(strstr(ipc4->notice, "rollback failed") != NULL);
         pthread_mutex_unlock(&ipc4->mu);
 
         pr_ipc_destroy(ipc4);
@@ -1478,7 +1478,7 @@ int main(void) {
 
         pthread_mutex_lock(&ipc6->mu);
         assert(!ipc6->agent_busy);
-        assert(strstr(ipc6->status_msg, "failed to tokenize") != NULL);
+        assert(strstr(ipc6->notice, "failed to tokenize") != NULL);
         pthread_mutex_unlock(&ipc6->mu);
 
         pr_ipc_destroy(ipc6);
@@ -1647,7 +1647,7 @@ int main(void) {
         assert(!ipc9->agent_busy);
         assert(!ipc9->ctx_ready);
         assert(!ipc9->has_pending_gc);
-        assert(strstr(ipc9->status_msg, "Engine error") != NULL);
+        assert(strstr(ipc9->notice, "Engine error") != NULL);
         pthread_mutex_unlock(&ipc9->mu);
 
         pr_ipc_destroy(ipc9);
@@ -1659,6 +1659,36 @@ int main(void) {
         assert(mctx.saw_kv_evict == 0);
         assert(mctx.saw_session_ckpt == 0);
         printf("[OK] done(reason=error) marks the context lost and skips tool_gc/checkpoint\n");
+    }
+
+    /* What the top bar says follows from the state alone */
+    {
+        PrIpc *a = calloc(1, sizeof(*a));
+        assert(a);
+        PrTurn *at = &a->turns[0];
+        char txt[128];
+        a->n_turns = 1;
+        at->role = PR_TURN_ASSISTANT;
+        at->active_think_idx = -1;
+        #define SAYS(want) do { pr_ipc_activity_locked(a, txt, sizeof(txt)); \
+            if (strcmp(txt, want) != 0) { fprintf(stderr, "got '%s', want '%s'\n", txt, want); assert(0); } } while (0)
+        SAYS("Asleep");
+        a->state = PR_CONN_SPAWNING;   SAYS("Loading the model");
+        a->state = PR_CONN_READY;      SAYS("Ready");
+        a->agent_busy = true;
+        a->state = PR_CONN_PREFILLING; SAYS("Reading");
+        a->read_done = 999; a->read_total = 1234567; SAYS("Reading · 999 / 1,234,567 tokens");
+        a->doing = "Compacting the chat"; a->read_total = 0; SAYS("Compacting the chat");
+        a->state = PR_CONN_STREAMING;  SAYS("Compacting the chat");
+        a->doing = NULL;               SAYS("Writing");
+        a->last_tok_s = 14.2f; at->active_think_idx = 0; SAYS("Thinking · 14 tok/s");
+        PrToolExec te = { .name = "grep" };
+        at->tool_execs = &te; at->n_tool_execs = 1;
+        a->state = PR_CONN_TOOL_EXEC;  SAYS("Running grep");
+        a->cancel_requested = true;    SAYS("Stopping");
+        #undef SAYS
+        free(a);
+        printf("[OK] the top bar text follows from the state\n");
     }
 
     /* 32. context_overflow keeps KV intact; prefill_image_failed marks the context lost & stops turn */
@@ -1704,7 +1734,7 @@ int main(void) {
         pthread_mutex_lock(&ipc10->mu);
         assert(!ipc10->agent_busy);
         assert(ipc10->ctx_ready);
-        assert(strstr(ipc10->status_msg, "context_overflow") != NULL);
+        assert(strstr(ipc10->notice, "context_overflow") != NULL);
         ipc10->turn_finished_flag = false;
         pthread_mutex_unlock(&ipc10->mu);
 
@@ -1722,7 +1752,7 @@ int main(void) {
         pthread_mutex_lock(&ipc10->mu);
         assert(!ipc10->agent_busy);
         assert(!ipc10->ctx_ready);
-        assert(strstr(ipc10->status_msg, "image prefill") != NULL);
+        assert(strstr(ipc10->notice, "image prefill") != NULL);
         pthread_mutex_unlock(&ipc10->mu);
 
         pr_ipc_destroy(ipc10);
@@ -1879,7 +1909,7 @@ int main(void) {
         }
         pthread_mutex_lock(&ipc13->mu);
         assert(!ipc13->ctx_ready);
-        assert(strstr(ipc13->status_msg, "flushing pending token") != NULL);
+        assert(strstr(ipc13->notice, "flushing pending token") != NULL);
         pthread_mutex_unlock(&ipc13->mu);
 
         pr_ipc_destroy(ipc13);

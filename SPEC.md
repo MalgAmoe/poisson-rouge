@@ -88,6 +88,7 @@ Zero-dependency **C11 + ARC Objective-C + Metal + CoreText** desktop application
   - Multi-vault registry, notes, and `.prckpt` caches stored in `~/Library/Application Support/poisson-rouge/` (`$PR_APP_DATA_DIR` for tests); vaults stay 100% pure plain files on disk.
   - Collapsible vault file tree with `+` menu, right-click / two-finger context menu (Rename, Move to, Reveal in Finder, safe macOS Trash), drag-to-move onto folders, and automatic live refresh on Nano tool mutations + macOS `FSEventStream` / window-focus events.
   - Native Edit / Split / Preview Markdown editor (`Cmd+E`) with clickable checkboxes, clean inline `[[Wiki Links]]` + `#L42-L60` line-range highlight/jump, clickable HTTP/local Markdown links (browser open + hover URL preview / right-click copy), auto-save + immediate flush before sending a prompt, and `mtime` live reload when Nano edits a file.
+  - The top bar says what Nano is doing, worked out from the state on every frame (`pr_ipc_activity_locked`). Errors and warnings never go there: they get their own card for 8 seconds (`pr_ipc_notice`).
   - Extensible RAD-style `PrViewRule` table (`Source`, `Image`/PDF with zoom + page nav + "Ask Vision", `Table` for CSV/TSV with Raw toggle, `Hex`, and `Diff`).
 - **Sessions, Wake/Sleep Nano & X-Ray Visibility (`pr_sessions.c`, `pr_ipc.c`)**:
   - **Wake / Sleep Nano**: Launch and unload the 95.2B daemon on demand (`0 MiB` when writing offline) with a persistent `32K / 64K / 128K` context selector (default `64K`).

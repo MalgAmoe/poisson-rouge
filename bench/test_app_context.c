@@ -393,7 +393,7 @@ static void send_msg(const char *text) {
     pthread_mutex_lock(&F.mu);
     F.saw[0] = '\0';
     pthread_mutex_unlock(&F.mu);
-    if (!pr_ipc_send_user_message(g_ipc, text)) fail("send", g_ipc->status_msg, "accepted");
+    if (!pr_ipc_send_user_message(g_ipc, text)) fail("send", g_ipc->notice, "accepted");
 }
 
 static void ask(const char *text) {
@@ -632,7 +632,7 @@ static void write_memory(const char *text) {
     fclose(f);
 }
 static void toggle_memory(void) {
-    if (!pr_ipc_toggle_memory_load(g_ipc, "facts")) fail("load memory", g_ipc->status_msg, "done");
+    if (!pr_ipc_toggle_memory_load(g_ipc, "facts")) fail("load memory", g_ipc->notice, "done");
 }
 static void expect_memory(const char *text, const char *messages, int copies) {
     expect(text, messages);

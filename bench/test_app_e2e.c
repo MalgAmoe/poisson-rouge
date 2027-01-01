@@ -23,7 +23,7 @@ static bool wait_turn(PrIpc *ipc, const char *label) {
         bool busy = ipc->agent_busy;
         uint32_t pos = ipc->pos;
         char msg[256];
-        strncpy(msg, ipc->status_msg, sizeof(msg));
+        strncpy(msg, ipc->notice, sizeof(msg));
         int nt = ipc->n_turns;
         size_t alen = (nt > 0) ? ipc->turns[nt - 1].text.len : 0;
         pthread_mutex_unlock(&ipc->mu);
@@ -59,7 +59,7 @@ int main(int argc, char **argv) {
     ipc.think_budget = 8;
 
     if (!pr_ipc_connect(&ipc)) {
-        fprintf(stderr, "[E2E] FAIL: could not connect to %s (%s)\n", sock, ipc.status_msg);
+        fprintf(stderr, "[E2E] FAIL: could not connect to %s (%s)\n", sock, ipc.notice);
         pr_ipc_destroy(&ipc);
         return 1;
     }
@@ -90,7 +90,7 @@ int main(int argc, char **argv) {
         pthread_mutex_lock(&ipc.mu);
         bool lost_after_ov = !ipc.ctx_ready;
         char ov_msg[256];
-        snprintf(ov_msg, sizeof(ov_msg), "%s", ipc.status_msg);
+        snprintf(ov_msg, sizeof(ov_msg), "%s", ipc.notice);
         pthread_mutex_unlock(&ipc.mu);
         if (lost_after_ov || strstr(ov_msg, "context_overflow") == NULL) {
             fprintf(stderr, "[E2E overflow] FAIL: lost=%d msg=%s\n", lost_after_ov ? 1 : 0, ov_msg);
