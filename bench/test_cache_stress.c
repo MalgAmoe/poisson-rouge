@@ -109,6 +109,17 @@ static bool keeps_the_right_experts(PrMetalCtx *mctx) {
     return ok;
 }
 
+/* A slot moved while the same expert was being loaded leaves a second copy. It must not stay. */
+static bool fills_every_slot(PrExpertCache *c) {
+    while (pr_cache_live_chunks(c) < CHUNKS) if (!pr_cache_try_grow_chunk(c)) return false;
+    for (int t = 0; t < 4000; t++) pr_cache_on_token_done(c); /* earlier uses no longer count */
+    for (uint32_t e = 0; e < CHUNKS * PR_SLOTS_PER_CHUNK; e++) if (!use(c, e, 1)) return false;
+    uint32_t missing = 0;
+    for (uint32_t e = 0; e < CHUNKS * PR_SLOTS_PER_CHUNK; e++) missing += !is_cached(c, e);
+    printf("[%s] cache slots: %u experts do not fit beside useless copies\n", missing ? "FAIL" : "PASS", missing);
+    return missing == 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 4) {
         fprintf(stderr, "Usage: %s <kernels.metallib> <temp experts file> <seconds>\n", argv[0]);
@@ -168,12 +179,13 @@ int main(int argc, char **argv) {
 
     PrCacheStats st;
     pr_cache_get_stats(g_cache, &st);
+    bool all_slots = fills_every_slot(g_cache);
     pr_cache_destroy(g_cache);
     pr_metal_destroy(mctx);
     remove(path);
 
     /* Without salvaged slots the run never reached the code it is meant to test */
-    bool ok = checked > 0 && wrong == 0 && failed == 0 && st.salvaged_slots > 0;
+    bool ok = checked > 0 && wrong == 0 && failed == 0 && st.salvaged_slots > 0 && all_slots;
     printf("[%s] cache stress: %llu experts checked, %llu wrong, %llu failed loads, %llu slots salvaged\n",
            ok ? "PASS" : "FAIL", (unsigned long long)checked, (unsigned long long)wrong,
            (unsigned long long)failed, (unsigned long long)st.salvaged_slots);

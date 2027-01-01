@@ -59,7 +59,7 @@ bool pr_cache_acquire_layer(
 
 void pr_cache_release_layer(PrExpertCache *cache, const PrLayerAcquire *acq);
 
-/* Call after each token: recent uses fade with every token */
+/* Call after each step of writing: recent uses fade with every step */
 void pr_cache_on_token_done(PrExpertCache *cache);
 
 /* Acquire up to PR_ACTIVE_EXPERTS_PER_TOK experts into the Tier 3 prefill ring buffer

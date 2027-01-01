@@ -85,7 +85,8 @@ struct PrExpertCache {
     PrCacheStats   stats;
 };
 
-/* An expert's recent uses count half as much after this many tokens */
+/* An expert's recent uses count half as much after this many steps. One step writes one token,
+ * or a few when drafting. */
 #define PR_USE_HALF_LIFE 96.0
 
 static double recent_uses_locked(const PrExpertCache *c, uint32_t eid) {
@@ -271,7 +272,9 @@ static bool pick_victim_locked(PrExpertCache *c, uint32_t *out_cid, uint32_t *ou
         for (uint32_t sid = 0; sid < PR_SLOTS_PER_CHUNK; sid++) {
             SlotMeta *sm = &ch->slots[sid];
             if (sm->pin_count > 0 || sm->state != SLOT_RESIDENT) continue;
-            double score = c->use_score[sm->expert_id];
+            /* A second copy, made when two threads loaded the same expert, is never used */
+            bool in_use = c->expert_to_slot[sm->expert_id] == pack_slot(cid, sid);
+            double score = in_use ? c->use_score[sm->expert_id] : -INFINITY;
             bool better = !found ||
                           (score < best_score) ||
                           (score == best_score && sm->last_tick < best_tick);

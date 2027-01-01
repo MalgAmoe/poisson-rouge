@@ -346,7 +346,7 @@ The times after the change vary too much to rule out a small slowdown. Reading t
 
 ### M14 — The Cache Remembers Experts It Evicted (Real 95.2B)
 
-Clock-LFU forgot an expert's use count when it evicted it, so a returning expert started at `1` and was soon evicted again. The count now survives eviction and halves every `96` tokens.
+Clock-LFU forgot an expert's use count when it evicted it, so a returning expert started at `1` and was soon evicted again. The count now survives eviction and halves every `96` writing steps (one step writes one token, or a few when drafting).
 
 The first two rows are two questions about a folder of notes, asked one after the other with the normal settings (`48–56` chunks, drafting on), one run per rule. Both rules wrote the same answers. The last two rows are `300` tokens of Redis `t_zset.c` fed one at a time, without drafting, after reading `1,000`:
 
@@ -358,3 +358,15 @@ The first two rows are two questions about a folder of notes, asked one after th
 | Redis, run 2 | `63.1 ms/token`, `85.2%` in RAM | `63.2 ms/token`, `87.4%` in RAM |
 
 About `10%` faster when answering with tools, no gain on one continuous text where most experts were already in RAM. Logits over `150` scored tokens are byte-identical to M13. `make test-cache-stress` checks that evicted experts are remembered and that old uses fade.
+
+When memory pressure moved a slot while the same expert was being loaded, two copies stayed. Both now shared one use count, so the unused copy was kept as long as the expert was popular: `116` of `320` slots after `make test-cache-stress`. An unused copy is now evicted first (`0` left).
+
+Replaying the expert use of 11 recorded questions showed nothing more to gain from the rule itself. Experts missing per writing step:
+
+| Rule | Missing |
+| --- | --- |
+| Clock-LFU | `124.7` |
+| Recent uses remembered | `85.8` |
+| ... and start counts taken from the saved profile | `85.6` |
+| ... and uses while reading counted too | `84.9` |
+| Perfect knowledge of the future | `35.9` |
