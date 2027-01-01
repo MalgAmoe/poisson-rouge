@@ -706,7 +706,7 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
         "\"required\":[\"pattern\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"read_file\","
-        "\"description\":\"Read a line range from a workspace file (supports code, markdown, CSV, JSON, logs, PDF). Default is up to 100 lines or ~6 KB; pass start_line/end_line for a section (up to 220 lines or ~11 KB). Call more() to continue seamlessly (even mid-line).\","
+        "\"description\":\"Read a line range from a workspace file (supports code, markdown, CSV, JSON, logs, PDF). Returns up to ~11 KB at once, so small files come whole; pass start_line/end_line for a section. Call more() to continue seamlessly (even mid-line).\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
         "\"path\":{\"type\":\"string\",\"description\":\"Relative path to the file\"},"
         "\"start_line\":{\"type\":\"integer\",\"description\":\"1-indexed start line (default 1)\"},"
@@ -796,7 +796,7 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
         "\"id\":{\"type\":\"integer\",\"description\":\"Numeric tool output artifact id (e.g. 2)\"},"
         "\"pattern\":{\"type\":\"string\",\"description\":\"Optional text or POSIX extended regex to search for (ignores case)\"},"
         "\"start_line\":{\"type\":\"integer\",\"description\":\"1-indexed start line (default 1)\"},"
-        "\"end_line\":{\"type\":\"integer\",\"description\":\"1-indexed inclusive end line (default start+199, at most 220 lines)\"}},"
+        "\"end_line\":{\"type\":\"integer\",\"description\":\"1-indexed inclusive end line (default: as much as fits)\"}},"
         "\"required\":[\"id\"]}}}"
     );
 
@@ -2316,8 +2316,9 @@ static int inspect_read_stamp(const PrTools *t, const char *abs_p) {
     return 0;
 }
 
+/* As much as fits in one result; end_line < start_line means up to the end of the file */
 static void read_file_range(PrTools *t, const char *rel, int start_line, int end_line,
-                            bool explicit_end, size_t byte_offset, bool mid_line, PrToolResult *res) {
+                            size_t byte_offset, bool mid_line, PrToolResult *res) {
     char abs_p[1024], norm_rel[512];
     if (!resolve_scoped_path(t, rel, false, abs_p, norm_rel)) {
         res->ok = false;
@@ -2335,8 +2336,7 @@ static void read_file_range(PrTools *t, const char *rel, int start_line, int end
     }
 
     if (start_line < 1) start_line = 1;
-    if (!explicit_end || end_line < start_line) end_line = start_line + (explicit_end ? 219 : 99);
-    if (end_line - start_line + 1 > 220) end_line = start_line + 219;
+    if (end_line < start_line) end_line = INT_MAX;
 
     size_t clen = 0;
     bool is_bin = false;
@@ -2363,8 +2363,7 @@ static void read_file_range(PrTools *t, const char *rel, int start_line, int end
     }
     if (end_line > total_lines) end_line = total_lines;
 
-    /* Leaner default peek (6 KB = 2x faster prefill!) vs full 11.2 KB when caller requests an explicit range */
-    const size_t read_budget = explicit_end ? (PR_MAX_TOOL_CHARS - 640) : 6000u;
+    const size_t read_budget = PR_MAX_TOOL_CHARS - 640; /* leaves room for the lines around it */
     PrBuf body = {0};
     int cur_line = 1;
     int actual_end = start_line - 1;
@@ -2465,7 +2464,7 @@ static void exec_read_file(PrTools *t, const char *args_json, PrToolResult *res)
     int sline = 1, eline = 0;
     pr_json_get_str(args_json, "path", &path_arg);
     pr_json_get_int(args_json, "start_line", &sline);
-    bool has_end = pr_json_get_int(args_json, "end_line", &eline);
+    pr_json_get_int(args_json, "end_line", &eline);
     if (!path_arg.data || !path_arg.data[0]) {
         res->ok = false;
         snprintf(res->summary, sizeof(res->summary), "read_file -> missing path");
@@ -2473,7 +2472,7 @@ static void exec_read_file(PrTools *t, const char *args_json, PrToolResult *res)
         pr_buf_free(&path_arg);
         return;
     }
-    read_file_range(t, path_arg.data, sline, eline, has_end, 0, false, res);
+    read_file_range(t, path_arg.data, sline, eline, 0, false, res);
     pr_buf_free(&path_arg);
 }
 
@@ -2484,8 +2483,8 @@ static void exec_more(PrTools *t, PrToolResult *res) {
         pr_buf_puts(&res->output, "Error: no previous read_file call to continue from.");
         return;
     }
-    read_file_range(t, t->last_read_rel, t->last_read_next_line, t->last_read_next_line + 149,
-                    false, t->last_read_byte_offset, t->last_read_mid_line, res);
+    read_file_range(t, t->last_read_rel, t->last_read_next_line, 0,
+                    t->last_read_byte_offset, t->last_read_mid_line, res);
 }
 
 static void build_simple_diff(const char *rel, int start_line, const char *old_s, const char *new_s, PrBuf *out) {
@@ -3724,8 +3723,7 @@ static void exec_read_tool_output(PrTools *t, const char *args_json, PrToolResul
     pr_buf_free(&pat);
 
     if (start_line < 1) start_line = 1;
-    if (end_line < start_line) end_line = start_line + 199;
-    if (end_line - start_line + 1 > 220) end_line = start_line + 219;
+    if (end_line < start_line) end_line = INT_MAX;
     size_t flen = 0;
     char *txt = read_entire_file(path, 0, &flen);
     if (!txt) {
@@ -3740,10 +3738,8 @@ static void exec_read_tool_output(PrTools *t, const char *args_json, PrToolResul
     if (flen > 0 && txt[flen - 1] != '\n') total_lines++;
 
     res->ok = true;
-    int actual_end = (end_line > total_lines) ? total_lines : end_line;
-    snprintf(res->summary, sizeof(res->summary), "tool #%d (L%d-L%d/%d)", id, start_line, actual_end, total_lines);
-    pr_buf_printf(&res->output, "[tool_output #%d | lines %d-%d of %d | %zu bytes]\n",
-                  id, start_line, actual_end, total_lines, flen);
+    if (end_line > total_lines) end_line = total_lines;
+    pr_buf_printf(&res->output, "[tool_output #%d | %d lines | %zu bytes]\n", id, total_lines, flen);
 
     int cur_line = 1;
     const char *p = txt;
@@ -3752,6 +3748,7 @@ static void exec_read_tool_output(PrTools *t, const char *args_json, PrToolResul
         const char *nl = memchr(p, '\n', (size_t)(end - p));
         size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
         if (cur_line >= start_line) {
+            if (cur_line > start_line && res->output.len + ll + 128 > PR_MAX_TOOL_CHARS) break;
             pr_buf_printf(&res->output, "%4d | ", cur_line);
             pr_buf_append(&res->output, p, ll);
             pr_buf_append(&res->output, "\n", 1);
@@ -3761,6 +3758,10 @@ static void exec_read_tool_output(PrTools *t, const char *args_json, PrToolResul
         p = nl + 1;
     }
     free(txt);
+    int last = cur_line > start_line ? cur_line - 1 : start_line;
+    if (last > total_lines) last = total_lines;
+    if (last < end_line) pr_buf_printf(&res->output, "[%d more lines: go on with start_line=%d]\n", end_line - last, last + 1);
+    snprintf(res->summary, sizeof(res->summary), "tool #%d (L%d-L%d/%d)", id, start_line, last, total_lines);
     pr_trim_line_boundary_id(&res->output, PR_MAX_TOOL_CHARS, 0, res->output.len);
 }
 

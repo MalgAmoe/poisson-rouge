@@ -737,7 +737,7 @@ int main(void) {
         exec_helper(&tools, "read_file", "{\"path\":\"chatgpt_long.md\"}", &r);
         assert(r.ok && !r.truncated);
         int next_ln = tools.last_read_next_line;
-        /* Leaner 6 KB default peek stops well before line 80 without dropping lines */
+        /* Stops at the size of one result, between two lines */
         assert(next_ln > 1 && next_ln < 25);
         char expect_last[64];
         snprintf(expect_last, sizeof(expect_last), "END_LINE_%02d", next_ln - 1);
@@ -776,6 +776,33 @@ int main(void) {
                     "{\"pattern\":\"END_LINE_75|GIANT_LINE_START\",\"path\":\"chatgpt_long.md\",\"start_line\":60,\"end_line\":81}", &r);
         assert(r.ok && strstr(r.output.data, "END_LINE_75") != NULL && strstr(r.output.data, "GIANT_LINE_START") != NULL);
         assert(strstr(r.output.data, "END_LINE_05") == NULL);
+        pr_tool_result_free(&r);
+
+        /* Only the size counts, not the number of lines: 800 short ones come in one piece */
+        char short_p[512];
+        snprintf(short_p, sizeof(short_p), "%s/short_lines.txt", tmp_dir);
+        FILE *slf = fopen(short_p, "wb");
+        assert(slf != NULL);
+        for (int ln = 1; ln <= 800; ln++) fprintf(slf, "n%d\n", ln);
+        fclose(slf);
+        exec_helper(&tools, "read_file", "{\"path\":\"short_lines.txt\"}", &r);
+        assert(r.ok && !r.truncated && strstr(r.output.data, "| n800\n") != NULL);
+        pr_tool_result_free(&r);
+        exec_helper(&tools, "read_file", "{\"path\":\"short_lines.txt\",\"start_line\":10,\"end_line\":700}", &r);
+        assert(r.ok && !r.truncated && strstr(r.output.data, "| n700\n") != NULL && strstr(r.output.data, "| n701\n") == NULL);
+        pr_tool_result_free(&r);
+        /* The same for a saved output, which says where to go on if it is longer */
+        exec_helper(&tools, "bash", "{\"command\":\"seq 1 3000\"}", &r);
+        char oa[80], go_on[64];
+        snprintf(oa, sizeof(oa), "{\"id\":%d}", r.output_id);
+        pr_tool_result_free(&r);
+        exec_helper(&tools, "read_tool_output", oa, &r);
+        assert(r.ok && strstr(r.output.data, "| 500\n") != NULL && r.output.len <= PR_MAX_TOOL_CHARS);
+        int last = 0;
+        const char *goes_on = strstr(r.output.data, "go on with start_line=");
+        assert(goes_on && sscanf(goes_on, "go on with start_line=%d", &last) == 1);
+        snprintf(go_on, sizeof(go_on), "| %d\n", last - 1);
+        assert(strstr(r.output.data, go_on) != NULL);
         pr_tool_result_free(&r);
         printf("[OK] large dense file read_file + byte-offset mid-line more() + smart grep density map\n");
     }
