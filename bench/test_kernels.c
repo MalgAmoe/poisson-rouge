@@ -199,6 +199,70 @@ static void test_latent_moe(PrKernelCtx *kctx, bool *all_ok) {
     pr_kbuf_free(slab);
 }
 
+/* One expert for 1-8 tokens at once (up to 6 in one pipeline per count, 7 and 8 in two groups) against the same expert one
+ * token at a time, which test_latent_moe checks in FP64. */
+static void test_grouped_expert(PrKernelCtx *kctx, bool *all_ok) {
+    enum { T_MAX = PR_MICRO_MAX_TOKENS, L = PR_EXPERT_LATENT_DIM, H = PR_EXPERT_HIDDEN_DIM };
+    uint64_t rng = 0x5152535455565758ULL;
+    PrMetalBuf *slab    = pr_kbuf_alloc(kctx, PR_EXPERT_BYTES, false);
+    PrMetalBuf *x       = pr_kbuf_alloc(kctx, T_MAX * L * sizeof(float), false);
+    PrMetalBuf *x_one   = pr_kbuf_alloc(kctx, L * sizeof(float), false);
+    PrMetalBuf *hid     = pr_kbuf_alloc(kctx, T_MAX * H * sizeof(float), false);
+    PrMetalBuf *y_one   = pr_kbuf_alloc(kctx, L * sizeof(float), false);
+    PrMetalBuf *ids     = pr_kbuf_alloc(kctx, (T_MAX + 1) * sizeof(uint32_t), false);
+    PrMetalBuf *slots   = pr_kbuf_alloc(kctx, (T_MAX + 1) * sizeof(uint32_t), false);
+    PrMetalBuf *weights = pr_kbuf_alloc(kctx, (T_MAX + 1) * sizeof(float), false);
+    PrMetalBuf *out     = pr_kbuf_alloc(kctx, T_MAX * L * sizeof(float), false);
+
+    uint8_t *w = (uint8_t *)pr_kbuf_ptr(slab);
+    for (uint32_t i = 0; i < PR_EXPERT_BYTES; i++) w[i] = (uint8_t)(xorshift64(&rng) & 0xFFu);
+    for (uint32_t i = 0; i < PR_EXPERT_W1_SCALE_BYTES; i++) w[PR_EXPERT_OFF_W1_SCALE + i] = (uint8_t)(118 + xorshift64(&rng) % 5);
+    for (uint32_t i = 0; i < PR_EXPERT_W2_SCALE_BYTES; i++) w[PR_EXPERT_OFF_W2_SCALE + i] = (uint8_t)(116 + xorshift64(&rng) % 5);
+    float *xp = (float *)pr_kbuf_ptr(x);
+    for (uint32_t i = 0; i < T_MAX * L; i++) xp[i] = rand_f(&rng, -0.5f, 0.5f);
+    for (uint32_t i = 0; i < T_MAX; i++) {
+        ((uint32_t *)pr_kbuf_ptr(ids))[i + 1]   = (i * 3u) % T_MAX; /* the task list starts at 1 */
+        ((uint32_t *)pr_kbuf_ptr(slots))[i + 1] = (i * 5u) % T_MAX;
+        ((float *)pr_kbuf_ptr(weights))[i + 1]  = 0.2f + 0.1f * (float)i;
+    }
+
+    double *ref = calloc(T_MAX * L, sizeof(double));
+    for (uint32_t i = 0; i < T_MAX; i++) {
+        memcpy(pr_kbuf_ptr(x_one), xp + (size_t)((uint32_t *)pr_kbuf_ptr(ids))[i + 1] * L, L * sizeof(float));
+        PrLatentMoeArgs one = { .num_experts = 1, .latent_dim = L, .hidden_dim = H, .clamp_scale = 16.0f };
+        one.gpu_addrs[0] = pr_kbuf_gpu_addr(slab);
+        one.router_weights[0] = ((float *)pr_kbuf_ptr(weights))[i + 1];
+        if (!pr_krun_latent_moe(kctx, x_one, hid, y_one, &one, &slab, 1, NULL)) *all_ok = false;
+        for (uint32_t d = 0; d < L; d++) ref[i * L + d] = (double)((float *)pr_kbuf_ptr(y_one))[d];
+    }
+
+    double worst = 0.0, sum = 0.0;
+    for (uint32_t T = 1; T <= T_MAX; T++) {
+        PrGroupedMoeArgs args = { .expert_gpu_addr = pr_kbuf_gpu_addr(slab), .tok_offset = 1, .tok_count = T,
+                                  .latent_dim = L, .hidden_dim = H, .clamp_scale = 16.0f };
+        PrCmdBatch *cb = pr_batch_begin(kctx);
+        pr_enc_use_resource_read(cb, slab);
+        pr_enc_grouped_moe_w1(cb, x, ids, hid, 0, &args);
+        pr_batch_barrier(cb);
+        pr_enc_grouped_moe_w2(cb, hid, 0, slots, weights, out, &args);
+        if (!pr_batch_commit(cb, true, NULL)) *all_ok = false;
+        for (uint32_t i = 0; i < T; i++) {
+            const float *got = (const float *)pr_kbuf_ptr(out) + (size_t)((uint32_t *)pr_kbuf_ptr(slots))[i + 1] * L;
+            for (uint32_t d = 0; d < L; d++) {
+                worst = fmax(worst, fabs((double)got[d] - ref[i * L + d]));
+                sum += fabs(ref[i * L + d]);
+            }
+        }
+    }
+    bool ok = worst <= 1e-5 && sum > 0.0;
+    printf("  [%s] One expert, 1-8 tokens at once | max_abs=%.2e\n", ok ? "PASS" : "FAIL", worst);
+    if (!ok) *all_ok = false;
+
+    free(ref);
+    pr_kbuf_free(out); pr_kbuf_free(weights); pr_kbuf_free(slots); pr_kbuf_free(ids); pr_kbuf_free(y_one);
+    pr_kbuf_free(hid); pr_kbuf_free(x_one); pr_kbuf_free(x); pr_kbuf_free(slab);
+}
+
 /* ---------- 3. MoE Router Top-10 ---------- */
 
 static void test_router(PrKernelCtx *kctx, bool *all_ok) {
@@ -992,7 +1056,7 @@ static void bench_real_lm_head(PrKernelCtx *kctx) {
 
 static void test_fp4_trunk_kernels(PrKernelCtx *kctx, bool *all_ok) {
     uint64_t rng = 0xCAFEBABE11223344ULL;
-    const uint32_t M = 256, K = 512, B_micro = 4, B_batch = 64;
+    const uint32_t M = 250, K = 512, B_batch = 64; /* M: the last group of rows is not full */
     const uint64_t w_bytes = (uint64_t)M * (K / 2u);
     const uint32_t nb = K / 32u;
 
@@ -1051,13 +1115,16 @@ static void test_fp4_trunk_kernels(PrKernelCtx *kctx, bool *all_ok) {
         compare_vec(is_f16 ? "FP4-E2M1+FP16 Matvec (B=1)" : "FP4-E2M1+UE8M0 Matvec (B=1)",
                     (const float *)pr_kbuf_ptr(y), ref, M, 1e-4, ms, 0.0, all_ok);
 
-        /* 2. B=4 microbatch */
-        PrMatmulBatchArgs am = { .M = M, .K = K, .B = B_micro, .mode = PR_MATVEC_PLAIN, .clamp_scale = 16.0f };
-        cb = pr_batch_begin(kctx);
-        pr_enc_fp4_matmul_batch(cb, W, 0, x, 0, &am, y, 0, is_f16 != 0);
-        pr_batch_commit(cb, true, &ms);
-        compare_vec(is_f16 ? "FP4-E2M1+FP16 Microbatch (B=4)" : "FP4-E2M1+UE8M0 Microbatch (B=4)",
-                    (const float *)pr_kbuf_ptr(y), ref, (size_t)B_micro * M, 1e-4, ms, 0.0, all_ok);
+        /* 2. 1-8 tokens: up to 6 in one pipeline per count, 7 and 8 in two groups */
+        for (uint32_t B = 1; B <= PR_MICRO_MAX_TOKENS; B++) {
+            PrMatmulBatchArgs am = { .M = M, .K = K, .B = B, .mode = PR_MATVEC_PLAIN, .clamp_scale = 16.0f };
+            cb = pr_batch_begin(kctx);
+            pr_enc_fp4_matmul_batch(cb, W, 0, x, 0, &am, y, 0, is_f16 != 0);
+            pr_batch_commit(cb, true, &ms);
+            char name[64];
+            snprintf(name, sizeof(name), "FP4-E2M1+%s Microbatch (B=%u)", is_f16 ? "FP16" : "UE8M0", B);
+            compare_vec(name, (const float *)pr_kbuf_ptr(y), ref, (size_t)B * M, 1e-4, ms, 0.0, all_ok);
+        }
 
         /* 3. B=64 Neural Accelerator matmul (BF16 tile -> tol 5e-3) */
         PrMatmulBatchArgs ab = { .M = M, .K = K, .B = B_batch, .mode = PR_MATVEC_PLAIN, .clamp_scale = 16.0f };
@@ -1516,6 +1583,7 @@ int main(void) {
     printf("=== Poisson Rouge M2 Core Kernel Parity & M5 Microbenchmarks (15 Kernels) ===\n");
     bool all_ok = true;
     test_latent_moe(kctx, &all_ok);
+    test_grouped_expert(kctx, &all_ok);
     test_router(kctx, &all_ok);
     test_gdp_step(kctx, &all_ok);
     test_gdp_chunkwise_wy(kctx, &all_ok);

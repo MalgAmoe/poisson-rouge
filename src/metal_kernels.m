@@ -59,15 +59,15 @@ struct PrKernelCtx {
     /* Speculative verify micro-batch pipelines (1 <= B <= 8) */
     id<MTLComputePipelineState> pso_bf16_micro;
     id<MTLComputePipelineState> pso_fp8_micro;
-    id<MTLComputePipelineState> pso_moe_w1_micro;
-    id<MTLComputePipelineState> pso_moe_w2_micro;
+    id<MTLComputePipelineState> pso_moe_w1_micro[PR_MICRO_AT_ONCE]; /* [tokens - 1] */
+    id<MTLComputePipelineState> pso_moe_w2_micro[PR_MICRO_AT_ONCE]; /* [tokens - 1] */
     id<MTLComputePipelineState> pso_gdp_conv_verify;
     id<MTLComputePipelineState> pso_gdp_verify;
     /* 4-bit E2M1 trunk pipelines (UE8M0 vs FP16 scales via function_constant(1)) */
     id<MTLComputePipelineState> pso_fp4_mv;
     id<MTLComputePipelineState> pso_fp4_mv_f16;
-    id<MTLComputePipelineState> pso_fp4_micro;
-    id<MTLComputePipelineState> pso_fp4_micro_f16;
+    id<MTLComputePipelineState> pso_fp4_micro[PR_MICRO_AT_ONCE]; /* [tokens - 1] */
+    id<MTLComputePipelineState> pso_fp4_micro_f16[PR_MICRO_AT_ONCE]; /* [tokens - 1] */
     id<MTLComputePipelineState> pso_fp4_mm_batch;
     id<MTLComputePipelineState> pso_fp4_mm_batch_f16;
     PrMetalCtx                 *owned_mctx; /* non-NULL only when created via pr_kernels_init() */
@@ -94,23 +94,41 @@ static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> li
     return pso;
 }
 
-static id<MTLComputePipelineState> make_pso_bool_const(id<MTLDevice> dev, id<MTLLibrary> lib,
-                                                       NSString *name, NSUInteger idx, bool val) {
-    MTLFunctionConstantValues *fc = [[MTLFunctionConstantValues alloc] init];
-    [fc setConstantValue:&val type:MTLDataTypeBool atIndex:idx];
+static id<MTLComputePipelineState> make_pso_with(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name,
+                                                 MTLFunctionConstantValues *fc) {
     NSError *err = nil;
     id<MTLFunction> fn = [lib newFunctionWithName:name constantValues:fc error:&err];
     if (!fn) {
-        fprintf(stderr, "[metal_kernels] missing specialized '%s' (%d): %s\n",
-                name.UTF8String, (int)val, err ? err.localizedDescription.UTF8String : "unknown");
+        fprintf(stderr, "[metal_kernels] missing specialized '%s': %s\n",
+                name.UTF8String, err ? err.localizedDescription.UTF8String : "unknown");
         return nil;
     }
     id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
     if (!pso) {
-        fprintf(stderr, "[metal_kernels] failed compiling '%s' (%d): %s\n",
-                name.UTF8String, (int)val, err ? err.localizedDescription.UTF8String : "unknown");
+        fprintf(stderr, "[metal_kernels] failed compiling '%s': %s\n",
+                name.UTF8String, err ? err.localizedDescription.UTF8String : "unknown");
     }
     return pso;
+}
+
+static id<MTLComputePipelineState> make_pso_bool_const(id<MTLDevice> dev, id<MTLLibrary> lib,
+                                                       NSString *name, NSUInteger idx, bool val) {
+    MTLFunctionConstantValues *fc = [[MTLFunctionConstantValues alloc] init];
+    [fc setConstantValue:&val type:MTLDataTypeBool atIndex:idx];
+    return make_pso_with(dev, lib, name, fc);
+}
+
+/* One pipeline per token count. f16_scale only matters to the trunk kernel. */
+static bool make_micro_psos(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name, bool f16_scale,
+                            id<MTLComputePipelineState> __strong *out) {
+    for (uint32_t tokens = 1; tokens <= PR_MICRO_AT_ONCE; tokens++) {
+        MTLFunctionConstantValues *fc = [[MTLFunctionConstantValues alloc] init];
+        [fc setConstantValue:&f16_scale type:MTLDataTypeBool atIndex:1];
+        [fc setConstantValue:&tokens type:MTLDataTypeUInt atIndex:2];
+        out[tokens - 1u] = make_pso_with(dev, lib, name, fc);
+        if (!out[tokens - 1u]) return false;
+    }
+    return true;
 }
 
 static PrKernelCtx *init_internal(id<MTLDevice> dev, id<MTLCommandQueue> q,
@@ -175,14 +193,14 @@ static PrKernelCtx *init_internal(id<MTLDevice> dev, id<MTLCommandQueue> q,
         k->pso_moe_sum         = make_pso(dev, lib, @"moe_sum_experts");
         k->pso_bf16_micro      = make_pso(dev, lib, @"bf16_microbatch");
         k->pso_fp8_micro       = make_pso(dev, lib, @"fp8_e4m3_microbatch");
-        k->pso_moe_w1_micro    = make_pso(dev, lib, @"mxfp4_expert_w1_microbatch");
-        k->pso_moe_w2_micro    = make_pso(dev, lib, @"mxfp4_expert_w2_microbatch");
         k->pso_gdp_conv_verify = make_pso_bool_const(dev, lib, @"gdp_conv_norm_batch", 0, true);
         k->pso_gdp_verify      = make_pso_bool_const(dev, lib, @"gdp_recurrent_batch_r3_bf16", 0, true);
         k->pso_fp4_mv          = make_pso_bool_const(dev, lib, @"fp4_e2m1_matvec", 1, false);
         k->pso_fp4_mv_f16      = make_pso_bool_const(dev, lib, @"fp4_e2m1_matvec", 1, true);
-        k->pso_fp4_micro       = make_pso_bool_const(dev, lib, @"fp4_e2m1_microbatch", 1, false);
-        k->pso_fp4_micro_f16   = make_pso_bool_const(dev, lib, @"fp4_e2m1_microbatch", 1, true);
+        bool micro_ok = make_micro_psos(dev, lib, @"mxfp4_expert_w1_microbatch", false, k->pso_moe_w1_micro) &&
+                        make_micro_psos(dev, lib, @"mxfp4_expert_w2_microbatch", false, k->pso_moe_w2_micro) &&
+                        make_micro_psos(dev, lib, @"fp4_e2m1_microbatch", false, k->pso_fp4_micro) &&
+                        make_micro_psos(dev, lib, @"fp4_e2m1_microbatch", true, k->pso_fp4_micro_f16);
         k->pso_fp4_mm_batch    = make_pso_bool_const(dev, lib, @"fp4_e2m1_matmul_batch", 1, false);
         k->pso_fp4_mm_batch_f16= make_pso_bool_const(dev, lib, @"fp4_e2m1_matmul_batch", 1, true);
 
@@ -199,9 +217,9 @@ static PrKernelCtx *init_internal(id<MTLDevice> dev, id<MTLCommandQueue> q,
             !k->pso_kv_append_batch || !k->pso_dsa_idx_batch || !k->pso_dsa_idx_mpp || !k->pso_dsa_topk_radix ||
             !k->pso_sparse_mqa_batch || !k->pso_sparse_mqa_shared || !k->pso_moe_w1_batch || !k->pso_moe_w2_batch ||
             !k->pso_moe_sum || !k->pso_bf16_micro || !k->pso_fp8_micro ||
-            !k->pso_moe_w1_micro || !k->pso_moe_w2_micro ||
+            !micro_ok ||
             !k->pso_gdp_conv_verify || !k->pso_gdp_verify ||
-            !k->pso_fp4_mv || !k->pso_fp4_mv_f16 || !k->pso_fp4_micro || !k->pso_fp4_micro_f16 ||
+            !k->pso_fp4_mv || !k->pso_fp4_mv_f16 ||
             !k->pso_fp4_mm_batch || !k->pso_fp4_mm_batch_f16) {
             pr_kernels_destroy(k);
             return NULL;
@@ -250,10 +268,12 @@ void pr_kernels_destroy(PrKernelCtx *k) {
         k->pso_moe_w1_batch = nil;
         k->pso_moe_w2_batch = nil;    k->pso_moe_sum = nil;
         k->pso_bf16_micro = nil;      k->pso_fp8_micro = nil;
-        k->pso_moe_w1_micro = nil;    k->pso_moe_w2_micro = nil;
+        for (uint32_t t = 0; t < PR_MICRO_AT_ONCE; t++) {
+            k->pso_moe_w1_micro[t] = nil; k->pso_moe_w2_micro[t] = nil;
+            k->pso_fp4_micro[t] = nil;    k->pso_fp4_micro_f16[t] = nil;
+        }
         k->pso_gdp_conv_verify = nil; k->pso_gdp_verify = nil;
         k->pso_fp4_mv = nil;          k->pso_fp4_mv_f16 = nil;
-        k->pso_fp4_micro = nil;       k->pso_fp4_micro_f16 = nil;
         k->pso_fp4_mm_batch = nil;    k->pso_fp4_mm_batch_f16 = nil;
         k->lib = nil;
         k->queue = nil;
@@ -734,7 +754,7 @@ void pr_enc_wide_write_bf16_batch(PrCmdBatch *b, PrMetalBuf *streams, uint64_t s
 void pr_enc_bf16_matmul_batch(PrCmdBatch *b, PrMetalBuf *trunk, uint64_t W_off,
                               PrMetalBuf *x, uint64_t x_off, const PrMatmulBatchArgs *args,
                               PrMetalBuf *out, uint64_t out_off) {
-    if (args->B <= 8u) {
+    if (args->B <= PR_MICRO_MAX_TOKENS) {
         [b->enc setComputePipelineState:b->k->pso_bf16_micro];
         [b->enc setBuffer:pr_metal_buf_objc(trunk) offset:(NSUInteger)W_off   atIndex:0];
         [b->enc setBuffer:pr_metal_buf_objc(x)     offset:(NSUInteger)x_off   atIndex:1];
@@ -756,7 +776,7 @@ void pr_enc_bf16_matmul_batch(PrCmdBatch *b, PrMetalBuf *trunk, uint64_t W_off,
 void pr_enc_fp8_matmul_batch(PrCmdBatch *b, PrMetalBuf *trunk, uint64_t W_off,
                              PrMetalBuf *x, uint64_t x_off, const PrMatmulBatchArgs *args,
                              PrMetalBuf *out, uint64_t out_off) {
-    if (args->B <= 8u) {
+    if (args->B <= PR_MICRO_MAX_TOKENS) {
         [b->enc setComputePipelineState:b->k->pso_fp8_micro];
         [b->enc setBuffer:pr_metal_buf_objc(trunk) offset:(NSUInteger)W_off   atIndex:0];
         [b->enc setBuffer:pr_metal_buf_objc(x)     offset:(NSUInteger)x_off   atIndex:1];
@@ -1056,16 +1076,28 @@ void pr_kctx_sparse_mqa_shared_info(PrKernelCtx *k, uint32_t *out_max_threads_pe
     if (out_static_tg_mem_bytes) *out_static_tg_mem_bytes = (uint32_t)k->pso_sparse_mqa_shared.staticThreadgroupMemoryLength;
 }
 
+/* How many of the remaining tokens the next 4-bit dispatch takes */
+static uint32_t micro_group(uint32_t left) {
+    return left > PR_MICRO_AT_ONCE ? 4u : left;
+}
+
 void pr_enc_grouped_moe_w1(PrCmdBatch *b, PrMetalBuf *latent_in, PrMetalBuf *task_tok_ids,
                            PrMetalBuf *moe_hid, uint64_t moe_hid_off, const PrGroupedMoeArgs *args) {
-    if (args->tok_count <= 8u) {
-        [b->enc setComputePipelineState:b->k->pso_moe_w1_micro];
-        [b->enc setBuffer:pr_metal_buf_objc(latent_in)    offset:0 atIndex:0];
-        [b->enc setBuffer:pr_metal_buf_objc(task_tok_ids) offset:0 atIndex:1];
-        [b->enc setBytes:args length:sizeof(*args) atIndex:2];
-        [b->enc setBuffer:pr_metal_buf_objc(moe_hid)      offset:(NSUInteger)moe_hid_off atIndex:3];
-        [b->enc dispatchThreadgroups:MTLSizeMake((args->hidden_dim + 3u) / 4u, 1, 1)
-               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    if (args->tok_count <= PR_MICRO_MAX_TOKENS) {
+        for (uint32_t done = 0, n; done < args->tok_count; done += n) {
+            n = micro_group(args->tok_count - done);
+            PrGroupedMoeArgs part = *args;
+            part.tok_offset += done;
+            part.tok_count = n;
+            uint64_t hid_off = moe_hid_off + (uint64_t)done * args->hidden_dim * sizeof(float);
+            [b->enc setComputePipelineState:b->k->pso_moe_w1_micro[n - 1u]];
+            [b->enc setBuffer:pr_metal_buf_objc(latent_in)    offset:0 atIndex:0];
+            [b->enc setBuffer:pr_metal_buf_objc(task_tok_ids) offset:0 atIndex:1];
+            [b->enc setBytes:&part length:sizeof(part) atIndex:2];
+            [b->enc setBuffer:pr_metal_buf_objc(moe_hid)      offset:(NSUInteger)hid_off atIndex:3];
+            [b->enc dispatchThreadgroups:MTLSizeMake((args->hidden_dim + 15u) / 16u, 1, 1)
+                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
         return;
     }
     uint32_t ty = (args->tok_count + 31u) / 32u;
@@ -1083,15 +1115,22 @@ void pr_enc_grouped_moe_w2(PrCmdBatch *b, PrMetalBuf *moe_hid, uint64_t moe_hid_
                            PrMetalBuf *expert_out, const PrGroupedMoeArgs *args) {
     PrGroupedMoeArgs a2 = *args;
     a2.expert_gpu_addr += PR_EXPERT_OFF_W2;
-    if (a2.tok_count <= 8u) {
-        [b->enc setComputePipelineState:b->k->pso_moe_w2_micro];
-        [b->enc setBuffer:pr_metal_buf_objc(moe_hid)      offset:(NSUInteger)moe_hid_off atIndex:0];
-        [b->enc setBuffer:pr_metal_buf_objc(task_slots)   offset:0 atIndex:1];
-        [b->enc setBuffer:pr_metal_buf_objc(task_weights) offset:0 atIndex:2];
-        [b->enc setBytes:&a2 length:sizeof(a2) atIndex:3];
-        [b->enc setBuffer:pr_metal_buf_objc(expert_out)   offset:0 atIndex:4];
-        [b->enc dispatchThreadgroups:MTLSizeMake((a2.latent_dim + 3u) / 4u, 1, 1)
-               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    if (a2.tok_count <= PR_MICRO_MAX_TOKENS) {
+        for (uint32_t done = 0, n; done < a2.tok_count; done += n) {
+            n = micro_group(a2.tok_count - done);
+            PrGroupedMoeArgs part = a2;
+            part.tok_offset += done;
+            part.tok_count = n;
+            uint64_t hid_off = moe_hid_off + (uint64_t)done * a2.hidden_dim * sizeof(float);
+            [b->enc setComputePipelineState:b->k->pso_moe_w2_micro[n - 1u]];
+            [b->enc setBuffer:pr_metal_buf_objc(moe_hid)      offset:(NSUInteger)hid_off atIndex:0];
+            [b->enc setBuffer:pr_metal_buf_objc(task_slots)   offset:0 atIndex:1];
+            [b->enc setBuffer:pr_metal_buf_objc(task_weights) offset:0 atIndex:2];
+            [b->enc setBytes:&part length:sizeof(part) atIndex:3];
+            [b->enc setBuffer:pr_metal_buf_objc(expert_out)   offset:0 atIndex:4];
+            [b->enc dispatchThreadgroups:MTLSizeMake((a2.latent_dim + 15u) / 16u, 1, 1)
+                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
         return;
     }
     uint32_t ty = (a2.tok_count + 31u) / 32u;
@@ -1127,14 +1166,19 @@ void pr_enc_fp4_matvec(PrCmdBatch *b, PrMetalBuf *trunk, uint64_t W_off, PrMetal
 void pr_enc_fp4_matmul_batch(PrCmdBatch *b, PrMetalBuf *trunk, uint64_t W_off,
                              PrMetalBuf *x, uint64_t x_off, const PrMatmulBatchArgs *args,
                              PrMetalBuf *out, uint64_t out_off, bool f16_scale) {
-    if (args->B <= 8u) {
-        [b->enc setComputePipelineState:(f16_scale ? b->k->pso_fp4_micro_f16 : b->k->pso_fp4_micro)];
-        [b->enc setBuffer:pr_metal_buf_objc(trunk) offset:(NSUInteger)W_off   atIndex:0];
-        [b->enc setBuffer:pr_metal_buf_objc(x)     offset:(NSUInteger)x_off   atIndex:1];
-        [b->enc setBytes:args length:sizeof(*args) atIndex:2];
-        [b->enc setBuffer:pr_metal_buf_objc(out)   offset:(NSUInteger)out_off atIndex:3];
-        [b->enc dispatchThreadgroups:MTLSizeMake((args->M + 3u) / 4u, 1, 1)
-               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    if (args->B <= PR_MICRO_MAX_TOKENS) {
+        for (uint32_t done = 0, n; done < args->B; done += n) {
+            n = micro_group(args->B - done);
+            uint64_t x_part   = x_off + (uint64_t)done * args->K * sizeof(float);
+            uint64_t out_part = out_off + (uint64_t)done * args->M * sizeof(float);
+            [b->enc setComputePipelineState:(f16_scale ? b->k->pso_fp4_micro_f16 : b->k->pso_fp4_micro)[n - 1u]];
+            [b->enc setBuffer:pr_metal_buf_objc(trunk) offset:(NSUInteger)W_off    atIndex:0];
+            [b->enc setBuffer:pr_metal_buf_objc(x)     offset:(NSUInteger)x_part   atIndex:1];
+            [b->enc setBytes:args length:sizeof(*args) atIndex:2];
+            [b->enc setBuffer:pr_metal_buf_objc(out)   offset:(NSUInteger)out_part atIndex:3];
+            [b->enc dispatchThreadgroups:MTLSizeMake((args->M + 15u) / 16u, 1, 1)
+                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
         return;
     }
     [b->enc setComputePipelineState:(f16_scale ? b->k->pso_fp4_mm_batch_f16 : b->k->pso_fp4_mm_batch)];

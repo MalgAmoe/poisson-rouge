@@ -2296,7 +2296,7 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
                 pdet.res_exp += res_n;
                 for (uint32_t r = 0; r < res_n; r++) {
                     pdet.res_toks += res_cnts[r];
-                    if (res_cnts[r] <= 8u) pdet.res_micro++; else pdet.res_mpp++;
+                    if (res_cnts[r] <= PR_MICRO_MAX_TOKENS) pdet.res_micro++; else pdet.res_mpp++;
                 }
             }
             enc_grouped_moe_list(b, pf, res_addrs, res_offs, res_cnts, res_n);
@@ -2469,7 +2469,7 @@ static bool prefill_chunk_batched(PrModel *m, const uint32_t *token_ids, uint32_
                 if (do_prof) {
                     pdet.miss_exp++;
                     pdet.miss_toks += m_cnts[k];
-                    if (m_cnts[k] <= 8u) pdet.miss_micro++; else pdet.miss_mpp++;
+                    if (m_cnts[k] <= PR_MICRO_MAX_TOKENS) pdet.miss_micro++; else pdet.miss_mpp++;
                 }
             }
             double t_me0 = do_prof ? now_ms() : 0.0;

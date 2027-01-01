@@ -41,6 +41,8 @@ using namespace metal;
 #define PR_EXPERT_HIDDEN_DIM      4096u
 #define PR_SHARED_HIDDEN_DIM      4096u
 #define PR_WIDE_STREAMS           3u
+#define PR_MICRO_MAX_TOKENS       8u /* above this the matrix kernels, which work in tiles of 32 or 64 tokens */
+#define PR_MICRO_AT_ONCE          6u /* 7 and 8 tokens are faster as two groups: too many values for the registers */
 
 /* Gated DeltaProduct (GDP, 32 layers) */
 #define PR_GDP_N_HEADS            24u

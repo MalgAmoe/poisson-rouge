@@ -468,3 +468,29 @@ Switched on and off between steps of one run (`655` steps): two-token steps `83.
 **More RAM for experts is not worth it.** Before the fixes: `40` chunks `15.5 tok/s`, `56` chunks `15.8` and `16.1`, `70` chunks `16.2`. The last `3.5 GB` bring `1–2%`, less than two equal runs differ.
 
 Still open: the first half of the experts reads memory at `61 GB/s` when several tokens run together, the second half at `91`, and a single token at about `117`.
+
+### M22 — 4-Bit Weights, Four Rows at a Time (Real 95.2B)
+
+The kernels for several tokens (both halves of an expert, and the 4-bit fixed weights) read one row per SIMD group and checked the token count inside the loop. Now they share one version that reads four rows and is compiled once per token count. `7` and `8` tokens run as two groups.
+
+`448` experts, `16` per layer as in a real step, every expert used by this many tokens, in ms:
+
+| Tokens | First half | Second half |
+| --- | --- | --- |
+| 1 | `10.2 → 6.0` | `6.4 → 5.8` |
+| 2 | `12.1 → 7.5` | `9.0 → 6.0` |
+| 4 | `17.0 → 11.4` | `14.2 → 8.3` |
+
+A loop up to the compiled token count is not unrolled: `30%` slower from three tokens on. The loop has a fixed bound and skips unused tokens instead.
+
+Switched between steps of one run (`847` steps): two-token steps `74.9 → 70.0 ms`. One-token steps use other kernels and did not change.
+
+**Rounding.** Up to `5` tokens, the most a writing step uses, an expert's results are the same bit for bit. For `6` to `8`, used while reading, the last digit can differ, and sometimes another tenth expert is chosen. Both versions are equally close to the FP64 results. Scores of the fixed answers, compared with [M17](#m17--fixed-texts-for-the-quality-check-real-952b), go both ways:
+
+| Answer | Mean NLL | Change in perplexity |
+| --- | --- | --- |
+| C code | `0.45306` | `-0.05%` |
+| Prose | `0.36157` | `+0.14%` |
+| Maths | `0.15362` | `+0.24%` |
+| French | `0.14575` | `-0.22%` |
+| Long (from token `2,400`) | `0.83077` | `+0.41%` |
