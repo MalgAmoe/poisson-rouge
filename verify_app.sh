@@ -1,5 +1,5 @@
 #!/bin/sh
-# Poisson Rouge — Single-Command App & Engine Verification Gate (AudioDigger-style)
+# Poisson Rouge — Single-Command App & Engine Verification Gate
 set -eu
 cd "$(dirname "$0")"
 
@@ -8,7 +8,7 @@ OUT_DIR="${PR_INSPECT_DIR:-/tmp/pr_inspect_ui}"
 echo "=== 1. Build native app + engine + inspector + vision test (0 warnings) ==="
 make app build/inspect_ui build/test_app_tools build/test_app_e2e build/test_vision
 
-echo "=== 2. C11 Tool, Parser, Notes, Seatbelt, Vision-Tool & Browser-Gate Unit Tests ==="
+echo "=== 2. C11 Tool, Parser, Notes, Seatbelt & Vision-Tool Unit Tests ==="
 ./build/test_app_tools
 make test-app-context
 
@@ -22,7 +22,7 @@ echo "=== 5. Headless Offscreen Metal UI Scenarios (PNG + JSON + Geometry Assert
 ./build/inspect_ui "$OUT_DIR" all 2 || {
     rc=$?
     if [ "$rc" -eq 77 ]; then
-        echo "[verify_app] Metal unavailable in sandbox (exit 77); skipped GPU snapshots"
+        echo "[verify_app] Metal unavailable in sandbox (exit 77); skipped GPU snapshots and vision parity"
         exit 0
     fi
     exit "$rc"

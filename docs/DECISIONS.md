@@ -5,7 +5,7 @@ Concise record of why the engine is shaped the way it is, backed by direct measu
 ---
 
 ## 1. Host Language: C11 + Single `-fobjc-arc` `.m` Driver + Metal 4.0
-- **Choice**: Keep host logic in plain C11 (`src/*.c`), isolate Apple Metal 4 / `MTLIOCommandQueue` / `libdispatch` inside two thin ARC Objective-C files (`src/metal_backend.m`, `src/metal_kernels.m`), and share exact struct layouts with MSL via [include/shared_types.h](../include/shared_types.h).
+- **Choice**: Keep host logic in plain C11 (`src/*.c`), isolate Apple Metal 4 / `MTLIOCommandQueue` / `libdispatch` inside three ARC Objective-C files (`src/metal_backend.m`, `src/metal_kernels.m`, `src/vision.m`), and share exact struct layouts with MSL via [include/shared_types.h](../include/shared_types.h).
 - **Why**: Zero FFI binding lag on macOS 26.2 Metal 4 APIs (`MTL4CommandQueue`, `MetalPerformancePrimitives`), direct `<mach/mach_vm.h>` access, ARC solely on async GPU/IO lifetimes, and sub-second `xcrun clang` builds with zero dependencies.
 
 ## 2. Dynamic Expert Cache: Path A (Mach VM Slabs) + Fewest Recent Uses Out First + Hard Release + MTLIO
@@ -13,6 +13,7 @@ Concise record of why the engine is shaped the way it is, backed by direct measu
 - **Why**: Measured head-to-head on M5, Path A is **30–40% faster** (`0` GPU sparse-tile remap overhead), supports **~20 µs CPU `memcpy` hot-slot salvage** on memory-pressure shrink, immediately returns physical footprint to macOS under pressure via hard release, and reaches **87.0% real cache hit rate** (`11.32 tok/s`) with only 24.6% of experts (`3,520 / 14,336`) resident in `10.96 GiB`.
 
 ## 3. Trunk Format: Mixed BF16 / Local RTN MXFP8 (`~4.8 GiB`) over Pure BF16 (`7.85 GiB`)
+- **Replaced by [§9](#9-surgical-fp4-f16-trunk-285-gib--parked-sub-4-bit-experts)**: the trunk in use is `2.85 GiB`, with the largest projections in 4-bit and `lm_head` in MXFP8. Which parts stay in BF16 still holds.
 - **Choice**: Repack heavy 2D trunk projections to local RTN OCP MXFP8 (`FP8 E4M3FN` + `UE8M0` block-32 scale) via `make repack-mxfp8`, while keeping `output.weight` (`lm_head`), norms/conv1d, GDP `w_decay`/`w_beta`, DSA indexer `wk`/`weights_proj`, MoE router `gate`, and disk-offloaded `tok_embeddings.bin` (`6 KiB` `pread`) in BF16/FP32 (matching upstream unquantized exclusions).
 - **Why**: Saves **`~3.0 GiB`** of pinned RAM (~960 extra cached experts) while keeping precision-sensitive routing/gating/head weights in BF16 (`output.weight` stays BF16; the `2.01×` MXFP8 `lm_head` figure in `test_kernels` is an isolated kernel microbenchmark, not active on the packed BF16 head). Preserves **10/10 exact top-10 rank match** (`#1 ' Paris' = 18.1613` vs `18.2879`) and **32/32 identical greedy tokens** on real 95.2B weights.
 

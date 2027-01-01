@@ -1,4 +1,4 @@
-# Poisson Rouge — M0–M7 Experiment & Benchmark Log
+# Poisson Rouge — M0–M20 Experiment & Benchmark Log
 
 Chronological research journal recording every experiment, hardware probe, and milestone benchmark run on **Apple M5 (32 GiB Unified Memory, 153.6 GB/s, macOS 26.2)** against **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** (95.2B total / 6.7B active).
 
@@ -14,6 +14,8 @@ For the current architecture specification, see [SPEC.md](../SPEC.md). For conci
 - **E4 — macOS Multitasking Politeness (`MEMORYPRESSURE`)**: Compare Hard Release (`drain → vm_deallocate / MTLPurgeableStateEmpty → nil`) vs Lazy Volatile (`MADV_FREE_REUSABLE` / `MTLPurgeableStateVolatile`) under `WARN`/`CRITICAL`.
 - **E5 — Shortcut-MoE Compute / I/O Overlap**: Measure `MTLSharedEvent` async NVMe hiding behind ~1 ms/layer mixer + shared-expert compute.
 - **E6 — Precision & Compression Tradeoffs (Post-Parity)**: Measure full-vocabulary NLL/KL, tool-call JSON validity, compiled C11 tests, and real throughput for trunk and routed-expert compression.
+
+The program that ran E1–E5 was removed once the choices were made (it is in git before 2027-01-01). Its two regression checks are now in `make test-cache-stress`.
 
 ---
 

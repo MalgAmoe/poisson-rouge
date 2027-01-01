@@ -37,7 +37,7 @@ Notes and files work right away. To chat with Nano, [get the model](#get-the-mod
 
 - Edit and search folders of Markdown notes. They stay plain files on your disk.
 - View images, PDFs, tables and code.
-- Chat with Nano about your files. It can search, read and edit them, and run commands.
+- Chat with Nano about your files. It can search, read and edit them, and run commands. You can write to it while it works.
 - Nano keeps notes for itself between chats, called *memories*. Each folder has its own, stored outside the folder. Nano sees the list in every chat and loads the ones it needs.
 - Put Nano to sleep to free the RAM it uses.
 
@@ -115,7 +115,7 @@ The full details and measurements are in [SPEC.md](SPEC.md) and [docs/DECISIONS.
 Only needed once, and only if you want to use Nano:
 
 ```bash
-REPACK=0 make fetch-weights    # download
+make fetch-weights             # download
 make repack-fp4-trunk          # convert
 make repack-mtp                # optional: faster replies
 make repack-vision             # optional: lets Nano read images and PDF pages

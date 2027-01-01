@@ -3,7 +3,7 @@
 Current-state architecture for the **C11 + ARC Objective-C + Metal 4.0** 95.2B inference engine and native macOS **RAD-style Markdown Vault & Research Workbench**, built specifically for **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** on a **32 GiB Apple M5 Mac**.
 
 - Design rationales, empirical harness laws & reproduction fingerprints: [docs/DECISIONS.md](docs/DECISIONS.md)
-- Historical M0–M9 engine experiment & benchmark journal: [docs/LOG.md](docs/LOG.md)
+- Experiments & benchmark journal (M0–M20): [docs/LOG.md](docs/LOG.md)
 
 ---
 
@@ -16,7 +16,7 @@ Target machine: **Apple M5, 32.00 GiB Unified Memory (`153.6 GB/s`), macOS 26.2,
 | **`recommendedMaxWorkingSetSize`** | `24.96 GiB` | Daily budget targets `15.5–16.6 GiB` (`OS pressure = 1`) |
 | **`maxBufferLength` (regular)** | `18.72 GiB` | Tier 2 uses independent `255 MiB` chunks (never one giant buffer) |
 | **VM & Sparse Page Size** | `16 KiB` | Matches exact single-expert size (`3,342,336 B = 204 × 16 KiB`, zero padding) |
-| **Metal 4.0 Features Used** | `mpp::tensor_ops::matmul2d`, `MTLIOCommandQueue`, `MTLSharedEvent`, `MTLHeapTypePlacement` | M5 Neural Accelerators for prefill GEMMs/indexer; zero-scratch `MTLIO` (`7.54 GB/s`) |
+| **Metal 4.0 Features Used** | `mpp::tensor_ops::matmul2d`, `MTLIOCommandQueue`, `MTLSharedEvent` | M5 Neural Accelerators for prefill GEMMs/indexer; zero-scratch `MTLIO` (`7.54 GB/s`) |
 | **Toolchain** | `xcrun clang` (`-std=c11` / `-fobjc-arc`) + `xcrun -sdk macosx metal -std=metal4.0` | Offline `.metallib`, zero third-party C/C++ dependencies |
 
 ---
@@ -90,7 +90,7 @@ Zero-dependency **C11 + ARC Objective-C + Metal + CoreText** desktop application
   - Collapsible vault file tree with `+` menu, right-click / two-finger context menu (Rename, Move to, Reveal in Finder, safe macOS Trash), drag-to-move onto folders, and automatic live refresh on Nano tool mutations + macOS `FSEventStream` / window-focus events.
   - Native Edit / Split / Preview Markdown editor (`Cmd+E`) with clickable checkboxes, clean inline `[[Wiki Links]]` + `#L42-L60` line-range highlight/jump, clickable HTTP/local Markdown links (browser open + hover URL preview / right-click copy), auto-save + immediate flush before sending a prompt, and `mtime` live reload when Nano edits a file.
   - The top bar says what Nano is doing, worked out from the state on every frame (`pr_ipc_activity_locked`). Errors and warnings never go there: they get their own card for 8 seconds (`pr_ipc_notice`).
-  - Extensible RAD-style `PrViewRule` table (`Source`, `Image`/PDF with zoom + page nav + "Ask Vision", `Table` for CSV/TSV with Raw toggle, `Hex`, and `Diff`).
+  - Extensible RAD-style `PrViewRule` table (`Source`, `Image`/PDF with zoom + page nav + "Attach to Chat", `Table` for CSV/TSV with a `Source` toggle, `Hex`, and `Diff`).
 - **Sessions, Wake/Sleep Nano & X-Ray Visibility (`pr_sessions.c`, `pr_ipc.c`)**:
   - **Wake / Sleep Nano**: Launch and unload the 95.2B daemon on demand (`0 MiB` when writing offline) with a persistent `32K / 64K / 128K` context selector (default `64K`).
   - **Quick Ask** (ephemeral) & **Persistent Project Threads** (JSON history + per-thread `.prckpt` snapshots, fork/delete, loaded into the engine with the next message).
@@ -100,9 +100,9 @@ Zero-dependency **C11 + ARC Objective-C + Metal + CoreText** desktop application
   - Workspace-scoped core: `list_dir`, universal `file_map` (code symbols, CSV headers/samples, JSON/YAML/TOML keys, Markdown headings + evenly sampled landmarks), bounded `grep` (single-file POSIX `<regex.h>` Match Density Map + folder search with `glob` filter that ranks passages by the searched words in them, rarer words first, and shows the best ones whole; the search box uses the same order (`folder_search`)), `read_file` up to one full result + byte-offset mid-line `more()`, `[upto]` `edit_file` (with sub-second `mtime` concurrent-edit guard + post-edit line-shift context), `write_file`, foreground/background `bash`, macOS Seatbelt-sandboxed `run_python`, native `view_image`, workspace memories (`save_memory`, `load_memory`, `unload_memory`, `list_memories`; loaded ones are in the chat as normal text, `32 KB` together), and `read_tool_output(id)` to read or search (`pattern`) a saved output.
   - A chat starts in Mistral's order: system prompt, tools, effort setting, first message (`rebuild_base_context`). The effort is written again only when the user changes it (`push_message_start`). The first three hold only what stays the same between chats, so their saved engine state (`base_state.*.prckpt`, named after the exact tokens) is reused. The git commit and note list go in with the first message, the list of saved memories with the first message and again after it changed (`push_workspace_info`). All of it is sent again after a compaction or when a chat is reopened.
   - Going in circles (`note_round`): after three steps in a row with the same calls and the same results Nano is told so, after the fourth the reply ends. `bash_status` and calls that take 5 seconds or more don't count: they may be waiting for something.
-  - Automatic & manual `/compact` (`80%` / `84%` / overflow trigger) with `.prckpt` rollback safety, `[TOOL_CALLS]` stop guard, verbatim recent tail, the user's own earlier messages word for word, loaded memories added again as text, visible inline `COMPACTED HANDOFF` card (never wipes chat UI), and pre-compaction transcript spill retrievable via `read_tool_output(id)`. During a task it runs when a tool result would fill the context: from `70%` Nano is told once to save what it still needs, and gets a step to do so if there is room. The message it is working on stays word for word, and so do its latest steps with their thinking and results (up to `20%` of the context), added after the summary exactly as they were (`append_tool_results`). The summary lists each remaining change with file, old and new value. A result that still doesn't fit is replaced by a note telling Nano to read a smaller part. Tool results stay for the next message and are removed after that reply, or right away above `70%`. A reply ends after `100` steps and says so.
+  - Automatic & manual `/compact` (`80%` / `84%` / overflow trigger) with `.prckpt` rollback safety, `[TOOL_CALLS]` stop guard, verbatim recent tail, the user's own earlier messages word for word, loaded memories added again as text, visible inline `COMPACTED HANDOFF` card (never wipes chat UI), and pre-compaction transcript spill retrievable via `read_tool_output(id)`. During a task it runs when a tool result would fill the context: from `70%` Nano is told once to save what it still needs, and gets a step to do so if there is room. The message it is working on stays word for word, and so do its latest steps with their thinking and results (up to `20%` of the context), added after the summary exactly as they were (`append_tool_results`). The summary lists each remaining change with file, old and new value. A result that still doesn't fit is replaced by a note telling Nano to read a smaller part. Tool results stay for the next message and are removed after that reply, or right away above `70%`. A reply ends after `300` steps and says so.
   - **Messages while Nano works**: they wait above the text box, where they can be taken back. All of them go in as one message after the results of the running tool calls (`append_tool_results`), and the chat shows it between the two parts of the reply. Compactions during the task keep it word for word at its place, and the clean-up of tool results leaves it in. If Nano finishes first it is the next message; after Stop or an error it goes back to the text box (`app_send_waiting`).
-- **Headless 6-Gate Verification (`verify_app.sh`, `tools/inspect_ui.c`)**: Builds with 0 warnings, runs C11 unit & concurrency tests (`bench/test_app_tools.c`), NDJSON server suite, live Metal AF_UNIX E2E (`bench/test_app_e2e.c`), 31 headless offscreen Metal Retina UI scenarios with geometry assertions, and Pixtral vision parity (`tools/test_vision_parity.py`).
+- **Headless 6-Gate Verification (`verify_app.sh`, `tools/inspect_ui.c`)**: Builds with 0 warnings, runs C11 unit & concurrency tests (`bench/test_app_tools.c`), NDJSON server suite, live Metal AF_UNIX E2E (`bench/test_app_e2e.c`), headless offscreen Metal Retina UI scenarios with geometry assertions, and Pixtral vision parity (`tools/test_vision_parity.py`).
 
 ---
 
@@ -135,13 +135,15 @@ poisson-rouge/
 │   ├── pr_sessions.c / pr_ipc.c    # Persistent threads, Quick Ask, NDJSON IPC, auto-compaction
 │   └── pr_tools.c                  # Workspace tools, Seatbelt sandbox, memories
 ├── include/ & src/         # 95.2B Metal 4 engine (vm_slab, cache, tokenizer, model, vision, server)
-├── shaders/                # nemochonk_kernels.metal, vision_kernels.metal, ui_rect.metal, bench_kernels.metal
-├── bench/                  # Engine kernel/IO/cache/tokenizer/vision tests + test_app_tools.c + test_app_context.c + test_app_e2e.c
-├── tools/                  # repack.py, eval_precision.py, inspect_ui.c, test_vision_parity.py, pr_client.py
+├── shaders/                # nemochonk_kernels.metal, vision_kernels.metal, ui_rect.metal
+├── bench/                  # Engine kernel/cache/tokenizer/vision tests + test_app_tools.c + test_app_context.c + test_app_e2e.c
+├── tools/                  # fetch_weights.sh, repack.py, inspect_hf.py, make_synth_model.py, eval_precision.py + eval_answers.json, inspect_ui.c, test_vision_parity.py, pr_client.py
 └── docs/
     ├── DECISIONS.md        # Architecture decisions, tradeoffs & empirical harness laws
-    ├── LOG.md              # Historical M0–M9 engine experiment & benchmark journal
-    └── params.json         # Upstream NemoChonk-Nano config
+    ├── IDEAS.md            # Ideas for later, nothing decided
+    ├── LOG.md              # Experiments & benchmark journal (M0–M20)
+    ├── params.json         # Upstream NemoChonk-Nano config
+    └── tensor_manifest.json # Names and shapes of all its tensors (inspect_hf.py)
 ```
 
 ---
