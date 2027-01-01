@@ -5,10 +5,9 @@ Addresses all rigorous precision-gate requirements:
   1. Exact full-vocabulary FP64 KL(P_ref || P_test) and exact FP64 NLL / perplexity
      (never truncated Top-K softmax!) via raw FP32 logit dumps (`SCORE` stdio command):
        - 7 mid-content/code/tool-arg continuations (high-entropy non-template tokens)
-       - 1 long-context code document (> 2,400 tokens of real repo headers+source with
-         early struct/enum definitions referenced 2,400+ tokens later), scoring 60
-         trailing tokens past seq_len=2,400 > PR_DSA_TOPK(2048) to exercise DSA top-K
-         selection, 2,400-step GDP recurrent state, and all 28 MoE routers!
+       - the end of 5 answers written by Mistral's own servers (`tools/eval_answers.json`): C, prose,
+         maths, French, and one scored past 2,400 tokens > PR_DSA_TOPK(2048) to exercise DSA top-K
+         selection and the GDP recurrent state
   2. Real end-to-end task validation in fresh processes (no cache-order confounding,
      stderr drained via temp files so pipes never deadlock):
        - Mistral v15 `[TOOL_CALLS]` turn validated with JSON / v15 tool-call parsing
@@ -17,6 +16,11 @@ Addresses all rigorous precision-gate requirements:
          `xcrun clang -std=c11 -Wall -Wextra`.
   3. Fresh-process speed metrics: TTFT (ms), decode tok/s, cache hit %, and OS pressure.
   4. Records git commit + trunk.bin SHA-256 prefix; returns nonzero on hard gate failures.
+
+Run by hand, about 90 seconds, with the app closed:
+  uv run --no-project --with numpy --with mistral-common python3 tools/eval_precision.py \\
+      --model-dir weights/repacked-fp4-trunk --save-ref-dir weights/eval_ref     # before a change
+  ... --ref-dir weights/eval_ref                                                # after it
 """
 
 from __future__ import annotations
@@ -116,14 +120,33 @@ TOOL_DEFS = [
 ]
 
 
-def build_long_code_doc(repo_root: Path) -> str:
-    """Real multi-file C document (> 2,500 tokens) with early definitions referenced late."""
-    parts = [
-        (repo_root / "include" / "shared_types.h").read_text(encoding="utf-8"),
-        (repo_root / "include" / "cache.h").read_text(encoding="utf-8"),
-        (repo_root / "src" / "cache.c").read_text(encoding="utf-8")[:14000],
-    ]
-    return "\n\n".join(parts)
+ANSWERS_PATH = Path(__file__).resolve().parent / "eval_answers.json"
+ANSWER_SCORE = 120  # tokens scored at the end of each answer
+LONG_PREFIX = 2400  # long answers are scored from here: past PR_DSA_TOPK (2048)
+
+
+def load_answers(tok: MistralTokenizer) -> list[tuple[str, list[int], int]]:
+    """(name, tokens, number of tokens read before scoring starts) for each saved Mistral answer."""
+    raw = tok.instruct_tokenizer.tokenizer
+    think, think_end = raw.get_special_token("[THINK]"), raw.get_special_token("[/THINK]")
+    out = []
+    for a in json.loads(ANSWERS_PATH.read_text(encoding="utf-8")):
+        q = tok.encode_chat_completion(
+            ChatCompletionRequest(messages=[UserMessage(content=a["question"])], reasoning_effort="high")
+        ).tokens
+        r = [think] + raw.encode(a["thinking"], bos=False, eos=False)
+        if a["answer"]:
+            r += [think_end] + raw.encode(a["answer"], bos=False, eos=False)
+        if a["finished"]:
+            r.append(raw.eos_id)
+        if len(q) != a["question_tokens"] or len(r) != a["answer_tokens"]:
+            raise RuntimeError(f"{a['name']}: {len(q)}+{len(r)} tokens, Mistral counted "
+                               f"{a['question_tokens']}+{a['answer_tokens']}")
+        ids = q + r
+        if len(ids) > LONG_PREFIX + ANSWER_SCORE:
+            ids = ids[: LONG_PREFIX + ANSWER_SCORE]
+        out.append((a["name"], ids, len(ids) - ANSWER_SCORE))
+    return out
 
 
 def file_sha256_prefix(path: Path, nbytes: int = 1 << 20) -> str:
@@ -380,40 +403,25 @@ def main() -> int:
     ap.add_argument("--profile", type=Path, default=Path("weights/cache_profile.bin"))
     ap.add_argument("--chunks", type=int, default=44)
     ap.add_argument("--max-seq", type=int, default=4096)
-    ap.add_argument("--long-prefix", type=int, default=2400, help="Prefix tokens (> 2048 to trigger DSA top-K)")
-    ap.add_argument("--long-score", type=int, default=60, help="Trailing tokens scored for exact NLL & KL")
     ap.add_argument("--spec-draft", type=int, default=0)
     ap.add_argument("--save-ref-dir", type=Path, default=None, help="Directory to save reference logits + JSON")
     ap.add_argument("--ref-dir", type=Path, default=None, help="Reference directory to compare against")
-    ap.add_argument("--max-avg-kl", type=float, default=None, help="Optional CI gate: max long-context avg KL")
-    ap.add_argument("--max-dppl-pct", type=float, default=None, help="Optional CI gate: max long-context dPPL %%")
+    ap.add_argument("--max-avg-kl", type=float, default=None, help="Optional gate: max avg KL of any answer")
+    ap.add_argument("--max-dppl-pct", type=float, default=None, help="Optional gate: max dPPL %% of any answer")
     args = ap.parse_args()
 
-    repo_root = Path(__file__).resolve().parent.parent
     tok = MistralTokenizer.from_file(str(args.tekken))
     raw_tok = tok.instruct_tokenizer.tokenizer
     eos_id = raw_tok.eos_id
 
-    # Build deterministic token sequences once; when --ref-dir is set, ALWAYS reuse the exact
-    # saved long_ids from the reference run so working-tree edits can never skew comparisons!
     short_seqs = [(name, raw_tok.encode(txt, bos=True, eos=False)) for name, txt in LOGIT_PROMPTS]
+    answers = load_answers(tok)
+    answers_sha = hashlib.sha256(json.dumps(answers).encode()).hexdigest()[:16]
+    ref = None
     if args.ref_dir is not None:
-        ref_pre = json.loads((args.ref_dir / "summary.json").read_text(encoding="utf-8"))
-        if "long_ids" not in ref_pre:
-            raise RuntimeError(
-                f"Reference summary {args.ref_dir / 'summary.json'} is missing saved 'long_ids'; "
-                "regenerate the reference so candidate and reference are guaranteed identical tokens."
-            )
-        long_ids = [int(x) for x in ref_pre["long_ids"]]
-        args.long_prefix = int(ref_pre["long_meta"]["prefix_len"])
-        args.long_score = len(long_ids) - args.long_prefix
-    else:
-        long_all = raw_tok.encode(build_long_code_doc(repo_root), bos=True, eos=False)
-        assert len(long_all) >= args.long_prefix + args.long_score, (
-            f"Long code doc too short ({len(long_all)} < {args.long_prefix + args.long_score})"
-        )
-        long_ids = long_all[: args.long_prefix + args.long_score]
-    long_ids_sha = hashlib.sha256(",".join(map(str, long_ids)).encode()).hexdigest()[:16]
+        ref = json.loads((args.ref_dir / "summary.json").read_text(encoding="utf-8"))
+        if ref.get("answers_sha16") != answers_sha:
+            raise RuntimeError("The reference was made with other texts: save a new one")
 
     out_dir = args.save_ref_dir
     tmp_out = None
@@ -423,7 +431,7 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        # 1. Exact full-vocabulary SCORE pass (7 short continuations + 60-token long-context past DSA_TOPK=2048)
+        # 1. Exact full-vocabulary SCORE pass (7 short continuations + the end of each answer)
         client, err_p, tmp_prof = spawn_engine(
             args.binary, args.model_dir, args.chunks, args.max_seq, args.profile, 0,
         )
@@ -438,18 +446,17 @@ def main() -> int:
                     "file": bp.name,
                 }
 
-            long_bp = out_dir / "long_tail.f32"
-            lsc = client.score(long_ids, args.long_prefix, long_bp)
-            long_nll = float(lsc["mean_nll"])
-            long_ppl = math.exp(long_nll)
-            long_meta = {
-                "prefix_len": args.long_prefix,
-                "n_vecs": int(lsc["n_vecs"]),
-                "vocab": int(lsc["vocab"]),
-                "mean_nll": long_nll,
-                "ppl": long_ppl,
-                "file": long_bp.name,
-            }
+            answer_meta: dict[str, dict[str, object]] = {}
+            for name, ids, prefix in answers:
+                bp = out_dir / f"answer_{name}.f32"
+                sc = client.score(ids, prefix, bp)
+                answer_meta[name] = {
+                    "prefix_len": prefix,
+                    "n_vecs": int(sc["n_vecs"]),
+                    "vocab": int(sc["vocab"]),
+                    "mean_nll": float(sc["mean_nll"]),
+                    "file": bp.name,
+                }
         finally:
             close_engine(client, err_p, tmp_prof)
 
@@ -488,12 +495,11 @@ def main() -> int:
             "git_dirty": is_dirty,
             "model_dir": str(args.model_dir),
             "trunk_sha16": file_sha256_prefix(args.model_dir / "trunk.bin"),
-            "long_ids_sha16": long_ids_sha,
-            "long_ids": long_ids,
+            "answers_sha16": answers_sha,
             "chunks": args.chunks,
             "spec_draft": args.spec_draft,
             "short_meta": short_meta,
-            "long_meta": long_meta,
+            "answer_meta": answer_meta,
             "code_gen": code_gen,
             "tool_gen": tool_gen,
         }
@@ -501,9 +507,12 @@ def main() -> int:
 
         print(
             f"\n[{args.model_dir}] commit={summary['git_commit']}{'*' if is_dirty else ''} "
-            f"trunk={summary['trunk_sha16']} long_ids={long_ids_sha}\n"
-            f"  Long-ctx NLL (pos {args.long_prefix}..{args.long_prefix + args.long_score - 1}, DSA top-K active): "
-            f"NLL={long_nll:.5f} | PPL={long_ppl:.4f}\n"
+            f"trunk={summary['trunk_sha16']} answers={answers_sha}\n"
+            + "".join(
+                f"  answer/{name:7s} | from token {m['prefix_len']:4d} | NLL={m['mean_nll']:.5f}\n"
+                for name, m in answer_meta.items()
+            )
+            +
             f"  Fresh code_gen (192t): {code_gen['tps']:5.2f} tok/s | TTFT={code_gen['ttft_ms']:6.1f} ms "
             f"| cache={code_gen['hit_pct']:5.1f}% | clang={c11_ok} ({c11_msg})\n"
             f"  Fresh tool_gen  (96t): {tool_gen['tps']:5.2f} tok/s | TTFT={tool_gen['ttft_ms']:6.1f} ms "
@@ -511,8 +520,7 @@ def main() -> int:
         )
 
         failed = (not tc_ok) or (not c11_ok)
-        if args.ref_dir is not None:
-            ref = json.loads((args.ref_dir / "summary.json").read_text(encoding="utf-8"))
+        if ref is not None:
             print(f"\n=== Exact Full-Vocabulary FP64 Comparison vs {ref['model_dir']} ===")
             s_top1, s_top5, s_kl, s_d5 = [], [], [], 0.0
             for name, meta in short_meta.items():
@@ -529,36 +537,34 @@ def main() -> int:
                     f"| top5={100*st['avg_top5_overlap']:5.1f}% | max_d5={st['max_d5']:.4f} | full_KL={st['avg_kl']:.6f}"
                 )
 
-            l_vocab = int(long_meta["vocab"])
-            l_n = int(long_meta["n_vecs"])
-            rl_arr = np.fromfile(args.ref_dir / long_meta["file"], dtype=np.float32).reshape(l_n, l_vocab)
-            cl_arr = np.fromfile(out_dir / long_meta["file"], dtype=np.float32).reshape(l_n, l_vocab)
-            lst = full_vocab_kl_and_stats(rl_arr, cl_arr)
-            ref_nll = float(ref["long_meta"]["mean_nll"])
-            ref_ppl = float(ref["long_meta"]["ppl"])
-            dnll = long_nll - ref_nll
-            dppl_pct = 100.0 * (long_ppl - ref_ppl) / ref_ppl
             print(
                 f"  SHORT SUMMARY   | top1={int(sum(s_top1))}/{len(s_top1)} ({100*np.mean(s_top1):.1f}%) "
                 f"| top5={100*np.mean(s_top5):.1f}% | avg_KL={np.mean(s_kl):.6f} | max_d5={s_d5:.4f}"
             )
-            print(
-                f"  LONG-CTX ({l_n}p)  | NLL={long_nll:.5f} (dNLL={dnll:+.5f}, dPPL={dppl_pct:+.2f}%) "
-                f"| top1={100*lst['top1_rate']:.1f}% | top5={100*lst['avg_top5_overlap']:.1f}% "
-                f"| avg_KL={lst['avg_kl']:.6f} | max_KL={lst['max_kl']:.6f}"
-            )
+            for name, meta in answer_meta.items():
+                shape = (int(meta["n_vecs"]), int(meta["vocab"]))
+                r_arr = np.fromfile(args.ref_dir / meta["file"], dtype=np.float32).reshape(shape)
+                c_arr = np.fromfile(out_dir / meta["file"], dtype=np.float32).reshape(shape)
+                st = full_vocab_kl_and_stats(r_arr, c_arr)
+                dnll = float(meta["mean_nll"]) - float(ref["answer_meta"][name]["mean_nll"])
+                dppl_pct = 100.0 * (math.exp(dnll) - 1.0)
+                same = "identical" if np.array_equal(r_arr, c_arr) else "differs"
+                print(
+                    f"  answer/{name:7s} ({shape[0]}p) | {same} | dNLL={dnll:+.5f} (dPPL={dppl_pct:+.2f}%) "
+                    f"| top1={100*st['top1_rate']:.1f}% | top5={100*st['avg_top5_overlap']:.1f}% "
+                    f"| avg_KL={st['avg_kl']:.6f} | max_KL={st['max_kl']:.6f}"
+                )
+                if args.max_avg_kl is not None and st["avg_kl"] > args.max_avg_kl:
+                    print(f"  [GATE FAIL] {name} avg_KL {st['avg_kl']:.6f} > {args.max_avg_kl:.6f}")
+                    failed = True
+                if args.max_dppl_pct is not None and dppl_pct > args.max_dppl_pct:
+                    print(f"  [GATE FAIL] {name} dPPL {dppl_pct:+.2f}% > {args.max_dppl_pct:+.2f}%")
+                    failed = True
             rcg = ref["code_gen"]
             print(
                 f"  SPEED (fresh)   | code={code_gen['tps']:.2f} vs {rcg['tps']:.2f} tok/s "
                 f"({code_gen['tps']/max(1e-6, rcg['tps']):.2f}x) | tool_valid={tc_ok} | c11_compile={c11_ok}"
             )
-            if args.max_avg_kl is not None and lst["avg_kl"] > args.max_avg_kl:
-                print(f"  [GATE FAIL] long avg_KL {lst['avg_kl']:.6f} > {args.max_avg_kl:.6f}")
-                failed = True
-            if args.max_dppl_pct is not None and dppl_pct > args.max_dppl_pct:
-                print(f"  [GATE FAIL] long dPPL {dppl_pct:+.2f}% > {args.max_dppl_pct:+.2f}%")
-                failed = True
-
         return 1 if failed else 0
     finally:
         if tmp_out and tmp_out.exists():

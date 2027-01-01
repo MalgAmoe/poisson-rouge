@@ -390,3 +390,17 @@ About `4–8%` faster, with one run of the new rule. The same engine varied by `
 The GPU stops `28` times per step so the CPU can look up the experts. It was idle for about `7%` of the writing time. Skipping the stop when all ten experts are in RAM cannot help: none of `195` single-token steps had all its experts in RAM.
 
 Tried instead: sending each layer's mixer, which doesn't depend on the chosen experts, together with the router, so the GPU works while the CPU looks up. Switched on and off at every other step of the same run (`911` steps), the text stayed the same and a step took `1.7%` less time, no more than the measurement error. Not kept.
+
+### M17 — Fixed Texts for the Quality Check (Real 95.2B)
+
+`tools/eval_precision.py` scored our own source files, which change with every commit. It now scores the last `120` tokens of five answers written by Mistral's own servers (`tools/eval_answers.json`, token counts match theirs), plus the seven short prompts, the tool call and the compiled C code. One run takes about `90 s`.
+
+| Answer | Mean NLL |
+| --- | --- |
+| C code | `0.45351` |
+| Prose | `0.36015` |
+| Maths | `0.15119` |
+| French | `0.14790` |
+| Long (from token `2,400`) | `0.82663` |
+
+A second run of the same engine gave byte-identical logits everywhere. Its speed differed by `4%`, so this checks quality, not small speed gains.
