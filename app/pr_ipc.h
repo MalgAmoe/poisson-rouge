@@ -185,8 +185,8 @@ typedef struct {
     uint32_t        last_spec_prop;
     bool            has_vision;
     bool            gc_think;
-    uint32_t        think_budget;
-    uint32_t        max_tokens;
+    uint32_t        think_budget; /* per step, a safety net: the effort decides how long Nano thinks */
+    uint32_t        max_tokens;   /* per step, thinking included; 0 = as much as fits in the context */
     float           temp;
 
     /* Rolling telemetry sparklines */

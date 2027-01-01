@@ -1895,7 +1895,9 @@ static void handle_generate(PrServer *s, Client *c, const JsonCmd *cmd) {
     s->seed = g.seed;
     s->active_client = NULL;
 
-    uint32_t think_gc_evicted = (cmd->gc_think && !failed) ? evict_thinking(&g) : 0u;
+    /* Before a tool call the thinking holds the plan for the next step: the client removes it with the results */
+    bool calls_tool = g.chan == CHAN_TOOL;
+    uint32_t think_gc_evicted = (cmd->gc_think && !failed && !calls_tool) ? evict_thinking(&g) : 0u;
     emit_leftover_bytes(s, c, cmd->req_id_raw, g.chan, &g.u8);
     send_generate_done(&g, think_gc_evicted);
 }

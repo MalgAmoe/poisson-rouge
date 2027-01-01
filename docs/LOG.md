@@ -420,3 +420,13 @@ Recorded for `2,393` tokens of the answers in `tools/eval_answers.json`: `15%` o
 | `95%` | `92.0%` |
 
 - **Skip the zeros in the calculation.** Ten experts take `0.39–0.83 ms` on the GPU in `make test-kernels`, at best about `11 ms` per token for all `28` layers. Skipping `85%` of the second half could save at most `3–5 ms` of a step of about `74 ms`, so `4–6%`. That is before the cost of gathering scattered neurons, and the experts file (`44.6 GiB`) would have to be rewritten in another order. Not built.
+
+### M19 — Nano Keeps Its Thinking While a Task Runs (Real 95.2B)
+
+In a real cleanup task Nano took `66` steps and `8` compactions without editing a file. `28` of its `66` thoughts were cut off at our limit of `512` tokens, often in the middle of the plan, and every thought was removed from the context before the next step. Mistral's own format keeps the thinking, and High and Max never had room to work.
+
+- Thinking before a tool call now stays until the reply is done and is then removed with the tool results.
+- The limit on thinking is `8,192` tokens per step, at most half of the free context. It only catches a Nano that repeats itself; the effort level decides the rest.
+- The limit of `2,560` tokens per step is gone: a step may use all the room there is.
+
+Same small task before and after (`4` duplicate files, `9` links, a manifest and checksums to update), one run each: both did everything right in `10` steps. Before: done after `185 s`, `1,070` tokens of thinking. After: all edits done and verified, stopped at the `200 s` limit during a last check, `1,058` tokens of thinking. No thought came near `512` tokens and nothing was compacted, so this shows that nothing broke, not that long tasks go better.

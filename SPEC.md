@@ -74,7 +74,7 @@ Verified from upstream [docs/params.json](docs/params.json) (`60,861` tensors; o
 
 ### Memory Politeness & Native NDJSON Engine Server
 - **Startup Mach VM Admission Guard** (`pr_vm_available_bytes`) clamps initial `--chunks` to preserve `>= 3 GiB` OS headroom; **elastic growth** expands `+1` chunk when `OS pressure == 1`; `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` hard-releases coldest chunks in `5 ms` on `WARN`/`CRITICAL`.
-- **[src/server.c](src/server.c) & [tools/pr_client.py](tools/pr_client.py)**: Native stateful NDJSON protocol over `--serve-sock <path>` (`AF_UNIX` daemon, default `--max-seq 32768`) and `--serve-stdio`: delta-only `append`, `tokenize`, `append_image`, native Tekken `think`/`content`/`tool` token classification with split-UTF-8 buffering, native `think_budget` + automatic post-turn `gc_think` KV eviction, explicit `.prckpt` `checkpoint`/`restore`, `kv_evict`, `subscribe` event fan-out, and non-blocking `poll()` `cancel`.
+- **[src/server.c](src/server.c) & [tools/pr_client.py](tools/pr_client.py)**: Native stateful NDJSON protocol over `--serve-sock <path>` (`AF_UNIX` daemon, default `--max-seq 32768`) and `--serve-stdio`: delta-only `append`, `tokenize`, `append_image`, native Tekken `think`/`content`/`tool` token classification with split-UTF-8 buffering, native `think_budget` + automatic `gc_think` KV eviction when a reply ends (thinking before a tool call stays; the app removes it together with the tool results), explicit `.prckpt` `checkpoint`/`restore`, `kv_evict`, `subscribe` event fan-out, and non-blocking `poll()` `cancel`.
 
 ---
 

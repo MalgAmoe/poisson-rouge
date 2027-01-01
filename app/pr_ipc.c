@@ -38,6 +38,7 @@
 #define PR_COMPACT_SOFT_PCT    80u /* before a message */
 #define PR_COMPACT_TASK_PCT    84u /* during a task */
 #define PR_MAX_AGENT_STEPS     100
+#define PR_MAX_THINK_TOKENS    8192  /* per step: ends the thinking if Nano gets stuck repeating itself */
 
 /* ---------- Growable String ---------- */
 
@@ -2360,9 +2361,11 @@ static StepResult append_tool_results(PrIpc *ipc, AgentTurn *t, const PrToolCall
 /* Generate once. Returns the number of tool calls Nano made; 0 ends the turn. */
 static int generate_step(PrIpc *ipc, const AgentTurn *t, int step, PrToolCall *calls) {
     pthread_mutex_lock(&ipc->mu);
-    /* Reserve headroom so final answer / save_memory never truncates at 32K */
     uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
     uint32_t room = (mseq > ipc->pos + 64u) ? (mseq - ipc->pos - 64u) : 64u;
+    if (t->max_toks > 0 && t->max_toks < room) room = t->max_toks;
+    /* Leave at least half for the answer or the tool call */
+    uint32_t think = t->think_budget < room / 2u ? t->think_budget : room / 2u;
     PrTurn *at = reply_turn_locked(ipc);
     if (at) {
         pr_str_clear(&at->streaming_tools);
@@ -2372,7 +2375,7 @@ static int generate_step(PrIpc *ipc, const AgentTurn *t, int step, PrToolCall *c
     }
     pthread_mutex_unlock(&ipc->mu);
 
-    if (!rpc_generate(ipc, t->max_toks < room ? t->max_toks : room, t->think_budget, t->temp, t->gc_think)) return 0;
+    if (!rpc_generate(ipc, room, think, t->temp, t->gc_think)) return 0;
     if (ipc_is_cancelled_cb(ipc) || !t->use_tools) return 0;
 
     /* Check if model emitted [TOOL_CALLS] */
@@ -2569,8 +2572,7 @@ void pr_ipc_init(PrIpc *ipc, PrPlatform *plat, const char *sock_path, const char
     ipc->gc_tools = true;
     ipc->tools_enabled = true;
     ipc->ctx_with_tools = true;
-    ipc->think_budget = 512;
-    ipc->max_tokens = 2560;
+    ipc->think_budget = PR_MAX_THINK_TOKENS;
     ipc->temp = 0.25f;
     strncpy(ipc->sock_path, sock_path ? sock_path : "/tmp/poisson-rouge.sock", sizeof(ipc->sock_path) - 1);
     strncpy(ipc->effort, "low", sizeof(ipc->effort) - 1);

@@ -74,6 +74,9 @@ typedef struct {
     bool            saw_question; /* context ended with a complete user message */
     bool            repeated_effort; /* some reply had the same effort written twice in a row */
     bool            open_result;  /* some reply started inside a tool result */
+    bool            thinks;       /* think before every reply and tool call */
+    int             saw_thoughts; /* earlier thoughts in the context at the last reply */
+    bool            bad_limits;   /* some reply got less room than there was, or none left after thinking */
 } Fake;
 
 static Fake F;
@@ -264,6 +267,15 @@ static bool handle(char *line, FILE *rf, size_t cap) {
             for (uint32_t i = 0; i < F.n; i++) F.saw_memory += strstr(text_of(F.ctx[i]), "[Loaded memory: facts]") != NULL;
             F.saw_new_memory = ctx_has("[Loaded memory: facts]\\nnew memory text");
             F.saw_question = F.n > 0 && F.ctx[F.n - 1] == T_INST_END;
+            F.saw_thoughts = 0;
+            for (uint32_t i = 0; i < F.n; i++) F.saw_thoughts += strcmp(text_of(F.ctx[i]), "<thought>") == 0;
+            uint32_t room = F.max_seq > F.n + 64u ? F.max_seq - F.n - 64u : 64u;
+            if (num(line, "\"max_tokens\":") != room || num(line, "\"think_budget\":") > room / 2u) F.bad_limits = true;
+            if (F.thinks) {
+                reply_line("{\"ev\":\"tok\",\"id\":9,\"cls\":\"think\",\"s\":\"thought\"}\n");
+                /* Like the real engine: gc_think removes it at the end, unless the reply calls a tool */
+                if (F.tool_calls[0] || !strstr(line, "\"gc_think\":true")) F.ctx[F.n++] = intern("<thought>");
+            }
         }
         if (!compacting && F.tool_calls[0]) {
             snprintf(out, sizeof(out), "{\"ev\":\"tok\",\"id\":9,\"cls\":\"tool\",\"s\":\"%s\"}\n", F.tool_calls);
@@ -813,6 +825,25 @@ static void s_compact_keeps_result(void) {
     pthread_mutex_unlock(&F.mu);
     if (n_compactions() != 1) fail("compactions", "another number", "1");
 }
+static void s_thinking_during_task(void) {
+    pthread_mutex_lock(&F.mu);
+    F.thinks = true;
+    snprintf(F.tool_calls, sizeof(F.tool_calls), "[TOOL_CALLS]list_memories[ARGS]{}");
+    F.more_tool_calls = 2;
+    pthread_mutex_unlock(&F.mu);
+    ask("msg-A3"); /* three tool calls, then the reply */
+    if (F.saw_thoughts != 3) fail("thoughts at the last step", "some missing", "all 3");
+    ask("msg-A4"); /* the next reply still sees the results, with the thinking between them */
+    if (F.saw_thoughts != 3) fail("thoughts with the results", "some missing", "all 3");
+    expect("msg-A5", "A1 A2 A3 A4 A5");
+    if (F.saw_thoughts != 0) fail("thoughts after the results are removed", "still there", "none");
+    expect("msg-A6", "A1 A2 A3 A4 A5 A6");
+}
+static void s_think_room(void) {
+    F.thinks = true;
+    set_max_seq(4096, 0); /* less room than the usual limit on thinking */
+    expect("msg-A3", "A1 A2 A3");
+}
 static void s_memory_undone(void)    { load_facts(); break_next("append", 1, F_BREAK); compact(); expect_memory("msg-A4", "A1 A2 A3 A4", 1); toggle_memory(); expect_memory("msg-A5", "A1 A2 A3 A4 A5", 0); }
 static void s_memory_too_long(void)  { write_memory("memory text"); toggle_memory(); break_next("append", 0, F_REJECT); ask("msg-A3"); expect_memory("msg-A4", "A1 A2 A4", 1); }
 static void s_memory_stop(void)      { write_memory("memory text"); toggle_memory(); break_next("append", 0, F_WAIT_FOR_STOP); send_msg("msg-A3"); stop_when_engine_waits(); expect_memory("msg-A4", "A1 A2 A3 A4", 1); }
@@ -980,6 +1011,8 @@ static const struct { const char *name; void (*run)(void); } SCENARIOS[] = {
     { "loaded memory and compaction", s_memory_compact },
     { "memory loaded just before a compaction", s_memory_queued },
     { "no room for a loaded memory", s_memory_no_room },
+    { "thinking stays while tools run", s_thinking_during_task },
+    { "room to answer after thinking", s_think_room },
     { "loaded memory and a compaction that was undone", s_memory_undone },
     { "message with a new memory too long", s_memory_too_long },
     { "stop while Nano reads a new memory", s_memory_stop },
@@ -1029,6 +1062,8 @@ int main(int argc, char **argv) {
         F.max_seq = 65536;
         F.open_result = false;
         F.repeated_effort = false;
+        F.thinks = false;
+        F.bad_limits = false;
         atomic_store(&F.quit, false);
         pthread_create(&F.th, NULL, fake_main, NULL);
 
@@ -1040,6 +1075,7 @@ int main(int argc, char **argv) {
         SCENARIOS[i].run();
         quit_app();
         if (F.open_result) fail("tool result", "left open", "closed");
+        if (F.bad_limits) fail("limits for a reply", "wrong", "all the room, at most half for thinking");
         if (F.repeated_effort) fail("effort", "written again unchanged", "written once");
 
         /* One last connection lets accept() return */
