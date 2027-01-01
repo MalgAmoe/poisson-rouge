@@ -35,6 +35,7 @@
 #define TOK_MODEL_SETTINGS     36u
 #define TOK_MODEL_SETTINGS_END 37u
 
+#define PR_TEMPERATURE         1.0   /* what Mistral recommends for this model, with the engine's min_p of 0.005 */
 #define PR_WARN_CTX_PCT        70u
 #define PR_COMPACT_SOFT_PCT    80u /* before a message */
 #define PR_COMPACT_TASK_PCT    84u /* during a task */
@@ -784,18 +785,18 @@ static bool rpc_append_ids(PrIpc *ipc, const uint32_t *ids, size_t n_ids, bool r
 }
 
 static bool rpc_generate_ex(PrIpc *ipc, uint32_t max_toks, uint32_t think_budget,
-                            float temp, bool gc_think, uint32_t extra_stop_id) {
+                            bool gc_think, uint32_t extra_stop_id) {
     char cmd[320];
     int n;
     if (extra_stop_id > 0) {
         n = snprintf(cmd, sizeof(cmd),
                      "{\"op\":\"generate\",\"max_tokens\":%u,\"temp\":%.3f,\"think_budget\":%u,"
                      "\"gc_think\":%s,\"stop_ids\":[%u]}\n",
-                     max_toks, (double)temp, think_budget, gc_think ? "true" : "false", extra_stop_id);
+                     max_toks, PR_TEMPERATURE, think_budget, gc_think ? "true" : "false", extra_stop_id);
     } else {
         n = snprintf(cmd, sizeof(cmd),
                      "{\"op\":\"generate\",\"max_tokens\":%u,\"temp\":%.3f,\"think_budget\":%u,\"gc_think\":%s}\n",
-                     max_toks, (double)temp, think_budget, gc_think ? "true" : "false");
+                     max_toks, PR_TEMPERATURE, think_budget, gc_think ? "true" : "false");
     }
     PrStr resp = {0};
     bool ok = ipc_rpc_call(ipc, cmd, (size_t)n, "done", NULL, &resp);
@@ -803,8 +804,8 @@ static bool rpc_generate_ex(PrIpc *ipc, uint32_t max_toks, uint32_t think_budget
     return ok;
 }
 
-static bool rpc_generate(PrIpc *ipc, uint32_t max_toks, uint32_t think_budget, float temp, bool gc_think) {
-    return rpc_generate_ex(ipc, max_toks, think_budget, temp, gc_think, 0u);
+static bool rpc_generate(PrIpc *ipc, uint32_t max_toks, uint32_t think_budget, bool gc_think) {
+    return rpc_generate_ex(ipc, max_toks, think_budget, gc_think, 0u);
 }
 
 static bool rpc_kv_evict(PrIpc *ipc, uint32_t start, uint32_t end, uint32_t *out_evicted) {
@@ -1809,7 +1810,7 @@ static bool generate_summary(PrIpc *ipc, bool allow_mem_capture, PrStr *summary)
         uint32_t th_cap = sum_cap / 4u;
         pthread_mutex_unlock(&ipc->mu);
 
-        ok = rpc_generate_ex(ipc, sum_cap, th_cap, 0.15f, true, TOK_TOOL_CALLS);
+        ok = rpc_generate_ex(ipc, sum_cap, th_cap, true, TOK_TOOL_CALLS);
 
         pthread_mutex_lock(&ipc->mu);
         ipc->compact_capturing = false;
@@ -2055,7 +2056,6 @@ typedef struct {
     /* Settings, fixed when the message is sent */
     uint32_t max_toks;
     uint32_t think_budget;
-    float    temp;
     bool     gc_think;
     bool     use_tools;
     bool     gc_tools;
@@ -2177,7 +2177,6 @@ static bool send_user_message(PrIpc *ipc, AgentTurn *t, const char *user_msg,
     const char *new_effort = strcmp(effort, ipc->ctx_effort) != 0 ? effort : "";
     t->max_toks = ipc->max_tokens;
     t->think_budget = ipc->think_budget;
-    t->temp = ipc->temp;
     t->gc_think = ipc->gc_think;
     t->use_tools = ipc->tools_enabled;
     t->gc_tools = ipc->gc_tools;
@@ -2729,7 +2728,7 @@ static bool generate_step(PrIpc *ipc, AgentTurn *t, int step) {
     }
     pthread_mutex_unlock(&ipc->mu);
 
-    if (!rpc_generate(ipc, room, think, t->temp, t->gc_think)) return false;
+    if (!rpc_generate(ipc, room, think, t->gc_think)) return false;
     if (ipc_is_cancelled_cb(ipc) || !t->use_tools) return false;
 
     /* Check if model emitted [TOOL_CALLS] */
@@ -2962,7 +2961,6 @@ void pr_ipc_init(PrIpc *ipc, PrPlatform *plat, const char *sock_path, const char
     ipc->tools_enabled = true;
     ipc->ctx_with_tools = true;
     ipc->think_budget = PR_MAX_THINK_TOKENS;
-    ipc->temp = 0.25f;
     strncpy(ipc->sock_path, sock_path ? sock_path : "/tmp/poisson-rouge.sock", sizeof(ipc->sock_path) - 1);
     strncpy(ipc->effort, "low", sizeof(ipc->effort) - 1);
 

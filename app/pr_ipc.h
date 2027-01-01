@@ -199,7 +199,6 @@ typedef struct {
     bool            gc_think;
     uint32_t        think_budget; /* per step, a safety net: the effort decides how long Nano thinks */
     uint32_t        max_tokens;   /* per step, thinking included; 0 = as much as fits in the context */
-    float           temp;
 
     /* Rolling telemetry sparklines */
     float           spark_tok_s[PR_SPARK_LEN];
