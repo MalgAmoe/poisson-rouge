@@ -914,11 +914,6 @@ void pr_tools_build_system_prompt(const PrTools *t, bool with_tools, PrBuf *out)
             "- Explore files directly with your tools. If an earlier tool output was removed or truncated, call read_tool_output(id), re-read/re-run, or state that it was not verified.\n"
             "- For large files (>24 KB — code, transcripts, logs, CSV, JSON), call file_map(path) FIRST to get an instant structural map, then use grep(pattern, path, context=1, start_line=...) or targeted read_file(path, start_line, end_line) instead of reading sequentially from line 1. Use run_python for bulk aggregation/parsing.\n"
         );
-        if (!t->read_only_mode) {
-            pr_buf_puts(out,
-                "- For code edits, prefer edit_file with exact unique old->new (or [upto] between unique start/end lines for larger spans), and verify builds/tests with bash.\n"
-            );
-        }
         pr_buf_puts(out,
             "- Memory (save_memory, load_memory, unload_memory, list_memories) is your operational context across runs (stored in app data, NOT workspace files, always available even in read-only mode): put substantive facts, counts, decisions, and next steps directly inside memories — not just links to workspace files (you do not see the content of linked files). Before re-exploring this workspace, check the list of saved memories in the chat and call load_memory(name) for any relevant entry (its text then stays in this chat, also after compaction, until you call unload_memory).\n"
         );
