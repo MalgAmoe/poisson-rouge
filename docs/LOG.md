@@ -444,3 +444,27 @@ In the same failed cleanup task ([M19](#m19--nano-keeps-its-thinking-while-a-tas
 - **Bug fixed later:** the app crashed at a second compaction in the same task. Steps kept by the first one shared their memory with newer steps. The tests had only compacted once with steps to keep.
 
 One real run with a small context (`20,480`), reading four reports and then changing `8` links: compacted once in the middle. The summary listed the changes still to do with line numbers and both paths. Nano went on at the exact line where it was, read nothing twice, and saved its findings when told. It had not started the edits when the run was stopped at `330 s`.
+
+### M21 — Where One Step's Time Goes, and Two Fixes (Real 95.2B)
+
+GPU timestamps around every stage, in a temporary copy of the engine. The most common step (two tokens, `56` chunks), in ms:
+
+| Part | Before | After |
+| --- | --- | --- |
+| Fixed weights | `22.9` | `22.2` |
+| Experts | `23.0` | `21.2` |
+| GPU waits for the SSD | `11.9` | `10.5` |
+| GPU waits for the CPU to prepare the next part | `11.1` | `8.6` |
+| Output layer | `6.5` | `6.6` |
+| Choosing the experts | `5.8` | `1.0` |
+| Work sent, GPU not started | `3.6` | `3.8` |
+| Everything else | `3.6` | `4.2` |
+
+- **Jobs side by side.** The code sent all experts of a layer without barriers so they could run together, but the encoder was in Metal's default mode, which runs jobs one after another. Every dependency already had its barrier, so only the mode had to change.
+- **Choosing the experts.** One GPU thread searched `512` scores ten times while `255` waited: about `0.2 ms` per layer, not the `2 us` in its comment. Now every thread counts how many scores are ahead of its own.
+
+Switched on and off between steps of one run (`655` steps): two-token steps `83.7 → 74.8 ms`, one-token steps `68.3 → 61.3 ms`. Old and new engine, same three questions, identical text: writing `15.9 → 17.4 tok/s`, reading about `8%` faster.
+
+**More RAM for experts is not worth it.** Before the fixes: `40` chunks `15.5 tok/s`, `56` chunks `15.8` and `16.1`, `70` chunks `16.2`. The last `3.5 GB` bring `1–2%`, less than two equal runs differ.
+
+Still open: the first half of the experts reads memory at `61 GB/s` when several tokens run together, the second half at `91`, and a single token at about `117`.

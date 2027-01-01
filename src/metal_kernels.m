@@ -412,6 +412,12 @@ bool pr_krun_fp8_matvec(PrKernelCtx *k, PrMetalBuf *W_mxfp8, uint64_t W_offset, 
 
 /* ---------- Batched Command Buffer API (for 44-Block Model Forward) ---------- */
 
+/* Dispatches run side by side: one that needs the result of an earlier one must come after
+ * pr_batch_barrier(). */
+static id<MTLComputeCommandEncoder> new_encoder(id<MTLCommandBuffer> cb) {
+    return [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+}
+
 PrCmdBatch *pr_batch_begin(PrKernelCtx *k) {
     if (!k) return NULL;
     PrCmdBatch *b = calloc(1, sizeof(PrCmdBatch));
@@ -419,7 +425,7 @@ PrCmdBatch *pr_batch_begin(PrKernelCtx *k) {
     b->k = k;
     @autoreleasepool {
         b->cb = [k->queue commandBuffer];
-        b->enc = [b->cb computeCommandEncoder];
+        b->enc = new_encoder(b->cb);
     }
     if (!b->cb || !b->enc) {
         free(b);
@@ -443,7 +449,7 @@ void pr_batch_wait_event(PrCmdBatch *b, PrMetalEvent *ev, uint64_t wait_val) {
             b->enc = nil;
         }
         [b->cb encodeWaitForEvent:sev value:wait_val];
-        b->enc = [b->cb computeCommandEncoder];
+        b->enc = new_encoder(b->cb);
     }
 }
 

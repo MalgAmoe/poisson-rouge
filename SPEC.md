@@ -57,6 +57,7 @@ Verified from upstream [docs/params.json](docs/params.json) (`60,861` tensors; o
 ## 4. Execution Pipeline (`src/model.c`, `shaders/nemochonk_kernels.metal`)
 
 ### Single-Token Decode (`B = 1`)
+- **Jobs Side by Side**: GPU jobs in a batch run concurrently (`new_encoder` in `src/metal_kernels.m`). A job that needs an earlier result must come after `pr_batch_barrier`.
 - **29-CB Fused Pipeline**: Keeps one `MTLCommandBuffer` open across `CB2(L) + standalone blocks + CB1(L+1)`. Each paired MoE block runs pre-mixer router + latent down-proj → CPU reads top-10 IDs & launches async `MTLIO` misses → GPU runs GDP/SparseMQA mixer + shared expert concurrently → `MTLSharedEvent` wait only on misses → native MXFP4 `w1`/`w2` → `up_proj` + WideResidual write.
 - **128K Decode Top-K**: Single-token 4-pass 8-bit radix histogram (`dsa_topk_select`, `1.05 KiB` TG RAM, `N ≤ 2048` identity early exit) runs in `~0.35 ms` at `128K` and writes positions in a fixed order, so long prompts repeat bit for bit.
 

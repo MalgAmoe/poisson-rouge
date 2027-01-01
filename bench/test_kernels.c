@@ -252,6 +252,35 @@ static void test_router(PrKernelCtx *kctx, bool *all_ok) {
     compare_vec(ids_ok ? "MoE Router Top-10 (IDs exact)" : "MoE Router Top-10 (ID MISMATCH!)",
                 (const float *)pr_kbuf_ptr(out_w), ref_w, K, 1e-5, gpu_ms, 0.0, all_ok);
 
+    /* Many equal scores, three tokens at once: the lower ID goes first */
+    enum { B = 3 };
+    PrMetalBuf *tie_logits = pr_kbuf_alloc(kctx, B * N * sizeof(float), false);
+    PrMetalBuf *tie_ids    = pr_kbuf_alloc(kctx, B * K * sizeof(uint32_t), false);
+    PrMetalBuf *tie_w      = pr_kbuf_alloc(kctx, B * K * sizeof(float), false);
+    float *tp = (float *)pr_kbuf_ptr(tie_logits);
+    memset(bp, 0, N * sizeof(float));
+    for (uint32_t i = 0; i < B * N; i++) tp[i] = floorf(rand_f(&rng, -3.0f, 3.0f)) + (i % 97u == 0u ? 4.0f : 0.0f);
+    PrCmdBatch *cb = pr_batch_begin(kctx);
+    pr_enc_router_topk_batch(cb, tie_logits, 0, biases, 0, B, &args, tie_ids, 0, tie_w, 0);
+    bool ties_ok = pr_batch_commit(cb, true, NULL);
+    for (uint32_t t = 0; t < B; t++) {
+        const uint32_t *ids = (const uint32_t *)pr_kbuf_ptr(tie_ids) + t * K;
+        bool used[PR_EXPERTS_PER_LAYER] = {0};
+        for (uint32_t k = 0; k < K; k++) {
+            uint32_t best = N;
+            for (uint32_t i = 0; i < N; i++) {
+                if (!used[i] && (best == N || tp[t * N + i] > tp[t * N + best])) best = i;
+            }
+            used[best] = true;
+            if (ids[k] != best) ties_ok = false;
+        }
+    }
+    printf("  [%s] MoE Router Top-10, equal scores, 3 tokens\n", ties_ok ? "PASS" : "FAIL");
+    if (!ties_ok) *all_ok = false;
+    pr_kbuf_free(tie_w);
+    pr_kbuf_free(tie_ids);
+    pr_kbuf_free(tie_logits);
+
     pr_kbuf_free(out_w);
     pr_kbuf_free(out_id);
     pr_kbuf_free(biases);

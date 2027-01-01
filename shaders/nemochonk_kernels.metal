@@ -176,6 +176,39 @@ kernel void mxfp4_latent_moe_w2_reduce(
  * 3. MoE Router Top-K (NORMALIZED_SIGMOID + router_biases + routed_scale)
  *    Grid: (1, 1, 1), TG: (256, 1, 1)
  * ============================================================================ */
+static inline void router_topk(const device float *logits, const device float *biases, constant PrRouterArgs &args,
+                               device uint32_t *out_ids, device float *out_weights,
+                               threadgroup float *s_sig, threadgroup float *s_sel, threadgroup float *s_top,
+                               uint tid) {
+    for (uint i = tid; i < args.num_experts; i += 256u) {
+        float sig = 1.0f / (1.0f + exp(-logits[i]));
+        s_sig[i] = sig;
+        s_sel[i] = sig + biases[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    /* An expert's place is the number of experts ahead of it. Equal scores: the lower ID goes first. */
+    for (uint i = tid; i < args.num_experts; i += 256u) {
+        float v = s_sel[i];
+        uint place = 0u;
+        for (uint j = 0u; j < args.num_experts; j++) {
+            place += uint(s_sel[j] > v || (s_sel[j] == v && j < i));
+        }
+        if (place < args.top_k) {
+            out_ids[place] = i;
+            s_top[place] = s_sig[i];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float w_sum = 0.0f;
+        for (uint k = 0u; k < args.top_k; k++) w_sum += s_top[k];
+        float inv_sum = (w_sum > 0.0f) ? (args.routed_scale / w_sum) : 0.0f;
+        for (uint k = 0u; k < args.top_k; k++) out_weights[k] = s_top[k] * inv_sum;
+    }
+}
+
 kernel void moe_router_topk_sigmoid(
     const device float        *logits      [[buffer(0)]],
     const device float        *biases      [[buffer(1)]],
@@ -186,38 +219,8 @@ kernel void moe_router_topk_sigmoid(
 ) {
     threadgroup float s_sig[PR_EXPERTS_PER_LAYER];
     threadgroup float s_sel[PR_EXPERTS_PER_LAYER];
-
-    for (uint i = tid; i < args.num_experts; i += 256u) {
-        float sig = 1.0f / (1.0f + exp(-logits[i]));
-        s_sig[i] = sig;
-        s_sel[i] = sig + biases[i];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    /* Single-thread exact deterministic top-K over 512 elements (~2 us on M5) */
-    if (tid == 0u) {
-        float w_sum = 0.0f;
-        for (uint k = 0u; k < args.top_k; k++) {
-            float best_val = -1e30f;
-            uint  best_idx = 0u;
-            for (uint i = 0u; i < args.num_experts; i++) {
-                float v = s_sel[i];
-                if (v > best_val) {
-                    best_val = v;
-                    best_idx = i;
-                }
-            }
-            s_sel[best_idx] = -1e30f;
-            out_ids[k] = best_idx;
-            float w = s_sig[best_idx];
-            out_weights[k] = w;
-            w_sum += w;
-        }
-        float inv_sum = (w_sum > 0.0f) ? (args.routed_scale / w_sum) : 0.0f;
-        for (uint k = 0u; k < args.top_k; k++) {
-            out_weights[k] *= inv_sum;
-        }
-    }
+    threadgroup float s_top[PR_ACTIVE_EXPERTS_PER_TOK];
+    router_topk(logits, biases, args, out_ids, out_weights, s_sig, s_sel, s_top, tid);
 }
 
 /* ============================================================================
@@ -1268,37 +1271,12 @@ kernel void moe_router_topk_sigmoid_batch(
     uint                       tid         [[thread_index_in_threadgroup]]
 ) {
     const uint t = tg_id.y;
-    const device float    *lt = logits      + (uint64_t)t * args.num_experts;
-    device       uint32_t *it = out_ids     + (uint64_t)t * args.top_k;
-    device       float    *wt = out_weights + (uint64_t)t * args.top_k;
-
     threadgroup float s_sig[PR_EXPERTS_PER_LAYER];
     threadgroup float s_sel[PR_EXPERTS_PER_LAYER];
-    for (uint i = tid; i < args.num_experts; i += 256u) {
-        float sig = 1.0f / (1.0f + exp(-lt[i]));
-        s_sig[i] = sig;
-        s_sel[i] = sig + biases[i];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (tid == 0u) {
-        float w_sum = 0.0f;
-        for (uint k = 0u; k < args.top_k; k++) {
-            float best_val = -1e30f;
-            uint  best_idx = 0u;
-            for (uint i = 0u; i < args.num_experts; i++) {
-                float v = s_sel[i];
-                if (v > best_val) { best_val = v; best_idx = i; }
-            }
-            s_sel[best_idx] = -1e30f;
-            it[k] = best_idx;
-            float w = s_sig[best_idx];
-            wt[k] = w;
-            w_sum += w;
-        }
-        float inv_sum = (w_sum > 0.0f) ? (args.routed_scale / w_sum) : 0.0f;
-        for (uint k = 0u; k < args.top_k; k++) wt[k] *= inv_sum;
-    }
+    threadgroup float s_top[PR_ACTIVE_EXPERTS_PER_TOK];
+    router_topk(logits + (uint64_t)t * args.num_experts, biases, args,
+                out_ids + (uint64_t)t * args.top_k, out_weights + (uint64_t)t * args.top_k,
+                s_sig, s_sel, s_top, tid);
 }
 
 constant bool kGdpSaveHist [[function_constant(0)]];
