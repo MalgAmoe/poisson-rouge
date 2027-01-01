@@ -74,12 +74,13 @@ typedef struct {
     bool            saw_new_memory; /* its text after an edit */
     uint32_t        max_seq;
     bool            forgetful;   /* summaries say nothing useful */
-    char            tool_calls[256]; /* what the next reply asks for, JSON-escaped */
+    char            tool_calls[1200]; /* what the next reply asks for, JSON-escaped */
     int             more_tool_calls; /* ask for the same again this many times */
     bool            saw_question; /* context ended with a complete user message */
     bool            repeated_effort; /* some reply had the same effort written twice in a row */
     bool            open_result;  /* some reply started inside a tool result */
     bool            thinks;       /* think before every reply and tool call */
+    bool            saw_result;   /* any tool result */
     bool            slow;         /* replies take 0.4 s and end with cache counts */
     int             saw_thoughts; /* earlier thoughts in the context at the last reply */
     int             notices_told;   /* compactions after Nano was told to save what it needs */
@@ -283,6 +284,8 @@ static bool handle(char *line, FILE *rf, size_t cap) {
             F.saw_new_memory = ctx_has("[Loaded memory: facts]\\nnew memory text");
             F.saw_question = F.n > 0 && F.ctx[F.n - 1] == T_INST_END;
             F.saw_notice = ctx_has("[Context notice:");
+            F.saw_result = false;
+            for (uint32_t i = 0; i < F.n; i++) F.saw_result |= F.ctx[i] == T_TOOL_RES;
             if (F.just_compacted && F.saw_notice) F.old_notice = true;
             for (uint32_t i = 1; i < F.n; i++)
                 if (F.ctx[i] == T_TOOL_RES && F.ctx[i - 1] != T_EOS && F.ctx[i - 1] != T_TOOL_RES_END) F.no_end_mark = true;
@@ -872,12 +875,13 @@ static void s_thinking_during_task(void) {
 #define READ_BIG "[TOOL_CALLS]read_file[ARGS]{\\\"path\\\":\\\"big.md\\\"}"
 /* A task that reads the same file again and again in a context of 20,000 tokens: notice from 14,000,
  * compaction from 16,800, and up to 17,500 there is room to save something */
-static void read_big(const char *size, const char *calls, int again) {
+static void read_big_for(const char *message, const char *size, const char *calls, int again) {
     write_vault_file("big.md", size);
     set_engine_size(20000);
     use_tools(calls, again);
-    ask("msg-A3");
+    ask(message);
 }
+static void read_big(const char *size, const char *calls, int again) { read_big_for("msg-A3", size, calls, again); }
 static void s_compact_keeps_steps(void) {
     /* Steps of 505 tokens: a fifth of the context holds 7 of them, thinking included */
     F.thinks = true;
@@ -935,6 +939,49 @@ static void s_long_trace(void) {
     open_chat(A);
     t = &g_ipc->turns[g_ipc->n_turns - 1];
     if (t->n_tool_execs != 273 || t->n_trace < 273) fail("calls after opening the chat", "some missing", "all 273");
+}
+static void s_results_stay(void) {
+    /* 15,000 tokens of results are less than a quarter of this context: the next reply still sees them */
+    write_vault_file("big.md", "WEIGHS 5000\n");
+    use_tools("[TOOL_CALLS]read_file[ARGS]{\\\"path\\\":\\\"big.md\\\"}", 2);
+    ask("msg-A3");
+    ask("msg-A4");
+    if (!F.saw_result) fail("results at the next message", "removed", "still there");
+    expect("msg-A5", "A1 A2 A3 A4 A5");
+    if (F.saw_result) fail("results one message later", "still there", "removed");
+}
+static void s_many_calls(void) {
+    char calls[1200] = "";
+    for (int i = 0; i < 20; i++) strcat(calls, "[TOOL_CALLS]list_memories[ARGS]{}");
+    use_tools(calls, 0);
+    ask("msg-A3");
+    int results = 0;
+    for (uint32_t i = 0; i < F.n; i++) results += F.ctx[i] == T_TOOL_RES;
+    if (results != 20) fail("results of 20 calls in one step", "some missing", "20");
+}
+static void s_step_limit(void) {
+    use_tools("[TOOL_CALLS]list_memories[ARGS]{}", 200);
+    ask("msg-A3");
+    if (!strstr(g_ipc->turns[g_ipc->n_turns - 1].text.data, "Stopped after 100 steps")) fail("step limit", "not mentioned", "mentioned");
+    F.tool_calls[0] = '\0';
+    expect("msg-A4", "A1 A2 A3 A4");
+}
+static void s_long_message(void) {
+    /* The message Nano works on survives a compaction whole, or says that it was cut */
+    char *text = malloc(40100);
+    if (!text) return;
+    memset(text, 'x', 40000);
+    strcpy(text + 9000, " end-of-task");
+    memcpy(text, "msg-A3 ", 7);
+    read_big_for(text, "WEIGHS 3000\n", READ_BIG READ_BIG READ_BIG, 1);
+    if (n_compactions() != 1) fail("compactions", "another number", "1");
+    if (!ctx_has("end-of-task")) fail("end of the message", "cut", "whole");
+    memset(text, 'x', 40000);
+    strcpy(text + 40000, " end-of-task");
+    memcpy(text, "msg-A4 ", 7);
+    read_big_for(text, "WEIGHS 3000\n", READ_BIG READ_BIG READ_BIG, 1);
+    if (!ctx_has("more characters")) fail("cut message", "no mark", "says so");
+    free(text);
 }
 static void s_think_room(void) {
     F.thinks = true;
@@ -1114,6 +1161,10 @@ static const struct { const char *name; void (*run)(void); } SCENARIOS[] = {
     { "compaction again in the same task", s_compact_again },
     { "one point in the cache graph per step", s_cache_graph },
     { "every tool call of a long task", s_long_trace },
+    { "results stay for the next message", s_results_stay },
+    { "20 tool calls in one step", s_many_calls },
+    { "step limit", s_step_limit },
+    { "long message and compaction", s_long_message },
     { "told before a compaction", s_notice_then_compact },
     { "compacted after it was told", s_told_then_compact },
     { "no room to save before a compaction", s_no_room_for_notice },

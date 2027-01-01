@@ -389,6 +389,12 @@ static bool extract_json_obj(const char *s, const char *end, PrBuf *out, bool *i
     return true;
 }
 
+int pr_count_tool_calls(const char *raw) {
+    int n = 0;
+    for (const char *p = raw; p && (p = strstr(p, "[TOOL_CALLS]")) != NULL; p++) n++;
+    return n;
+}
+
 int pr_parse_tool_calls(const char *raw, PrToolCall *out, int max_calls) {
     if (!raw || !out || max_calls <= 0) return 0;
     const char *marker = "[TOOL_CALLS]";
@@ -621,8 +627,7 @@ void pr_tools_set_workspace(PrTools *t, const char *workspace_root) {
     t->last_read_next_line = 1;
     t->last_read_byte_offset = 0;
     t->last_read_mid_line = false;
-    memset(t->read_stamps, 0, sizeof(t->read_stamps));
-    t->read_stamp_next = 0;
+    t->n_read_stamps = 0;
     t->n_loaded_memories = 0;
     t->n_pending_unloads = 0;
 }
@@ -643,6 +648,9 @@ void pr_tools_destroy(PrTools *t) {
             waitpid(t->jobs[i].pid, NULL, WNOHANG);
         }
     }
+    free(t->read_stamps);
+    t->read_stamps = NULL;
+    t->n_read_stamps = t->cap_read_stamps = 0;
 }
 
 static void poll_bg_jobs(PrTools *t) {
@@ -1139,7 +1147,8 @@ static bool run_capture_argv_ex(const char *const *argv, const char *cwd, int ti
     bool pipe_eof = false;
     int status = 0;
     char tmp[4096];
-    const size_t cap_bytes = (max_line_bytes > 0) ? PR_SEARCH_PIPE_BYTES : 131072u;
+    const size_t cap_bytes = (max_line_bytes > 0) ? PR_SEARCH_PIPE_BYTES : PR_MAX_OUTPUT_BYTES;
+    size_t lost = 0;
     size_t cur_line_len = 0;
     bool line_clipped = false;
 
@@ -1149,6 +1158,7 @@ static bool run_capture_argv_ex(const char *const *argv, const char *cwd, int ti
             if (n > 0) {
                 if (max_line_bytes == 0) {
                     if (out->len < cap_bytes) pr_buf_append(out, tmp, (size_t)n);
+                    else lost += (size_t)n;
                 } else if (out->len < cap_bytes) {
                     const char *p = tmp;
                     const char *end = tmp + n;
@@ -1212,6 +1222,13 @@ static bool run_capture_argv_ex(const char *const *argv, const char *cwd, int ti
     }
     close(pfd[0]);
 
+    if (lost > 0) { /* at the start, where Nano sees it even if the rest is shortened */
+        PrBuf whole = {0};
+        pr_buf_printf(&whole, "[The output is too long to keep: the last %zu bytes of output are missing. Write it to a file instead and read parts of that.]\n", lost);
+        pr_buf_append(&whole, out->data, out->len);
+        pr_buf_free(out);
+        *out = whole;
+    }
     if (cancelled) {
         pr_buf_puts(out, "\n[cancelled]");
         if (out_exit) *out_exit = -2;
@@ -2256,8 +2273,7 @@ done:
 
 void pr_tools_clear_read_stamps(PrTools *t) {
     if (!t) return;
-    memset(t->read_stamps, 0, sizeof(t->read_stamps));
-    t->read_stamp_next = 0;
+    t->n_read_stamps = 0;
     t->last_read_rel[0] = '\0';
     t->last_read_next_line = 0;
     t->last_read_byte_offset = 0;
@@ -2268,17 +2284,16 @@ static void record_read_stamp(PrTools *t, const char *abs_p) {
     if (!t || !abs_p || !abs_p[0]) return;
     struct stat st;
     if (stat(abs_p, &st) != 0 || !S_ISREG(st.st_mode)) return;
-    int slot = -1;
-    for (int i = 0; i < PR_MAX_READ_STAMPS; i++) {
-        if (t->read_stamps[i].abs_path[0] && strcmp(t->read_stamps[i].abs_path, abs_p) == 0) {
-            slot = i;
-            break;
-        }
+    int slot = 0;
+    while (slot < t->n_read_stamps && strcmp(t->read_stamps[slot].abs_path, abs_p) != 0) slot++;
+    if (slot == t->cap_read_stamps) {
+        int cap = t->cap_read_stamps ? t->cap_read_stamps * 2 : 16;
+        PrReadStamp *ns = realloc(t->read_stamps, (size_t)cap * sizeof(*ns));
+        if (!ns) return; /* the file counts as not read: editing it is refused */
+        t->read_stamps = ns;
+        t->cap_read_stamps = cap;
     }
-    if (slot < 0) {
-        slot = t->read_stamp_next % PR_MAX_READ_STAMPS;
-        t->read_stamp_next = (t->read_stamp_next + 1) % PR_MAX_READ_STAMPS;
-    }
+    if (slot == t->n_read_stamps) t->n_read_stamps++;
     snprintf(t->read_stamps[slot].abs_path, sizeof(t->read_stamps[slot].abs_path), "%s", abs_p);
     t->read_stamps[slot].mtime_sec  = (int64_t)st.st_mtimespec.tv_sec;
     t->read_stamps[slot].mtime_nsec = (int64_t)st.st_mtimespec.tv_nsec;
@@ -2288,8 +2303,8 @@ static void record_read_stamp(PrTools *t, const char *abs_p) {
 /* Return 1 if fresh read stamp exists, 0 if no stamp, -1 if file changed since stamp */
 static int inspect_read_stamp(const PrTools *t, const char *abs_p) {
     if (!t || !abs_p || !abs_p[0]) return 0;
-    for (int i = 0; i < PR_MAX_READ_STAMPS; i++) {
-        if (t->read_stamps[i].abs_path[0] && strcmp(t->read_stamps[i].abs_path, abs_p) == 0) {
+    for (int i = 0; i < t->n_read_stamps; i++) {
+        if (strcmp(t->read_stamps[i].abs_path, abs_p) == 0) {
             struct stat st;
             if (stat(abs_p, &st) != 0) return -1;
             bool match = ((int64_t)st.st_mtimespec.tv_sec  == t->read_stamps[i].mtime_sec &&
@@ -3712,7 +3727,7 @@ static void exec_read_tool_output(PrTools *t, const char *args_json, PrToolResul
     if (end_line < start_line) end_line = start_line + 199;
     if (end_line - start_line + 1 > 220) end_line = start_line + 219;
     size_t flen = 0;
-    char *txt = read_entire_file(path, 4 * 1024 * 1024, &flen);
+    char *txt = read_entire_file(path, 0, &flen);
     if (!txt) {
         res->ok = false;
         snprintf(res->summary, sizeof(res->summary), "tool #%d not found", id);

@@ -10,12 +10,11 @@
 extern "C" {
 #endif
 
-#define PR_MAX_PARSED_CALLS  16
 #define PR_MAX_BG_JOBS       16
-#define PR_MAX_READ_STAMPS   16
 #define PR_MAX_LOADED_MEMORIES  16
 #define PR_MEMORY_MAX_BYTES      (32 * 1024) /* one memory, and all loaded memories together */
 #define PR_MAX_TOOL_CHARS    12000
+#define PR_MAX_OUTPUT_BYTES  (4u * 1024u * 1024u) /* of a command, kept for read_tool_output; Nano is told if there was more */
 #define PR_MAX_BATCH_CHARS   24000
 
 typedef struct {
@@ -50,6 +49,7 @@ void pr_tool_call_free(PrToolCall *tc);
 /* Parse raw `[TOOL_CALLS]...` buffer into 0..max_calls items.
  * Handles complete and partially streamed tool calls for live UI visualization. */
 int pr_parse_tool_calls(const char *raw, PrToolCall *out, int max_calls);
+int pr_count_tool_calls(const char *raw); /* never less than what pr_parse_tool_calls finds */
 
 /* Background bash job (survives /compact) */
 typedef struct {
@@ -119,9 +119,10 @@ typedef struct PrTools {
     size_t      last_read_byte_offset;
     bool        last_read_mid_line;
 
-    /* Recent read file stamps (blocks stale edit_file if user edited file in parallel) */
-    PrReadStamp read_stamps[PR_MAX_READ_STAMPS];
-    int         read_stamp_next;
+    /* The files read in this chat (blocks stale edit_file if user edited file in parallel) */
+    PrReadStamp *read_stamps;
+    int          n_read_stamps;
+    int          cap_read_stamps;
 
     /* Memories loaded in this chat */
     PrLoadedMemory loaded_memories[PR_MAX_LOADED_MEMORIES];

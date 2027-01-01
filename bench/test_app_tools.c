@@ -1246,6 +1246,39 @@ int main(void) {
         exec_helper(&tools, "edit_file", "{\"path\":\"run.sh\",\"old\":\"OLD\",\"new\":\"NEW\"}", &r);
         assert(r.ok);
         pr_tool_result_free(&r);
+        /* A file stays known as read, however many others are read after it */
+        for (int i = 0; i < 40; i++) {
+            char p[560], a[64];
+            snprintf(p, sizeof(p), "%s/many_%d.txt", tmp_dir, i);
+            FILE *mf = fopen(p, "wb");
+            assert(mf != NULL && fputs("text OLD\n", mf) >= 0 && fclose(mf) == 0);
+            snprintf(a, sizeof(a), "{\"path\":\"many_%d.txt\"}", i);
+            exec_helper(&tools, "read_file", a, &r);
+            assert(r.ok);
+            pr_tool_result_free(&r);
+        }
+        exec_helper(&tools, "edit_file", "{\"path\":\"many_0.txt\",\"old\":\"OLD\",\"new\":\"NEW\"}", &r);
+        assert(r.ok);
+        pr_tool_result_free(&r);
+
+        /* Long output is kept whole; above 4 MB Nano is told that the end is missing */
+        PrToolResult lr;
+        exec_helper(&tools, "bash", "{\"command\":\"head -c 300000 /dev/zero | tr '\\\\0' 'a'; echo; echo LAST LINE\"}", &r);
+        assert(r.ok && r.raw_bytes > 300000);
+        char la[96];
+        snprintf(la, sizeof(la), "{\"id\":%d,\"pattern\":\"LAST LINE\"}", r.output_id);
+        exec_helper(&tools, "read_tool_output", la, &lr);
+        assert(lr.ok && strstr(lr.output.data, "LAST LINE") != NULL);
+        pr_tool_result_free(&lr);
+        pr_tool_result_free(&r);
+        exec_helper(&tools, "bash", "{\"command\":\"yes | head -c 5000000\"}", &r);
+        snprintf(la, sizeof(la), "{\"id\":%d,\"pattern\":\"bytes of output are missing\"}", r.output_id);
+        exec_helper(&tools, "read_tool_output", la, &lr);
+        assert(strstr(r.output.data, "bytes of output are missing") != NULL);
+        assert(lr.ok && strstr(lr.output.data, "bytes of output are missing") != NULL);
+        pr_tool_result_free(&lr);
+        pr_tool_result_free(&r);
+
         struct stat sh_st;
         assert(stat(sh_p, &sh_st) == 0 && (sh_st.st_mode & 0777) == 0755);
 

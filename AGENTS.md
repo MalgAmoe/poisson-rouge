@@ -25,6 +25,7 @@ If a change renames or removes something mentioned here or in SPEC.md, update th
 - When a new approach replaces an old one, delete the old one in the same piece of work. Git keeps the history; put measured results in [docs/LOG.md](docs/LOG.md).
 - No code in `app/` or `src/` that only a benchmark uses. Small test helpers are fine if they call the same code the engine or app runs.
 - Don't add fields, options or constants before something reads them.
+- A limit needs a real reason, written next to it. Never cut, drop or leave something out without telling Nano or the user.
 - A feature isn't done until the user can reach it. Otherwise remove it.
 
 ## Verification
