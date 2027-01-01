@@ -554,8 +554,10 @@ def run_server_test(
             )
             for n_ids, missing in ((12288, True), (100, False)):
                 c_io.reset()
-                c_io.send({"op": "append", "ids": [(i * 37 + 11) % vocab for i in range(n_ids)]})
-                c_io.cancel()
+                append = {"op": "append", "ids": [(i * 37 + 11) % vocab for i in range(n_ids)]}
+                # Sent together, so the engine finds the cancel in the same read as the end of the append
+                c_io._wfile.write(json.dumps(append) + '\n{"op":"cancel"}\n')
+                c_io._wfile.flush()
                 ev = c_io.read_event()
                 while not (ev["ev"] == "ok" and ev["op"] == "append"):
                     ev = c_io.read_event()

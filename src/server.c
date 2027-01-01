@@ -997,11 +997,10 @@ static void poll_during_op(PrServer *s) {
     }
     if (nfds == 0) return;
 
-    int rc = poll(pfds, nfds, 0);
-    if (rc <= 0) return;
+    if (poll(pfds, nfds, 0) < 0) return;
 
+    /* Also without new data: a cancel can already be in the buffer, read together with the command before it */
     for (nfds_t k = 0; k < nfds; k++) {
-        if (pfds[k].revents == 0) continue;
         if (map[k] < 0) {
             if (pfds[k].revents & POLLIN) accept_new_client(s);
             continue;
