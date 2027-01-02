@@ -21,7 +21,7 @@ The program that ran E1–E5 was removed once the choices were made (it is in gi
 
 ## M0 — Model Geometry Audit
 
-Fetched [docs/params.json](params.json) and all 4 safetensors shard headers ([docs/tensor_manifest.json](tensor_manifest.json), `60,861` tensors total) via HTTP Range requests without downloading the 59 GiB checkpoint.
+Fetched [docs/params.json](params.json) and all 4 safetensors shard headers (`60,861` tensors total; `python3 tools/inspect_hf.py` writes them to `docs/tensor_manifest.json`, which is not in git) via HTTP Range requests without downloading the 59 GiB checkpoint.
 
 - Verified exact single routed expert size: **`3,342,336` B (`3.1875 MiB`) = `204 × 16 KiB` = `51 × 64 KiB`** (zero padding!).
 - Verified total text checkpoint: `44.625 GiB` routed MXFP4 experts (`14,336` experts) + `9.454 GiB` raw BF16 trunk (`1.500 GiB` offloadable `tok_embeddings.weight`); stripped `3.110 GiB` vision tower and `1.749 GiB` MTP head.

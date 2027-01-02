@@ -26,24 +26,6 @@ REPO_ID = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
 API_URL = f"https://huggingface.co/api/models/{REPO_ID}"
 RAW_BASE = f"https://huggingface.co/{REPO_ID}/resolve/main"
 
-DTYPE_BYTES: dict[str, float] = {
-    "F64": 8,
-    "I64": 8,
-    "U64": 8,
-    "F32": 4,
-    "I32": 4,
-    "U32": 4,
-    "F16": 2,
-    "BF16": 2,
-    "I16": 2,
-    "U16": 2,
-    "F8_E4M3": 1,
-    "F8_E5M2": 1,
-    "I8": 1,
-    "U8": 1,
-    "BOOL": 1,
-}
-
 
 def http_get(url: str, headers: dict[str, str] | None = None) -> bytes:
     req = urllib.request.Request(url, headers=headers or {"User-Agent": "poisson-rouge/0.1"})

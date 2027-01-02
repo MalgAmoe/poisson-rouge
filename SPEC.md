@@ -144,7 +144,7 @@ poisson-rouge/
     ├── IDEAS.md            # Ideas for later, nothing decided
     ├── LOG.md              # Experiments & benchmark journal
     ├── params.json         # Upstream NemoChonk-Nano config
-    └── tensor_manifest.json # Names and shapes of all its tensors (inspect_hf.py)
+    └── tensor_manifest.json # Names and shapes of all its tensors: not in git, made by tools/inspect_hf.py
 ```
 
 ---

@@ -4537,47 +4537,6 @@ void pr_app_frame(PrPlatform *plat, void *userdata, float dt) {
     app_keep_layout(app);
 
     pr_ui_end_frame(ui);
-
-    app->frame_count++;
-    if (app->auto_prompt[0] && !app->auto_prompt_sent && app->frame_count >= 2) {
-        pthread_mutex_lock(&app->ipc.mu);
-        PrConnState st = app->ipc.state;
-        pthread_mutex_unlock(&app->ipc.mu);
-        if (st == PR_CONN_READY) {
-            app->auto_prompt_sent = true;
-            app_sync_session_ckpt(app, true);
-            pr_ipc_send_user_message(&app->ipc, app->auto_prompt);
-        }
-        pr_plat_request_anim(plat);
-    }
-    if (app->smoke_exit) {
-        if (app->auto_prompt[0]) {
-            pthread_mutex_lock(&app->ipc.mu);
-            bool busy = app->ipc.agent_busy;
-            PrConnState st = app->ipc.state;
-            uint32_t pos = app->ipc.pos;
-            int nt = app->ipc.n_turns;
-            char smsg[256];
-            snprintf(smsg, sizeof(smsg), "%s", app->ipc.notice);
-            pthread_mutex_unlock(&app->ipc.mu);
-            if (!app->auto_prompt_sent || busy) {
-                pr_plat_request_anim(plat);
-            } else {
-                fprintf(stderr, "[pr_app] auto-prompt OK (frames=%d, state=%d, pos=%u, turns=%d, msg=%s)\n",
-                        app->frame_count, (int)st, pos, nt, smsg);
-                int rc = (st == PR_CONN_READY && pos > 0) ? 0 : 1;
-                pr_app_destroy(app);
-                exit(rc);
-            }
-        } else if (app->frame_count < 3) {
-            pr_plat_request_anim(plat);
-        } else {
-            fprintf(stderr, "[pr_app] smoke render OK (%d frames, %.0fx%.0f @ %.1fx DPI)\n",
-                    app->frame_count, vp.x1, vp.y1, pr_plat_dpi_scale(plat));
-            pr_app_destroy(app);
-            exit(0);
-        }
-    }
 }
 
 void pr_app_init(PrApp *app, PrPlatform *plat, const PrAppConfig *cfg) {
@@ -4602,11 +4561,6 @@ void pr_app_init(PrApp *app, PrPlatform *plat, const PrAppConfig *cfg) {
         strncpy(app->workspace_root, ".", sizeof(app->workspace_root) - 1);
     }
     pr_vault_register(&app->vault_cfg, app->workspace_root);
-
-    if (cfg && cfg->auto_prompt && cfg->auto_prompt[0]) {
-        strncpy(app->auto_prompt, cfg->auto_prompt, sizeof(app->auto_prompt) - 1);
-    }
-    app->smoke_exit = cfg ? cfg->smoke_exit : false;
 
     pr_ui_init(&app->ui, app->plat);
     app->ui.focus_key = pr_ui_hash("md_editor");

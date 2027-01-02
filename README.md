@@ -33,6 +33,8 @@ make app                     # build the app and the engine
 
 Notes and files work right away. To chat with Nano, [get the model](#get-the-model) once, then click **Wake Nano** in the app. It starts the engine for you.
 
+Options: `--dir PATH` opens a folder, `--read-only` starts in Read-Only mode, `--no-tools` starts with Nano's tools off. `--help` lists them all.
+
 ### What it does
 
 - Edit and search folders of Markdown notes. They stay plain files on your disk.

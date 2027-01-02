@@ -79,8 +79,6 @@ typedef struct {
     bool        auto_spawn;
     bool        read_only;
     bool        no_tools;
-    bool        smoke_exit;
-    const char *auto_prompt;
     uint32_t    max_tokens_override;
     uint32_t    max_seq_override;
 } PrAppConfig;
@@ -227,11 +225,7 @@ typedef struct {
     bool          palette_open;
     PrTextEdit   palette_input;
     int          palette_sel;
-    bool         smoke_exit;
     bool         destroyed;
-    int          frame_count;
-    char         auto_prompt[512];
-    bool         auto_prompt_sent;
 
     /* Engine spawn paths */
     char         engine_bin[256];

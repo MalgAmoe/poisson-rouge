@@ -1,5 +1,6 @@
 // Poisson Rouge — Thin Native macOS Desktop Launcher
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -8,6 +9,19 @@
 static void on_app_quit(void *ud) {
     PrApp *app = (PrApp *)ud;
     if (app) pr_app_destroy(app);
+}
+
+static void usage(const char *prog) {
+    fprintf(stderr,
+            "Usage: %s [options]\n"
+            "  --dir PATH       Folder to open (default: the last one)\n"
+            "  --read-only      Start in Read-Only mode: Nano can't change files\n"
+            "  --no-tools       Start with Nano's tools off\n"
+            "  --spawn          Start the engine right away\n"
+            "  --sock PATH      Engine socket (default: /tmp/poisson-rouge.sock)\n"
+            "  --max-tokens N   Longest reply, in tokens\n"
+            "  --max-seq N      Context size of the engine the app starts, 4096 to 131072 tokens\n",
+            prog);
 }
 
 int main(int argc, char **argv) {
@@ -28,14 +42,17 @@ int main(int argc, char **argv) {
             cfg.read_only = true;
         } else if (strcmp(argv[i], "--no-tools") == 0) {
             cfg.no_tools = true;
-        } else if (strcmp(argv[i], "--auto-prompt") == 0 && i + 1 < argc) {
-            cfg.auto_prompt = argv[++i];
         } else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) {
             cfg.max_tokens_override = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--max-seq") == 0 && i + 1 < argc) {
             cfg.max_seq_override = (uint32_t)strtoul(argv[++i], NULL, 10);
-        } else if (strcmp(argv[i], "--smoke-exit") == 0) {
-            cfg.smoke_exit = true;
+        } else if (strcmp(argv[i], "--help") == 0) {
+            usage(argv[0]);
+            return 0;
+        } else {
+            fprintf(stderr, "Unknown option, or its value is missing: %s\n", argv[i]);
+            usage(argv[0]);
+            return 1;
         }
     }
 
