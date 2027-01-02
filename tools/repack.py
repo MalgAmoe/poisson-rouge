@@ -19,6 +19,8 @@ Properties:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -146,6 +148,31 @@ def parse_mtp_expert_key(name: str) -> tuple[int, str] | None:
     return None
 
 
+def write_all(fd: int, data: bytes, off: int) -> None:
+    view = memoryview(data)
+    while view:
+        n = os.pwrite(fd, view, off)
+        view = view[n:]
+        off += n
+
+
+@contextmanager
+def write_header_last(path: Path, header: bytes) -> Iterator[int]:
+    """Empty `path`, let the caller write everything after its header, then write the header (and tensor list).
+
+    The engine refuses a file without its header, so an interrupted run can't pass for a complete one.
+    No temporary copy: the weights take about 55 GB and can be made again from the download.
+    """
+    fd = os.open(path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o644)
+    try:
+        yield fd
+        os.fsync(fd)
+        write_all(fd, header[4:], 4)
+        write_all(fd, header[:4], 0)  # the magic number makes it valid
+    finally:
+        os.close(fd)
+
+
 def copy_range(src_fd: int, src_off: int, dst_fd: int, dst_off: int, nbytes: int) -> None:
     chunk = 8 * 1024 * 1024  # 8 MiB streaming copy buffer
     done = 0
@@ -154,10 +181,7 @@ def copy_range(src_fd: int, src_off: int, dst_fd: int, dst_off: int, nbytes: int
         buf = os.pread(src_fd, sz, src_off + done)
         if len(buf) != sz:
             raise OSError(f"Short read at offset {src_off + done}: got {len(buf)}, expected {sz}")
-        written = 0
-        while written < sz:
-            n = os.pwrite(dst_fd, buf[written:], dst_off + done + written)
-            written += n
+        write_all(dst_fd, buf, dst_off + done)
         done += sz
 
 
@@ -543,62 +567,61 @@ def repack_checkpoint(
         for s in shards:
             open_shards[s] = os.open(s, os.O_RDONLY)
 
-        tfd = os.open(trunk_path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o644)
-        try:
-            os.pwrite(tfd, trunk_hdr, 0)
-            os.pwrite(tfd, bytes(entries_bytes), len(trunk_hdr))
+        with write_header_last(trunk_path, trunk_hdr + entries_bytes) as tfd:
             os.ftruncate(tfd, payload_offset + total_payload)
             for shard, src_off, dst_off, nbytes, out_dtype, shape in write_jobs:
                 if out_dtype:
                     raw_bf16 = os.pread(open_shards[shard], nbytes, src_off)
-                    os.pwrite(tfd, encode_tensor(raw_bf16, shape, out_dtype), dst_off)
+                    if len(raw_bf16) != nbytes:
+                        raise OSError(f"Short read at offset {src_off}: got {len(raw_bf16)}, expected {nbytes}")
+                    write_all(tfd, encode_tensor(raw_bf16, shape, out_dtype), dst_off)
                 else:
                     copy_range(open_shards[shard], src_off, tfd, dst_off, nbytes)
-        finally:
-            os.close(tfd)
 
-        # Pass 3: Write tok_embeddings.bin (if present)
-        embed_bytes = 0
-        if embed_plan is not None:
-            dtype, shape, shard, abs_off, nbytes = embed_plan
-            row_bytes = shape[1] * (2 if dtype in ("BF16", "F16") else 4)
-            ehdr = struct.pack(
-                EMBED_HEADER_FMT,
-                PR_EMBED_MAGIC,
-                PR_FORMAT_VERSION,
-                DTYPE_MAP[dtype],
-                shape[0],
-                shape[1],
-                row_bytes,
-                PR_PAGE_16K,
-            )
-            efd = os.open(embed_path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o644)
-            try:
-                os.pwrite(efd, ehdr, 0)
-                os.ftruncate(efd, PR_PAGE_16K + nbytes)
-                copy_range(open_shards[shard], abs_off, efd, PR_PAGE_16K, nbytes)
-            finally:
-                os.close(efd)
-            embed_bytes = nbytes
+            # Pass 3: Write tok_embeddings.bin (if present)
+            embed_bytes = 0
+            if embed_plan is not None:
+                dtype, shape, shard, abs_off, nbytes = embed_plan
+                row_bytes = shape[1] * (2 if dtype in ("BF16", "F16") else 4)
+                ehdr = struct.pack(
+                    EMBED_HEADER_FMT,
+                    PR_EMBED_MAGIC,
+                    PR_FORMAT_VERSION,
+                    DTYPE_MAP[dtype],
+                    shape[0],
+                    shape[1],
+                    row_bytes,
+                    PR_PAGE_16K,
+                )
+                efd = os.open(embed_path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o644)
+                try:
+                    write_all(efd, ehdr, 0)
+                    os.ftruncate(efd, PR_PAGE_16K + nbytes)
+                    copy_range(open_shards[shard], abs_off, efd, PR_PAGE_16K, nbytes)
+                    os.fsync(efd)
+                finally:
+                    os.close(efd)
+                embed_bytes = nbytes
 
-        # Pass 4: Write experts.bin (contiguous zero-padding slots)
-        experts_written = 0
-        if expert_plan:
-            max_slot = max(moe_idx * num_experts + eid for moe_idx, eid, *_ in expert_plan)
-            efd = os.open(experts_path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o644)
-            try:
-                os.ftruncate(efd, (max_slot + 1) * PR_EXPERT_BYTES)
-                for moe_idx, eid, subkey, shard, abs_off, nbytes in expert_plan:
-                    sub_off, expected_sz = PR_EXPERT_OFFSETS[subkey]
-                    if nbytes != expected_sz:
-                        raise ValueError(
-                            f"Expert ({moe_idx},{eid}) {subkey} size {nbytes} != expected {expected_sz}"
-                        )
-                    dst_off = (moe_idx * num_experts + eid) * PR_EXPERT_BYTES + sub_off
-                    copy_range(open_shards[shard], abs_off, efd, dst_off, nbytes)
-                    experts_written += 1
-            finally:
-                os.close(efd)
+            # Pass 4: Write experts.bin (contiguous zero-padding slots)
+            experts_written = 0
+            if expert_plan:
+                max_slot = max(moe_idx * num_experts + eid for moe_idx, eid, *_ in expert_plan)
+                efd = os.open(experts_path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o644)
+                try:
+                    os.ftruncate(efd, (max_slot + 1) * PR_EXPERT_BYTES)
+                    for moe_idx, eid, subkey, shard, abs_off, nbytes in expert_plan:
+                        sub_off, expected_sz = PR_EXPERT_OFFSETS[subkey]
+                        if nbytes != expected_sz:
+                            raise ValueError(
+                                f"Expert ({moe_idx},{eid}) {subkey} size {nbytes} != expected {expected_sz}"
+                            )
+                        dst_off = (moe_idx * num_experts + eid) * PR_EXPERT_BYTES + sub_off
+                        copy_range(open_shards[shard], abs_off, efd, dst_off, nbytes)
+                        experts_written += 1
+                    os.fsync(efd)
+                finally:
+                    os.close(efd)
     finally:
         for fd in open_shards.values():
             os.close(fd)
@@ -724,34 +747,32 @@ def repack_mtp(src_dir: Path, out_dir: Path) -> dict[str, int]:
         for s in shards:
             open_shards[s] = os.open(s, os.O_RDONLY)
 
-        tfd = os.open(mtp_trunk_path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o644)
-        try:
-            os.pwrite(tfd, trunk_hdr, 0)
-            os.pwrite(tfd, bytes(entries_bytes), len(trunk_hdr))
+        with write_header_last(mtp_trunk_path, trunk_hdr + entries_bytes) as tfd:
             os.ftruncate(tfd, payload_offset + total_payload)
             for shard, src_off, dst_off, nbytes, out_dtype, shape in write_jobs:
                 if out_dtype:
                     raw_bf16 = os.pread(open_shards[shard], nbytes, src_off)
-                    os.pwrite(tfd, encode_tensor(raw_bf16, shape, out_dtype), dst_off)
+                    if len(raw_bf16) != nbytes:
+                        raise OSError(f"Short read at offset {src_off}: got {len(raw_bf16)}, expected {nbytes}")
+                    write_all(tfd, encode_tensor(raw_bf16, shape, out_dtype), dst_off)
                 else:
                     copy_range(open_shards[shard], src_off, tfd, dst_off, nbytes)
-        finally:
-            os.close(tfd)
 
-        experts_written = 0
-        if expert_plan:
-            max_slot = max(eid for eid, *_ in expert_plan)
-            efd = os.open(mtp_experts_path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o644)
-            try:
-                os.ftruncate(efd, (max_slot + 1) * expert_stride)
-                for eid, subkey, shard, abs_off, nbytes in expert_plan:
-                    sub_off, expected_sz = PR_EXPERT_OFFSETS[subkey]
-                    if nbytes != expected_sz:
-                        raise ValueError(f"MTP expert {eid} {subkey} size {nbytes} != {expected_sz}")
-                    copy_range(open_shards[shard], abs_off, efd, eid * expert_stride + sub_off, nbytes)
-                    experts_written += 1
-            finally:
-                os.close(efd)
+            experts_written = 0
+            if expert_plan:
+                max_slot = max(eid for eid, *_ in expert_plan)
+                efd = os.open(mtp_experts_path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o644)
+                try:
+                    os.ftruncate(efd, (max_slot + 1) * expert_stride)
+                    for eid, subkey, shard, abs_off, nbytes in expert_plan:
+                        sub_off, expected_sz = PR_EXPERT_OFFSETS[subkey]
+                        if nbytes != expected_sz:
+                            raise ValueError(f"MTP expert {eid} {subkey} size {nbytes} != {expected_sz}")
+                        copy_range(open_shards[shard], abs_off, efd, eid * expert_stride + sub_off, nbytes)
+                        experts_written += 1
+                    os.fsync(efd)
+                finally:
+                    os.close(efd)
     finally:
         for fd in open_shards.values():
             os.close(fd)
@@ -870,15 +891,10 @@ def repack_vision(src_dir: Path, out_dir: Path) -> dict[str, int]:
     try:
         for s in shards:
             open_shards[s] = os.open(s, os.O_RDONLY)
-        vfd = os.open(vision_path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o644)
-        try:
-            os.pwrite(vfd, vision_hdr, 0)
-            os.pwrite(vfd, bytes(entries_bytes), len(vision_hdr))
+        with write_header_last(vision_path, vision_hdr + entries_bytes) as vfd:
             os.ftruncate(vfd, payload_offset + total_payload)
             for shard, src_off, dst_off, nbytes in write_jobs:
                 copy_range(open_shards[shard], src_off, vfd, dst_off, nbytes)
-        finally:
-            os.close(vfd)
     finally:
         for fd in open_shards.values():
             os.close(fd)
@@ -1101,6 +1117,38 @@ def run_self_test() -> int:
         vb = (out_vis / "vision.bin").read_bytes()
         vh_u = struct.unpack_from(TRUNK_HEADER_FMT, vb, 0)
         assert vh_u[0] == PR_TRUNK_MAGIC and vh_u[2] == 4 and vh_u[3] == 16 and vh_u[9] == 14 and vh_u[10] == 2
+
+        # Interrupted at any write, over files from an earlier run: the engine must not take them for complete
+        write = globals()["write_all"]
+        for convert, name in (
+            (lambda: repack_checkpoint(src, out, compressed=True), "trunk.bin"),
+            (lambda: repack_mtp(src_mtp, out_mtp), "mtp_trunk.bin"),
+            (lambda: repack_vision(src_vis, out_vis), "vision.bin"),
+        ):
+            convert()
+            path = (out_vis if name == "vision.bin" else out_mtp if name == "mtp_trunk.bin" else out) / name
+            complete = path.read_bytes()
+            stop_at = 0
+            while True:
+                left = stop_at
+
+                def stopping_write(fd: int, data: bytes, off: int) -> None:
+                    nonlocal left
+                    if left == 0:
+                        raise KeyboardInterrupt
+                    left -= 1
+                    write(fd, data, off)
+
+                globals()["write_all"] = stopping_write
+                try:
+                    convert()
+                    break
+                except KeyboardInterrupt:
+                    assert path.read_bytes()[:4] in (b"", bytes(4)), f"{name} looks complete after {stop_at} writes"
+                finally:
+                    globals()["write_all"] = write
+                stop_at += 1
+            assert stop_at >= 5 and path.read_bytes() == complete, (name, stop_at)
 
         print("[PASS] repack.py self-test: PrTrunkHeader (152B), PrTensorEntry (120B), PrEmbedHeader (32B), experts.bin + MTP + vision.bin sidecars OK")
     return 0

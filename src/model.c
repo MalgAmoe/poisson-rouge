@@ -661,7 +661,7 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
     }
     if (!pread_exact(tfd, &m->hdr, sizeof(m->hdr), 0) ||
         m->hdr.magic != PR_TRUNK_MAGIC || m->hdr.version != PR_FORMAT_VERSION) {
-        fprintf(stderr, "[model] invalid trunk.bin header\n");
+        fprintf(stderr, "[model] '%s' has no valid header: converting the weights did not finish, run it again\n", trunk_path);
         close(tfd);
         pr_model_destroy(m);
         return NULL;
@@ -946,7 +946,11 @@ PrModel *pr_model_load(const PrModelConfig *cfg) {
     }
 
     if (!cfg->disable_mtp) {
-        (void)load_mtp_sidecars(m, cfg);
+        char mtp_path[512];
+        snprintf(mtp_path, sizeof(mtp_path), "%s/mtp_trunk.bin", cfg->model_dir);
+        if (!load_mtp_sidecars(m, cfg) && access(mtp_path, F_OK) == 0) {
+            fprintf(stderr, "[mtp] not used: could not load '%s' and mtp_experts.bin, run make repack-mtp again\n", mtp_path);
+        }
     }
 
     pr_model_reset_state(m);
