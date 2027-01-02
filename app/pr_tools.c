@@ -2672,31 +2672,21 @@ static void exec_more(PrTools *t, PrToolResult *res) {
     read_file_range(t, rel, t->more_line, 0, t->more_byte_offset, true, res);
 }
 
+static void append_diff_lines(char sign, const char *what, const char *text, PrBuf *out) {
+    int shown = 0;
+    while (*text && shown < 40) {
+        size_t l = strcspn(text, "\n");
+        pr_buf_printf(out, "%c %.*s\n", sign, (int)l, text);
+        shown++;
+        text += l + (text[l] == '\n');
+    }
+    if (*text) pr_buf_printf(out, "%c ... (more %s lines)\n", sign, what);
+}
+
 static void build_simple_diff(const char *rel, int start_line, const char *old_s, const char *new_s, PrBuf *out) {
     pr_buf_printf(out, "--- a/%s\n+++ b/%s\n@@ line %d @@\n", rel, rel, start_line);
-    const char *p = old_s;
-    int shown = 0;
-    while (*p && shown < 40) {
-        const char *nl = strchr(p, '\n');
-        size_t l = nl ? (size_t)(nl - p) : strlen(p);
-        pr_buf_printf(out, "- %.*s\n", (int)l, p);
-        shown++;
-        if (!nl) break;
-        p = nl + 1;
-    }
-    if (*p) pr_buf_puts(out, "- ... (more removed lines)\n");
-
-    p = new_s;
-    shown = 0;
-    while (*p && shown < 40) {
-        const char *nl = strchr(p, '\n');
-        size_t l = nl ? (size_t)(nl - p) : strlen(p);
-        pr_buf_printf(out, "+ %.*s\n", (int)l, p);
-        shown++;
-        if (!nl) break;
-        p = nl + 1;
-    }
-    if (*p) pr_buf_puts(out, "+ ... (more added lines)\n");
+    append_diff_lines('-', "removed", old_s, out);
+    append_diff_lines('+', "added", new_s, out);
 }
 
 static void exec_edit_file(PrTools *t, const char *args_json, PrToolResult *res) {

@@ -328,6 +328,7 @@ int main(void) {
     exec_helper(&tools, "edit_file",
                 "{\"path\":\"sub/demo.txt\",\"old\":\"beta\\n[upto]\\ndelta\",\"new\":\"BETA_DELTA\"}", &r);
     assert(r.ok && r.is_diff && strstr(r.output.data, "+ BETA_DELTA") != NULL);
+    assert(strstr(r.output.data, "- delta\n+ BETA_DELTA\n") && !strstr(r.output.data, "(more")); /* all of it is shown */
     assert(strstr(r.output.data, "[Line shift: lines after L4 moved by -2") != NULL);
     assert(strstr(r.output.data, "[Post-edit context sub/demo.txt") != NULL);
     pr_tool_result_free(&r);
@@ -335,6 +336,17 @@ int main(void) {
     exec_helper(&tools, "read_file", "{\"path\":\"sub/demo.txt\"}", &r);
     assert(r.ok && strstr(r.output.data, "BETA_DELTA") != NULL && strstr(r.output.data, "gamma") == NULL);
     pr_tool_result_free(&r);
+    exec_helper(&tools, "write_file", "{\"path\":\"long_diff.txt\",\"content\":\"ONE\"}", &r);
+    assert(r.ok);
+    pr_tool_result_free(&r);
+    PrBuf long_edit = {0}; /* 41 lines: one more than a diff shows */
+    pr_buf_puts(&long_edit, "{\"path\":\"long_diff.txt\",\"old\":\"ONE\",\"new\":\"");
+    for (int k = 1; k <= 41; k++) pr_buf_printf(&long_edit, "%sN%d", k > 1 ? "\\n" : "", k);
+    pr_buf_puts(&long_edit, "\"}");
+    exec_helper(&tools, "edit_file", long_edit.data, &r);
+    assert(r.ok && strstr(r.output.data, "- ONE\n+ N1\n") && strstr(r.output.data, "+ N40\n+ ... (more added lines)\n"));
+    pr_tool_result_free(&r);
+    pr_buf_free(&long_edit);
     printf("[OK] edit_file (ambiguous reject + [upto] span anchor + diff)\n");
 
     /* 7. Read-only mode blocks edit_file & write_file */
