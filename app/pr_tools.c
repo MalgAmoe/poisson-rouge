@@ -587,7 +587,7 @@ static char *read_entire_file(const char *path, size_t max_bytes, size_t *out_le
     return buf;
 }
 
-/* Says why load_text_or_pdf returned NULL. Call it before anything that changes errno */
+/* Says why load_document_text returned NULL. Call it before anything that changes errno */
 static void put_read_error(PrBuf *out, const char *rel, bool is_binary) {
     int err = errno;
     if (is_binary)         pr_buf_printf(out, "'%s' is a binary file. Use run_python or view_image.", rel);
@@ -737,7 +737,7 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
         "\"required\":[\"pattern\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"read_file\","
-        "\"description\":\"Read a line range from a workspace file (supports code, markdown, CSV, JSON, logs, PDF). Returns up to ~11 KB at once, so small files come whole; pass start_line/end_line for a section. If the file goes on, the result says with which start_line.\","
+        "\"description\":\"Read a line range from a workspace file (supports code, markdown, CSV, JSON, logs, PDF, Word). Returns up to ~11 KB at once, so small files come whole; pass start_line/end_line for a section. If the file goes on, the result says with which start_line.\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
         "\"path\":{\"type\":\"string\",\"description\":\"Relative path to the file\"},"
         "\"start_line\":{\"type\":\"integer\",\"description\":\"1-indexed start line (default 1)\"},"
@@ -1301,27 +1301,32 @@ static bool run_capture_argv(const char *const *argv, const char *cwd, int timeo
     return run_capture_argv_ex(argv, cwd, timeout_s, is_cancelled, cancel_ud, out, out_exit, 0);
 }
 
-/* Helper: load workspace file text (with on-demand pdftotext for PDFs) */
-static char *load_text_or_pdf(PrTools *t, const char *abs_p, size_t max_bytes, size_t *out_len, bool *out_binary) {
+static bool path_has_ext_ci(const char *path, const char *ext) {
+    size_t pl = strlen(path), el = strlen(ext);
+    return pl >= el && strcasecmp(path + pl - el, ext) == 0;
+}
+
+static bool is_word_path(const char *path) {
+    return path_has_ext_ci(path, ".docx") || path_has_ext_ci(path, ".doc") || path_has_ext_ci(path, ".odt") || path_has_ext_ci(path, ".rtf");
+}
+
+/* The text of a workspace file. macOS makes it for PDF and Word files. */
+static char *load_document_text(PrTools *t, const char *abs_p, size_t max_bytes, size_t *out_len, bool *out_binary) {
     if (out_binary) *out_binary = false;
     if (out_len) *out_len = 0;
-    size_t pl = strlen(abs_p);
-    bool is_pdf = (pl > 4 && strcasecmp(abs_p + pl - 4, ".pdf") == 0);
-    if (is_pdf) {
-        const char *pdf_bin = NULL;
-        if (access("/opt/homebrew/bin/pdftotext", X_OK) == 0) pdf_bin = "/opt/homebrew/bin/pdftotext";
-        else if (access("/usr/local/bin/pdftotext", X_OK) == 0) pdf_bin = "/usr/local/bin/pdftotext";
-        if (pdf_bin) {
-            PrBuf pbuf = {0};
-            const char *argv[] = { pdf_bin, abs_p, "-", NULL };
-            int ec = 0;
-            run_capture_argv(argv, t->workspace_real, 12, t->is_cancelled, t->cancel_ud, &pbuf, &ec);
-            if (ec == 0 && pbuf.data) {
-                if (out_len) *out_len = pbuf.len;
-                return pbuf.data;
-            }
-            pr_buf_free(&pbuf);
+    if (path_has_ext_ci(abs_p, ".pdf")) {
+        char *text = pr_plat_pdf_text(abs_p, out_len);
+        if (text) return text;
+    } else if (is_word_path(abs_p)) {
+        PrBuf text = {0};
+        const char *argv[] = { "/usr/bin/textutil", "-convert", "txt", "-encoding", "UTF-8", "-stdout", abs_p, NULL };
+        int ec = 0;
+        run_capture_argv(argv, t->workspace_real, 12, t->is_cancelled, t->cancel_ud, &text, &ec);
+        if (ec == 0 && text.data && !is_binary_sample(text.data, text.len)) {
+            if (out_len) *out_len = text.len;
+            return text.data;
         }
+        pr_buf_free(&text);
     }
     size_t clen = 0;
     char *content = read_entire_file(abs_p, max_bytes, &clen);
@@ -1333,11 +1338,6 @@ static char *load_text_or_pdf(PrTools *t, const char *abs_p, size_t max_bytes, s
     }
     if (out_len) *out_len = clen;
     return content;
-}
-
-static bool path_has_ext_ci(const char *path, const char *ext) {
-    size_t pl = strlen(path), el = strlen(ext);
-    return pl >= el && strcasecmp(path + pl - el, ext) == 0;
 }
 
 static bool is_code_path(const char *path) {
@@ -1407,6 +1407,10 @@ static const MapStarts MAP_STARTS[] = {
     { ".markdown", MAP_HASHES, true, false },
     { ".txt",      MAP_HASHES, true, false },
     { ".pdf",      MAP_HASHES, true, false },
+    { ".docx",     { NULL }, true, false },
+    { ".doc",      { NULL }, true, false },
+    { ".odt",      { NULL }, true, false },
+    { ".rtf",      { NULL }, true, false },
     { ".rst",      { NULL }, true, false },
     { ".log",      { NULL }, true, false },
     { ".srt",      { NULL }, true, false },
@@ -1513,6 +1517,7 @@ static int map_headings(const MapLine *l, int n, const MapStarts *st, MapEntry *
             if (close && close + 1 == end) for (name = i + 1; name < n && l[name].len == l[name].ind;) name++;
             if (name == n) name = -1;
         }
+        if (!strncmp(s, "## Page ", 8) && i + 1 < n) name = i + 1; /* of a PDF: what the page begins with */
         out[n_out++] = (MapEntry){ i, 0, name };
     }
     return n_out;
@@ -1799,7 +1804,7 @@ static void exec_file_map(PrTools *t, const char *args_json, PrToolResult *res) 
 
     size_t clen = 0;
     bool is_bin = false;
-    char *content = load_text_or_pdf(t, abs_p, PR_MAX_FILE_BYTES, &clen, &is_bin);
+    char *content = load_document_text(t, abs_p, PR_MAX_FILE_BYTES, &clen, &is_bin);
     if (!content) {
         res->ok = false;
         put_read_error(&res->output, norm_rel, is_bin);
@@ -1850,7 +1855,7 @@ static void grep_single_file_smart(PrTools *t, const char *abs_p, const char *no
                                    int start_line, int end_line, int max_results, PrToolResult *res) {
     size_t clen = 0;
     bool is_bin = false;
-    char *content = load_text_or_pdf(t, abs_p, PR_MAX_FILE_BYTES, &clen, &is_bin);
+    char *content = load_document_text(t, abs_p, PR_MAX_FILE_BYTES, &clen, &is_bin);
     if (!content) {
         res->ok = false;
         put_read_error(&res->output, norm_rel, is_bin);
@@ -2731,7 +2736,7 @@ static void read_file_range(PrTools *t, const char *rel, int start_line, int end
 
     size_t clen = 0;
     bool is_bin = false;
-    char *content = load_text_or_pdf(t, abs_p, PR_MAX_FILE_BYTES, &clen, &is_bin);
+    char *content = load_document_text(t, abs_p, PR_MAX_FILE_BYTES, &clen, &is_bin);
     if (!content) {
         res->ok = false;
         put_read_error(&res->output, norm_rel, is_bin);
@@ -3602,7 +3607,7 @@ bool pr_tools_read_loaded_memory(PrTools *t, int idx, PrBuf *out) {
     record_read_stamp(t, mm->abs_path);
     size_t len = 0;
     bool is_bin = false;
-    char *text = load_text_or_pdf(t, mm->abs_path, PR_MEMORY_MAX_BYTES, &len, &is_bin);
+    char *text = load_document_text(t, mm->abs_path, PR_MEMORY_MAX_BYTES, &len, &is_bin);
     if (!text || len == 0) { free(text); return false; }
     if (!mm->in_context) { /* otherwise these describe the version in the chat, which may be older */
         mm->mtime_sec  = (int64_t)st.st_mtimespec.tv_sec;

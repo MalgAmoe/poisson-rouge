@@ -81,6 +81,9 @@ PrImage *pr_plat_load_image(PrPlatform *plat, const char *abs_path, int pdf_page
 void     pr_plat_free_image(PrImage *img);
 void     pr_plat_push_image(PrPlatform *plat, PrImage *img, PrRect rect, PrRect clip, float radius);
 
+/* The text of a PDF with "## Page 3" before each page; to be freed. NULL if it is damaged or has a password. */
+char *pr_plat_pdf_text(const char *abs_path, size_t *out_len);
+
 /* Clipboard, URL/Finder/Trash & async native macOS folder picker sheet (safe outside updateLayer) */
 char *pr_plat_clipboard_get(void);
 void  pr_plat_clipboard_set(const char *utf8, size_t len);

@@ -16,6 +16,7 @@
 /* Minimal platform stubs for linking pr_ipc.o in unit tests */
 void   pr_plat_wakeup(PrPlatform *p) { (void)p; }
 bool   pr_plat_trash_file(const char *path) { return unlink(path) == 0; }
+char  *pr_plat_pdf_text(const char *path, size_t *len) { (void)path; (void)len; return NULL; }
 double pr_plat_time_sec(void) { return 0.0; }
 
 static void set_turns(PrIpc *ipc, int n) {
@@ -970,6 +971,7 @@ int main(void) {
             { "a.vim", "syn match a /x*/\nsyn keyword b\n  \\ c\n", { "L2: syn keyword b\n" }, { NULL } }, /* ends a comment that never began */
             { "a.sql", "-- People\nCREATE TABLE users (\n  id INTEGER\n);\ncreate view v as\nselect 1;\n", { "L2: CREATE TABLE users (  — People\n", "L5: create view v as" }, { "select" } },
             { "a.patch", "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old:\n+new:\n", { "L1: diff --git", "L3: +++ b/x", "L4: @@ -1 +1 @@" }, { "old", "new" } },
+            { "page.md", "## Page 1\nIntroduction\ntext\n", { "L1: ## Page 1 ... Introduction\n" }, { NULL } },
             { "a.org", "* Work\n** One\n", { "2 headings", "L2: ** One" }, { NULL } },
             { "a.srt", "1\n00:00:01,000 --> 00:00:02,000\nHello there.\n", { "0 headings", "L3: Hello there." }, { NULL } },
             { "empty.txt", "", { "0 headings" }, { NULL } },
@@ -996,6 +998,20 @@ int main(void) {
         /* A long text without headings: lines from all over it */
         exec_helper(&tools, "file_map", "{\"path\":\"chatgpt_long.md\"}", &r);
         assert(r.ok && strstr(r.output.data, "sample lines") != NULL);
+        pr_tool_result_free(&r);
+
+        /* A Word file: macOS gives its text */
+        char word_p[512];
+        snprintf(word_p, sizeof(word_p), "%s/map_w.rtf", tmp_dir);
+        FILE *wf = fopen(word_p, "wb");
+        assert(wf != NULL);
+        fputs("{\\rtf1\\ansi{\\fonttbl\\f0 Times;}\\f0 Plan for March\\par We start on Monday.\\par}", wf);
+        fclose(wf);
+        exec_helper(&tools, "read_file", "{\"path\":\"map_w.rtf\"}", &r);
+        assert(r.ok && strstr(r.output.data, "We start on Monday.") != NULL && strstr(r.output.data, "fonttbl") == NULL);
+        pr_tool_result_free(&r);
+        exec_helper(&tools, "file_map", "{\"path\":\"map_w.rtf\"}", &r);
+        assert(r.ok && strstr(r.output.data, "L1: Plan for March") != NULL);
         pr_tool_result_free(&r);
 
         /* A table: the columns and some rows */

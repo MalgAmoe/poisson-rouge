@@ -10,6 +10,7 @@
  * end-to-end against a live `build/poisson_rouge --serve-sock` daemon. */
 void pr_plat_wakeup(PrPlatform *p) { (void)p; }
 bool   pr_plat_trash_file(const char *path) { return unlink(path) == 0; }
+char  *pr_plat_pdf_text(const char *path, size_t *len) { (void)path; (void)len; return NULL; }
 double pr_plat_time_sec(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);

@@ -6,6 +6,7 @@
 #import <CoreText/CoreText.h>
 #import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
+#import <PDFKit/PDFKit.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <mach/mach_time.h>
 #include <math.h>
@@ -1453,6 +1454,26 @@ void pr_plat_open_url(const char *url) {
         if (!ns) return;
         NSURL *u = [NSURL URLWithString:ns];
         if (u) [[NSWorkspace sharedWorkspace] openURL:u];
+    }
+}
+
+char *pr_plat_pdf_text(const char *abs_path, size_t *out_len) {
+    @autoreleasepool {
+        PDFDocument *doc = [[PDFDocument alloc] initWithURL:[NSURL fileURLWithFileSystemRepresentation:abs_path isDirectory:NO relativeToURL:nil]];
+        if (!doc || doc.isLocked) return NULL;
+        NSMutableData *out = [NSMutableData data];
+        for (NSUInteger i = 0; i < doc.pageCount; i++) @autoreleasepool {
+            NSString *text = [doc pageAtIndex:i].string;
+            if (!text.length) text = @"[no text on this page: view_image shows it]";
+            NSString *page = [NSString stringWithFormat:@"## Page %lu\n%@\n\n", (unsigned long)i + 1, text];
+            [out appendData:[page dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:YES]];
+        }
+        char *buf = malloc(out.length + 1);
+        if (!buf) return NULL;
+        memcpy(buf, out.bytes, out.length);
+        buf[out.length] = '\0';
+        *out_len = out.length;
+        return buf;
     }
 }
 
