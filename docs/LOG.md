@@ -494,3 +494,18 @@ Switched between steps of one run (`847` steps): two-token steps `74.9 → 70.0 
 | Maths | `0.15362` | `+0.24%` |
 | French | `0.14575` | `-0.22%` |
 | Long (from token `2,400`) | `0.83077` | `+0.41%` |
+
+## M23 — Compared with Mistral's Own Code; a Longer Memory for the MTP Head Is Not Worth It
+
+Read Mistral's vLLM code for this model (`vllm/models/mistral/mistral_large5/nvidia/` in `Mistral5-NemoChonk-Preview`, commit `16916ca`) next to the engine. On paper only: same formulas, constants and layer order in the text model, and the same MXFP8 scales on the six tensors checked. Vision and the tokenizer were not compared.
+
+One difference: Mistral's MTP head sees every token, prompt included. Ours starts empty each turn and remembers only the tokens it drafted from. Right guesses at depth 1, without n-gram drafts:
+
+| Text | Now | Whole answer | Whole chat |
+| --- | ---: | ---: | ---: |
+| C answer (46-token prompt, 450 tokens) | `75.1%` | `77.9%` | `76.5%` |
+| Prose answer (30-token prompt, 450 tokens) | `49.2%` | `48.2%` | `48.7%` |
+| Explaining code (1,824-token prompt, 400 tokens) | `47.8%` | `48.3%` | `52.1%` |
+| All | `56.8%` | `57.3%` | `58.4%` |
+
+At the same 828 places the whole chat gave 24 more right guesses (47 gained, 23 lost). That is about `1%` more tokens per step, `3%` in the best case, before the cost of remembering. Not built.
