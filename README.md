@@ -129,7 +129,7 @@ make repack-mtp OUT=weights/repacked-native       # optional
 make repack-vision OUT=weights/repacked-native    # optional
 ```
 
-Then [start the engine yourself](#run-it-1) with `--model-dir weights/repacked-native`. It needs 5 GB more memory, so on a 32 GB Mac use fewer chunks, for example `--chunks 28 --max-chunks 36`. The app uses an engine that is already running; otherwise **Wake Nano** starts the compressed model.
+Then [start the engine yourself](#run-it-1) with `--model-dir weights/repacked-native`. It needs 5 GB more memory, so on a 32 GB Mac use fewer chunks, for example `--chunks 28 --max-chunks 28`. It writes about 10 tokens per second there, against 17 for the compressed model. The app uses an engine that is already running; otherwise **Wake Nano** starts the compressed model.
 
 ## Development
 

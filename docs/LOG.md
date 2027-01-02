@@ -509,3 +509,15 @@ One difference: Mistral's MTP head sees every token, prompt included. Ours start
 | All | `56.8%` | `57.3%` | `58.4%` |
 
 At the same 828 places the whole chat gave 24 more right guesses (47 gained, 23 lost). That is about `1%` more tokens per step, `3%` in the best case, before the cost of remembering. Not built.
+
+## M24 — The Model as Published, Next to the Compressed One (Real 95.2B)
+
+`make repack-native` against `make repack-fp4-trunk`, same engine and same three questions (code, a Makefile, French), `170` tokens each, greedy, drafting on, one run each:
+
+| Version | Chunks | Writing | Reading | Experts missing per token | Engine memory |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Compressed | `48` | `16.7 tok/s` | `249–310 tok/s` | `64.7` | `17.0 GB` |
+| As published | `28` | `10.3 tok/s` | `212–270 tok/s` | `109.5` | `17.0 GB` |
+| As published | `36` | `10.4 tok/s` | `221–270 tok/s` | `90.3` | `19.0 GB` |
+
+macOS reported normal memory pressure and swapped nothing out. `8` more chunks don't help: reading the 16-bit core takes the time. Quality was not measured again (M7: the compressed core has `2.3%` higher perplexity).
