@@ -8,4 +8,4 @@ HF_DIR="${1:-$REPO_ROOT/weights/hf}"
 
 mkdir -p "$HF_DIR"
 echo "[fetch_weights] Downloading mistralai/NemoChonk-Nano-95B-A7B-Preview -> $HF_DIR"
-hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir "$HF_DIR"
+uvx --from huggingface_hub hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir "$HF_DIR"
