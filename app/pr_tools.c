@@ -719,7 +719,7 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
         "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative directory path (empty for root)\"}}}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"file_map\","
-        "\"description\":\"Map of any file with line numbers: functions and types with their comments, headings, keys, table columns, or sample lines where there is no structure. Call this FIRST on large files (>24 KB) before reading.\","
+        "\"description\":\"Map of any file with line numbers: functions and types with their comments, headings, keys, table columns, or sample lines where there is no structure.\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative path to the file\"},"
         "\"start_line\":{\"type\":\"integer\",\"description\":\"Go on from this line when the map did not fit in one result\"}},\"required\":[\"path\"]}}},"
 
@@ -940,7 +940,7 @@ void pr_tools_build_system_prompt(const PrTools *t, bool with_tools, PrBuf *out)
     } else {
         pr_buf_puts(out,
             "- Explore files directly with your tools. If an earlier tool output was removed or truncated, call read_tool_output(id), re-read/re-run, or state that it was not verified.\n"
-            "- For large files (>24 KB — code, transcripts, logs, CSV, JSON), call file_map(path) FIRST to get an instant structural map, then use grep(pattern, path, context=1, start_line=...) or targeted read_file(path, start_line, end_line) instead of reading sequentially from line 1. Use run_python for bulk aggregation/parsing.\n"
+            "- Don't read large files (>24 KB) from line 1 to the end: find the lines you need, then read only those with read_file(path, start_line, end_line). Use run_python for bulk aggregation/parsing.\n"
         );
         pr_buf_puts(out,
             "- Memory (save_memory, edit_memory, delete_memory, load_memory, unload_memory, list_memories) is your operational context across runs (stored in app data, NOT workspace files, always available even in read-only mode): put substantive facts, counts, decisions, and next steps directly inside memories — not just links to workspace files (you do not see the content of linked files). Before re-exploring this workspace, check the list of saved memories in the chat and call load_memory(name) for any relevant entry (its text then stays in this chat, also after compaction, until you call unload_memory).\n"

@@ -546,3 +546,15 @@ Without "list all machines", run on the same day:
 With passages attached, 7 questions needed no lookup and took 177 s instead of 335 s. When the answer was not in the files, Nano searched longer than before (176 s instead of 112 s).
 
 Search by meaning, without Nano: 30 questions worded differently from the text on purpose, 260 passages from the same files. Right passage in the first 5: words `6`, the model built into macOS `3`, bge-small `16`, words and bge-small together `16`. Dropped.
+
+## M26 — Does Nano Use `file_map` Without Being Told To? (Real 95.2B)
+
+Two questions about this repository's own code, one run each, temperature 0, read-only. Until now the instructions said to call `file_map` first on every large file.
+
+| Version | "Where is compaction decided in `pr_ipc.c`?" | "What are the main parts of `pr_app.c`?" |
+| --- | --- | --- |
+| Old map, told to use it first | 102 s, 6 calls | 182 s, 12 calls |
+| New map, told to use it first | 154 s, 7 calls | 69 s, 1 call |
+| New map, not told | 73 s, 5 calls, map not used | 58 s, 1 call: the map |
+
+All three found the same two places for the first question. The order was removed.
