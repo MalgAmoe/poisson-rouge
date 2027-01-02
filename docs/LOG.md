@@ -521,3 +521,28 @@ At the same 828 places the whole chat gave 24 more right guesses (47 gained, 23 
 | As published | `36` | `10.4 tok/s` | `221–270 tok/s` | `90.3` | `19.0 GB` |
 
 macOS reported normal memory pressure and swapped nothing out. `8` more chunks don't help: reading the 16-bit core takes the time. Quality was not measured again (M7: the compressed core has `2.3%` higher perplexity).
+
+## M25 — Ways to Answer Questions About a Folder Faster (Real 95.2B)
+
+Tests only, nothing was built except the new search.
+
+20 Markdown files (152 KB), 12 fact questions, each asked once per version. The same setup can differ by about 12% between runs.
+
+| Test | Right | Typical question | Note |
+| --- | --- | --- | --- |
+| Librarian: ask each saved page separately | 10/12 | 40 s | |
+| One big page with all files, thinking limited to 200 tokens, short answers | 11/12 | 14 s | 40,000 tokens, read once in 109 s, 443 MB |
+| Nano with its tools, old search | 12/12 | 70 s | "list all machines" took 17 minutes |
+| Nano with its tools, new search (in the app since `081bb2d`) | 12/12 | 55 s | same number of lookups |
+
+Without "list all machines", run on the same day:
+
+| Test | Right | Typical question | Total |
+| --- | --- | --- | --- |
+| Today's app | 11/11 | 52 s | 686 s |
+| At most 128 thinking tokens after a tool result instead of 512 | 11/11 | 48 s | 610 s |
+| The app searches with the words of the question and attaches the best passages | 11/11 | 29 s | 578 s |
+
+With passages attached, 7 questions needed no lookup and took 177 s instead of 335 s. When the answer was not in the files, Nano searched longer than before (176 s instead of 112 s).
+
+Search by meaning, without Nano: 30 questions worded differently from the text on purpose, 260 passages from the same files. Right passage in the first 5: words `6`, the model built into macOS `3`, bge-small `16`, words and bge-small together `16`. Dropped.

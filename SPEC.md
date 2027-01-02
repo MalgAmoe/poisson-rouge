@@ -141,7 +141,6 @@ poisson-rouge/
 ├── tools/                  # fetch_weights.sh, repack.py, inspect_hf.py, make_synth_model.py, eval_precision.py + eval_answers.json, inspect_ui.c, test_vision_parity.py, pr_client.py
 └── docs/
     ├── DECISIONS.md        # Architecture decisions, tradeoffs & empirical harness laws
-    ├── IDEAS.md            # Ideas for later, nothing decided
     ├── LOG.md              # Experiments & benchmark journal
     ├── params.json         # Upstream NemoChonk-Nano config
     └── tensor_manifest.json # Names and shapes of all its tensors: not in git, made by tools/inspect_hf.py
