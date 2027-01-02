@@ -40,13 +40,13 @@ Verified from upstream [docs/params.json](docs/params.json) (`60,861` tensors; o
 
 | Tier | Contents | Daily-Driver Size (`128K`, `chunks=48`) | Strategy |
 | --- | --- | --- | --- |
-| **Tier 1: Pinned Trunk** | `trunk.bin` (surgical FP4-F16 `ffn,gdp` + MXFP8 `lm_head` + BF16/MXFP8 SparseMQA/indexer/routers/norms) | **`2.85 GiB`** (`4.77 GiB` MXFP8 / `7.85 GiB` BF16) | Single Mach VM zero-copy `MTLBuffer` (`newBufferWithBytesNoCopy`), never evicted |
+| **Tier 1: Pinned Trunk** | `trunk.bin` (surgical FP4-F16 `ffn,gdp` + MXFP8 `lm_head` + BF16/MXFP8 SparseMQA/indexer/routers/norms) | **`2.85 GiB`** (`7.85 GiB` as published) | Single Mach VM zero-copy `MTLBuffer` (`newBufferWithBytesNoCopy`), never evicted |
 | **Tier 2: Dynamic Expert Cache** | Hot subset of `14,336` native MXFP4 experts (`44.625 GiB` on SSD) | **`11.95 GiB`** (`48` × `255 MiB` = `3,840` slots, elastic up to `56`) | Path A (`vm_allocate` + `MTLIOCommandQueue` + fewest recent uses evicted first, uses halve every `96` writing steps and are remembered after eviction + `57 KiB` `gpuAddress` table); shrinks in `5 ms` on `MEMORYPRESSURE` |
 | **Tier 3: Scratch & Prefill Ring** | Ephemeral activations + `2×48`-slot double-buffered prefill ring (`306 MiB`) + `28.1 MiB` WY-GDP scratch | **`~0.45 GiB`** | Isolates large prompt scans from Tier 2 (`0` decode evictions); independent `MTLSharedEvent` per ring half |
 | **Tier 4: Recurrent & KV State** | 32 GDP FP32 states (`30.2 MiB`) + 8 SparseMQA FP16 KV caches (`10 KiB/tok`) | **`1.28 GiB`** at `128K` | Persisted on demand to content-addressed `.prstate` v3 files (`trunk_fingerprint`-validated) |
 
 ### On-Disk Binary Formats (`include/model_format.h`)
-1. **`trunk.bin`**: `PrTrunkHeader` (`152 B`) + sorted `PrTensorEntry[n_tensors]` (`120 B` each) + 64B-aligned payloads (`BF16`, `FP8_E4M3` + `UE8M0`, `FP4_E2M1` + `UE8M0`, or `FP4_E2M1_F16` + `FP16`).
+1. **`trunk.bin`**: `PrTrunkHeader` (`152 B`) + sorted `PrTensorEntry[n_tensors]` (`120 B` each) + 64B-aligned payloads (`BF16`, `FP8_E4M3` + `UE8M0`, or `FP4_E2M1_F16` + `FP16`; `req_mat` refuses anything else). Two versions: compressed (`make repack-fp4-trunk`, the daily one) and as published (`make repack-native`).
 2. **`tok_embeddings.bin`**: `PrEmbedHeader` (padded to `16 KiB`) + `BF16 [262144, 3072]` (`1.500 GiB`). Stays on SSD; decode reads `6 KiB` via `pread`.
 3. **`experts.bin`**: Raw flat contiguous file (`44.625 GiB`, zero header/padding). Offset = `(moe_layer * 512 + expert_id) * 3,342,336`.
 4. **`cache_profile.bin` (`PPRF` v1)**: Persists `lifetime_hits[14336]` to preload hottest experts on startup.

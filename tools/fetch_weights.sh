@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fetch official mistralai/NemoChonk-Nano-95B-A7B-Preview weights into the git-ignored
-# weights/hf directory. Convert them with `make repack-fp4-trunk` afterwards.
+# weights/hf directory. Convert them with `make repack-fp4-trunk` or `make repack-native` afterwards.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

@@ -17,7 +17,9 @@ import argparse
 from collections.abc import Iterator
 import json
 from pathlib import Path
+import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -336,6 +338,26 @@ def run_server_test(
         assert chk_proc.returncode != 0 and "incomplete experts.bin" in chk_proc.stderr, (
             f"Expected startup rejection of partial experts.bin, got rc={chk_proc.returncode} stderr={chk_proc.stderr!r}"
         )
+
+        # 0b. A matrix in a format the engine cannot read is REJECTED, not read as something else
+        bad_dir = tdir / "bad_format"
+        bad_dir.mkdir()
+        for f in model_dir.iterdir():
+            if f.name != "trunk.bin":
+                (bad_dir / f.name).symlink_to(f.resolve())
+        shutil.copyfile(model_dir / "trunk.bin", bad_dir / "trunk.bin")
+        with (bad_dir / "trunk.bin").open("r+b") as f:
+            name = b"layers.0.attention.wq.weight\0"
+            at = f.read(1 << 20).index(name)
+            f.seek(at + 80)  # PrTensorEntry.dtype
+            f.write(struct.pack("<I", 5))
+        chk_proc = subprocess.run(
+            [str(binary), "--model-dir", str(bad_dir), "--metallib", str(metallib), "--chunks", "1", "--max-seq", "256",
+             "--tokens", "1", "--allow-missing-experts"],
+            capture_output=True, text=True, timeout=30.0,
+        )
+        assert chk_proc.returncode != 0 and "unsupported format" in chk_proc.stderr, chk_proc.stderr
+        shutil.rmtree(bad_dir)
 
         cmd = [
             str(binary),

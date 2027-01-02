@@ -308,12 +308,12 @@ void pr_enc_grouped_moe_w2(PrCmdBatch *b, PrMetalBuf *moe_hid, uint64_t moe_hid_
                            PrMetalBuf *expert_out, const PrGroupedMoeArgs *args);
 void pr_enc_moe_sum_experts(PrCmdBatch *b, PrMetalBuf *expert_out, uint32_t tok_count, PrMetalBuf *latent_out);
 
-/* 4-Bit E2M1 Trunk Encoders (f16_scale=false -> UE8M0 MXFP4 4.25 bpw, true -> FP16 4.50 bpw) */
+/* 4-Bit E2M1 Trunk Encoders (one FP16 scale per 32 weights, 4.50 bpw) */
 void pr_enc_fp4_matvec(PrCmdBatch *b, PrMetalBuf *trunk, uint64_t W_off, PrMetalBuf *x,
-                       const PrBf16MatvecArgs *args, PrMetalBuf *out, bool f16_scale);
+                       const PrBf16MatvecArgs *args, PrMetalBuf *out);
 void pr_enc_fp4_matmul_batch(PrCmdBatch *b, PrMetalBuf *trunk, uint64_t W_off,
                              PrMetalBuf *x, uint64_t x_off, const PrMatmulBatchArgs *args,
-                             PrMetalBuf *out, uint64_t out_off, bool f16_scale);
+                             PrMetalBuf *out, uint64_t out_off);
 
 #ifdef __cplusplus
 }

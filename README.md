@@ -121,6 +121,16 @@ make repack-mtp                # optional: faster replies
 make repack-vision             # optional: lets Nano read images and PDF pages
 ```
 
+To run the model exactly as Mistral published it, without our compression, convert it into its own folder (another 59 GB):
+
+```bash
+make repack-native
+make repack-mtp OUT=weights/repacked-native       # optional
+make repack-vision OUT=weights/repacked-native    # optional
+```
+
+Then [start the engine yourself](#run-it-1) with `--model-dir weights/repacked-native`. It needs 5 GB more memory, so on a 32 GB Mac use fewer chunks, for example `--chunks 28 --max-chunks 36`. The app uses an engine that is already running; otherwise **Wake Nano** starts the compressed model.
+
 ## Development
 
 ```bash

@@ -1060,83 +1060,73 @@ static void test_fp4_trunk_kernels(PrKernelCtx *kctx, bool *all_ok) {
     const uint64_t w_bytes = (uint64_t)M * (K / 2u);
     const uint32_t nb = K / 32u;
 
-    for (int is_f16 = 0; is_f16 < 2; is_f16++) {
-        uint64_t s_bytes = (uint64_t)M * nb * (is_f16 ? 2u : 1u);
-        PrMetalBuf *W = pr_kbuf_alloc(kctx, w_bytes + s_bytes, false);
-        PrMetalBuf *x = pr_kbuf_alloc(kctx, (uint64_t)B_batch * K * sizeof(float), false);
-        PrMetalBuf *y = pr_kbuf_alloc(kctx, (uint64_t)B_batch * M * sizeof(float), false);
+    uint64_t s_bytes = (uint64_t)M * nb * 2u;
+    PrMetalBuf *W = pr_kbuf_alloc(kctx, w_bytes + s_bytes, false);
+    PrMetalBuf *x = pr_kbuf_alloc(kctx, (uint64_t)B_batch * K * sizeof(float), false);
+    PrMetalBuf *y = pr_kbuf_alloc(kctx, (uint64_t)B_batch * M * sizeof(float), false);
 
-        uint8_t *wp = (uint8_t *)pr_kbuf_ptr(W);
-        uint8_t *sp = wp + w_bytes;
-        float   *xp = (float *)pr_kbuf_ptr(x);
-        for (uint64_t i = 0; i < (uint64_t)B_batch * K; i++) xp[i] = rand_f(&rng, -0.3f, 0.3f);
-        for (uint64_t i = 0; i < w_bytes; i++) wp[i] = (uint8_t)(xorshift64(&rng) & 0xFFu);
+    uint8_t *wp = (uint8_t *)pr_kbuf_ptr(W);
+    uint8_t *sp = wp + w_bytes;
+    float   *xp = (float *)pr_kbuf_ptr(x);
+    for (uint64_t i = 0; i < (uint64_t)B_batch * K; i++) xp[i] = rand_f(&rng, -0.3f, 0.3f);
+    for (uint64_t i = 0; i < w_bytes; i++) wp[i] = (uint8_t)(xorshift64(&rng) & 0xFFu);
 
-        double *sc_f64 = calloc((size_t)M * nb, sizeof(double));
-        if (is_f16) {
-            _Float16 *sh = (_Float16 *)sp;
-            for (uint64_t i = 0; i < (uint64_t)M * nb; i++) {
-                _Float16 v = (_Float16)rand_f(&rng, 0.002f, 0.04f);
-                sh[i] = v;
-                sc_f64[i] = (double)v;
-            }
-        } else {
-            for (uint64_t i = 0; i < (uint64_t)M * nb; i++) {
-                uint8_t e = (uint8_t)(120 + (xorshift64(&rng) % 5));
-                sp[i] = e;
-                sc_f64[i] = ue8m0_f64(e);
-            }
-        }
-
-        double *ref = calloc((size_t)B_batch * M, sizeof(double));
-        for (uint32_t t = 0; t < B_batch; t++) {
-            for (uint32_t r = 0; r < M; r++) {
-                double acc = 0.0;
-                const uint8_t *wr = wp + (size_t)r * (K / 2u);
-                for (uint32_t b = 0; b < nb; b++) {
-                    double bs = 0.0;
-                    for (uint32_t j = 0; j < 16u; j++) {
-                        uint8_t byte = wr[b * 16u + j];
-                        bs += kE2M1_f64[byte & 0xFu] * (double)xp[t * K + b * 32u + 2u * j];
-                        bs += kE2M1_f64[byte >> 4u]  * (double)xp[t * K + b * 32u + 2u * j + 1u];
-                    }
-                    acc += sc_f64[(size_t)r * nb + b] * bs;
-                }
-                ref[(size_t)t * M + r] = acc;
-            }
-        }
-
-        /* 1. B=1 matvec */
-        PrBf16MatvecArgs a1 = { .M = M, .K = K, .mode = PR_MATVEC_PLAIN, .clamp_scale = 16.0f };
-        double ms = 0.0;
-        PrCmdBatch *cb = pr_batch_begin(kctx);
-        pr_enc_fp4_matvec(cb, W, 0, x, &a1, y, is_f16 != 0);
-        pr_batch_commit(cb, true, &ms);
-        compare_vec(is_f16 ? "FP4-E2M1+FP16 Matvec (B=1)" : "FP4-E2M1+UE8M0 Matvec (B=1)",
-                    (const float *)pr_kbuf_ptr(y), ref, M, 1e-4, ms, 0.0, all_ok);
-
-        /* 2. 1-8 tokens: up to 6 in one pipeline per count, 7 and 8 in two groups */
-        for (uint32_t B = 1; B <= PR_MICRO_MAX_TOKENS; B++) {
-            PrMatmulBatchArgs am = { .M = M, .K = K, .B = B, .mode = PR_MATVEC_PLAIN, .clamp_scale = 16.0f };
-            cb = pr_batch_begin(kctx);
-            pr_enc_fp4_matmul_batch(cb, W, 0, x, 0, &am, y, 0, is_f16 != 0);
-            pr_batch_commit(cb, true, &ms);
-            char name[64];
-            snprintf(name, sizeof(name), "FP4-E2M1+%s Microbatch (B=%u)", is_f16 ? "FP16" : "UE8M0", B);
-            compare_vec(name, (const float *)pr_kbuf_ptr(y), ref, (size_t)B * M, 1e-4, ms, 0.0, all_ok);
-        }
-
-        /* 3. B=64 Neural Accelerator matmul (BF16 tile -> tol 5e-3) */
-        PrMatmulBatchArgs ab = { .M = M, .K = K, .B = B_batch, .mode = PR_MATVEC_PLAIN, .clamp_scale = 16.0f };
-        cb = pr_batch_begin(kctx);
-        pr_enc_fp4_matmul_batch(cb, W, 0, x, 0, &ab, y, 0, is_f16 != 0);
-        pr_batch_commit(cb, true, &ms);
-        compare_vec(is_f16 ? "FP4-E2M1+FP16 MPP Batch (B=64)" : "FP4-E2M1+UE8M0 MPP Batch (B=64)",
-                    (const float *)pr_kbuf_ptr(y), ref, (size_t)B_batch * M, 1e-2, ms, 0.0, all_ok);
-
-        free(ref); free(sc_f64);
-        pr_kbuf_free(y); pr_kbuf_free(x); pr_kbuf_free(W);
+    double *sc_f64 = calloc((size_t)M * nb, sizeof(double));
+    _Float16 *sh = (_Float16 *)sp;
+    for (uint64_t i = 0; i < (uint64_t)M * nb; i++) {
+        _Float16 v = (_Float16)rand_f(&rng, 0.002f, 0.04f);
+        sh[i] = v;
+        sc_f64[i] = (double)v;
     }
+
+    double *ref = calloc((size_t)B_batch * M, sizeof(double));
+    for (uint32_t t = 0; t < B_batch; t++) {
+        for (uint32_t r = 0; r < M; r++) {
+            double acc = 0.0;
+            const uint8_t *wr = wp + (size_t)r * (K / 2u);
+            for (uint32_t b = 0; b < nb; b++) {
+                double bs = 0.0;
+                for (uint32_t j = 0; j < 16u; j++) {
+                    uint8_t byte = wr[b * 16u + j];
+                    bs += kE2M1_f64[byte & 0xFu] * (double)xp[t * K + b * 32u + 2u * j];
+                    bs += kE2M1_f64[byte >> 4u]  * (double)xp[t * K + b * 32u + 2u * j + 1u];
+                }
+                acc += sc_f64[(size_t)r * nb + b] * bs;
+            }
+            ref[(size_t)t * M + r] = acc;
+        }
+    }
+
+    /* 1. B=1 matvec */
+    PrBf16MatvecArgs a1 = { .M = M, .K = K, .mode = PR_MATVEC_PLAIN, .clamp_scale = 16.0f };
+    double ms = 0.0;
+    PrCmdBatch *cb = pr_batch_begin(kctx);
+    pr_enc_fp4_matvec(cb, W, 0, x, &a1, y);
+    pr_batch_commit(cb, true, &ms);
+    compare_vec("FP4-E2M1+FP16 Matvec (B=1)",
+                (const float *)pr_kbuf_ptr(y), ref, M, 1e-4, ms, 0.0, all_ok);
+
+    /* 2. 1-8 tokens: up to 6 in one pipeline per count, 7 and 8 in two groups */
+    for (uint32_t B = 1; B <= PR_MICRO_MAX_TOKENS; B++) {
+        PrMatmulBatchArgs am = { .M = M, .K = K, .B = B, .mode = PR_MATVEC_PLAIN, .clamp_scale = 16.0f };
+        cb = pr_batch_begin(kctx);
+        pr_enc_fp4_matmul_batch(cb, W, 0, x, 0, &am, y, 0);
+        pr_batch_commit(cb, true, &ms);
+        char name[64];
+        snprintf(name, sizeof(name), "FP4-E2M1+FP16 Microbatch (B=%u)", B);
+        compare_vec(name, (const float *)pr_kbuf_ptr(y), ref, (size_t)B * M, 1e-4, ms, 0.0, all_ok);
+    }
+
+    /* 3. B=64 Neural Accelerator matmul (BF16 tile -> tol 5e-3) */
+    PrMatmulBatchArgs ab = { .M = M, .K = K, .B = B_batch, .mode = PR_MATVEC_PLAIN, .clamp_scale = 16.0f };
+    cb = pr_batch_begin(kctx);
+    pr_enc_fp4_matmul_batch(cb, W, 0, x, 0, &ab, y, 0);
+    pr_batch_commit(cb, true, &ms);
+    compare_vec("FP4-E2M1+FP16 MPP Batch (B=64)",
+                (const float *)pr_kbuf_ptr(y), ref, (size_t)B_batch * M, 1e-2, ms, 0.0, all_ok);
+
+    free(ref); free(sc_f64);
+    pr_kbuf_free(y); pr_kbuf_free(x); pr_kbuf_free(W);
 }
 
 static void test_sparse_mqa_shared_kv(PrKernelCtx *kctx, bool *all_ok) {

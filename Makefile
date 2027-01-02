@@ -50,7 +50,7 @@ HEADERS   := include/shared_types.h include/model_format.h include/metal_backend
              app/pr_fs.h app/pr_ui_types.h app/pr_platform.h app/pr_ui.h app/pr_tools.h \
              app/pr_ipc.h app/pr_vault.h app/pr_editor.h app/pr_sessions.h app/pr_app.h
 
-.PHONY: all app inspect-ui clean asan tsan check test-kernels test-tokenizer test-python test-server test-vision test-app-tools test-app-context test-app-tools-asan test-app-tools-tsan test-app-e2e test-cache-stress smoke-44 smoke-44-mxfp8 fetch-weights repack repack-mxfp8 repack-fp4-trunk repack-mtp repack-vision
+.PHONY: all app inspect-ui clean asan tsan check test-kernels test-tokenizer test-python test-server test-vision test-app-tools test-app-context test-app-tools-asan test-app-tools-tsan test-app-e2e test-cache-stress smoke-44 smoke-44-compressed fetch-weights repack-native repack-fp4-trunk repack-mtp repack-vision
 
 all: $(M2_BIN) $(M2_SHADER) $(M3_BIN) $(TOK_BIN)
 
@@ -160,33 +160,32 @@ smoke-44: $(M3_BIN) $(M2_SHADER)
 	$(call RUN_BIN,$(M3_BIN)) --model-dir $(BUILD)/synth_model --metallib $(M2_SHADER) --chunks 1 --max-seq 256 --verify-features --allow-missing-experts
 	rm -rf $(BUILD)/synth_model
 
-smoke-44-mxfp8: $(M3_BIN) $(M2_SHADER)
-	uv run --no-project --with numpy python3 tools/make_synth_model.py $(BUILD)/synth_mxfp8 8192 96 --mxfp8
-	$(call RUN_BIN,$(M3_BIN)) --model-dir $(BUILD)/synth_mxfp8 --metallib $(M2_SHADER) --tokens 4 --chunks 1 --max-seq 256 --prompt-ids 1,2,3 --allow-missing-experts
-	$(call RUN_BIN,$(M3_BIN)) --model-dir $(BUILD)/synth_mxfp8 --metallib $(M2_SHADER) --chunks 1 --max-seq 256 --verify-features --allow-missing-experts
-	rm -rf $(BUILD)/synth_mxfp8
+smoke-44-compressed: $(M3_BIN) $(M2_SHADER)
+	uv run --no-project --with numpy python3 tools/make_synth_model.py $(BUILD)/synth_compressed 8192 96 --compressed
+	$(call RUN_BIN,$(M3_BIN)) --model-dir $(BUILD)/synth_compressed --metallib $(M2_SHADER) --tokens 4 --chunks 1 --max-seq 256 --prompt-ids 1,2,3 --allow-missing-experts
+	$(call RUN_BIN,$(M3_BIN)) --model-dir $(BUILD)/synth_compressed --metallib $(M2_SHADER) --chunks 1 --max-seq 256 --verify-features --allow-missing-experts
+	rm -rf $(BUILD)/synth_compressed
 
 fetch-weights:
 	bash tools/fetch_weights.sh
 
-repack:
-	python3 tools/repack.py --src weights/hf --out weights/repacked
+# The model exactly as published
+repack-native:
+	python3 tools/repack.py --src weights/hf --out weights/repacked-native --format native
 
-repack-mxfp8:
-	uv run --no-project --with numpy python3 tools/repack.py --src weights/hf --out weights/repacked-mxfp8 --trunk-dtype mxfp8
-
+# The compressed model the app uses
 repack-fp4-trunk:
-	uv run --no-project --with numpy python3 tools/repack.py --src weights/hf --out weights/repacked-fp4-trunk \
-		--trunk-dtype mxfp8 --lm-head-dtype mxfp8 --fp4-families ffn,gdp --fp4-mode fp4_f16
+	uv run --no-project --with numpy python3 tools/repack.py --src weights/hf --out weights/repacked-fp4-trunk --format compressed
 
+# Optional parts, the same for both: add OUT=weights/repacked-native for the published model
+OUT ?= weights/repacked-fp4-trunk
 repack-mtp:
-	uv run --no-project --with numpy python3 tools/repack.py --src weights/hf --out weights/repacked-fp4-trunk \
-		--trunk-dtype mxfp8 --mtp-only
+	uv run --no-project --with numpy python3 tools/repack.py --src weights/hf --out $(OUT) --mtp-only
 
 repack-vision:
-	python3 tools/repack.py --src weights/hf --out weights/repacked-fp4-trunk --vision-only
+	python3 tools/repack.py --src weights/hf --out $(OUT) --vision-only
 
-check: all test-kernels test-cache-stress smoke-44 smoke-44-mxfp8 test-server test-python test-tokenizer
+check: all test-kernels test-cache-stress smoke-44 smoke-44-compressed test-server test-python test-tokenizer
 	@echo "ALL CHECKS PASSED"
 
 asan:

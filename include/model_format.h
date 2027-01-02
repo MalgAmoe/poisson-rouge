@@ -6,7 +6,7 @@
  *
  * Three files produced offline by tools/repack.py from official HF safetensors:
  *   1. trunk.bin          : PrTrunkHeader + PrTensorEntry[n_tensors] + 64B-aligned payloads
- *                           (~7.95 GiB in BF16 without tok_embeddings; ~4.0 GiB in MXFP8)
+ *                           (7.85 GiB as published in BF16; 2.85 GiB compressed to 4, 8 and 16 bits)
  *   2. tok_embeddings.bin : PrEmbedHeader (padded to 16 KiB) + BF16 [262144, 3072] (1.500 GiB)
  *                           Read on demand during decode via 6 KiB pread(fd, ..., 16384 + tok * 6144)
  *   3. experts.bin        : Raw contiguous flat file (no header, 0 bytes padding!)
@@ -30,8 +30,7 @@ typedef enum {
     PR_DTYPE_F16     = 2,
     PR_DTYPE_U8           = 3,
     PR_DTYPE_FP8_E4M3     = 4,
-    PR_DTYPE_FP4_E2M1     = 5, /* Block-32 E2M1 + UE8M0 scale (4.25 bpw) */
-    PR_DTYPE_FP4_E2M1_F16 = 6, /* Block-32 E2M1 + FP16 scale  (4.50 bpw) */
+    PR_DTYPE_FP4_E2M1_F16 = 6, /* Block-32 E2M1 + FP16 scale (4.50 bpw). 5 is no longer supported */
 } PrDtype;
 
 typedef enum {
@@ -55,7 +54,7 @@ typedef struct {
     uint32_t expert_latent_dim;/* 768 */
     uint32_t expert_hidden_dim;/* 4096 */
     uint32_t expert_stride;    /* PR_EXPERT_BYTES (3,342,336) */
-    uint32_t trunk_quant_mode; /* 0 = official BF16, 1 = official MXFP8 */
+    uint32_t trunk_quant_mode; /* 0 = as published, 1 = compressed */
     uint64_t payload_offset;   /* Byte offset where tensor data begins (16 KiB aligned) */
     uint64_t payload_bytes;    /* Total bytes of tensor payloads */
     char     hybrid_pattern[80]; /* Null-terminated 72-char hybrid_layer_pattern */

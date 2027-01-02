@@ -2,7 +2,9 @@
 """Streaming offline repacker for mistralai/NemoChonk-Nano-95B-A7B-Preview.
 
 Converts official Hugging Face safetensors shards (~58.9 GiB) into Poisson Rouge v1 files:
-  1. trunk.bin          — PrTrunkHeader + PrTensorEntry[] + 64B-aligned payloads (~7.95 GiB BF16)
+  1. trunk.bin          — PrTrunkHeader + PrTensorEntry[] + 64B-aligned payloads
+                          --format native:     exactly as published (7.85 GiB, BF16)
+                          --format compressed: the daily one (2.85 GiB, see compressed_dtype)
   2. tok_embeddings.bin — PrEmbedHeader (16 KiB padded) + BF16 [262144, 3072] (1.500 GiB)
   3. experts.bin        — Contiguous 14,336 x 3,342,336 B (44.625 GiB, 0 padding, MXFP4 native)
 
@@ -53,8 +55,7 @@ DTYPE_MAP = {
     "F16": 2,
     "U8": 3,
     "F8_E4M3": 4,
-    "F4_E2M1": 5,
-    "F4_E2M1_F16": 6,
+    "F4_E2M1_F16": 6,  # 5 was a second 4-bit format, no longer supported
 }
 
 # Struct formats matching C11 layout in include/model_format.h
@@ -107,7 +108,7 @@ def read_safetensors_header(path: Path) -> tuple[dict[str, dict[str, object]], i
         return hdr, 8 + hdr_len
 
 
-def should_skip_tensor(name: str, keep_qscale: bool) -> bool:
+def should_skip_tensor(name: str) -> bool:
     if name.startswith(
         (
             "vision_encoder.",
@@ -119,9 +120,7 @@ def should_skip_tensor(name: str, keep_qscale: bool) -> bool:
         )
     ):
         return True
-    if not keep_qscale and name.endswith(".qscale_weight"):
-        return True
-    return False
+    return name.endswith(".qscale_weight")
 
 
 def parse_expert_key(name: str) -> tuple[int, int, str] | None:
@@ -298,20 +297,12 @@ def _e2m1_ties_even_py(val: float) -> int:
     return sign | mag
 
 
-def quantize_bf16_to_fp4(
-    raw_bf16: bytes, rows: int, cols: int, *, mode: str = "mxfp4"
-) -> bytes:
-    """Direct BF16 -> 4-bit E2M1 block-32 quantization with exact ties-to-even rounding.
+def quantize_bf16_to_fp4(raw_bf16: bytes, rows: int, cols: int) -> bytes:
+    """Direct BF16 -> 4-bit E2M1 with one FP16 scale per 32 weights (4.50 bits per weight).
 
-    Modes:
-      - "mxfp4"     : Standard OCP MXFP4 (UE8M0 power-of-2 scale, 4.25 bpw)
-      - "mxfp4_mse" : MSE-optimized UE8M0 scale (tests e0-2..e0+1, 4.25 bpw)
-      - "fp4_f16"   : MSE-optimized FP16 scale (exact same E2M1 codebook, 4.50 bpw)
+    The scale with the least squared error, with exact ties-to-even rounding.
     """
-    import math
-
     assert cols % 32 == 0, f"FP4 requires cols % 32 == 0, got {cols}"
-    assert mode in ("mxfp4", "mxfp4_mse", "fp4_f16"), f"Unknown fp4 mode: {mode}"
     n_blocks_row = cols // 32
 
     try:
@@ -349,41 +340,17 @@ def quantize_bf16_to_fp4(
             mx = np.max(np.abs(x), axis=1)
             nz = mx > 0.0
 
-            if mode == "fp4_f16":
-                s = np.where(nz, mx / 6.0, 1.0).astype(np.float32)[:, None]
-                for _ in range(4):
-                    q = e2m1_lut[q_nib_np(x / s)]
-                    denom = np.sum(q * q, axis=1, keepdims=True)
-                    s = np.where(denom > 1e-12, np.sum(x * q, axis=1, keepdims=True) / denom, 1.0)
-                s_f16 = np.where(nz[:, None], np.clip(s, 6e-8, 65504.0), 0.0).astype("<f2")
-                s_use = np.where(s_f16.astype(np.float32) > 1e-12, s_f16.astype(np.float32), 1.0)
-                nib = q_nib_np(x / s_use)
-                packed = nib[:, 0::2] | (nib[:, 1::2] << np.uint8(4))
-                w_chunks.append(np.ascontiguousarray(packed).tobytes())
-                s_chunks.append(np.ascontiguousarray(s_f16).tobytes())
-            else:
-                e0 = np.full(mx.shape, 127, dtype=np.int32)
-                if np.any(nz):
-                    e0[nz] = np.clip(np.ceil(np.log2(mx[nz] / 6.0)).astype(np.int32) + 127, 1, 254)
-                inv0 = ((254 - e0.astype(np.uint32)) << 23).view(np.float32)[:, None]
-                best_e = e0.astype(np.uint8)
-                best_nib = q_nib_np(x * inv0)
-                if mode == "mxfp4_mse":
-                    sc0 = (e0.astype(np.uint32) << 23).view(np.float32)[:, None]
-                    best_err = np.sum((x - e2m1_lut[best_nib] * sc0) ** 2, axis=1)
-                    for de in (-4, -3, -2, -1, 1, 2):
-                        ec = np.clip(e0 + de, 1, 254).astype(np.uint32)
-                        invc = ((254 - ec) << 23).view(np.float32)[:, None]
-                        scc = (ec << 23).view(np.float32)[:, None]
-                        nc = q_nib_np(x * invc)
-                        err = np.sum((x - e2m1_lut[nc] * scc) ** 2, axis=1)
-                        better = nz & (err < best_err)
-                        best_err = np.where(better, err, best_err)
-                        best_e = np.where(better, ec.astype(np.uint8), best_e)
-                        best_nib = np.where(better[:, None], nc, best_nib)
-                packed = best_nib[:, 0::2] | (best_nib[:, 1::2] << np.uint8(4))
-                w_chunks.append(np.ascontiguousarray(packed).tobytes())
-                s_chunks.append(np.ascontiguousarray(best_e).tobytes())
+            s = np.where(nz, mx / 6.0, 1.0).astype(np.float32)[:, None]
+            for _ in range(4):
+                q = e2m1_lut[q_nib_np(x / s)]
+                denom = np.sum(q * q, axis=1, keepdims=True)
+                s = np.where(denom > 1e-12, np.sum(x * q, axis=1, keepdims=True) / denom, 1.0)
+            s_f16 = np.where(nz[:, None], np.clip(s, 6e-8, 65504.0), 0.0).astype("<f2")
+            s_use = np.where(s_f16.astype(np.float32) > 1e-12, s_f16.astype(np.float32), 1.0)
+            nib = q_nib_np(x / s_use)
+            packed = nib[:, 0::2] | (nib[:, 1::2] << np.uint8(4))
+            w_chunks.append(np.ascontiguousarray(packed).tobytes())
+            s_chunks.append(np.ascontiguousarray(s_f16).tobytes())
 
         return b"".join(w_chunks) + b"".join(s_chunks)
     except ImportError:
@@ -392,7 +359,7 @@ def quantize_bf16_to_fp4(
     # Pure-Python fallback (exact bit-for-bit ties-to-even parity for --self-test without numpy)
     e2m1_py = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
     w_out = bytearray(rows * (cols // 2))
-    s_out = bytearray(rows * n_blocks_row * (2 if mode == "fp4_f16" else 1))
+    s_out = bytearray(rows * n_blocks_row * 2)
     u16_view = memoryview(raw_bf16).cast("H")
     for r in range(rows):
         row_u16 = r * cols
@@ -400,107 +367,67 @@ def quantize_bf16_to_fp4(
             base = row_u16 + b * 32
             blk = [struct.unpack("<f", struct.pack("<I", u16_view[base + j] << 16))[0] for j in range(32)]
             max_abs = max(abs(v) for v in blk)
-            if mode == "fp4_f16":
-                if max_abs == 0.0:
-                    nibs = [0] * 32
-                    s16_b = struct.pack("<e", 0.0)
-                else:
-                    s = max_abs / 6.0
-                    for _ in range(4):
-                        qs = [e2m1_py[_e2m1_ties_even_py(v / s)] for v in blk]
-                        den = sum(q * q for q in qs)
-                        s = (sum(v * q for v, q in zip(blk, qs)) / den) if den > 1e-12 else 1.0
-                    s16_b = struct.pack("<e", max(6e-8, min(65504.0, s)))
-                    s16 = struct.unpack("<e", s16_b)[0]
-                    inv_s = 1.0 / s16 if s16 > 1e-12 else 1.0
-                    nibs = [_e2m1_ties_even_py(v * inv_s) for v in blk]
-                so = (r * n_blocks_row + b) * 2
-                s_out[so : so + 2] = s16_b
+            if max_abs == 0.0:
+                nibs = [0] * 32
+                s16_b = struct.pack("<e", 0.0)
             else:
-                if max_abs == 0.0:
-                    best_e = 127
-                    nibs = [0] * 32
-                else:
-                    e0 = max(1, min(254, math.ceil(math.log2(max_abs / 6.0)) + 127))
-                    cands = [e0] if mode == "mxfp4" else [max(1, min(254, e0 + d)) for d in (0, -2, -1, 1)]
-                    best_e, best_err, nibs = e0, float("inf"), [0] * 32
-                    for ec in cands:
-                        inv_sc = math.ldexp(1.0, 127 - ec)
-                        sc = math.ldexp(1.0, ec - 127)
-                        cn = [_e2m1_ties_even_py(v * inv_sc) for v in blk]
-                        err = sum((v - e2m1_py[n] * sc) ** 2 for v, n in zip(blk, cn))
-                        if err < best_err:
-                            best_err, best_e, nibs = err, ec, cn
-                s_out[r * n_blocks_row + b] = best_e
+                s = max_abs / 6.0
+                for _ in range(4):
+                    qs = [e2m1_py[_e2m1_ties_even_py(v / s)] for v in blk]
+                    den = sum(q * q for q in qs)
+                    s = (sum(v * q for v, q in zip(blk, qs)) / den) if den > 1e-12 else 1.0
+                s16_b = struct.pack("<e", max(6e-8, min(65504.0, s)))
+                s16 = struct.unpack("<e", s16_b)[0]
+                inv_s = 1.0 / s16 if s16 > 1e-12 else 1.0
+                nibs = [_e2m1_ties_even_py(v * inv_s) for v in blk]
+            so = (r * n_blocks_row + b) * 2
+            s_out[so : so + 2] = s16_b
             w_base = r * (cols // 2) + b * 16
             for j in range(16):
                 w_out[w_base + j] = nibs[2 * j] | (nibs[2 * j + 1] << 4)
     return bytes(w_out) + bytes(s_out)
 
 
-def is_fp4_family_match(name: str, dtype: str, shape: list[int], families: set[str], pattern: str) -> bool:
-    """Surgical per-family selector for direct BF16 -> 4-bit trunk ablations.
-    NEVER touches protected controls: routed_expert_down/up_proj, wo_gate, indexer.*,
-    gate.weight, w_decay, w_beta, norms, conv1d, or output.weight.
-    """
-    if not families or dtype != "BF16" or len(shape) != 2 or shape[1] % 32 != 0:
-        return False
-    if ".shared_experts.w" in name or ".ffn.ffn.w" in name:
-        return "ffn" in families
-    if name.startswith("layers.") and name.endswith(
-        (".attention.wq.weight", ".attention.wk.weight", ".attention.wv.weight", ".attention.wo.weight")
-    ):
-        parts = name.split(".")
-        if len(parts) >= 2 and parts[1].isdigit():
-            lidx = int(parts[1])
-            ch = pattern[lidx] if lidx < len(pattern) else ""
-            if ch == "M":
-                if "gdp" in families:
-                    return True
-                if "gdp_mid" in families and 6 <= lidx <= 61:
-                    return True
-            elif ch == "*":
-                return "mqa" in families
-    return False
+def compressed_dtype(name: str, dtype: str, shape: list[int], pattern: str) -> str:
+    """The format of a tensor in the compressed trunk.
 
-
-def is_mxfp8_candidate(name: str, dtype: str, shape: list[int]) -> bool:
-    """Heavy 2D trunk weight matrices safe for local RTN MXFP8 quantization.
-
-    Preserves BF16 for upstream-unquantized / precision-sensitive tensors:
-    lm_head (output.weight), embeddings, 1D norms/conv1d, GDP decay/beta gates,
-    DSA indexer wk/weights_proj, and MoE router gates.
+    4-bit: the projections of the GDP layers and the shared and dense MLPs, which take the most memory.
+    8-bit: the output layer, the attention layers and the other big matrices. Attention lost too much in 4-bit.
+    As published: everything small or sensitive (norms, conv1d, GDP decay/beta, DSA indexer wk/weights_proj,
+    the router gates).
     """
     if dtype != "BF16" or len(shape) != 2 or shape[1] % 32 != 0:
-        return False
-    if name in ("output.weight", "tok_embeddings.weight"):
-        return False
-    if "conv1d" in name or "norm" in name:
-        return False
-    if name.endswith(
-        (
-            ".w_decay.weight",
-            ".w_beta.weight",
-            ".indexer.wk.weight",
-            ".indexer.weights_proj.weight",
-            ".gate.weight",
-        )
+        return dtype
+    if "conv1d" in name or "norm" in name or name == "tok_embeddings.weight":
+        return dtype
+    if name.endswith((".w_decay.weight", ".w_beta.weight", ".indexer.wk.weight", ".indexer.weights_proj.weight",
+                      ".gate.weight")) or not name.endswith(".weight"):
+        return dtype
+    if ".shared_experts.w" in name or ".ffn.ffn.w" in name:
+        return "F4_E2M1_F16"
+    if name.startswith("layers.") and pattern[int(name.split(".")[1])] == "M" and name.endswith(
+        (".attention.wq.weight", ".attention.wk.weight", ".attention.wv.weight", ".attention.wo.weight")
     ):
-        return False
-    return name.endswith(".weight")
+        return "F4_E2M1_F16"
+    return "F8_E4M3"
+
+
+def encode_tensor(raw_bf16: bytes, shape: list[int], out_dtype: str) -> bytes:
+    if out_dtype == "F4_E2M1_F16":
+        return quantize_bf16_to_fp4(raw_bf16, shape[0], shape[1])
+    return quantize_bf16_to_mxfp8(raw_bf16, shape[0], shape[1])
+
+
+def encoded_bytes(shape: list[int], out_dtype: str) -> int:
+    blocks = shape[0] * (shape[1] // 32)
+    return blocks * (16 + 2) if out_dtype == "F4_E2M1_F16" else blocks * (32 + 1)
 
 
 def repack_checkpoint(
     src_dir: Path,
     out_dir: Path,
     *,
-    keep_qscale: bool = False,
-    trunk_dtype: str = "bf16",
-    lm_head_dtype: str = "bf16",
-    fp4_families: set[str] | None = None,
-    fp4_mode: str = "mxfp4_mse",
-    trunk_only: bool = False,
-    expert_stride: int = PR_EXPERT_BYTES,
+    compressed: bool,
 ) -> dict[str, int]:
     params_path = src_dir / "params.json"
     if not params_path.exists():
@@ -534,7 +461,7 @@ def repack_checkpoint(
     for shard in shards:
         hdr, data_base = read_safetensors_header(shard)
         for name, info in sorted(hdr.items()):
-            if should_skip_tensor(name, keep_qscale=keep_qscale):
+            if should_skip_tensor(name):
                 skipped += 1
                 continue
             dtype = str(info["dtype"])
@@ -562,40 +489,22 @@ def repack_checkpoint(
     trunk_plan.sort(key=lambda x: x[0])
 
     # Pass 2: Write trunk.bin
-    use_mxfp8 = (trunk_dtype == "mxfp8")
-    fams = fp4_families or set()
     n_trunk = len(trunk_plan)
     dir_end = struct.calcsize(TRUNK_HEADER_FMT) + n_trunk * struct.calcsize(TENSOR_ENTRY_FMT)
     payload_offset = align_up(dir_end, PR_PAGE_16K)
 
     entries_bytes = bytearray()
     cur_rel_off = 0
-    write_jobs: list[tuple[Path, int, int, int, str, list[int]]] = []
-    fp4_count = 0
+    write_jobs: list[tuple[Path, int, int, int, str | None, list[int]]] = []  # a dtype: convert to it
     for name, dtype, shape, shard, abs_off, nbytes in trunk_plan:
         cur_rel_off = align_up(cur_rel_off, 64)
         padded_shape = (shape + [0, 0, 0, 0])[:4]
-        if is_fp4_family_match(name, dtype, shape, fams, pattern):
-            qmode = fp4_mode
-            is_f16 = (fp4_mode == "fp4_f16")
-            out_dtype_code = DTYPE_MAP["F4_E2M1_F16"] if is_f16 else DTYPE_MAP["F4_E2M1"]
-            out_nbytes = shape[0] * (shape[1] // 2) + shape[0] * (shape[1] // 32) * (2 if is_f16 else 1)
-            fp4_count += 1
-        elif (
-            (use_mxfp8 and is_mxfp8_candidate(name, dtype, shape))
-            or (name == "output.weight" and lm_head_dtype == "mxfp8" and dtype == "BF16")
-        ):
-            qmode = "mxfp8"
-            out_dtype_code = DTYPE_MAP["F8_E4M3"]
-            out_nbytes = shape[0] * shape[1] + shape[0] * (shape[1] // 32)
-        else:
-            qmode = "copy"
-            out_dtype_code = DTYPE_MAP[dtype]
-            out_nbytes = nbytes
+        out_dtype = compressed_dtype(name, dtype, shape, pattern) if compressed else dtype
+        out_nbytes = nbytes if out_dtype == dtype else encoded_bytes(shape, out_dtype)
         entries_bytes += struct.pack(
             TENSOR_ENTRY_FMT,
             name.encode("utf-8"),
-            out_dtype_code,
+            DTYPE_MAP[out_dtype],
             len(shape),
             padded_shape[0],
             padded_shape[1],
@@ -604,7 +513,7 @@ def repack_checkpoint(
             cur_rel_off,
             out_nbytes,
         )
-        write_jobs.append((shard, abs_off, payload_offset + cur_rel_off, nbytes, qmode, shape))
+        write_jobs.append((shard, abs_off, payload_offset + cur_rel_off, nbytes, None if out_dtype == dtype else out_dtype, shape))
         cur_rel_off += out_nbytes
 
     total_payload = align_up(cur_rel_off, 64)
@@ -622,8 +531,8 @@ def repack_checkpoint(
         top_k,
         latent_dim,
         expert_hidden,
-        expert_stride,
-        1 if use_mxfp8 else 0,
+        PR_EXPERT_BYTES,
+        1 if compressed else 0,
         payload_offset,
         total_payload,
         pattern.encode("utf-8"),
@@ -639,23 +548,18 @@ def repack_checkpoint(
             os.pwrite(tfd, trunk_hdr, 0)
             os.pwrite(tfd, bytes(entries_bytes), len(trunk_hdr))
             os.ftruncate(tfd, payload_offset + total_payload)
-            for shard, src_off, dst_off, nbytes, qmode, shape in write_jobs:
-                if qmode == "mxfp8":
+            for shard, src_off, dst_off, nbytes, out_dtype, shape in write_jobs:
+                if out_dtype:
                     raw_bf16 = os.pread(open_shards[shard], nbytes, src_off)
-                    qbytes = quantize_bf16_to_mxfp8(raw_bf16, shape[0], shape[1])
-                    os.pwrite(tfd, qbytes, dst_off)
-                elif qmode in ("mxfp4", "mxfp4_mse", "fp4_f16"):
-                    raw_bf16 = os.pread(open_shards[shard], nbytes, src_off)
-                    qbytes = quantize_bf16_to_fp4(raw_bf16, shape[0], shape[1], mode=qmode)
-                    os.pwrite(tfd, qbytes, dst_off)
+                    os.pwrite(tfd, encode_tensor(raw_bf16, shape, out_dtype), dst_off)
                 else:
                     copy_range(open_shards[shard], src_off, tfd, dst_off, nbytes)
         finally:
             os.close(tfd)
 
-        # Pass 3: Write tok_embeddings.bin (if present and not trunk_only)
+        # Pass 3: Write tok_embeddings.bin (if present)
         embed_bytes = 0
-        if not trunk_only and embed_plan is not None:
+        if embed_plan is not None:
             dtype, shape, shard, abs_off, nbytes = embed_plan
             row_bytes = shape[1] * (2 if dtype in ("BF16", "F16") else 4)
             ehdr = struct.pack(
@@ -679,18 +583,18 @@ def repack_checkpoint(
 
         # Pass 4: Write experts.bin (contiguous zero-padding slots)
         experts_written = 0
-        if not trunk_only and expert_plan:
+        if expert_plan:
             max_slot = max(moe_idx * num_experts + eid for moe_idx, eid, *_ in expert_plan)
             efd = os.open(experts_path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o644)
             try:
-                os.ftruncate(efd, (max_slot + 1) * expert_stride)
+                os.ftruncate(efd, (max_slot + 1) * PR_EXPERT_BYTES)
                 for moe_idx, eid, subkey, shard, abs_off, nbytes in expert_plan:
                     sub_off, expected_sz = PR_EXPERT_OFFSETS[subkey]
                     if nbytes != expected_sz:
                         raise ValueError(
                             f"Expert ({moe_idx},{eid}) {subkey} size {nbytes} != expected {expected_sz}"
                         )
-                    dst_off = (moe_idx * num_experts + eid) * expert_stride + sub_off
+                    dst_off = (moe_idx * num_experts + eid) * PR_EXPERT_BYTES + sub_off
                     copy_range(open_shards[shard], abs_off, efd, dst_off, nbytes)
                     experts_written += 1
             finally:
@@ -717,9 +621,10 @@ def is_mtp_mxfp8_candidate(name: str, dtype: str, shape: list[int]) -> bool:
     return True
 
 
-def repack_mtp(src_dir: Path, out_dir: Path, mtp_dtype: str = "mxfp8") -> dict[str, int]:
+def repack_mtp(src_dir: Path, out_dir: Path) -> dict[str, int]:
     """Pack NemoChonk's 1-layer depth-3 MTP head into optional sidecar files:
-      - mtp_trunk.bin   (PrTrunkHeader + PrTensorEntry[] + 64B-aligned payloads, ~80 MiB MXFP8 / ~148 MiB BF16)
+      - mtp_trunk.bin   (PrTrunkHeader + PrTensorEntry[] + 64B-aligned payloads, ~80 MiB MXFP8).
+                        It only guesses tokens that the model then checks, so 8-bit never changes the text
       - mtp_experts.bin (512 native MXFP4 experts x 3,342,336 B = 1.594 GiB, zero padding)
     """
     params = json.loads((src_dir / "params.json").read_text(encoding="utf-8"))
@@ -731,7 +636,6 @@ def repack_mtp(src_dir: Path, out_dir: Path, mtp_dtype: str = "mxfp8") -> dict[s
     latent_dim = int(moe["expert_latent_dim"])
     expert_hidden = int(moe["expert_hidden_dim"])
     expert_stride = PR_EXPERT_BYTES
-    use_mxfp8 = mtp_dtype == "mxfp8"
 
     shards = sorted(src_dir.glob("*.safetensors"))
     if not shards:
@@ -769,16 +673,15 @@ def repack_mtp(src_dir: Path, out_dir: Path, mtp_dtype: str = "mxfp8") -> dict[s
 
     cur_rel = 0
     entries_bytes = bytearray()
-    write_jobs: list[tuple[Path, int, int, int, str, list[int]]] = []
+    write_jobs: list[tuple[Path, int, int, int, str | None, list[int]]] = []
     for name, dtype, shape, shard, abs_off, nbytes in trunk_plan:
         cur_rel = align_up(cur_rel, 64)
         enc_name = name.encode("utf-8")
         if len(enc_name) >= PR_TRUNK_NAME_MAX:
             raise ValueError(f"MTP tensor name exceeds {PR_TRUNK_NAME_MAX - 1} bytes: {name}")
         padded_shape = (shape + [0, 0, 0, 0])[:4]
-        qmode = "mxfp8" if (use_mxfp8 and is_mtp_mxfp8_candidate(name, dtype, shape)) else "raw"
-        out_dtype = "F8_E4M3" if qmode == "mxfp8" else dtype
-        out_nbytes = (shape[0] * shape[1] + shape[0] * (shape[1] // 32)) if qmode == "mxfp8" else nbytes
+        out_dtype = "F8_E4M3" if is_mtp_mxfp8_candidate(name, dtype, shape) else dtype
+        out_nbytes = nbytes if out_dtype == dtype else encoded_bytes(shape, out_dtype)
         entries_bytes += struct.pack(
             TENSOR_ENTRY_FMT,
             enc_name,
@@ -791,7 +694,7 @@ def repack_mtp(src_dir: Path, out_dir: Path, mtp_dtype: str = "mxfp8") -> dict[s
             cur_rel,
             out_nbytes,
         )
-        write_jobs.append((shard, abs_off, payload_offset + cur_rel, nbytes, qmode, shape))
+        write_jobs.append((shard, abs_off, payload_offset + cur_rel, nbytes, None if out_dtype == dtype else out_dtype, shape))
         cur_rel += out_nbytes
 
     total_payload = align_up(cur_rel, PR_PAGE_16K)
@@ -810,7 +713,7 @@ def repack_mtp(src_dir: Path, out_dir: Path, mtp_dtype: str = "mxfp8") -> dict[s
         latent_dim,
         expert_hidden,
         expert_stride,
-        1 if use_mxfp8 else 0,
+        1,
         payload_offset,
         total_payload,
         b"*E",
@@ -826,11 +729,10 @@ def repack_mtp(src_dir: Path, out_dir: Path, mtp_dtype: str = "mxfp8") -> dict[s
             os.pwrite(tfd, trunk_hdr, 0)
             os.pwrite(tfd, bytes(entries_bytes), len(trunk_hdr))
             os.ftruncate(tfd, payload_offset + total_payload)
-            for shard, src_off, dst_off, nbytes, qmode, shape in write_jobs:
-                if qmode == "mxfp8":
+            for shard, src_off, dst_off, nbytes, out_dtype, shape in write_jobs:
+                if out_dtype:
                     raw_bf16 = os.pread(open_shards[shard], nbytes, src_off)
-                    qbytes = quantize_bf16_to_mxfp8(raw_bf16, shape[0], shape[1])
-                    os.pwrite(tfd, qbytes, dst_off)
+                    os.pwrite(tfd, encode_tensor(raw_bf16, shape, out_dtype), dst_off)
                 else:
                     copy_range(open_shards[shard], src_off, tfd, dst_off, nbytes)
         finally:
@@ -1027,7 +929,7 @@ def run_self_test() -> int:
             f.write(hdr_bytes)
             f.write(blob)
 
-        stats = repack_checkpoint(src, out)
+        stats = repack_checkpoint(src, out, compressed=False)
         assert stats["trunk_tensors"] == 1, stats
         assert stats["skipped_tensors"] == 3, stats
         assert stats["expert_subtensors"] == 4, stats
@@ -1065,12 +967,15 @@ def run_self_test() -> int:
         off_s2 = off_w2 + PR_EXPERT_W2_BYTES
         assert xbytes[off_s2 : off_s2 + PR_EXPERT_W2_SCALE_BYTES] == b"\x7C" * PR_EXPERT_W2_SCALE_BYTES
 
-        # Also verify full --trunk-dtype mxfp8 repack pipeline end-to-end
+        # The same with a few big matrices, in both formats
         bf16_sample = b"".join(
             struct.pack("<H", (struct.unpack("<I", struct.pack("<f", ((i % 17) - 8) * 0.25))[0] >> 16) & 0xFFFF)
             for i in range(4 * 64)
         )
-        tensors["layers.1.ffn.ffn.w1.weight"] = ("BF16", [4, 64], bf16_sample)
+        sample_names = ["layers.0.attention.wo_gate.weight", "layers.0.attention.wq.weight", "layers.1.ffn.ffn.w1.weight",
+                        "layers.5.gate.weight"]
+        for k in sample_names:
+            tensors[k] = ("BF16", [4, 64], bf16_sample)
         hdr2: dict[str, dict[str, object]] = {}
         blob2 = bytearray()
         for k, (dt, sh, data) in tensors.items():
@@ -1083,39 +988,43 @@ def run_self_test() -> int:
             f.write(hdr2_bytes)
             f.write(blob2)
 
-        out_fp8 = Path(tmp) / "out_fp8"
-        stats_fp8 = repack_checkpoint(src, out_fp8, trunk_dtype="mxfp8")
-        assert stats_fp8["trunk_tensors"] == 2, stats_fp8
-        t8 = (out_fp8 / "trunk.bin").read_bytes()
-        u8_hdr = struct.unpack_from(TRUNK_HEADER_FMT, t8, 0)
-        assert u8_hdr[13] == 1  # trunk_quant_mode == 1 (MXFP8)
-        # First sorted entry is layers.1.ffn.ffn.w1.weight -> FP8_E4M3 (4), 4*64 + 4*2 = 264 bytes
-        e0 = struct.unpack_from(TENSOR_ENTRY_FMT, t8, struct.calcsize(TRUNK_HEADER_FMT))
-        assert e0[0].rstrip(b"\x00") == b"layers.1.ffn.ffn.w1.weight"
-        assert e0[1] == DTYPE_MAP["F8_E4M3"] and e0[8] == 4 * 64 + 4 * 2
+        q4 = quantize_bf16_to_fp4(bf16_sample, 4, 64)
+        q8 = quantize_bf16_to_mxfp8(bf16_sample, 4, 64)
+        assert len(q4) == 4 * 32 + 4 * 2 * 2 and len(q8) == 4 * 64 + 4 * 2
+        for compressed, expected in (
+            (False, [("BF16", bf16_sample)] * 4),
+            (True, [("F8_E4M3", q8), ("F4_E2M1_F16", q4), ("F4_E2M1_F16", q4), ("BF16", bf16_sample)]),
+        ):
+            out_dir = Path(tmp) / f"out_{compressed}"
+            assert repack_checkpoint(src, out_dir, compressed=compressed)["trunk_tensors"] == 5
+            tb = (out_dir / "trunk.bin").read_bytes()
+            th = struct.unpack_from(TRUNK_HEADER_FMT, tb, 0)
+            assert th[13] == int(compressed)
+            for n, (dt, data) in enumerate(expected):
+                e = struct.unpack_from(TENSOR_ENTRY_FMT, tb, struct.calcsize(TRUNK_HEADER_FMT) + n * struct.calcsize(TENSOR_ENTRY_FMT))
+                assert e[0].rstrip(b"\x00") == sample_names[n].encode() and e[1] == DTYPE_MAP[dt], e
+                assert tb[th[14] + e[7] : th[14] + e[7] + e[8]] == data, sample_names[n]
 
-        # Verify skip rules (all mtp_*) and upstream-aligned MXFP8 exclusion rules
-        assert should_skip_tensor("mtp_linear.weight", False)
-        assert should_skip_tensor("mtp_norm.weight", False)
-        assert not is_mxfp8_candidate("output.weight", "BF16", [262144, 3072])
-        assert not is_mxfp8_candidate("layers.0.attention.w_decay.weight", "BF16", [24, 3072])
-        assert not is_mxfp8_candidate("layers.0.attention.w_beta.weight", "BF16", [72, 3072])
-        assert not is_mxfp8_candidate("layers.3.attention.indexer.wk.weight", "BF16", [128, 3072])
-        assert not is_mxfp8_candidate("layers.3.attention.indexer.weights_proj.weight", "BF16", [4, 3072])
-        assert not is_mxfp8_candidate("layers.1.gate.weight", "BF16", [512, 3072])
-        assert is_mxfp8_candidate("layers.0.attention.wo_gate.weight", "BF16", [1536, 3072])
-        assert is_mxfp8_candidate("layers.1.ffn.ffn.w1.weight", "BF16", [4096, 3072])
+        assert should_skip_tensor("mtp_linear.weight")
+        assert should_skip_tensor("mtp_norm.weight")
+        pattern = params["hybrid_layer_pattern"]
+        assert pattern[0] == "M" and pattern[5] == "*"
+        for name, shape, dt in (
+            ("output.weight", [262144, 3072], "F8_E4M3"),
+            ("layers.5.attention.wq.weight", [4096, 3072], "F8_E4M3"),
+            ("layers.5.attention.indexer.wq_b.weight", [512, 3072], "F8_E4M3"),
+            ("layers.5.attention.indexer.wk.weight", [128, 3072], "BF16"),
+            ("layers.5.attention.indexer.weights_proj.weight", [4, 3072], "BF16"),
+            ("layers.0.attention.w_decay.weight", [24, 3072], "BF16"),
+            ("layers.0.attention.w_beta.weight", [72, 3072], "BF16"),
+        ):
+            assert compressed_dtype(name, "BF16", shape, pattern) == dt, name
 
         # Verify exact ties-to-even E2M1 midpoint rounding at all 7 midpoints (matches IEEE + NumPy)
         expected_mid = [(0.25, 0), (0.75, 2), (1.25, 2), (1.75, 4), (2.50, 4), (3.50, 6), (5.00, 6)]
         for v, exp_mag in expected_mid:
             assert _e2m1_ties_even_py(v) == exp_mag, (v, _e2m1_ties_even_py(v), exp_mag)
             assert _e2m1_ties_even_py(-v) == (8 | exp_mag), (-v, _e2m1_ties_even_py(-v))
-        # Verify quantize_bf16_to_fp4 round-trip sizes for all 3 modes
-        q4_m = quantize_bf16_to_fp4(bf16_sample, 4, 64, mode="mxfp4")
-        q4_o = quantize_bf16_to_fp4(bf16_sample, 4, 64, mode="mxfp4_mse")
-        q4_h = quantize_bf16_to_fp4(bf16_sample, 4, 64, mode="fp4_f16")
-        assert len(q4_m) == 4 * 32 + 4 * 2 and len(q4_o) == 4 * 32 + 4 * 2 and len(q4_h) == 4 * 32 + 4 * 4
 
         # Verify optional MTP sidecar repacking (mtp_trunk.bin MXFP8 + mtp_experts.bin native MXFP4)
         mtp_tensors: dict[str, tuple[str, list[int], bytes]] = {
@@ -1142,7 +1051,7 @@ def run_self_test() -> int:
             f.write(struct.pack("<Q", len(mhdr_b)))
             f.write(mhdr_b)
             f.write(mblob)
-        mstats = repack_mtp(src_mtp, out_mtp, mtp_dtype="mxfp8")
+        mstats = repack_mtp(src_mtp, out_mtp)
         assert mstats["mtp_trunk_tensors"] == 3 and mstats["mtp_expert_subtensors"] == 4, mstats
         mt_bytes = (out_mtp / "mtp_trunk.bin").read_bytes()
         me_bytes = (out_mtp / "mtp_experts.bin").read_bytes()
@@ -1201,21 +1110,12 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Repack NemoChonk-Nano HF safetensors for Poisson Rouge")
     ap.add_argument("--src", type=Path, help="Directory with params.json and consolidated-*.safetensors")
     ap.add_argument("--out", type=Path, help="Output directory for trunk.bin, tok_embeddings.bin, experts.bin")
-    ap.add_argument("--trunk-dtype", choices=("bf16", "mxfp8"), default="bf16",
-                    help="Trunk 2D matrix precision: bf16 (~7.95 GiB lossless) or mxfp8 (~4.8 GiB)")
-    ap.add_argument("--lm-head-dtype", choices=("bf16", "mxfp8"), default="bf16",
-                    help="Precision for output.weight (lm_head): bf16 (1.50 GiB) or mxfp8 (0.77 GiB)")
-    ap.add_argument("--fp4-families", default="",
-                    help="Comma-separated trunk families to quantize directly from BF16 to 4-bit: ffn,gdp_mid,gdp,mqa")
-    ap.add_argument("--fp4-mode", choices=("mxfp4", "mxfp4_mse", "fp4_f16"), default="mxfp4_mse",
-                    help="4-bit scale format for --fp4-families: mxfp4 (UE8M0 RTN), mxfp4_mse (UE8M0 MSE), fp4_f16 (FP16 MSE)")
-    ap.add_argument("--trunk-only", action="store_true",
-                    help="Write only trunk.bin (skip tok_embeddings.bin and experts.bin)")
+    ap.add_argument("--format", choices=("native", "compressed"),
+                    help="Trunk: native (7.85 GiB, as published) or compressed (2.85 GiB)")
     ap.add_argument("--mtp-only", action="store_true",
                     help="Pack only optional MTP sidecars (mtp_trunk.bin + mtp_experts.bin)")
     ap.add_argument("--vision-only", action="store_true",
                     help="Pack only optional Pixtral vision sidecar (vision.bin, lossless BF16)")
-    ap.add_argument("--keep-qscale", action="store_true", help="Keep F32 qscale_weight sidecars in trunk.bin")
     ap.add_argument("--self-test", action="store_true", help="Run synthetic round-trip self-test")
     args = ap.parse_args()
 
@@ -1225,7 +1125,7 @@ def main() -> int:
         ap.error("--src and --out are required unless --self-test is set")
 
     if args.mtp_only:
-        stats = repack_mtp(args.src, args.out, mtp_dtype=args.trunk_dtype)
+        stats = repack_mtp(args.src, args.out)
         print(json.dumps(stats, indent=2))
         return 0
 
@@ -1234,12 +1134,9 @@ def main() -> int:
         print(json.dumps(stats, indent=2))
         return 0
 
-    fp4_fams = {s.strip() for s in args.fp4_families.split(",") if s.strip()}
-    stats = repack_checkpoint(
-        args.src, args.out, keep_qscale=args.keep_qscale, trunk_dtype=args.trunk_dtype,
-        lm_head_dtype=args.lm_head_dtype, fp4_families=fp4_fams, fp4_mode=args.fp4_mode,
-        trunk_only=args.trunk_only,
-    )
+    if not args.format:
+        ap.error("--format native or --format compressed is required")
+    stats = repack_checkpoint(args.src, args.out, compressed=args.format == "compressed")
     print(json.dumps(stats, indent=2))
     return 0
 

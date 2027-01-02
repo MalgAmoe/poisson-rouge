@@ -54,7 +54,7 @@ static bool pread_exact(int fd, void *dst, size_t nbytes, off_t off) {
     return true;
 }
 
-/* Pre-resolved byte offset + dtype (BF16 or MXFP8 E4M3) for 2D trunk weight matrices */
+/* Pre-resolved byte offset + dtype (BF16, FP8_E4M3 or FP4_E2M1_F16, checked by req_mat) for 2D trunk weight matrices */
 typedef struct {
     uint64_t off;
     uint32_t dtype;
@@ -62,10 +62,8 @@ typedef struct {
 
 static inline void enc_trunk_matvec(PrCmdBatch *b, PrMetalBuf *trunk, PrMatRef ref,
                                     PrMetalBuf *x, const PrBf16MatvecArgs *args, PrMetalBuf *out) {
-    if (ref.dtype == PR_DTYPE_FP4_E2M1) {
-        pr_enc_fp4_matvec(b, trunk, ref.off, x, args, out, false);
-    } else if (ref.dtype == PR_DTYPE_FP4_E2M1_F16) {
-        pr_enc_fp4_matvec(b, trunk, ref.off, x, args, out, true);
+    if (ref.dtype == PR_DTYPE_FP4_E2M1_F16) {
+        pr_enc_fp4_matvec(b, trunk, ref.off, x, args, out);
     } else if (ref.dtype == PR_DTYPE_FP8_E4M3) {
         pr_enc_fp8_matvec(b, trunk, ref.off, x, args, out);
     } else {
@@ -77,10 +75,8 @@ static inline void enc_trunk_matmul_batch(PrCmdBatch *b, PrMetalBuf *trunk, PrMa
                                           PrMetalBuf *x, uint64_t x_off,
                                           const PrMatmulBatchArgs *args,
                                           PrMetalBuf *out, uint64_t out_off) {
-    if (ref.dtype == PR_DTYPE_FP4_E2M1) {
-        pr_enc_fp4_matmul_batch(b, trunk, ref.off, x, x_off, args, out, out_off, false);
-    } else if (ref.dtype == PR_DTYPE_FP4_E2M1_F16) {
-        pr_enc_fp4_matmul_batch(b, trunk, ref.off, x, x_off, args, out, out_off, true);
+    if (ref.dtype == PR_DTYPE_FP4_E2M1_F16) {
+        pr_enc_fp4_matmul_batch(b, trunk, ref.off, x, x_off, args, out, out_off);
     } else if (ref.dtype == PR_DTYPE_FP8_E4M3) {
         pr_enc_fp8_matmul_batch(b, trunk, ref.off, x, x_off, args, out, out_off);
     } else {
@@ -359,6 +355,11 @@ static bool req_mat(const PrTensorEntry *entries, uint32_t n, const char *name, 
     const PrTensorEntry *e = find_tensor(entries, n, name);
     if (!e) {
         fprintf(stderr, "[model] missing required matrix '%s' in trunk.bin\n", name);
+        return false;
+    }
+    if (e->dtype != PR_DTYPE_BF16 && e->dtype != PR_DTYPE_FP8_E4M3 && e->dtype != PR_DTYPE_FP4_E2M1_F16) {
+        fprintf(stderr, "[model] '%s' has an unsupported format (%u): convert the weights again with make repack-fp4-trunk or "
+                        "make repack-native\n", name, e->dtype);
         return false;
     }
     out_ref->off = e->offset;

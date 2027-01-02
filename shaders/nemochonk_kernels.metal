@@ -2664,20 +2664,9 @@ kernel void fp8_e4m3_microbatch(
 }
 
 /* ============================================================================
- * 43-45. 4-Bit E2M1 Trunk Kernels (specialized for UE8M0 4.25 bpw OR FP16 4.50 bpw scales)
- *        Layout at W_base: [M * (K/2)] packed E2M1 nibbles followed by scales:
- *          - kFp4ScaleF16 == false: [M * (K/32)] uchar UE8M0 scales
- *          - kFp4ScaleF16 == true : [M * (K/32)] half  FP16  scales
+ * 43-45. 4-Bit E2M1 Trunk Kernels
+ *        Layout at W_base: [M * (K/2)] packed E2M1 nibbles, then [M * (K/32)] half scales
  * ============================================================================ */
-constant bool kFp4ScaleF16 [[function_constant(1)]];
-
-static inline float load_fp4_scale(const device uchar *S_base, uint64_t idx) {
-    if (kFp4ScaleF16) {
-        return float(reinterpret_cast<const device half *>(S_base)[idx]);
-    }
-    return ue8m0_to_float(S_base[idx]);
-}
-
 /* 43. 4-Bit E2M1 Matvec (B = 1): Grid (ceil(M / 8), 1, 1), TG (128, 1, 1) -> 2 rows/SIMD */
 kernel void fp4_e2m1_matvec(
     const device uchar            *W_base  [[buffer(0)]],
@@ -2694,7 +2683,7 @@ kernel void fp4_e2m1_matvec(
 
     const uint k_bytes  = args.K >> 1u;
     const uint n_blocks = args.K >> 5u;
-    const device uchar *S_base = W_base + (uint64_t)args.M * k_bytes;
+    const device half *scales = reinterpret_cast<const device half *>(W_base + (uint64_t)args.M * k_bytes);
 
     const device uchar4 *w0_row = reinterpret_cast<const device uchar4 *>(W_base + (uint64_t)row0 * k_bytes);
     const device uchar4 *w1_row = reinterpret_cast<const device uchar4 *>(W_base + (uint64_t)row1 * k_bytes);
@@ -2713,8 +2702,8 @@ kernel void fp4_e2m1_matvec(
         float4 x2  = x4[xi4 + 2u];
         float4 x3  = x4[xi4 + 3u];
         uint   wi  = blk * 4u + half_in_blk * 2u;
-        acc0 += load_fp4_scale(S_base, s0_base + blk) * dot16_mxfp4(w0_row[wi], w0_row[wi + 1u], x0, x1, x2, x3);
-        acc1 += load_fp4_scale(S_base, s1_base + blk) * dot16_mxfp4(w1_row[wi], w1_row[wi + 1u], x0, x1, x2, x3);
+        acc0 += float(scales[s0_base + blk]) * dot16_mxfp4(w0_row[wi], w0_row[wi + 1u], x0, x1, x2, x3);
+        acc1 += float(scales[s1_base + blk]) * dot16_mxfp4(w1_row[wi], w1_row[wi + 1u], x0, x1, x2, x3);
     }
 
     float sum0 = simd_sum(acc0);
@@ -2736,7 +2725,7 @@ kernel void fp4_e2m1_matvec(
 /* 4-bit weights times 1-6 tokens, four rows per SIMD group. Each weight is read once for all
  * tokens. There is one pipeline per token count: checking the count while running, one row at a
  * time, reached half of the memory speed. */
-constant uint kTokens [[function_constant(2)]];
+constant uint kTokens [[function_constant(1)]];
 #define ROWS_PER_SIMD 4u
 /* With the fixed bound the compiler unrolls the loop and drops the unused tokens. A loop up to
  * kTokens stays a loop: 30% slower from three tokens on, and it rounds differently. */
@@ -2860,14 +2849,12 @@ kernel void fp4_e2m1_microbatch(
     if (row0 >= args.M) return;
     const uint k_bytes = args.K >> 1u;
     const device uchar4 *w = reinterpret_cast<const device uchar4 *>(W_base + (uint64_t)row0 * k_bytes);
-    const device uchar  *S_base = W_base + (uint64_t)args.M * k_bytes;
-    const uint64_t s0 = (uint64_t)row0 * (args.K >> 5u);
+    const device half   *scales = reinterpret_cast<const device half *>(W_base + (uint64_t)args.M * k_bytes)
+                                + (uint64_t)row0 * (args.K >> 5u);
     uint x_row[PR_MICRO_AT_ONCE];
     FOR_TOKENS(t) x_row[t] = t;
 
-    RowSums sum = kFp4ScaleF16
-        ? e2m1_rows(w, reinterpret_cast<const device half *>(S_base) + s0, args.M - row0, args.K, X4, x_row, lane)
-        : e2m1_rows(w, S_base + s0, args.M - row0, args.K, X4, x_row, lane);
+    RowSums sum = e2m1_rows(w, scales, args.M - row0, args.K, X4, x_row, lane);
     if (lane != 0u) return;
     FOR_TOKENS(t) {
         for (uint r = 0u; r < ROWS_PER_SIMD && row0 + r < args.M; r++) {
@@ -2912,7 +2899,7 @@ kernel void fp4_e2m1_matmul_batch(
 
     const uint load_r = tid >> 1u;
     const uint load_h = tid & 1u;
-    const device uchar *S_base = W_base + (uint64_t)args.M * k_bytes;
+    const device half *scales = reinterpret_cast<const device half *>(W_base + (uint64_t)args.M * k_bytes);
 
     for (uint blk = 0u; blk < n_blocks; blk++) {
         uint k4 = blk * 8u + load_h * 4u;
@@ -2923,7 +2910,7 @@ kernel void fp4_e2m1_matmul_batch(
         if (gr < args.M) {
             const device uchar4 *w_row = reinterpret_cast<const device uchar4 *>(
                 W_base + (uint64_t)gr * k_bytes);
-            float sc = load_fp4_scale(S_base, (uint64_t)gr * n_blocks + blk);
+            float sc = float(scales[(uint64_t)gr * n_blocks + blk]);
             uint wi = blk * 4u + load_h * 2u;
             uchar4 p0 = w_row[wi];
             uchar4 p1 = w_row[wi + 1u];
