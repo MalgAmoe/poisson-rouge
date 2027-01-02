@@ -1210,6 +1210,48 @@ int main(void) {
         assert(r.ok && strstr(r.output.data, "NEEDLE_TOKEN") != NULL);
         pr_tool_result_free(&r);
 
+        /* Which files each glob selects: lists, paths and folders, not only file names. */
+        static const char *const DIRS[] = { "glob_box", "glob_box/sub", "glob_box/sub/deep" };
+        static const char *const FILES[] = { "glob_box/a.md", "glob_box/b.txt", "glob_box/sub/a.md", "glob_box/sub/deep/c.md" };
+        for (int k = 0; k < 3; k++) {
+            snprintf(gdir, sizeof(gdir), "%s/%s", tmp_dir, DIRS[k]);
+            mkdir(gdir, 0755);
+        }
+        for (int k = 0; k < 4; k++) {
+            char fpath[600];
+            snprintf(fpath, sizeof(fpath), "%s/%s", tmp_dir, FILES[k]);
+            FILE *gf = fopen(fpath, "wb");
+            assert(gf != NULL);
+            fprintf(gf, "GLOB_TOKEN here\n");
+            fclose(gf);
+        }
+        static const struct { const char *glob; unsigned files; } GLOBS[] = { /* bit k: FILES[k] */
+            { "*.md", 0xd }, { "a.md", 0x5 }, { "{b.txt,c.md}", 0xa }, { "*.{md,txt}", 0xf },
+            { "{glob_box/a.md,glob_box/sub/deep/c.md}", 0x9 }, { "glob_box/{a,sub/{a,deep/c}}.md", 0xd },
+            { "glob_box/sub/a.md", 0x4 }, { "./glob_box/sub/a.md", 0x4 }, { "glob_box/*.md", 0x1 },
+            { "glob_box/**/*.md", 0xd }, { "**/deep/*", 0x8 }, { "glob_box/sub/", 0xc },
+            { "!*.md", 0x2 }, { "!{b.txt,c.md}", 0x5 }, { "!glob_box/sub", 0x3 }, { "!sub", 0x3 }, { "!glob_box/a.md", 0xe },
+            { "other/*.md", 0 }, { "{a.md", 0 },
+        };
+        for (size_t k = 0; k < sizeof(GLOBS) / sizeof(GLOBS[0]); k++) {
+            char args[256];
+            snprintf(args, sizeof(args), "{\"pattern\":\"GLOB_TOKEN\",\"glob\":\"%s\"}", GLOBS[k].glob);
+            exec_helper(&tools, "grep", args, &r);
+            unsigned found = 0;
+            for (int f = 0; f < 4; f++) {
+                char shown[128];
+                snprintf(shown, sizeof(shown), "== %s L1-L1", FILES[f]);
+                if (strstr(r.output.data, shown)) found |= 1u << f;
+            }
+            if (found != GLOBS[k].files) printf("glob %s: 0x%x\n%s\n", GLOBS[k].glob, found, r.output.data);
+            assert(r.ok && found == GLOBS[k].files);
+            assert(found || (strstr(r.output.data, "No matches") && strstr(r.output.data, GLOBS[k].glob)));
+            pr_tool_result_free(&r);
+        }
+        exec_helper(&tools, "grep", "{\"pattern\":\"GLOB_TOKEN\",\"glob\":\"{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}\"}", &r);
+        assert(strstr(r.output.data, "Nothing was searched") != NULL);
+        pr_tool_result_free(&r);
+
         printf("[OK] directory grep (long lines, output budget, glob filter, (?i) parity)\n");
     }
 
@@ -1597,7 +1639,7 @@ int main(void) {
         static const struct { const char *args, *expect; bool ok; } EDITS[] = {
             { "{\"name\":\"preexisting\",\"old\":\"User edited concurrently!\",\"new\":\"774 files, 774 inodes\"}", "edited", true },
             { "{\"name\":\"preexisting\",\"old\":\"774\",\"new\":\"1\"}", "more than once", false },
-            { "{\"name\":\"preexisting\",\"old\":\"791 files\",\"new\":\"1\"}", "not found", false },
+            { "{\"name\":\"preexisting\",\"old\":\"791 files\",\"new\":\"1\"}", "load_memory('preexisting')", false },
             { "{\"name\":\"preexisting\",\"old\":\"Added\"}", "requires", false },
             { "{\"name\":\"preexisting\",\"old\":\"\\n\\nAdded\",\"new\":\"\"}", "edited", true },
             { "{\"name\":\"preexisting\",\"old\":\"# Preexisting\\n\\n774 files, 774 inodes\\n\",\"new\":\"\"}", "delete_memory", false },

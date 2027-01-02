@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <limits.h>
 #include <math.h>
 #include <mach/mach_time.h>
@@ -726,7 +727,7 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
         "\"pattern\":{\"type\":\"string\",\"description\":\"Text or POSIX extended regex pattern\"},"
         "\"path\":{\"type\":\"string\",\"description\":\"Optional relative subdirectory or file\"},"
-        "\"glob\":{\"type\":\"string\",\"description\":\"Optional filename glob filter for directory searches (e.g. '*.md', '!*.html')\"},"
+        "\"glob\":{\"type\":\"string\",\"description\":\"Optional file filter for directory searches: a name ('*.md'), a path from the workspace root ('docs/**/*.md'), several ('{README.md,docs/a.md}'), or what to leave out ('!*.html')\"},"
         "\"ignore_case\":{\"type\":\"boolean\",\"description\":\"Case-insensitive match (default true)\"},"
         "\"context\":{\"type\":\"integer\",\"description\":\"Context lines before/after each match when searching one file (0-5, default 0)\"},"
         "\"start_line\":{\"type\":\"integer\",\"description\":\"Optional 1-indexed start line when searching a file\"},"
@@ -1849,6 +1850,7 @@ typedef struct {
     SearchPassage *passages;      /* best first */
     int            n_passages, cap_passages;
     bool           partial;       /* stopped early: there may be more matches */
+    bool           filtered;      /* some matches were in files the glob leaves out */
 } FolderSearch;
 
 static void folder_search_free(FolderSearch *s) {
@@ -2051,55 +2053,133 @@ static void rank_passages(FolderSearch *s) {
     qsort(s->passages, (size_t)s->n_passages, sizeof(*s->passages), cmp_search_passage);
 }
 
-/* False: out of memory. No hits: s->raw holds what grep printed, if anything. */
-static bool folder_search(PrTools *t, const char *pat, bool ignore_case, const char *rel, const char *glob,
-                          FolderSearch *s) {
-    memset(s, 0, sizeof(*s));
+typedef struct {
+    char **v;
+    int    n, cap;
+} StrList;
+
+static void str_list_free(StrList *l) {
+    for (int i = 0; i < l->n; i++) free(l->v[i]);
+    free(l->v);
+}
+
+/* Takes over str; NULL counts as out of memory. */
+static bool str_list_add(StrList *l, char *str) {
+    if (str && l->n == l->cap) {
+        int cap = l->cap ? l->cap * 2 : 16;
+        char **nv = realloc(l->v, (size_t)cap * sizeof(*nv));
+        if (!nv) { free(str); return false; }
+        l->v = nv; l->cap = cap;
+    }
+    if (str) l->v[l->n++] = str;
+    return str != NULL;
+}
+
+static char *str_join(const char *a, const char *b) {
+    char *str = NULL;
+    return asprintf(&str, "%s%s", a, b) < 0 ? NULL : str;
+}
+
+/* Every {a,b} group multiplies the number of patterns, and all of them go on one command line. */
+#define PR_GLOB_MAX_PATTERNS 1000
+
+/* Spells out {a,b} groups, which grep does not know. The patterns are paths from the workspace root;
+ * a plain file name gets a leading "**" folder. Stops past PR_GLOB_MAX_PATTERNS. False: out of memory. */
+static bool expand_glob(const char *glob, StrList *out) {
+    if (out->n > PR_GLOB_MAX_PATTERNS) return true;
+    const char *open = strchr(glob, '{'), *close = NULL;
+    int depth = 0;
+    for (const char *p = open; p && *p && !close; p++) {
+        if (*p == '{') depth++;
+        else if (*p == '}' && --depth == 0) close = p;
+    }
+    if (!close) {
+        bool from_root = strchr(glob, '/') != NULL;
+        while (strncmp(glob, "./", 2) == 0) glob += 2;
+        if (glob[0] == '/') glob++;
+        return str_list_add(out, str_join(from_root ? "" : "**/", glob));
+    }
+    const char *alt = open + 1;
+    depth = 0;
+    for (const char *p = alt; p <= close; p++) {
+        if (*p == '{') depth++;
+        else if (*p == '}' && p < close) depth--;
+        else if (p == close || (*p == ',' && depth == 0)) {
+            char *one = NULL;
+            if (asprintf(&one, "%.*s%.*s%s", (int)(open - glob), glob, (int)(p - alt), alt, close + 1) < 0) return false;
+            bool ok = expand_glob(one, out);
+            free(one);
+            if (!ok) return false;
+            alt = p + 1;
+        }
+    }
+    return true;
+}
+
+/* Compares folder by folder; "**" stands for any number of folders. Both strings are cut at '/' while comparing
+ * and put back. in_folder: a pattern that names a folder also matches everything in it. */
+static bool glob_matches(char *pat, char *path, bool in_folder) {
+    size_t pat_len = strcspn(pat, "/"), name_len = strcspn(path, "/");
+    bool pat_ends = !pat[pat_len], path_ends = !path[name_len];
+    if (pat_len == 2 && pat[0] == '*' && pat[1] == '*') {
+        if (pat_ends) return true;
+        for (char *p = path; p; ) {
+            if (glob_matches(pat + 3, p, in_folder)) return true;
+            p = strchr(p, '/');
+            if (p) p++;
+        }
+        return false;
+    }
+    pat[pat_len] = path[name_len] = '\0';
+    bool same = fnmatch(pat, path, 0) == 0;
+    if (!pat_ends) pat[pat_len] = '/';
+    if (!path_ends) path[name_len] = '/';
+    if (!same) return false;
+    if (pat_ends) return path_ends || in_folder;
+    return !path_ends && glob_matches(pat + pat_len + 1, path + name_len + 1, in_folder);
+}
+
+/* Runs rg or grep into s->raw. Grep only filters by file name, so the caller still checks the whole path.
+ * False: out of memory. */
+static bool run_folder_grep(PrTools *t, const char *pat, bool icase, const char *rel, const StrList *globs, bool exclude,
+                            FolderSearch *s) {
     const char *rg_bin = NULL;
     if (access("/opt/homebrew/bin/rg", X_OK) == 0) rg_bin = "/opt/homebrew/bin/rg";
     else if (access("/usr/local/bin/rg", X_OK) == 0) rg_bin = "/usr/local/bin/rg";
 
-    bool icase = ignore_case;
-    const char *bare = strip_pcre_inline_flags(pat, &icase);
-    char per_file[16], glob_flag[280];
+    char per_file[16];
     snprintf(per_file, sizeof(per_file), "%d", PR_SEARCH_PER_FILE);
-    bool has_glob = glob && glob[0];
-    const char *argv[22];
-    int ac = 0;
-    if (rg_bin) {
-        argv[ac++] = rg_bin;
-        argv[ac++] = "--no-heading";
-        argv[ac++] = "--with-filename";
-        argv[ac++] = "--line-number";
-        argv[ac++] = "--color=never";
-        argv[ac++] = "--max-count";
-        argv[ac++] = per_file;
-        if (has_glob) { argv[ac++] = "-g"; argv[ac++] = glob; }
-    } else {
-        argv[ac++] = "/usr/bin/grep";
-        argv[ac++] = "-rnEI";
-        argv[ac++] = "-m";
-        argv[ac++] = per_file;
-        argv[ac++] = "--exclude-dir=.git";
-        argv[ac++] = "--exclude-dir=build";
-        argv[ac++] = "--exclude-dir=weights";
-        if (has_glob) {
-            if (glob[0] == '!' && glob[1]) snprintf(glob_flag, sizeof(glob_flag), "--exclude=%s", glob + 1);
-            else                           snprintf(glob_flag, sizeof(glob_flag), "--include=%s", glob);
-            argv[ac++] = glob_flag;
-        }
+    const char *rg_args[] = { rg_bin, "--no-heading", "--with-filename", "--line-number", "--color=never",
+                              "--max-count", per_file, NULL };
+    const char *grep_args[] = { "/usr/bin/grep", "-rnEI", "-m", per_file, "--exclude-dir=.git", "--exclude-dir=build",
+                                "--exclude-dir=weights", NULL };
+    StrList args = {0};
+    bool ok = true;
+    for (const char **a = rg_bin ? rg_args : grep_args; ok && *a; a++) ok = str_list_add(&args, strdup(*a));
+    for (int i = 0; ok && i < globs->n; i++) {
+        const char *g = globs->v[i];
+        if (rg_bin) ok = str_list_add(&args, str_join(exclude ? "--glob=!" : "--glob=", g));
+        else if (!exclude) ok = str_list_add(&args, str_join("--include=", strrchr(g, '/') ? strrchr(g, '/') + 1 : g));
+        else if (strncmp(g, "**/", 3) == 0 && !strchr(g + 3, '/')) ok = str_list_add(&args, str_join("--exclude=", g + 3));
     }
-    if (icase) argv[ac++] = "-i";
-    argv[ac++] = "--";
-    argv[ac++] = bare;
-    argv[ac++] = rel[0] ? rel : ".";
-    argv[ac] = NULL;
+    if (ok && icase) ok = str_list_add(&args, strdup("-i"));
+    ok = ok && str_list_add(&args, strdup("--")) && str_list_add(&args, strdup(pat)) &&
+         str_list_add(&args, strdup(rel[0] ? rel : "."));
+    const char **argv = ok ? calloc((size_t)args.n + 1, sizeof(*argv)) : NULL;
+    if (argv) {
+        for (int i = 0; i < args.n; i++) argv[i] = args.v[i];
+        int ec = 0;
+        s->partial = !run_capture_argv_ex(argv, t->workspace_real, 12, t->is_cancelled, t->cancel_ud, &s->raw, &ec, 240u) ||
+                     s->raw.len >= PR_SEARCH_PIPE_BYTES;
+    }
+    free(argv);
+    str_list_free(&args);
+    return argv != NULL;
+}
 
-    int ec = 0;
-    s->partial = !run_capture_argv_ex(argv, t->workspace_real, 12, t->is_cancelled, t->cancel_ud, &s->raw, &ec, 240u) ||
-                 s->raw.len >= PR_SEARCH_PIPE_BYTES;
+/* Takes the matching lines out of s->raw, without the files the glob leaves out. False: out of memory. */
+static bool collect_search_hits(FolderSearch *s, const StrList *globs, bool exclude) {
     if (!s->raw.data) return true;
-
     const char *end = s->raw.data + s->raw.len;
     for (const char *p = s->raw.data; p < end; ) {
         const char *nl = memchr(p, '\n', (size_t)(end - p));
@@ -2107,6 +2187,19 @@ static bool folder_search(PrTools *t, const char *pat, bool ignore_case, const c
         const char *path = NULL;
         int line = 0;
         if (parse_grep_match_line(p, len, &path, &plen, &line)) {
+            if (globs->n > 0) {
+                char *name = strndup(path, plen);
+                if (!name) return false;
+                bool match = false;
+                for (int i = 0; i < globs->n && !match; i++) match = glob_matches(globs->v[i], name, exclude);
+                free(name);
+                if (match == exclude) {
+                    s->filtered = true;
+                    if (!nl) break;
+                    p = nl + 1;
+                    continue;
+                }
+            }
             if (s->n_hits == s->cap_hits) {
                 int cap = s->cap_hits ? s->cap_hits * 2 : 256;
                 SearchHit *nh = realloc(s->hits, (size_t)cap * sizeof(*nh));
@@ -2120,7 +2213,32 @@ static bool folder_search(PrTools *t, const char *pat, bool ignore_case, const c
         if (!nl) break;
         p = nl + 1;
     }
-    if (s->n_hits == 0) return true;
+    return true;
+}
+
+/* False: out of memory. No hits: s->raw holds what grep printed, if anything. */
+static bool folder_search(PrTools *t, const char *pat, bool ignore_case, const char *rel, const char *glob,
+                          FolderSearch *s) {
+    memset(s, 0, sizeof(*s));
+    bool icase = ignore_case;
+    const char *bare = strip_pcre_inline_flags(pat, &icase);
+    bool exclude = glob && glob[0] == '!' && glob[1];
+    StrList globs = {0};
+    bool ok = true;
+    if (glob && glob[0]) {
+        size_t len = strlen(glob);
+        char *whole = str_join(glob + exclude, glob[len - 1] == '/' ? "**" : ""); /* "docs/": all in it */
+        ok = whole && expand_glob(whole, &globs);
+        free(whole);
+    }
+    if (ok && globs.n > PR_GLOB_MAX_PATTERNS) {
+        pr_buf_printf(&s->raw, "Error: the {a,b} groups in glob make more than %d patterns. Nothing was searched.",
+                      PR_GLOB_MAX_PATTERNS);
+    } else if (ok) {
+        ok = run_folder_grep(t, bare, icase, rel, &globs, exclude, s) && collect_search_hits(s, &globs, exclude);
+    }
+    str_list_free(&globs);
+    if (!ok || s->n_hits == 0) return ok;
     qsort(s->hits, (size_t)s->n_hits, sizeof(*s->hits), cmp_search_hit);
     split_search_terms(s, bare, icase);
 
@@ -2309,10 +2427,12 @@ static void exec_grep(PrTools *t, const char *args_json, PrToolResult *res) {
         const SearchHit *best = &s.hits[s.passages[0].first_hit];
         snprintf(res->jump_path, sizeof(res->jump_path), "%.*s", best->path_len, best->path);
         res->jump_line = best->line;
-    } else if (s.raw.len > 0) { /* what grep complained about, e.g. a broken pattern */
+    } else if (s.raw.len > 0 && !s.filtered) { /* what grep complained about, e.g. a broken pattern */
         pr_buf_append(&res->output, s.raw.data, (s.raw.len < 1500) ? s.raw.len : 1500);
     } else {
-        pr_buf_printf(&res->output, "No matches for '%s'.", pat.data);
+        pr_buf_printf(&res->output, "No matches for '%s'", pat.data);
+        if (glob_arg.len > 0) pr_buf_printf(&res->output, " in the files that glob '%s' selects", glob_arg.data);
+        pr_buf_puts(&res->output, s.partial ? ", but the search was stopped early: narrow it with path= or glob=." : ".");
     }
     folder_search_free(&s);
     snprintf(res->summary, sizeof(res->summary), "grep \"%s\"%s%s",
@@ -3632,7 +3752,8 @@ static void exec_edit_memory(PrTools *t, const char *args_json, PrToolResult *re
     }
     const char *at = strstr(text, old_arg.data);
     if (!at) {
-        memory_error(res, "edit_memory", slug, "exact 'old' text not found in memory '%s'. Nothing was changed.", slug);
+        memory_error(res, "edit_memory", slug, "exact 'old' text not found in memory '%s'. Nothing was changed. "
+                     "Call load_memory('%s') to see its exact text.", slug, slug);
         goto done;
     }
     if (strstr(at + 1, old_arg.data)) {
