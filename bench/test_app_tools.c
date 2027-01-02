@@ -941,49 +941,83 @@ int main(void) {
         printf("[OK] large dense file read_file + byte-offset mid-line more + smart grep density map\n");
     }
 
-    /* 16. Universal file_map across Markdown/transcript, C code, CSV, and JSON */
+    /* 16. file_map finds the structure by layout, in any kind of file, and never leaves an entry out silently */
     {
+        static const struct { const char *name, *text, *has[7], *not_has[3]; } MAPS[] = {
+            { "a.c", "#include <x.h>\n/* ---- Core Types ---- */\ntypedef struct { int x; } Widget;\ntypedef struct {\n    int y;\n} Gadget;\n"
+                     "\n/* Adds two. Slowly. */\nstatic int add(int a,\n               int b)\n{\n    return sub(a,\n        b);\n}\n/*\nold text:\n   more\n*/\nint n;\n",
+              { "L2: /* ---- Core Types", "L3: typedef struct { int x; } Widget;", "L4: typedef struct { ... } Gadget;", "L9: static int add(int a,  — Adds two\n" },
+              { "return", "old text", "int n" } },
+            { "a.h", "/* Opens it. */\nbool open_it(const char *p); /* NULL: none */\nextern int n;\n", { "L2: bool open_it(const char *p);", "— Opens it\n" }, { "extern" } },
+            { "a.py", "\"\"\"Module\n  text\n\"\"\"\nclass Store(Base):\n    \"\"\"Keeps notes.\"\"\"\n\n    @property\n    def load(self):\n        if x:\n            pass\n\n# Starts it.\n@cached\ndef main():\n    return 1\n",
+              { "L4: class Store(Base):  — Keeps notes\n", "L8:   def load(self):", "L14: def main():  — Starts it\n" }, { "if x", "Module", "@" } },
+            { "a.swift", "final class A {\n    /// Loads.\n    func load() {\n        run()\n    }\n}\n", { "L1: final class A {", "L3:   func load() {  — Loads\n" }, { "run" } },
+            { "a.yaml", "name: ci\njobs:\n  build:\n    x: 1\n", { "L1: name: ci", "L2: jobs:" }, { "build" } },
+            { "a.toml", "[package]\nname = \"x\"\n[deps]\n", { "L1: [package]", "L3: [deps]" }, { "name" } },
+            { "a.json", "{\n  \"model\": \"nano\",\n  \"moe\": {\n    \"top\": 22\n  }\n}\n", { "L2: \"model\"", "L3: \"moe\"" }, { "top" } },
+            { "min.json", "{\"a\":1}", { "L1: {\"a\":1}" }, { NULL } },
+            { "a.md", "# One\ntext\n```sh\n# not a heading\n```\n## Two\n", { "2 headings", "L1: # One", "L6: ## Two" }, { "not a heading", "```" } },
+            { "empty.txt", "", { "0 headings" }, { NULL } },
+        };
+        for (size_t m = 0; m < sizeof(MAPS) / sizeof(MAPS[0]); m++) {
+            char path[512], args[128];
+            snprintf(path, sizeof(path), "%s/map_%s", tmp_dir, MAPS[m].name);
+            FILE *mf = fopen(path, "wb");
+            assert(mf != NULL);
+            fputs(MAPS[m].text, mf);
+            fclose(mf);
+            snprintf(args, sizeof(args), "{\"path\":\"map_%s\"}", MAPS[m].name);
+            exec_helper(&tools, "file_map", args, &r);
+            assert(r.ok);
+            for (int k = 0; k < 7 && MAPS[m].has[k]; k++) {
+                if (!strstr(r.output.data, MAPS[m].has[k])) { fprintf(stderr, "no '%s' in\n%s\n", MAPS[m].has[k], r.output.data); assert(false); }
+            }
+            for (int k = 0; k < 3 && MAPS[m].not_has[k]; k++) {
+                if (strstr(r.output.data, MAPS[m].not_has[k])) { fprintf(stderr, "'%s' in\n%s\n", MAPS[m].not_has[k], r.output.data); assert(false); }
+            }
+            pr_tool_result_free(&r);
+        }
+
+        /* A long text without headings: lines from all over it */
         exec_helper(&tools, "file_map", "{\"path\":\"chatgpt_long.md\"}", &r);
-        assert(r.ok && strstr(r.output.data, "type=document") != NULL);
-        assert(strstr(r.output.data, "Landmarks across") != NULL);
+        assert(r.ok && strstr(r.output.data, "sample lines") != NULL);
         pr_tool_result_free(&r);
 
-        exec_helper(&tools, "write_file",
-                    "{\"path\":\"sub/sample.c\",\"content\":\"/* --- Core Types --- */\\n"
-                    "typedef struct { int x; } Widget;\\n\\n"
-                    "static int compute_sum(int a, int b) {\\n    return a + b;\\n}\\n\"}", &r);
-        assert(r.ok);
+        /* A table: the columns and some rows */
+        char big_p[512];
+        snprintf(big_p, sizeof(big_p), "%s/map_t.csv", tmp_dir);
+        FILE *bf = fopen(big_p, "wb");
+        assert(bf != NULL);
+        fprintf(bf, "id,region,mw_capacity\n");
+        for (int k = 1; k <= 30; k++) fprintf(bf, "%d,eu-west-%d,%d\n", k, k % 4, k * 100);
+        fclose(bf);
+        exec_helper(&tools, "file_map", "{\"path\":\"map_t.csv\"}", &r);
+        assert(r.ok && strstr(r.output.data, "L1: id,region,mw_capacity") != NULL && strstr(r.output.data, "L28: 27,") != NULL);
         pr_tool_result_free(&r);
 
-        exec_helper(&tools, "file_map", "{\"path\":\"sub/sample.c\"}", &r);
-        assert(r.ok && strstr(r.output.data, "type=code") != NULL);
-        assert(strstr(r.output.data, "Widget") != NULL && strstr(r.output.data, "compute_sum") != NULL);
-        pr_tool_result_free(&r);
-
-        char csv_p[512];
-        snprintf(csv_p, sizeof(csv_p), "%s/sub/metrics.csv", tmp_dir);
-        FILE *cf = fopen(csv_p, "wb");
-        assert(cf != NULL);
-        fprintf(cf, "id,region,mw_capacity\n");
-        for (int i = 1; i <= 30; i++) fprintf(cf, "%d,eu-west-%d,%d\n", i, i % 4, i * 100);
-        fclose(cf);
-
-        exec_helper(&tools, "file_map", "{\"path\":\"sub/metrics.csv\"}", &r);
-        assert(r.ok && strstr(r.output.data, "type=table") != NULL);
-        assert(strstr(r.output.data, "Header (L1): id,region,mw_capacity") != NULL);
-        assert(strstr(r.output.data, "L31:") != NULL || strstr(r.output.data, "L30:") != NULL);
-        pr_tool_result_free(&r);
-
-        exec_helper(&tools, "write_file",
-                    "{\"path\":\"sub/config.json\",\"content\":\"{\\n  \\\"model\\\": \\\"nano\\\",\\n  \\\"max_seq\\\": 32768\\n}\\n\"}", &r);
-        assert(r.ok);
-        pr_tool_result_free(&r);
-
-        exec_helper(&tools, "file_map", "{\"path\":\"sub/config.json\"}", &r);
-        assert(r.ok && strstr(r.output.data, "type=structured") != NULL);
-        assert(strstr(r.output.data, "\"model\"") != NULL && strstr(r.output.data, "\"max_seq\"") != NULL);
-        pr_tool_result_free(&r);
-        printf("[OK] universal file_map (document/code/CSV/JSON)\n");
+        /* More functions than fit: every one is in one of the results, once */
+        snprintf(big_p, sizeof(big_p), "%s/map_big.c", tmp_dir);
+        bf = fopen(big_p, "wb");
+        assert(bf != NULL);
+        for (int k = 0; k < 500; k++) fprintf(bf, "/* Does %d */\nint function_number_%03d(int first, int second) {\n    return 0;\n}\n", k, k);
+        fclose(bf);
+        int found = 0, go_on = 1, results = 0;
+        while (go_on > 0) {
+            char args[96], name[32];
+            snprintf(args, sizeof(args), "{\"path\":\"map_big.c\",\"start_line\":%d}", go_on);
+            exec_helper(&tools, "file_map", args, &r);
+            assert(r.ok && !r.truncated && ++results < 10);
+            for (;; found++) {
+                snprintf(name, sizeof(name), "function_number_%03d(", found);
+                if (!strstr(r.output.data, name)) break;
+            }
+            const char *more = strstr(r.output.data, "more entries: go on with file_map, path=\"map_big.c\", start_line=");
+            go_on = 0;
+            if (more) assert(sscanf(strstr(more, "start_line="), "start_line=%d", &go_on) == 1 && go_on == found * 4 + 2);
+            pr_tool_result_free(&r);
+        }
+        assert(found == 500 && results > 1);
+        printf("[OK] file_map (code, notes, data, tables, more than one result)\n");
     }
 
     /* 17. Concurrent-edit mtime guard + pre-compaction transcript spill via read_tool_output */

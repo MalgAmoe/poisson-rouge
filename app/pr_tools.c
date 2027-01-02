@@ -719,8 +719,9 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
         "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative directory path (empty for root)\"}}}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"file_map\","
-        "\"description\":\"Fast structural map of any file (code functions/structs, markdown headings/questions/landmarks, CSV columns/sample rows, JSON/YAML/TOML keys, or log sections) with exact line numbers. Call this FIRST on large files (>24 KB) before reading.\","
-        "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative path to the file\"}},\"required\":[\"path\"]}}},"
+        "\"description\":\"Map of any file with line numbers: functions and types with their comments, headings, keys, table columns, or sample lines where there is no structure. Call this FIRST on large files (>24 KB) before reading.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative path to the file\"},"
+        "\"start_line\":{\"type\":\"integer\",\"description\":\"Go on from this line when the map did not fit in one result\"}},\"required\":[\"path\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"grep\","
         "\"description\":\"Search text files across the workspace (or a single file/line range) using literal text or POSIX extended regex (e.g. a|b). A folder search returns the best passages in full with line numbers, then other matching lines: passages with more of the searched words, or rarer ones, come first. Use glob (e.g. '*.md', '!*.html') to narrow. They may skip .git, build, weights, hidden and git-ignored files: to search one of those, give its path.\","
@@ -1360,7 +1361,6 @@ static void append_trimmed_snippet(PrBuf *out, const char *s, size_t len, size_t
     if (len > n) pr_buf_puts(out, "...");
 }
 
-/* Universal <2ms C11 structural map of ANY file (code, CSV/TSV, JSON/YAML/TOML, Markdown, logs, transcripts) */
 static void sanitize_slug(const char *in, char out[96]);
 
 static bool match_saved_memory_hint(const PrTools *t, const char *path_arg, char out_slug[96]) {
@@ -1373,6 +1373,294 @@ static bool match_saved_memory_hint(const PrTools *t, const char *path_arg, char
     snprintf(mp, sizeof(mp), "%s/%s.md", t->memories_dir, out_slug);
     struct stat st;
     return (stat(mp, &st) == 0 && S_ISREG(st.st_mode));
+}
+
+/* ---------- file_map: the lines where something starts ----------
+ * The same for every kind of file, by layout instead of by language:
+ *   - notes: the headings
+ *   - everything else: a line with indented lines below it (function, type, table), one-line blocks, `key:` and [section]
+ *   - classes and the like also show what is directly inside them
+ *   - where that finds nothing (logs, tables, long stretches of a note): lines spread evenly over the file */
+
+typedef struct {
+    const char *p;
+    size_t      len; /* without spaces at the end */
+    size_t      ind; /* spaces and tabs at the start; == len for an empty line */
+} MapLine;
+
+typedef struct {
+    int line;  /* index into the lines */
+    int depth;
+    int name;  /* the line with the name of a `typedef struct {`, or -1 */
+} MapEntry;
+
+static bool map_word(const char *s, size_t len, const char *const *words, size_t n_words) {
+    for (size_t i = 0; i < len;) {
+        if (s[i] == '(' || s[i] == '{' || s[i] == '=') return false;
+        size_t j = i;
+        while (j < len && (isalnum((unsigned char)s[j]) || s[j] == '_')) j++;
+        for (size_t w = 0; w < n_words; w++) {
+            if (j - i == strlen(words[w]) && memcmp(s + i, words[w], j - i) == 0) return true;
+        }
+        i = j > i ? j : j + 1;
+    }
+    return false;
+}
+
+static bool map_is_comment(const char *s, size_t len) {
+    return s[0] == '#' || s[0] == '*' || (len >= 2 && (!memcmp(s, "//", 2) || !memcmp(s, "/*", 2) || !memcmp(s, "--", 2)));
+}
+
+/* A divider like "---- Parsing ----" */
+static bool map_is_banner(const char *s, size_t len) {
+    size_t i = len >= 2 && (!memcmp(s, "/*", 2) || !memcmp(s, "//", 2) || !memcmp(s, "--", 2)) ? 2 : len > 0 && s[0] == '#';
+    while (i < len && s[i] == ' ') i++;
+    if (i == 0 || len - i < 3 || !strchr("-=*", s[i]) || s[i + 1] != s[i] || s[i + 2] != s[i]) return false;
+    while (i < len && !isalpha((unsigned char)s[i])) i++;
+    return i < len;
+}
+
+/* "key": or key: */
+static bool map_is_key(const char *s, size_t len) {
+    size_t i = s[0] == '"', from = i;
+    while (i < len && (isalnum((unsigned char)s[i]) || strchr("_-.$", s[i]))) i++;
+    if (i == from) return false;
+    if (from && i < len && s[i] == '"') i++;
+    while (i < len && s[i] == ' ') i++;
+    return i < len && s[i] == ':' && (i + 1 == len || (s[i + 1] != ':' && s[i + 1] != '/'));
+}
+
+static int map_next_line(const MapLine *l, int n, int i) {
+    for (i++; i < n; i++) {
+        const char *s = l[i].p + l[i].ind;
+        size_t len = l[i].len - l[i].ind;
+        if (len > 0 && s[0] != '#' && !(len == 1 && s[0] == '{')) break;
+    }
+    return i;
+}
+
+static int map_note_headings(const MapLine *l, int n, MapEntry *out) {
+    int n_out = 0;
+    bool fenced = false;
+    for (int i = 0; i < n; i++) {
+        const char *s = l[i].p + l[i].ind;
+        size_t len = l[i].len - l[i].ind, level = 0;
+        if (len >= 3 && (!memcmp(s, "```", 3) || !memcmp(s, "~~~", 3))) fenced = !fenced;
+        while (level < len && s[level] == '#') level++;
+        if (!fenced && level >= 1 && level <= 6 && level < len && s[level] == ' ') out[n_out++] = (MapEntry){ i, 0, -1 };
+    }
+    return n_out;
+}
+
+static int map_blocks(const MapLine *l, int n, bool header, MapEntry *out) {
+    static const char *const CONTAINERS[] = { "class", "interface", "impl", "trait", "extension", "namespace", "module", "protocol" };
+    size_t level[8] = {0};
+    int top = 0, n_out = 0, i = 0;
+    const char *in = NULL; /* what ends the comment or long string we are in */
+    while (i < n && l[i].len == l[i].ind) i++;
+    if (i < n && l[i].len - l[i].ind == 1 && strchr("{[", l[i].p[l[i].ind])) { /* JSON: start inside the outer brackets */
+        int k = map_next_line(l, n, i);
+        if (k < n) level[0] = l[k].ind;
+    }
+    for (; i < n; i++) {
+        size_t ind = l[i].ind, len = l[i].len - ind;
+        const char *s = l[i].p + ind;
+        if (len == 0) continue;
+        if (in) {
+            if (memmem(s, len, in, strlen(in))) in = NULL;
+            continue;
+        }
+        if (len >= 2 && !memcmp(s, "/*", 2) && !memmem(s, len, "*/", 2)) in = "*/";
+        static const char *const QUOTES[] = { "\"\"\"", "'''" };
+        for (int k = 0; k < 2 && !in; k++) {
+            const char *q = memmem(s, len, QUOTES[k], 3);
+            if (q && !memmem(q + 3, len - (size_t)(q + 3 - s), QUOTES[k], 3)) in = QUOTES[k];
+        }
+
+        if (map_is_comment(s, len)) {
+            if (ind == level[0] && map_is_banner(s, len)) out[n_out++] = (MapEntry){ i, 0, -1 };
+            continue;
+        }
+        while (top > 0 && ind < level[top]) top--;
+        if (ind != level[top]) continue;
+        if (strchr("{}])", s[0])) {
+            MapEntry *e = n_out > 0 ? &out[n_out - 1] : NULL;
+            if (s[0] == '}' && len > 2 && e && e->line < i && !strncmp(l[e->line].p + l[e->line].ind, "typedef", 7)) e->name = i;
+            continue;
+        }
+        if (len >= 3 && (!memcmp(s, "\"\"\"", 3) || !memcmp(s, "'''", 3))) continue;
+        if (s[0] == '@' && !(len > 11 && (!memcmp(s, "@interface ", 11) || !memcmp(s, "@implementa", 11)))) continue;
+        int next = map_next_line(l, n, i);
+        bool block = next < n && l[next].ind > ind;
+        const char *open = memchr(s, '{', len), *semi = NULL;
+        for (size_t k = 0; k < len; k++) if (s[k] == ';') semi = s + k;
+        bool one_line = open && memchr(open, '}', len - (size_t)(open - s));
+        bool prototype = header && semi && memchr(s, '(', len) &&
+                         (semi + 1 == s + len || memchr(semi, '/', len - (size_t)(semi - s)));
+        bool section = s[0] == '[' && s[len - 1] == ']';
+        if (!block && !one_line && !prototype && !(top == 0 && (section || map_is_key(s, len)))) continue;
+        out[n_out++] = (MapEntry){ i, top, -1 };
+        if (block && top + 1 < (int)(sizeof(level) / sizeof(level[0])) &&
+            map_word(s, len, CONTAINERS, sizeof(CONTAINERS) / sizeof(CONTAINERS[0]))) level[++top] = l[next].ind;
+    }
+    return n_out;
+}
+
+/* One line for each part of the file that has no entry yet: a question if there is one, else the first line */
+static int map_samples(const MapLine *l, int n, MapEntry *out, int n_out) {
+    int parts = n > 400 ? 16 : 8, n_entries = n_out, e = 0;
+    for (int b = 0; b < parts; b++) {
+        int lo = (int)((long)n * b / parts), hi = (int)((long)n * (b + 1) / parts), pick = -1;
+        while (e < n_entries && out[e].line < lo) e++;
+        if (e < n_entries && out[e].line < hi) continue;
+        for (int i = lo; i < hi; i++) {
+            const char *s = l[i].p + l[i].ind;
+            size_t len = l[i].len - l[i].ind;
+            if (len == 0 || !strncmp(s, "```", 3)) continue;
+            if (pick < 0) pick = i;
+            if (len <= 140 && (i == 0 || l[i - 1].len == l[i - 1].ind) &&
+                (s[len - 1] == '?' || !strncmp(s, "User:", 5) || !strncmp(s, "You said:", 9))) { pick = i; break; }
+        }
+        if (pick >= 0) out[n_out++] = (MapEntry){ pick, 0, -1 };
+    }
+    return n_out;
+}
+
+static int cmp_map_entry(const void *a, const void *b) {
+    return ((const MapEntry *)a)->line - ((const MapEntry *)b)->line;
+}
+
+/* The first sentence of the comment above an entry, or of the text that opens a Python function */
+static void map_append_comment(const MapLine *l, int n, int i, PrBuf *out) {
+    int from = i - 1, to = i;
+    while (from >= 0 && l[from].len > l[from].ind && l[from].p[l[from].ind] == '@') { from--; to--; }
+    while (from >= 0 && l[from].len > l[from].ind) {
+        const char *s = l[from].p + l[from].ind;
+        size_t len = l[from].len - l[from].ind;
+        if (len >= 2 && from == to - 1 && !memcmp(s + len - 2, "*/", 2)) { /* up to where it opens */
+            while (from >= 0 && !memmem(l[from].p, l[from].len, "/*", 2)) from--;
+            if (from >= 0 && memcmp(l[from].p + l[from].ind, "/*", 2) != 0) from = to;
+            from--;
+            break;
+        }
+        if (!map_is_comment(s, len) || (s[0] == '#' && len > 1 && s[1] != ' ')) break;
+        from--;
+    }
+    from++;
+    if (from >= to) {
+        int next = map_next_line(l, n, i);
+        const char *s = next < n ? l[next].p + l[next].ind : "";
+        if (next >= n || l[next].len - l[next].ind < 4 || (memcmp(s, "\"\"\"", 3) != 0 && memcmp(s, "'''", 3) != 0)) return;
+        from = next;
+        to = next + 3 < n ? next + 3 : n;
+    }
+    PrBuf text = {0};
+    for (int k = from; k < to && text.len < 200; k++) {
+        const char *s = l[k].p + l[k].ind, *end = l[k].p + l[k].len;
+        if (map_is_banner(s, (size_t)(end - s))) { text.len = 0; continue; }
+        while (s < end && strchr("/*#!-\"' ", *s)) s++;
+        if (s == end) { if (text.len) break; continue; }
+        const char *close = from > i ? memmem(s, (size_t)(end - s), "\"\"\"", 3) : NULL;
+        if (from > i && !close) close = memmem(s, (size_t)(end - s), "'''", 3);
+        if (text.len) pr_buf_puts(&text, " ");
+        pr_buf_append(&text, s, (size_t)((close ? close : end) - s));
+        if (close) break;
+    }
+    size_t len = text.len;
+    for (size_t k = 4; k + 1 < text.len; k++) {
+        if (text.data[k] == '.' && text.data[k + 1] == ' ') { len = k; break; }
+    }
+    while (len > 0 && strchr("*/\"' .", text.data[len - 1])) len--;
+    if (len > 0) {
+        pr_buf_puts(out, "  — ");
+        append_trimmed_snippet(out, text.data, len, 90);
+    }
+    pr_buf_free(&text);
+}
+
+/* Returns the index of the first entry that did not fit, or n_entries */
+static int map_print(const MapLine *l, int n, const MapEntry *e, int n_entries, int first, bool comments, size_t width, PrBuf *out) {
+    const size_t budget = PR_MAX_TOOL_CHARS - 800; /* leaves room for the lines around it */
+    for (int k = first; k < n_entries; k++) {
+        size_t before = out->len;
+        const MapLine *m = &l[e[k].line];
+        pr_buf_printf(out, "L%d: %*s", e[k].line + 1, e[k].depth * 2, "");
+        append_trimmed_snippet(out, m->p + m->ind, m->len - m->ind, width);
+        if (e[k].name >= 0) {
+            pr_buf_puts(out, " ... ");
+            append_trimmed_snippet(out, l[e[k].name].p, l[e[k].name].len, 60);
+        }
+        if (comments) map_append_comment(l, n, e[k].line, out);
+        pr_buf_puts(out, "\n");
+        if (out->len > budget) {
+            out->len = before;
+            out->data[before] = '\0';
+            return k;
+        }
+    }
+    return n_entries;
+}
+
+static void map_file(const char *rel, const char *content, size_t clen, int start_line, PrToolResult *res) {
+    int n = 1;
+    for (size_t i = 0; i < clen; i++) n += content[i] == '\n';
+    if (clen > 0 && content[clen - 1] == '\n') n--;
+    MapLine *l = malloc((size_t)n * sizeof(*l) + 1);
+    MapEntry *e = malloc(((size_t)n + 16) * sizeof(*e)); /* one per line, and the samples */
+    if (!l || !e) {
+        free(l); free(e);
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "file_map(%s) -> out of memory", rel);
+        pr_buf_puts(&res->output, "Error: out of memory.");
+        return;
+    }
+    const char *p = content;
+    for (int i = 0; i < n; i++) {
+        const char *nl = memchr(p, '\n', (size_t)(content + clen - p));
+        const char *end = nl ? nl : content + clen;
+        l[i] = (MapLine){ .p = p, .len = (size_t)(end - p) };
+        while (l[i].len > 0 && isspace((unsigned char)p[l[i].len - 1])) l[i].len--;
+        while (l[i].ind < l[i].len && (p[l[i].ind] == ' ' || p[l[i].ind] == '\t')) l[i].ind++;
+        if (nl) p = nl + 1;
+    }
+
+    static const char *const NOTES[] = { ".md", ".markdown", ".txt", ".pdf", ".log", ".rst" };
+    bool notes = false;
+    for (size_t i = 0; i < sizeof(NOTES) / sizeof(NOTES[0]); i++) notes |= path_has_ext_ci(rel, NOTES[i]);
+    bool header = path_has_ext_ci(rel, ".h") || path_has_ext_ci(rel, ".hpp");
+    int n_found = notes ? map_note_headings(l, n, e) : map_blocks(l, n, header, e), n_entries = n_found;
+    if (n_found == 0 || (notes && n > 80)) {
+        n_entries = map_samples(l, n, e, n_found);
+        qsort(e, (size_t)n_entries, sizeof(*e), cmp_map_entry);
+    }
+
+    int first = 0;
+    while (first < n_entries && e[first].line + 1 < start_line) first++;
+    size_t width = n_found == 0 ? 300 : 110; /* a table's header says what its columns are */
+    PrBuf body = {0};
+    bool comments = !notes && n_found > 0;
+    int stop = map_print(l, n, e, n_entries, first, comments, width, &body);
+    if (stop < n_entries && comments) { /* all entries matter more than the comments */
+        body.len = 0;
+        comments = false;
+        stop = map_print(l, n, e, n_entries, first, false, width, &body);
+    }
+
+    pr_buf_printf(&res->output, "Map of %s (%d lines, %.1f KB): %d %s", rel, n, (double)clen / 1024.0, n_found,
+                  notes ? "headings" : "entries");
+    if (n_entries > n_found) pr_buf_printf(&res->output, ", plus sample lines (%d) from the parts without any", n_entries - n_found);
+    if (!comments && !notes && n_found > 0) pr_buf_puts(&res->output, " (too many to add their comments)");
+    pr_buf_puts(&res->output, "\n");
+    if (body.len > 0) pr_buf_append(&res->output, body.data, body.len);
+    if (stop < n_entries) {
+        pr_buf_printf(&res->output, "[%d more entries: go on with file_map, path=\"%s\", start_line=%d]\n",
+                      n_entries - stop, rel, e[stop].line + 1);
+    }
+    res->ok = true;
+    snprintf(res->summary, sizeof(res->summary), "map %s (%d lines)", rel, n);
+    pr_buf_free(&body);
+    free(l);
+    free(e);
 }
 
 static void exec_file_map(PrTools *t, const char *args_json, PrToolResult *res) {
@@ -1414,184 +1702,11 @@ static void exec_file_map(PrTools *t, const char *args_json, PrToolResult *res) 
         return;
     }
 
-    /* Index line starts once in a single linear pass */
-    int cap_l = 256, n_lines = 0;
-    const char **lptr = malloc((size_t)cap_l * sizeof(const char *));
-    size_t *llen = malloc((size_t)cap_l * sizeof(size_t));
-    if (!lptr || !llen) {
-        free(lptr); free(llen); free(content); pr_buf_free(&path_arg);
-        res->ok = false;
-        pr_buf_puts(&res->output, "Error: out of memory.");
-        return;
-    }
-    const char *p = content, *cend = content + clen;
-    while (p < cend) {
-        if (n_lines >= cap_l) {
-            cap_l *= 2;
-            const char **np = realloc(lptr, (size_t)cap_l * sizeof(const char *));
-            size_t *nl = realloc(llen, (size_t)cap_l * sizeof(size_t));
-            if (!np || !nl) { free(np ? np : lptr); free(nl ? nl : llen); free(content); pr_buf_free(&path_arg); return; }
-            lptr = np; llen = nl;
-        }
-        const char *nl = memchr(p, '\n', (size_t)(cend - p));
-        size_t len = nl ? (size_t)(nl - p) : (size_t)(cend - p);
-        while (len > 0 && p[len - 1] == '\r') len--;
-        lptr[n_lines] = p;
-        llen[n_lines] = len;
-        n_lines++;
-        if (!nl) break;
-        p = nl + 1;
-    }
-
-    bool is_code = is_code_path(norm_rel);
-    bool is_csv  = path_has_ext_ci(norm_rel, ".csv") || path_has_ext_ci(norm_rel, ".tsv");
-    bool is_struct = path_has_ext_ci(norm_rel, ".json") || path_has_ext_ci(norm_rel, ".jsonl") ||
-                     path_has_ext_ci(norm_rel, ".yaml") || path_has_ext_ci(norm_rel, ".yml") ||
-                     path_has_ext_ci(norm_rel, ".toml");
-
-    pr_buf_printf(&res->output, "File Map: %s (%d lines | %.1f KB | ~%zuK tokens | type=%s)\n",
-                  norm_rel, n_lines, (double)clen / 1024.0, (clen / 4096) ? (clen / 4096) : 1,
-                  is_code ? "code" : (is_csv ? "table" : (is_struct ? "structured" : "document")));
-
-    if (is_csv) {
-        if (n_lines > 0) {
-            pr_buf_puts(&res->output, "Header (L1): ");
-            append_trimmed_snippet(&res->output, lptr[0], llen[0], 180);
-            pr_buf_puts(&res->output, "\nSample rows across file:\n");
-            int samples[6] = { 1, n_lines / 5, (2 * n_lines) / 5, (3 * n_lines) / 5, (4 * n_lines) / 5, n_lines - 1 };
-            int last_s = -1;
-            for (int k = 0; k < 6; k++) {
-                int idx = samples[k];
-                if (idx < 1 || idx >= n_lines || idx == last_s) continue;
-                last_s = idx;
-                pr_buf_printf(&res->output, "  L%d: ", idx + 1);
-                append_trimmed_snippet(&res->output, lptr[idx], llen[idx], 130);
-                pr_buf_puts(&res->output, "\n");
-            }
-        }
-    } else if (is_code) {
-        pr_buf_puts(&res->output, "Declarations & section headers:\n");
-        int shown = 0;
-        for (int i = 0; i < n_lines && shown < 55; i++) {
-            const char *s = lptr[i];
-            size_t len = llen[i];
-            if (len < 3) continue;
-            bool hit = false;
-            /* Section comment banners like C block-comment or line-comment dividers */
-            if (len >= 6 && ((strncmp(s, "/* ---", 6) == 0) || (strncmp(s, "// ---", 6) == 0) ||
-                             (strncmp(s, "# ===", 5) == 0) || (strncmp(s, "/* ===", 6) == 0))) {
-                hit = true;
-            } else if (s[0] != ' ' && s[0] != '\t' && s[0] != '/' && s[0] != '*' && s[0] != '#' && s[0] != '}' && s[0] != '{') {
-                /* Top-level declarations (functions, structs, classes, defs, targets) */
-                if (strncmp(s, "def ", 4) == 0 || strncmp(s, "async def ", 10) == 0 ||
-                    strncmp(s, "class ", 6) == 0 || strncmp(s, "fn ", 3) == 0 ||
-                    strncmp(s, "pub fn ", 7) == 0 || strncmp(s, "func ", 5) == 0 ||
-                    strncmp(s, "struct ", 7) == 0 || strncmp(s, "typedef ", 8) == 0 ||
-                    strncmp(s, "enum ", 5) == 0 || strncmp(s, "export ", 7) == 0 ||
-                    strncmp(s, "function ", 9) == 0 || strncmp(s, "@implementation ", 16) == 0 ||
-                    strncmp(s, "@interface ", 11) == 0 || strncmp(s, "kernel ", 7) == 0 ||
-                    (memchr(s, '(', len) != NULL && (s[len - 1] == '{' || s[len - 1] == ')' || s[len - 1] == ':'))) {
-                    hit = true;
-                }
-            }
-            if (hit) {
-                pr_buf_printf(&res->output, "  L%d: ", i + 1);
-                append_trimmed_snippet(&res->output, s, len, 110);
-                pr_buf_puts(&res->output, "\n");
-                shown++;
-            }
-        }
-        if (shown == 0) pr_buf_puts(&res->output, "  (no top-level symbols detected)\n");
-    } else if (is_struct) {
-        if (path_has_ext_ci(norm_rel, ".jsonl")) {
-            pr_buf_puts(&res->output, "Sample JSONL records across file:\n");
-            int step = (n_lines > 12) ? (n_lines / 12) : 1;
-            for (int i = 0; i < n_lines; i += step) {
-                pr_buf_printf(&res->output, "  L%d: ", i + 1);
-                append_trimmed_snippet(&res->output, lptr[i], llen[i], 120);
-                pr_buf_puts(&res->output, "\n");
-            }
-        } else {
-            pr_buf_puts(&res->output, "Top-level keys / sections:\n");
-            int shown = 0;
-            for (int i = 0; i < n_lines && shown < 50; i++) {
-                const char *s = lptr[i];
-                size_t len = llen[i];
-                if (len < 2) continue;
-                size_t ind = 0;
-                while (ind < len && s[ind] == ' ') ind++;
-                if (ind <= 2 && ((s[ind] == '"' && memchr(s + ind, ':', len - ind)) ||
-                                 s[ind] == '[' ||
-                                 (isalnum((unsigned char)s[ind]) && memchr(s + ind, ':', len - ind)))) {
-                    pr_buf_printf(&res->output, "  L%d: ", i + 1);
-                    append_trimmed_snippet(&res->output, s, len, 110);
-                    pr_buf_puts(&res->output, "\n");
-                    shown++;
-                }
-            }
-        }
-    } else {
-        /* Markdown / Prose / Transcripts / Logs: headings + evenly sampled landmarks across ENTIRE file */
-        int n_heads = 0;
-        PrBuf heads = {0};
-        for (int i = 0; i < n_lines && n_heads < 40; i++) {
-            const char *s = lptr[i];
-            size_t len = llen[i];
-            if (len >= 2 && s[0] == '#' && (s[1] == ' ' || s[1] == '#')) {
-                pr_buf_printf(&heads, "  L%d: ", i + 1);
-                append_trimmed_snippet(&heads, s, len, 100);
-                pr_buf_puts(&heads, "\n");
-                n_heads++;
-            }
-        }
-        if (n_heads > 0) {
-            pr_buf_printf(&res->output, "Headings (%d%s):\n", n_heads, n_heads == 40 ? "+" : "");
-            pr_buf_append(&res->output, heads.data, heads.len);
-        }
-        pr_buf_free(&heads);
-
-        /* Always emit evenly spaced landmarks across the whole file so unheaded stretches (like ChatGPT exports or logs) are 100% visible! */
-        int buckets = (n_lines > 400) ? 16 : ((n_lines > 80) ? 8 : 0);
-        if (buckets > 0) {
-            pr_buf_printf(&res->output, "Landmarks across L1..L%d (sampled prompts / section starts):\n", n_lines);
-            int span = n_lines / buckets;
-            if (span < 1) span = 1;
-            for (int b = 0; b < buckets; b++) {
-                int lo = b * span;
-                int hi = (b + 1 == buckets) ? n_lines : (b + 1) * span;
-                /* Prefer a short standalone question/prompt line (ends with '?' or follows blank line) inside this bucket */
-                int pick = -1;
-                for (int i = lo; i < hi; i++) {
-                    size_t len = llen[i];
-                    if (len >= 8 && len <= 140 && (i == 0 || llen[i - 1] == 0) &&
-                        (lptr[i][len - 1] == '?' || strncmp(lptr[i], "User:", 5) == 0 ||
-                         strncmp(lptr[i], "##", 2) == 0 || strncmp(lptr[i], "You said:", 9) == 0)) {
-                        pick = i;
-                        break;
-                    }
-                }
-                if (pick < 0) {
-                    for (int i = lo; i < hi; i++) {
-                        if (llen[i] >= 6) { pick = i; break; }
-                    }
-                }
-                if (pick >= 0) {
-                    pr_buf_printf(&res->output, "  L%d: ", pick + 1);
-                    append_trimmed_snippet(&res->output, lptr[pick], llen[pick], 105);
-                    pr_buf_puts(&res->output, "\n");
-                }
-            }
-        }
-    }
-
-    pr_buf_puts(&res->output, "Tip: use grep(pattern, path, context=1, start_line=...) or read_file(path, start_line, end_line) to inspect any section.");
-    res->ok = true;
-    snprintf(res->summary, sizeof(res->summary), "map %s (%d lines)", norm_rel, n_lines);
+    int start_line = 1;
+    pr_json_get_int(args_json, "start_line", &start_line);
+    map_file(norm_rel, content, clen, start_line, res);
     snprintf(res->jump_path, sizeof(res->jump_path), "%s", norm_rel);
     res->jump_line = 1;
-
-    free(lptr);
-    free(llen);
     free(content);
     pr_buf_free(&path_arg);
 }
