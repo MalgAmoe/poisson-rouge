@@ -719,8 +719,9 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
         "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative directory path (empty for root)\"}}}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"file_map\","
-        "\"description\":\"Map of any file with line numbers: functions and types with their comments, headings, keys, table columns, or sample lines where there is no structure.\","
+        "\"description\":\"Map of any file with line numbers: functions and types with their comments, headings, keys, table columns, or sample lines where there is no structure. L10-40 is where a part starts and ends. With inside, it opens one part: the steps of a function, the keys inside a key, one section of a text.\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative path to the file\"},"
+        "\"inside\":{\"type\":\"integer\",\"description\":\"A line number: map only what is inside the part with this line\"},"
         "\"start_line\":{\"type\":\"integer\",\"description\":\"Show every entry from this line on, when the map did not fit in one result\"}},\"required\":[\"path\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"grep\","
@@ -1379,6 +1380,7 @@ static bool match_saved_memory_hint(const PrTools *t, const char *path_arg, char
  *   - notes, web pages and a few others (MAP_STARTS): the headings, or the lines that begin in a known way
  *   - everything else, by layout instead of by language: a line with indented lines below it (function, type, table),
  *     one-line blocks, `key:` and [section]; classes, and whatever fills most of the file, also show what is directly inside
+ *   - each part goes on until the next one; `inside` opens one and maps what is in it the same way
  *   - where that finds little (logs, tables, long stretches of a note): lines spread evenly over the file */
 
 typedef struct {
@@ -1391,6 +1393,7 @@ typedef struct {
     int line;  /* index into the lines */
     int depth;
     int name;  /* the line with the name of a `typedef struct {` or the text of a heading; -1: none, -2: a sample line */
+    int end;   /* the last line of it */
 } MapEntry;
 
 /* Files whose structure is not in their layout: how the lines begin where something starts */
@@ -1453,14 +1456,14 @@ static bool map_is_banner(const char *s, size_t len) {
     return i < len;
 }
 
-/* "key": or key: */
+/* "key": or key: , but not x:=1, std::x or http:// */
 static bool map_is_key(const char *s, size_t len) {
     size_t i = s[0] == '"', from = i;
     while (i < len && (isalnum((unsigned char)s[i]) || strchr("_-.$", s[i]))) i++;
     if (i == from) return false;
     if (from && i < len && s[i] == '"') i++;
     while (i < len && s[i] == ' ') i++;
-    return i < len && s[i] == ':' && (i + 1 == len || (s[i + 1] != ':' && s[i + 1] != '/'));
+    return i < len && s[i] == ':' && (i + 1 == len || s[i + 1] == ' ' || from);
 }
 
 /* "{" alone, or C++'s "private:", which have their own indentation */
@@ -1489,10 +1492,10 @@ static bool map_is_underline(const MapLine *title, const MapLine *l) {
     return width <= len && title->p[title->ind] != s[0];
 }
 
-static int map_headings(const MapLine *l, int n, const MapStarts *st, MapEntry *out) {
+static int map_headings(const MapLine *l, int n, const MapStarts *st, bool inside, MapEntry *out) {
     int n_out = 0, i = 0;
     bool fenced = false;
-    if (st->notes && n > 0 && l[0].len == 3 && !memcmp(l[0].p, "---", 3)) { /* the properties at the top of a note */
+    if (st->notes && !inside && n > 0 && l[0].len == 3 && !memcmp(l[0].p, "---", 3)) { /* the properties at the top of a note */
         for (i = 1; i < n && !(l[i].len == 3 && !memcmp(l[i].p, "---", 3)); i++) {}
         i = i < n ? i + 1 : 0;
     }
@@ -1501,13 +1504,14 @@ static int map_headings(const MapLine *l, int n, const MapStarts *st, MapEntry *
         if (end - s >= 3 && (!memcmp(s, "```", 3) || !memcmp(s, "~~~", 3)) && !(i > from && map_is_underline(&l[i - 1], &l[i]))) fenced = !fenced;
         if (fenced) continue;
         if (st->notes && i > from && map_is_underline(&l[i - 1], &l[i])) {
-            if (n_out == 0 || out[n_out - 1].line != i - 1) out[n_out++] = (MapEntry){ i - 1, 0, -1 };
+            if (n_out == 0 || out[n_out - 1].line != i - 1) out[n_out++] = (MapEntry){ i - 1, l[i].p[l[i].ind] != '=', -1, 0 };
             continue;
         }
+        int level = 0;
         for (const char *q = s; q < end && !hit && (q == s || st->anywhere); q++) {
             for (size_t k = 0; k < 7 && st->starts[k] && !hit; k++) {
                 size_t len = strlen(st->starts[k]);
-                if ((size_t)(end - q) >= len && !strncasecmp(q, st->starts[k], len)) hit = q;
+                if ((size_t)(end - q) >= len && !strncasecmp(q, st->starts[k], len)) { hit = q; level = (int)k; }
             }
         }
         if (!hit) continue;
@@ -1518,9 +1522,20 @@ static int map_headings(const MapLine *l, int n, const MapStarts *st, MapEntry *
             if (name == n) name = -1;
         }
         if (!strncmp(s, "## Page ", 8) && i + 1 < n) name = i + 1; /* of a PDF: what the page begins with */
-        out[n_out++] = (MapEntry){ i, 0, name };
+        out[n_out++] = (MapEntry){ i, level, name, 0 };
     }
     return n_out;
+}
+
+/* The line that closes what starts at line i ("}" with the same indentation), or i if nothing is inside it, or -1 */
+static int map_closing_line(const MapLine *l, int n, int i) {
+    int next = map_next_line(l, n, i);
+    if (next == n || l[next].ind <= l[i].ind) return i;
+    for (int k = next; k < n; k++) {
+        const char *s = l[k].p + l[k].ind;
+        if (l[k].len > l[k].ind && l[k].ind == l[i].ind && strchr("})]", s[0]) && l[k].p[l[k].len - 1] != '{') return k;
+    }
+    return -1;
 }
 
 /* True if what starts at line i goes on for most of the file */
@@ -1530,7 +1545,7 @@ static bool map_fills_file(const MapLine *l, int n, int i) {
     return (end - i) * 2 > n;
 }
 
-static int map_blocks(const MapLine *l, int n, bool header, MapEntry *out) {
+static int map_blocks(const MapLine *l, int n, bool header, bool code, bool inside, MapEntry *out) {
     static const char *const CONTAINERS[] = { "class", "interface", "impl", "trait", "extension", "namespace", "module", "protocol" };
     static const char *const STEPS[] = { "if", "else", "elif", "elsif", "elseif", "for", "foreach", "while", "until", "unless", "switch", "case", "try", "catch", "except", "finally", "with", "do" };
     static const struct { const char *open, *close; } LONG_COMMENTS[] = { { "/*", "*/" }, { "<!--", "-->" }, { "<#", "#>" }, { "--[[", "]]" }, { "#[=", "#]=" } };
@@ -1563,7 +1578,7 @@ static int map_blocks(const MapLine *l, int n, bool header, MapEntry *out) {
         }
 
         if (comment) {
-            if (ind <= level[0] && map_is_banner(s, len)) out[n_out++] = (MapEntry){ i, 0, -1 };
+            if (ind <= level[0] && map_is_banner(s, len)) out[n_out++] = (MapEntry){ i, 0, -1, 0 };
             continue;
         }
         if (map_is_filler(s, len)) continue;
@@ -1582,17 +1597,20 @@ static int map_blocks(const MapLine *l, int n, bool header, MapEntry *out) {
         if (s[0] == '@' && (word == len || s[word] == '(')) continue; /* says something about the line below */
         bool step = false; /* part of a program that runs from top to bottom */
         for (size_t k = 0; k < sizeof(STEPS) / sizeof(STEPS[0]) && !step; k++) step = word == strlen(STEPS[k]) && !strncasecmp(s, STEPS[k], word);
-        if (step) continue;
+        if (step && !inside) continue;
+        if (code && s[len - 1] == ':' && map_is_key(s, len)) continue; /* a label to jump to */
+        if (inside && !step && strchr(",&|+=?", s[len - 1])) continue; /* a long statement, not a part */
         int next = map_next_line(l, n, i);
         bool block = next < n && l[next].ind > ind;
         const char *open = memchr(s, '{', len), *semi = NULL;
+        if (inside && open && open - s >= 2 && !memcmp(open - 2, "= {", 3)) open = NULL; /* a variable */
         for (size_t k = 0; k < len; k++) if (s[k] == ';') semi = s + k;
         bool one_line = open && (s[len - 1] == '{' || memchr(open, '}', len - (size_t)(open - s))); /* also with an empty body */
         bool prototype = header && semi && memchr(s, '(', len) &&
                          (semi + 1 == s + len || memchr(semi, '/', len - (size_t)(semi - s)));
         bool section = s[0] == '[' && s[len - 1] == ']';
         if (!block && (markup || (!one_line && !prototype && !(top == 0 && (section || map_is_key(s, len)))))) continue;
-        out[n_out++] = (MapEntry){ i, top, -1 };
+        out[n_out++] = (MapEntry){ i, top, -1, 0 };
         if (block && top + 1 < (int)(sizeof(level) / sizeof(level[0])) &&
             (map_word(s, len, CONTAINERS, sizeof(CONTAINERS) / sizeof(CONTAINERS[0])) ||
              ((s[0] == '(' || !memchr(s, '(', len)) && map_fills_file(l, n, i)))) level[++top] = l[next].ind;
@@ -1621,7 +1639,7 @@ static int map_samples(const MapLine *l, int n, MapEntry *out, int n_out) {
             if (len <= 140 && (i == 0 || l[i - 1].len == l[i - 1].ind) &&
                 (s[len - 1] == '?' || !strncmp(s, "User:", 5) || !strncmp(s, "You said:", 9))) { pick = i; break; }
         }
-        if (pick >= 0) out[n_out++] = (MapEntry){ pick, 0, -2 };
+        if (pick >= 0) out[n_out++] = (MapEntry){ pick, 0, -2, pick };
     }
     return n_out;
 }
@@ -1679,12 +1697,14 @@ static void map_append_comment(const MapLine *l, int n, int i, PrBuf *out) {
 }
 
 /* Returns the index of the first entry that did not fit, or n_entries */
-static int map_print(const MapLine *l, int n, const MapEntry *e, int n_entries, int first, int step, bool comments, size_t width, PrBuf *out) {
+static int map_print(const MapLine *l, int n, const MapEntry *e, int n_entries, int first, int step, int base, bool indent, bool comments, size_t width, PrBuf *out) {
     const size_t budget = PR_MAX_TOOL_CHARS - 800; /* leaves room for the lines around it */
     for (int k = first; k < n_entries; k += step) {
         size_t before = out->len;
         const MapLine *m = &l[e[k].line];
-        pr_buf_printf(out, "L%d: %*s", e[k].line + 1, e[k].depth * 2, "");
+        pr_buf_printf(out, "L%d", base + e[k].line + 1);
+        if (e[k].end > e[k].line) pr_buf_printf(out, "-%d", base + e[k].end + 1);
+        pr_buf_printf(out, ": %*s", indent ? e[k].depth * 2 : 0, "");
         append_trimmed_snippet(out, m->p + m->ind, m->len - m->ind, width);
         if (e[k].name >= 0) {
             pr_buf_puts(out, " ... ");
@@ -1701,7 +1721,24 @@ static int map_print(const MapLine *l, int n, const MapEntry *e, int n_entries, 
     return n_entries;
 }
 
-static void map_file(const char *rel, const char *content, size_t clen, int start_line, PrToolResult *res) {
+static int map_entries(const char *rel, const MapStarts *st, const MapLine *l, int n, bool inside, MapEntry *e) {
+    bool header = path_has_ext_ci(rel, ".h") || path_has_ext_ci(rel, ".hpp"), notes = st && st->notes;
+    int found = st ? map_headings(l, n, st, inside, e) : 0;
+    bool headings = notes || found > 0;
+    if (!headings) found = map_blocks(l, n, header && !inside, is_code_path(rel) && !path_has_ext_ci(rel, "Makefile"), inside, e);
+    for (int i = 0; i < found; i++) { /* each goes on until the next one that is not inside it, and its comment */
+        int k = i + 1;
+        while (k < found && e[k].depth > e[i].depth) k++;
+        int end = k < found ? e[k].line - 1 : n - 1;
+        while (end > e[i].line && (l[end].len == l[end].ind || (k < found && !notes && map_is_comment(l[end].p + l[end].ind, l[end].len - l[end].ind)))) end--;
+        char c = l[e[i].line].p[l[e[i].line].ind];
+        int closing = headings || c == '[' || map_is_comment(&c, 1) || c == '/' ? -1 : map_closing_line(l, n, e[i].line);
+        e[i].end = closing >= 0 && closing < end ? closing : end;
+    }
+    return found;
+}
+
+static void map_file(const char *rel, const char *content, size_t clen, int start_line, int inside, PrToolResult *res) {
     int n = 1;
     for (size_t i = 0; i < clen; i++) n += content[i] == '\n';
     if (clen > 0 && content[clen - 1] == '\n') n--;
@@ -1726,9 +1763,29 @@ static void map_file(const char *rel, const char *content, size_t clen, int star
 
     const MapStarts *st = NULL;
     for (size_t i = 0; i < sizeof(MAP_STARTS) / sizeof(MAP_STARTS[0]) && !st; i++) if (path_has_ext_ci(rel, MAP_STARTS[i].ext)) st = &MAP_STARTS[i];
-    bool notes = st && st->notes, header = path_has_ext_ci(rel, ".h") || path_has_ext_ci(rel, ".hpp");
-    int n_found = st ? map_headings(l, n, st, e) : 0;
-    if (!notes && n_found == 0) n_found = map_blocks(l, n, header, e);
+    bool notes = st && st->notes;
+    int n_found = map_entries(rel, st, l, n, false, e);
+    const MapLine *all = l;
+    int base = 0, n_all = n;
+    while (inside > 0) { /* open the part with that line, then the part of it with that line, ... */
+        int k = n_found - 1, at = inside - 1 - base;
+        while (k >= 0 && (e[k].line > at || e[k].end < at)) k--;
+        if (k < 0) break;
+        bool found = e[k].line == at;
+        int from = e[k].line + 1;
+        n = e[k].end + 1 - from;
+        l += from;
+        base += from;
+        n_found = map_entries(rel, st, l, n, true, e);
+        if (found) break;
+    }
+    if (inside > 0 && base == 0) {
+        res->ok = false;
+        snprintf(res->summary, sizeof(res->summary), "file_map(%s) -> no part with line %d", rel, inside);
+        pr_buf_printf(&res->output, "Error: line %d is not in any part of '%s' (%d lines). Call file_map without inside to see them.", inside, rel, n_all);
+        free((void *)all); free(e);
+        return;
+    }
     int n_entries = n_found;
     if (n_found == 0 || n_found < n / 200 || (n > 20 && (notes || n_found < 3))) { /* says too little about the file */
         n_entries = map_samples(l, n, e, n_found);
@@ -1736,26 +1793,27 @@ static void map_file(const char *rel, const char *content, size_t clen, int star
     }
 
     int first = 0;
-    while (first < n_entries && e[first].line + 1 < start_line) first++;
+    while (first < n_entries && base + e[first].line + 1 < start_line) first++;
     size_t width = n_found == 0 ? 300 : 110; /* a table's header says what its columns are */
     PrBuf body = {0};
     bool comments = !notes && n_found > 0;
-    int stop = map_print(l, n, e, n_entries, first, 1, comments, width, &body);
+    int stop = map_print(l, n, e, n_entries, first, 1, base, !st, comments, width, &body);
     if (stop < n_entries && comments) { /* all entries matter more than the comments */
         body.len = 0;
         comments = false;
-        stop = map_print(l, n, e, n_entries, first, 1, false, width, &body);
+        stop = map_print(l, n, e, n_entries, first, 1, base, !st, false, width, &body);
     }
     int step = 1;
     if (start_line <= 1 && stop > 0 && n_entries / stop >= 4) { /* nobody reads that many results: show the whole file thinly */
         for (step = n_entries / stop; stop < n_entries; step++) {
             body.len = 0;
-            stop = map_print(l, n, e, n_entries, 0, step + 1, false, width, &body);
+            stop = map_print(l, n, e, n_entries, 0, step + 1, base, !st, false, width, &body);
         }
     }
 
-    pr_buf_printf(&res->output, "Map of %s (%d lines, %.1f KB): %d %s", rel, n, (double)clen / 1024.0, n_found,
-                  notes ? "headings" : "entries");
+    pr_buf_printf(&res->output, "Map of %s (%d lines, %.1f KB)", rel, n_all, (double)clen / 1024.0);
+    if (base > 0) pr_buf_printf(&res->output, ", inside L%d-%d", base, base + n);
+    pr_buf_printf(&res->output, ": %d %s", n_found, notes ? "headings" : "entries");
     if (n_entries > n_found) pr_buf_printf(&res->output, ", plus sample lines (%d) from the parts without any", n_entries - n_found);
     if (!comments && !notes && n_found > 0) pr_buf_puts(&res->output, " (too many to add their comments)");
     pr_buf_puts(&res->output, "\n");
@@ -1764,13 +1822,15 @@ static void map_file(const char *rel, const char *content, size_t clen, int star
         pr_buf_printf(&res->output, "[Too many entries for a few results: this is one of every %d, over the whole file. "
                       "To see all of them from a line on, call file_map with path=\"%s\" and that start_line]\n", step, rel);
     } else if (stop < n_entries) {
-        pr_buf_printf(&res->output, "[%d more entries: go on with file_map, path=\"%s\", start_line=%d]\n",
-                      n_entries - stop, rel, e[stop].line + 1);
+        pr_buf_printf(&res->output, "[%d more entries: go on with file_map, path=\"%s\", start_line=%d",
+                      n_entries - stop, rel, base + e[stop].line + 1);
+        if (inside > 0) pr_buf_printf(&res->output, ", inside=%d", inside);
+        pr_buf_puts(&res->output, "]\n");
     }
     res->ok = true;
-    snprintf(res->summary, sizeof(res->summary), "map %s (%d lines)", rel, n);
+    snprintf(res->summary, sizeof(res->summary), "map %s (%d lines)", rel, n_all);
     pr_buf_free(&body);
-    free(l);
+    free((void *)all);
     free(e);
 }
 
@@ -1813,9 +1873,10 @@ static void exec_file_map(PrTools *t, const char *args_json, PrToolResult *res) 
         return;
     }
 
-    int start_line = 1;
+    int start_line = 1, inside = 0;
     pr_json_get_int(args_json, "start_line", &start_line);
-    map_file(norm_rel, content, clen, start_line, res);
+    pr_json_get_int(args_json, "inside", &inside);
+    map_file(norm_rel, content, clen, start_line, inside, res);
     snprintf(res->jump_path, sizeof(res->jump_path), "%s", norm_rel);
     res->jump_line = 1;
     free(content);

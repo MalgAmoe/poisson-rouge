@@ -947,32 +947,33 @@ int main(void) {
         static const struct { const char *name, *text, *has[7], *not_has[3]; } MAPS[] = {
             { "a.c", "#include <x.h>\n/* ---- Core Types ---- */\ntypedef struct { int x; } Widget;\ntypedef struct {\n    int y;\n} Gadget;\n"
                      "\n/* Adds two. Slowly. */\nstatic int add(int a,\n               int b)\n{\n    return sub(a,\n        b);\n}\n/*\nold text:\n   more\n*/\nint n;\n",
-              { "L2: /* ---- Core Types", "L3: typedef struct { int x; } Widget;", "L4: typedef struct { ... } Gadget;", "L9: static int add(int a,  — Adds two\n" },
+              { "L2: /* ---- Core Types", "L3: typedef struct { int x; } Widget;", "L4-6: typedef struct { ... } Gadget;", "L9-14: static int add(int a,  — Adds two\n" },
               { "return", "old text", "int n" } },
             { "a.h", "/* Opens it. */\nbool open_it(const char *p); /* NULL: none */\nextern int n;\n", { "L2: bool open_it(const char *p);", "— Opens it\n" }, { "extern" } },
             { "a.py", "\"\"\"Module\n  text\n\"\"\"\nclass Store(Base):\n    \"\"\"Keeps notes.\"\"\"\n\n    @property\n    def load(self):\n        if x:\n            pass\n\n# Starts it.\n@cached\ndef main():\n    return 1\n",
-              { "L4: class Store(Base):  — Keeps notes\n", "L8:   def load(self):", "L14: def main():  — Starts it\n" }, { "if x", "Module", "@" } },
-            { "a.swift", "final class A {\n    /// Loads.\n    func load() {\n        run()\n    }\n}\n", { "L1: final class A {", "L3:   func load() {  — Loads\n" }, { "run" } },
-            { "a.yaml", "name: ci\njobs:\n  build:\n    x: 1\n    y: 2\n", { "L1: name: ci", "L2: jobs:", "L3:   build:" }, { "x: 1" } },
-            { "a.toml", "[package]\nname = \"x\"\n[deps]\n", { "L1: [package]", "L3: [deps]" }, { "name" } },
-            { "a.json", "{\n  \"model\": \"nano\",\n  \"moe\": {\n    \"top\": 22\n  }\n}\n", { "L2: \"model\"", "L3: \"moe\"" }, { "top" } },
+              { "L4-13: class Store(Base):  — Keeps notes\n", "L8-13:   def load(self):", "L14-15: def main():  — Starts it\n" }, { "if x", "Module", "@" } },
+            { "a.swift", "final class A {\n    /// Loads.\n    func load() {\n        run()\n    }\n}\n", { "L1-6: final class A {", "L3-5:   func load() {  — Loads\n" }, { "run" } },
+            { "a.yaml", "name: ci\njobs:\n  build:\n    x: 1\n    y: 2\n", { "L1: name: ci", "L2-5: jobs:", "L3-5:   build:" }, { "x: 1" } },
+            { "a.toml", "[package]\nname = \"x\"\n[deps]\n", { "L1-2: [package]", "L3: [deps]" }, { "name" } },
+            { "a.json", "{\n  \"model\": \"nano\",\n  \"moe\": {\n    \"top\": 22\n  }\n}\n", { "L2: \"model\"", "L3-5: \"moe\"" }, { "top" } },
             { "min.json", "{\"a\":1}", { "L1: {\"a\":1}" }, { NULL } },
-            { "a.md", "# One\ntext\n```sh\n# not a heading\n```\n## Two\n", { "2 headings", "L1: # One", "L6: ## Two" }, { "not a heading", "```" } },
-            { "under.md", "---\ntitle: My note\n---\nTitle\n=====\ntext\n\nPart two\n--------\na long last line\n---\n", { "2 headings", "L4: Title\n", "L8: Part two\n" }, { "My note", "long last" } },
-            { "a.html", "<body><h1 class=\"x\">Shop</h1>\n<p>\n  see:\n</p>\n  </p><H2>\n\nPrices\n</H2>\n", { "2 entries", "L1: <body><h1 class=\"x\">Shop</h1>\n", "L5: </p><H2> ... Prices\n" }, { "see:" } },
-            { "a.xml", "<?xml version=\"1.0\"?>\n<!-- old:\n  <gone>\n -->\n<project>\n  <name>x</name>\n  <deps>\n    <dep/>\n    <dep/>\n    <dep/>\n    note:\n  </deps>\n</project>\n", { "L5: <project>\n", "L7:   <deps>" }, { "gone", "note:", "</" } },
-            { "a.java", "class Shop\n{\n    @Override\n    public void open()\n    {\n        go();\n    }\n\n    // Shuts.\n    void close()\n    {\n        if (x)\n            go();\n    }\n}\n", { "3 entries", "L1: class Shop", "L4:   public void open()", "L10:   void close()  — Shuts\n" }, { "@Override", "if (x)" } },
-            { "a.cc", "class Foo {\n public:\n  void Open() {\n    x();\n  }\n private:\n  int Get() {\n    return 1;\n  }\n};\n", { "L3:   void Open() {", "L7:   int Get() {" }, { "private" } },
-            { "a.js", "var app = {\n  start: function() {\n    go();\n    go();\n    go();\n    go();\n    go();\n  },\n};\nif (x) {\n  go();\n}\n", { "L1: var app = {", "L2:   start: function() {" }, { "if (x)" } },
-            { "a.f90", "! Free text:\n      module kinds\n        integer :: a\n      end module\n", { "1 entries", "L2: module kinds" }, { NULL } },
-            { "a.ps1", "<#\n.Synopsis:\n#>\nfunction Go {\n    x\n}\n", { "1 entries", "L4: function Go {" }, { NULL } },
-            { "a.css", "@media (min-width: 1px) {\n  .a {\n    b: c\n  }\n}\n", { "L1: @media (min-width: 1px) {" }, { NULL } },
-            { "a.bib", "@Book{Chambers,\n  year = 2008\n}\n", { "L1: @Book{Chambers," }, { "year" } },
-            { "a.vim", "syn match a /x*/\nsyn keyword b\n  \\ c\n", { "L2: syn keyword b\n" }, { NULL } }, /* ends a comment that never began */
-            { "a.sql", "-- People\nCREATE TABLE users (\n  id INTEGER\n);\ncreate view v as\nselect 1;\n", { "L2: CREATE TABLE users (  — People\n", "L5: create view v as" }, { "select" } },
-            { "a.patch", "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old:\n+new:\n", { "L1: diff --git", "L3: +++ b/x", "L4: @@ -1 +1 @@" }, { "old", "new" } },
-            { "page.md", "## Page 1\nIntroduction\ntext\n", { "L1: ## Page 1 ... Introduction\n" }, { NULL } },
-            { "a.odin", "State :: struct {\n\tx: int,\n}\n// Nothing to do.\nstop :: proc(s: ^State) {\n}\n", { "2 entries", "L1: State :: struct {", "L5: stop :: proc(s: ^State) {  — Nothing to do\n" }, { NULL } },
+            { "a.md", "# One\ntext\n```sh\n# not a heading\n```\n## Two\n", { "2 headings", "L1-6: # One", "L6: ## Two" }, { "not a heading", "```" } },
+            { "under.md", "---\ntitle: My note\n---\nTitle\n=====\ntext\n\nPart two\n--------\na long last line\n---\n", { "2 headings", "L4-11: Title\n", "L8-11: Part two\n" }, { "My note", "long last" } },
+            { "a.html", "<body><h1 class=\"x\">Shop</h1>\n<p>\n  see:\n</p>\n  </p><H2>\n\nPrices\n</H2>\n", { "2 entries", "L1-8: <body><h1 class=\"x\">Shop</h1>\n", "L5-8: </p><H2> ... Prices\n" }, { "see:" } },
+            { "a.xml", "<?xml version=\"1.0\"?>\n<!-- old:\n  <gone>\n -->\n<project>\n  <name>x</name>\n  <deps>\n    <dep/>\n    <dep/>\n    <dep/>\n    note:\n  </deps>\n</project>\n", { "L5-13: <project>\n", "L7-13:   <deps>" }, { "gone", "note:", "</" } },
+            { "a.java", "class Shop\n{\n    @Override\n    public void open()\n    {\n        go();\n    }\n\n    // Shuts.\n    void close()\n    {\n        if (x)\n            go();\n    }\n}\n", { "3 entries", "L1-15: class Shop", "L4-7:   public void open()", "L10-14:   void close()  — Shuts\n" }, { "@Override", "if (x)" } },
+            { "a.cc", "class Foo {\n public:\n  void Open() {\n    x();\n  }\n private:\n  int Get() {\n    return 1;\n  }\n};\n", { "L3-5:   void Open() {", "L7-9:   int Get() {" }, { "private" } },
+            { "a.js", "var app = {\n  start: function() {\n    go();\n    go();\n    go();\n    go();\n    go();\n  },\n};\nif (x) {\n  go();\n}\n", { "L1-9: var app = {", "L2-8:   start: function() {" }, { "if (x)" } },
+            { "a.f90", "! Free text:\n      module kinds\n        integer :: a\n      end module\n", { "1 entries", "L2-4: module kinds" }, { NULL } },
+            { "a.ps1", "<#\n.Synopsis:\n#>\nfunction Go {\n    x\n}\n", { "1 entries", "L4-6: function Go {" }, { NULL } },
+            { "a.css", "@media (min-width: 1px) {\n  .a {\n    b: c\n  }\n}\n", { "L1-5: @media (min-width: 1px) {" }, { NULL } },
+            { "a.bib", "@Book{Chambers,\n  year = 2008\n}\n", { "L1-3: @Book{Chambers," }, { "year" } },
+            { "a.vim", "syn match a /x*/\nsyn keyword b\n  \\ c\n", { "L2-3: syn keyword b\n" }, { NULL } }, /* ends a comment that never began */
+            { "a.sql", "-- People\nCREATE TABLE users (\n  id INTEGER\n);\ncreate view v as\nselect 1;\n", { "L2-4: CREATE TABLE users (  — People\n", "L5-6: create view v as" }, { "select" } },
+            { "a.patch", "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old:\n+new:\n", { "L1-6: diff --git", "L3-6: +++ b/x", "L4-6: @@ -1 +1 @@" }, { "old", "new" } },
+            { "page.md", "## Page 1\nIntroduction\ntext\n", { "L1-3: ## Page 1 ... Introduction\n" }, { NULL } },
+            { "label.c", "void go(void) {\n    if (x) goto done;\ndone:\n    stop();\n}\n", { "1 entries", "L1-5: void go(void) {" }, { "done:" } },
+            { "a.odin", "State :: struct {\n\tx: int,\n}\n// Nothing to do.\nstop :: proc(s: ^State) {\n}\n", { "2 entries", "L1-3: State :: struct {", "L5: stop :: proc(s: ^State) {  — Nothing to do\n" }, { NULL } },
             { "a.org", "* Work\n** One\n", { "2 headings", "L2: ** One" }, { NULL } },
             { "a.srt", "1\n00:00:01,000 --> 00:00:02,000\nHello there.\n", { "0 headings", "L3: Hello there." }, { NULL } },
             { "empty.txt", "", { "0 headings" }, { NULL } },
@@ -995,6 +996,32 @@ int main(void) {
             }
             pr_tool_result_free(&r);
         }
+
+        /* inside opens one part, also from a line in the middle of it, as deep as needed */
+        static const struct { const char *name; int inside; const char *text, *has[3], *not_has; } OPEN[] = {
+            { "z.c", 1, "int go(int a,\n       int b)\n{\n    int c[] = { 1 };\n    call(a,\n         b);\n    // Big.\n    if (a > 1) {\n        run();\n    }\n    return 1;\n}\nint other(void) {\n    return 2;\n}\n",
+              { "inside L1-12: 1 entries", "L8-10: if (a > 1) {  — Big\n" }, "other" },
+            { "z.yaml", 4, "name: ci\njobs:\n  one:\n    steps:\n      - a: 1\n        b: 2\n  two:\n    x: 1\n", { "inside L4-6:", "L5-6: - a: 1" }, "two" },
+            { "z.md", 2, "# A\ntext\n## B\nmore\n# C\nlast\n", { "inside L1-4: 1 headings", "L3-4: ## B" }, "# C" },
+        };
+        for (size_t m = 0; m < sizeof(OPEN) / sizeof(OPEN[0]); m++) {
+            char path[512], args[128];
+            snprintf(path, sizeof(path), "%s/%s", tmp_dir, OPEN[m].name);
+            FILE *of = fopen(path, "wb");
+            assert(of != NULL);
+            fputs(OPEN[m].text, of);
+            fclose(of);
+            snprintf(args, sizeof(args), "{\"path\":\"%s\",\"inside\":%d}", OPEN[m].name, OPEN[m].inside);
+            exec_helper(&tools, "file_map", args, &r);
+            for (int k = 0; k < 3 && OPEN[m].has[k]; k++) {
+                if (!strstr(r.output.data, OPEN[m].has[k])) { fprintf(stderr, "no '%s' in\n%s\n", OPEN[m].has[k], r.output.data); assert(false); }
+            }
+            assert(r.ok && strstr(r.output.data, OPEN[m].not_has) == NULL);
+            pr_tool_result_free(&r);
+        }
+        exec_helper(&tools, "file_map", "{\"path\":\"z.c\",\"inside\":99}", &r);
+        assert(!r.ok && strstr(r.output.data, "not in any part") != NULL);
+        pr_tool_result_free(&r);
 
         /* A long text without headings: lines from all over it */
         exec_helper(&tools, "file_map", "{\"path\":\"chatgpt_long.md\"}", &r);
@@ -1035,7 +1062,7 @@ int main(void) {
         for (int k = 2; k <= 40; k++) fprintf(bf, k % 2 ? "%d\n" : "sentence %d\n", k);
         fclose(bf);
         exec_helper(&tools, "file_map", "{\"path\":\"map_one.txt\"}", &r);
-        assert(r.ok && strstr(r.output.data, "L1: # Only heading") != NULL && strstr(r.output.data, "L36: sentence 36") != NULL);
+        assert(r.ok && strstr(r.output.data, "L1-40: # Only heading") != NULL && strstr(r.output.data, "L36: sentence 36") != NULL);
         assert(strstr(r.output.data, "L12: sentence 12") != NULL && strstr(r.output.data, "L11: ") == NULL);
         pr_tool_result_free(&r);
 

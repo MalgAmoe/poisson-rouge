@@ -560,3 +560,5 @@ Two questions about this repository's own code, one run each, temperature 0, rea
 All three found the same two places for the first question. The order was removed.
 
 The map was then tried on 69 files of about 60 types, old and new version side by side. What came out empty or wrong before: HTML, Java and C# (`{` on its own line hid the whole class), C++ with `public:`, Fortran, reStructuredText, patches, notebooks, BibTeX, subtitles, and JSON with 60,861 entries. Still weak: batch files, Vue, Haskell, SVG and logs. About 19,000 real files under ASan: no errors left, one found (a read before the start of the line table, now tested). 13.6 MB of JSON: 69 ms.
+
+**Zoom** (`inside`, and the last line of each part). Two questions, one run each, temperature 0. Nano used `inside` by itself in the second one, twice, one inside the other, and took the longest function (465 lines) from the line ranges. It then read that function whole anyway: 143 s, 8 calls. In the first it didn't use it (239 s, 8 calls; the question named a function that doesn't exist). No version without zoom was run, so nothing is known about time saved.
