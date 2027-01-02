@@ -1587,7 +1587,7 @@ static int map_blocks(const MapLine *l, int n, bool header, MapEntry *out) {
         bool block = next < n && l[next].ind > ind;
         const char *open = memchr(s, '{', len), *semi = NULL;
         for (size_t k = 0; k < len; k++) if (s[k] == ';') semi = s + k;
-        bool one_line = open && memchr(open, '}', len - (size_t)(open - s));
+        bool one_line = open && (s[len - 1] == '{' || memchr(open, '}', len - (size_t)(open - s))); /* also with an empty body */
         bool prototype = header && semi && memchr(s, '(', len) &&
                          (semi + 1 == s + len || memchr(semi, '/', len - (size_t)(semi - s)));
         bool section = s[0] == '[' && s[len - 1] == ']';

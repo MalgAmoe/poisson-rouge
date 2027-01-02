@@ -972,6 +972,7 @@ int main(void) {
             { "a.sql", "-- People\nCREATE TABLE users (\n  id INTEGER\n);\ncreate view v as\nselect 1;\n", { "L2: CREATE TABLE users (  — People\n", "L5: create view v as" }, { "select" } },
             { "a.patch", "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old:\n+new:\n", { "L1: diff --git", "L3: +++ b/x", "L4: @@ -1 +1 @@" }, { "old", "new" } },
             { "page.md", "## Page 1\nIntroduction\ntext\n", { "L1: ## Page 1 ... Introduction\n" }, { NULL } },
+            { "a.odin", "State :: struct {\n\tx: int,\n}\n// Nothing to do.\nstop :: proc(s: ^State) {\n}\n", { "2 entries", "L1: State :: struct {", "L5: stop :: proc(s: ^State) {  — Nothing to do\n" }, { NULL } },
             { "a.org", "* Work\n** One\n", { "2 headings", "L2: ** One" }, { NULL } },
             { "a.srt", "1\n00:00:01,000 --> 00:00:02,000\nHello there.\n", { "0 headings", "L3: Hello there." }, { NULL } },
             { "empty.txt", "", { "0 headings" }, { NULL } },
