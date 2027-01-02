@@ -43,6 +43,7 @@
 #define PR_SAME_STEPS_STOP     4     /* and if it goes on, stop */
 #define PR_WAITING_MS          5000  /* a call that takes this long may be waiting for something: repeating it is fine */
 #define PR_SAVE_ROOM           4096u /* free tokens Nano needs to save something before a compaction */
+#define PR_NOTE_TOKENS         128u  /* a result up to this size takes no more than the note that would replace it */
 #define PR_SUMMARY_TOKENS      4096u /* at most a quarter of it for thinking */
 
 /* ---------- Growable String ---------- */
@@ -1153,6 +1154,10 @@ static void handle_ndjson_line(PrIpc *ipc, const char *line) {
         uint32_t pos = 0, gen = 0, th_toks = 0, th_gc = 0, hits = 0, misses = 0, sp_acc = 0, sp_prop = 0;
         double tok_s = 0.0, phys = 0.0, press = 0.0;
         if (json_get_u32(line, "pos", &pos)) ipc->pos = pos;
+        PrStr why = {0};
+        json_get_str(line, "reason", &why);
+        ipc->reply_cut_off = why.data && (strcmp(why.data, "length") == 0 || strcmp(why.data, "context_limit") == 0);
+        pr_str_free(&why);
         json_get_u32(line, "generated", &gen);
         json_get_u32(line, "think_toks", &th_toks);
         if (json_get_u32(line, "think_gc_evicted", &th_gc)) {
@@ -2349,8 +2354,26 @@ static void note_round(AgentTurn *t, const PrToolCall *call, const PrToolResult 
     snprintf(t->last_round, sizeof(t->last_round), "%s", t->may_wait ? "" : round);
 }
 
-static bool run_tool_call(PrIpc *ipc, AgentTurn *t, int i, int step,
-                          size_t *batch_chars, TokVec *ids) {
+/* Would these tokens take the context to where a task is compacted? */
+static bool is_past_compaction(PrIpc *ipc, size_t tokens) {
+    pthread_mutex_lock(&ipc->mu);
+    uint32_t mseq = ipc->max_seq ? ipc->max_seq : 32768u;
+    bool past = ipc->pos + tokens >= mseq * PR_COMPACT_TASK_PCT / 100u;
+    pthread_mutex_unlock(&ipc->mu);
+    return past;
+}
+
+/* No room for this result next to the ones before it: say so instead, and how to get it */
+static void leave_out_result(PrIpc *ipc, const PrToolCall *call, PrToolResult *res) {
+    pr_tools_result_not_shown(&ipc->tools, call);
+    res->truncated = true;
+    pr_buf_clear(&res->output);
+    pr_buf_puts(&res->output, "[The tool ran, but the results before this one already fill the context, so this one is left out whole. ");
+    if (strcmp(call->name, "read_file") == 0 || res->output_id == 0) pr_buf_puts(&res->output, "Call it again in the next step.]");
+    else pr_buf_printf(&res->output, "Read it in the next step with read_tool_output(id=%d).]", res->output_id);
+}
+
+static bool run_tool_call(PrIpc *ipc, AgentTurn *t, int i, int step, TokVec *ids) {
     const PrToolCall *call = &t->calls[i];
     int exec_idx = show_tool_running(ipc, call, step);
 
@@ -2365,31 +2388,34 @@ static bool run_tool_call(PrIpc *ipc, AgentTurn *t, int i, int step,
     if ((strcmp(call->name, "save_memory") == 0 || strcmp(call->name, "edit_memory") == 0) && res.ok) t->saved_memory = true;
     pr_ipc_note_tool_mutation(ipc, call->name, &res);
 
-    /* Line-boundary batch pacing so parallel tool bursts stay lean. Memories are never cut (see pr_tools_execute) */
-    if (strcmp(call->name, "load_memory") != 0) {
-        if (*batch_chars + res.output.len > PR_MAX_BATCH_CHARS && res.output.len > 600) {
-            size_t allow = (PR_MAX_BATCH_CHARS > *batch_chars + 600) ? (PR_MAX_BATCH_CHARS - *batch_chars) : 600;
-            res.truncated = true;
-            pr_trim_line_boundary_id(&res.output, allow, res.output_id, res.raw_bytes);
-        }
-        *batch_chars += res.output.len;
-    }
-
     note_round(t, call, &res, i == t->n_calls - 1);
     if (i == t->n_calls - 1 && t->same_rounds == PR_SAME_STEPS_HINT) {
         pr_buf_printf(&res.output, "\n[You made the same calls %d times in a row and got the same results. "
                                    "Use them, or try something else.]", PR_SAME_STEPS_HINT);
     }
+    t->output_ids[i] = res.output_id;
+    size_t start = ids->len;
+    bool ok = true, image = res.attach_image_path[0] != '\0';
+    if (!image) {
+        ok = push_tool_result(ipc, call->call_id, &res, ids);
+        /* Each result goes in whole or not at all. A loaded memory counts as known, so it is never left out */
+        if (ok && i > 0 && strcmp(call->name, "load_memory") != 0 && ids->len - start > PR_NOTE_TOKENS && is_past_compaction(ipc, ids->len)) {
+            leave_out_result(ipc, call, &res);
+            ids->len = start;
+            ok = push_tool_result(ipc, call->call_id, &res, ids);
+        }
+    }
     add_receipt_entry(t, call->name, &res);
     show_tool_result(ipc, exec_idx, call->name, &res);
-    t->output_ids[i] = res.output_id;
-    if (res.attach_image_path[0]) t->image_sent = true;
     if (i == t->n_calls - 1) {
-        t->last_start = ids->len;
+        t->last_start = start;
         t->last_output.len = 0;
         pr_buf_append(&t->last_output, res.output.data ? res.output.data : "", res.output.len);
     }
-    bool ok = push_tool_result(ipc, call->call_id, &res, ids);
+    if (image) { /* slow, so the user sees the call first */
+        t->image_sent = true;
+        ok = push_tool_result(ipc, call->call_id, &res, ids);
+    }
     pr_tool_result_free(&res);
     return ok;
 }
@@ -2401,13 +2427,12 @@ static bool run_tool_calls(PrIpc *ipc, AgentTurn *t, int step, TokVec *ids) {
     pthread_mutex_unlock(&ipc->mu);
     pr_plat_wakeup(ipc->plat);
 
-    size_t batch_chars = 0;
     t->image_sent = false;
     t->round.len = 0;
     t->may_wait = false;
     tokvec_push(ids, TOK_EOS); /* ends Nano's calls */
     for (int i = 0; i < t->n_calls && !ipc_is_cancelled_cb(ipc); i++) {
-        if (!run_tool_call(ipc, t, i, step, &batch_chars, ids)) {
+        if (!run_tool_call(ipc, t, i, step, ids)) {
             pr_ipc_notice(ipc, "Error: failed to tokenize tool result — turn stopped");
             return false;
         }
@@ -2529,6 +2554,7 @@ static bool push_results_too_long(PrIpc *ipc, const AgentTurn *t, TokVec *ids) {
     bool ok = true;
     for (int i = 0; i < t->n_calls && ok; i++) {
         PrToolResult note = {0};
+        pr_tools_result_not_shown(&ipc->tools, &t->calls[i]);
         pr_buf_puts(&note.output, "[The tool ran, but its result does not fit in the context. Don't repeat the same call: ");
         if (t->output_ids[i] > 0)
             pr_buf_printf(&note.output, "read a small part with read_tool_output(id=%d, start_line, end_line) or its pattern.]", t->output_ids[i]);
@@ -2734,13 +2760,16 @@ static bool generate_step(PrIpc *ipc, AgentTurn *t, int step) {
     pthread_mutex_lock(&ipc->mu);
     at = reply_turn_locked(ipc);
     if (at && at->streaming_tools.len > 0) pr_str_append(&raw, at->streaming_tools.data, at->streaming_tools.len);
+    bool cut_off = ipc->reply_cut_off;
     pthread_mutex_unlock(&ipc->mu);
     int n = raw.len > 0 ? pr_count_tool_calls(raw.data) : 0;
     if (n > 0) {
         t->calls = calloc((size_t)n, sizeof(*t->calls));
         t->output_ids = calloc((size_t)n, sizeof(*t->output_ids));
-        if (t->calls && t->output_ids) t->n_calls = pr_parse_tool_calls(raw.data, t->calls, n);
-        else pr_ipc_notice(ipc, "Error: out of memory — turn stopped");
+        if (t->calls && t->output_ids) {
+            t->n_calls = pr_parse_tool_calls(raw.data, t->calls, n);
+            pr_finish_tool_calls(t->calls, t->n_calls, cut_off);
+        } else pr_ipc_notice(ipc, "Error: out of memory — turn stopped");
     }
     pr_str_free(&raw);
     return t->n_calls > 0;

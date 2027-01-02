@@ -253,7 +253,20 @@ int main(void) {
     assert(nc == 1);
     assert(strcmp(calls[0].name, "run_python") == 0);
     assert(!calls[0].complete);
+    pr_finish_tool_calls(calls, nc, true);
+    assert(!calls[0].complete && !calls[0].bad_args); /* cut off by the length limit */
+    pr_finish_tool_calls(calls, nc, false);
+    assert(!calls[0].complete && calls[0].bad_args);
     pr_tool_call_free(&calls[0]);
+
+    /* A call without arguments, the way Nano wrote it, is complete once the reply has ended */
+    nc = pr_parse_tool_calls("[TOOL_CALLS]more()[TOOL_CALLS]list_memories", calls, 4);
+    assert(nc == 2 && strcmp(calls[0].name, "more") == 0 && !calls[0].complete);
+    pr_finish_tool_calls(calls, nc, true);
+    assert(calls[0].complete && strcmp(calls[0].args_json.data, "{}") == 0 && !calls[1].complete);
+    pr_finish_tool_calls(calls, nc, false);
+    assert(calls[1].complete);
+    for (int i = 0; i < nc; i++) pr_tool_call_free(&calls[i]);
     printf("[OK] Mistral v15 [TOOL_CALLS] parser (parallel + streaming partial)\n");
 
     /* 3. Create isolated temp workspace + isolated PR_APP_DATA_DIR */
@@ -283,16 +296,28 @@ int main(void) {
     pr_tool_result_free(&r);
     printf("[OK] write_file, list_dir, grep\n");
 
-    /* 5. read_file + more() 0-arg cursor continuation */
+    /* 5. read_file of a part; more is not for the next lines */
     exec_helper(&tools, "read_file", "{\"path\":\"sub/demo.txt\",\"start_line\":1,\"end_line\":2}", &r);
     assert(r.ok && strstr(r.output.data, "alpha") != NULL && strstr(r.output.data, "beta") != NULL);
     assert(strstr(r.output.data, "gamma") == NULL);
     pr_tool_result_free(&r);
 
     exec_helper(&tools, "more", "{}", &r);
-    assert(r.ok && strstr(r.output.data, "gamma") != NULL && strstr(r.output.data, "epsilon") != NULL);
+    assert(!r.ok && strstr(r.output.data, "start_line") != NULL);
     pr_tool_result_free(&r);
-    printf("[OK] read_file + more() cursor continuation\n");
+
+    /* A file counts as read only if Nano got the result */
+    PrToolCall unseen = { .name = "read_file", .complete = true };
+    pr_buf_puts(&unseen.args_json, "{\"path\":\"sub/demo.txt\"}");
+    pr_tools_result_not_shown(&tools, &unseen);
+    pr_tool_call_free(&unseen);
+    exec_helper(&tools, "edit_file", "{\"path\":\"sub/demo.txt\",\"old\":\"beta\",\"new\":\"BETA\"}", &r);
+    assert(!r.ok);
+    pr_tool_result_free(&r);
+    exec_helper(&tools, "read_file", "{\"path\":\"sub/demo.txt\"}", &r);
+    assert(r.ok);
+    pr_tool_result_free(&r);
+    printf("[OK] read_file of a part, and a result Nano did not get\n");
 
     /* 6. edit_file: ambiguous rejected, exact unique succeeds, [upto] span anchor succeeds */
     exec_helper(&tools, "edit_file",
@@ -810,7 +835,7 @@ int main(void) {
         printf("[OK] vault registry, [[wiki-link]] resolution, and persistent sessions (save/load/fork/delete)\n");
     }
 
-    /* 15. Large dense Markdown file (ChatGPT transcript style): lossless read_file + more() cursor + giant single line */
+    /* 15. Large dense Markdown file (ChatGPT transcript style): lossless read_file + giant single line */
     {
         char big_p[512];
         snprintf(big_p, sizeof(big_p), "%s/chatgpt_long.md", tmp_dir);
@@ -829,7 +854,9 @@ int main(void) {
 
         exec_helper(&tools, "read_file", "{\"path\":\"chatgpt_long.md\"}", &r);
         assert(r.ok && !r.truncated);
-        int next_ln = tools.last_read_next_line;
+        int next_ln = 0;
+        const char *go = strstr(r.output.data, "go on with read_file, path=\"chatgpt_long.md\", start_line=");
+        assert(go && sscanf(strstr(go, "start_line="), "start_line=%d", &next_ln) == 1);
         /* Stops at the size of one result, between two lines */
         assert(next_ln > 1 && next_ln < 25);
         char expect_last[64];
@@ -838,19 +865,21 @@ int main(void) {
         assert(strstr(r.output.data, "file_map(") != NULL);
         pr_tool_result_free(&r);
 
-        /* more() MUST resume at exact next_ln (zero skipped lines!) */
-        exec_helper(&tools, "more", "{}", &r);
+        char go_args[80];
+        snprintf(go_args, sizeof(go_args), "{\"path\":\"chatgpt_long.md\",\"start_line\":%d}", next_ln);
+        exec_helper(&tools, "read_file", go_args, &r);
         assert(r.ok && !r.truncated);
         char expect_first[64];
         snprintf(expect_first, sizeof(expect_first), "Paragraph %02d:", next_ln);
         assert(strstr(r.output.data, expect_first) != NULL);
         pr_tool_result_free(&r);
 
-        /* Reading the 15 KB single-line paragraph uses byte-offset mid-line pagination + more() */
+        /* Reading the 15 KB single-line paragraph uses byte-offset mid-line pagination + more, also after another file was read */
         exec_helper(&tools, "read_file", "{\"path\":\"chatgpt_long.md\",\"start_line\":81,\"end_line\":81}", &r);
         assert(r.ok && strstr(r.output.data, "GIANT_LINE_START") != NULL);
         assert(strstr(r.output.data, "Line 81 continues at byte") != NULL);
-        assert(tools.last_read_mid_line && tools.last_read_next_line == 81);
+        pr_tool_result_free(&r);
+        exec_helper(&tools, "read_file", "{\"path\":\"sub/demo.txt\"}", &r);
         pr_tool_result_free(&r);
 
         exec_helper(&tools, "more", "{}", &r);
@@ -897,7 +926,7 @@ int main(void) {
         snprintf(go_on, sizeof(go_on), "| %d\n", last - 1);
         assert(strstr(r.output.data, go_on) != NULL);
         pr_tool_result_free(&r);
-        printf("[OK] large dense file read_file + byte-offset mid-line more() + smart grep density map\n");
+        printf("[OK] large dense file read_file + byte-offset mid-line more + smart grep density map\n");
     }
 
     /* 16. Universal file_map across Markdown/transcript, C code, CSV, and JSON */

@@ -17,7 +17,6 @@ extern "C" {
 #define PR_MAX_OUTPUT_BYTES  (4u * 1024u * 1024u) /* of a command, kept for read_tool_output; Nano is told if there was more */
 #define PR_MAX_FILE_BYTES    (64u * 1024u * 1024u) /* read into memory whole, next to the engine; larger files are refused */
 #define PR_MAX_COMMAND_SECONDS 600 /* Nano waits for the command, so one that hangs must end; longer ones can run in the background */
-#define PR_MAX_BATCH_CHARS   24000
 
 typedef struct {
     char  *data;
@@ -44,6 +43,7 @@ typedef struct {
     char  call_id[64];
     PrBuf args_json;
     bool  complete; /* false while still streaming */
+    bool  bad_args; /* the reply ended by itself, but the arguments are not complete */
 } PrToolCall;
 
 void pr_tool_call_free(PrToolCall *tc);
@@ -51,6 +51,8 @@ void pr_tool_call_free(PrToolCall *tc);
 /* Parse raw `[TOOL_CALLS]...` buffer into 0..max_calls items.
  * Handles complete and partially streamed tool calls for live UI visualization. */
 int pr_parse_tool_calls(const char *raw, PrToolCall *out, int max_calls);
+/* Once the reply has ended: a call without arguments is complete, unless the reply was cut off in it */
+void pr_finish_tool_calls(PrToolCall *calls, int n, bool cut_off);
 int pr_count_tool_calls(const char *raw); /* never less than what pr_parse_tool_calls finds */
 
 /* Background bash job (survives /compact) */
@@ -116,11 +118,10 @@ typedef struct PrTools {
     _Atomic bool read_only_mode; /* when true: hides edit/write, sandboxes bash */
     bool   memories_dirty;      /* set when save_memory/delete_memory modifies memories on disk */
 
-    /* `more()` read cursor state (ds4 byte-offset + mid-line pattern) */
-    char        last_read_rel[512];
-    int         last_read_next_line;
-    size_t      last_read_byte_offset;
-    bool        last_read_mid_line;
+    /* Where more() goes on inside a line too long for one result; no file: nothing to continue */
+    char        more_rel[512];
+    int         more_line;
+    size_t      more_byte_offset;
 
     /* The files read in this chat (blocks stale edit_file if user edited file in parallel) */
     PrReadStamp *read_stamps;
@@ -182,6 +183,8 @@ int  pr_tools_search(PrTools *t, const char *pattern, PrSearchHit **out, bool *m
 int  pr_tools_save_spill(PrTools *t, const char *data, size_t len);
 
 void  pr_tools_clear_read_stamps(PrTools *t);
+/* Nano did not get this result: the file does not count as read, and more has nothing to continue */
+void  pr_tools_result_not_shown(PrTools *t, const PrToolCall *call);
 
 /* Workspace memories (.md files in memories_dir, loaded per chat) */
 int   pr_tools_find_loaded_memory(const PrTools *t, const char *name_or_slug);

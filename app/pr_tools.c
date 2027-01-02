@@ -436,11 +436,27 @@ int pr_parse_tool_calls(const char *raw, PrToolCall *out, int max_calls) {
             trim_ws_copy(chunk, (size_t)(name_end - chunk), tc->name, sizeof(tc->name));
             tc->complete = false;
         }
+        /* Nano sometimes writes the name as more() */
+        size_t nl = strlen(tc->name);
+        if (nl > 2 && strcmp(tc->name + nl - 2, "()") == 0) tc->name[nl - 2] = '\0';
 
         if (tc->name[0]) count++;
         p = next;
     }
     return count;
+}
+
+void pr_finish_tool_calls(PrToolCall *calls, int n, bool cut_off) {
+    for (int i = 0; i < n; i++) {
+        PrToolCall *tc = &calls[i];
+        if (tc->complete || (cut_off && i == n - 1)) continue;
+        if (tc->args_json.len == 0) {
+            pr_buf_puts(&tc->args_json, "{}");
+            tc->complete = true;
+        } else {
+            tc->bad_args = true;
+        }
+    }
 }
 
 /* ---------- Filesystem & Path Helpers ---------- */
@@ -639,10 +655,7 @@ void pr_tools_set_workspace(PrTools *t, const char *workspace_root) {
     }
     t->next_output_id = max_oid;
 
-    t->last_read_rel[0] = '\0';
-    t->last_read_next_line = 1;
-    t->last_read_byte_offset = 0;
-    t->last_read_mid_line = false;
+    t->more_rel[0] = '\0';
     t->n_read_stamps = 0;
     t->n_loaded_memories = 0;
     t->n_pending_unloads = 0;
@@ -722,7 +735,7 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
         "\"required\":[\"pattern\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"read_file\","
-        "\"description\":\"Read a line range from a workspace file (supports code, markdown, CSV, JSON, logs, PDF). Returns up to ~11 KB at once, so small files come whole; pass start_line/end_line for a section. Call more() to continue seamlessly (even mid-line).\","
+        "\"description\":\"Read a line range from a workspace file (supports code, markdown, CSV, JSON, logs, PDF). Returns up to ~11 KB at once, so small files come whole; pass start_line/end_line for a section. If the file goes on, the result says with which start_line.\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
         "\"path\":{\"type\":\"string\",\"description\":\"Relative path to the file\"},"
         "\"start_line\":{\"type\":\"integer\",\"description\":\"1-indexed start line (default 1)\"},"
@@ -730,7 +743,7 @@ void pr_tools_build_schema_json(const PrTools *t, PrBuf *out) {
         "\"required\":[\"path\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"more\","
-        "\"description\":\"Continue reading from the exact line/byte cursor of the file most recently opened with read_file.\","
+        "\"description\":\"Go on inside a line that was too long for one read_file result. Takes no arguments. For the next lines of a file use read_file with start_line.\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{}}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"view_image\","
@@ -2314,10 +2327,7 @@ done:
 void pr_tools_clear_read_stamps(PrTools *t) {
     if (!t) return;
     t->n_read_stamps = 0;
-    t->last_read_rel[0] = '\0';
-    t->last_read_next_line = 0;
-    t->last_read_byte_offset = 0;
-    t->last_read_mid_line = false;
+    t->more_rel[0] = '\0';
 }
 
 static void record_read_stamp(PrTools *t, const char *abs_p) {
@@ -2469,21 +2479,17 @@ static void read_file_range(PrTools *t, const char *rel, int start_line, int end
     if (body.data && body.len > 0) pr_buf_append(&res->output, body.data, body.len);
     pr_buf_free(&body);
 
-    /* Save exact byte-offset + mid-line cursor for seamless more() + fresh mtime stamp */
     record_read_stamp(t, abs_p);
-    snprintf(t->last_read_rel, sizeof(t->last_read_rel), "%s", norm_rel);
-    t->last_read_next_line = next_mid_line ? actual_end : (actual_end + 1);
-    t->last_read_byte_offset = next_byte_off;
-    t->last_read_mid_line = next_mid_line;
-
-    if (more_remaining) {
-        if (next_mid_line) {
-            pr_buf_printf(&res->output, "[Line %d continues at byte %zu — call more() to continue reading this line]\n",
-                          actual_end, next_byte_off);
-        } else {
-            pr_buf_printf(&res->output, "[%d more lines remaining — call more() to continue from L%d]\n",
-                          total_lines - actual_end, actual_end + 1);
-        }
+    if (more_remaining && next_mid_line) {
+        snprintf(t->more_rel, sizeof(t->more_rel), "%s", norm_rel);
+        t->more_line = actual_end;
+        t->more_byte_offset = next_byte_off;
+        pr_buf_printf(&res->output, "[Line %d continues at byte %zu — call more, which takes no arguments, to go on inside this line]\n",
+                      actual_end, next_byte_off);
+    } else if (more_remaining) {
+        /* Names the file: Nano may have read others since */
+        pr_buf_printf(&res->output, "[%d more lines — go on with read_file, path=\"%s\", start_line=%d]\n",
+                      total_lines - actual_end, norm_rel, actual_end + 1);
     }
     if (clen > 24576 && start_line == 1 && !next_mid_line) {
         pr_buf_printf(&res->output,
@@ -2496,6 +2502,23 @@ static void read_file_range(PrTools *t, const char *rel, int start_line, int end
     snprintf(res->summary, sizeof(res->summary), "%s (L%d-%d/%d)", norm_rel, start_line, actual_end, total_lines);
     snprintf(res->jump_path, sizeof(res->jump_path), "%s", norm_rel);
     res->jump_line = start_line;
+}
+
+void pr_tools_result_not_shown(PrTools *t, const PrToolCall *call) {
+    bool more = strcmp(call->name, "more") == 0;
+    if (!more && strcmp(call->name, "read_file") != 0) return;
+    PrBuf path = {0};
+    if (!more) pr_json_get_str(call->args_json.data ? call->args_json.data : "{}", "path", &path);
+    char abs_p[1024], rel[512];
+    if (path.data && resolve_scoped_path(t, path.data, false, abs_p, rel)) {
+        for (int i = 0; i < t->n_read_stamps; i++) {
+            if (strcmp(t->read_stamps[i].abs_path, abs_p) != 0) continue;
+            t->read_stamps[i] = t->read_stamps[--t->n_read_stamps];
+            break;
+        }
+    }
+    pr_buf_free(&path);
+    t->more_rel[0] = '\0';
 }
 
 static void exec_read_file(PrTools *t, const char *args_json, PrToolResult *res) {
@@ -2516,14 +2539,17 @@ static void exec_read_file(PrTools *t, const char *args_json, PrToolResult *res)
 }
 
 static void exec_more(PrTools *t, PrToolResult *res) {
-    if (!t->last_read_rel[0]) {
+    if (!t->more_rel[0]) {
         res->ok = false;
-        snprintf(res->summary, sizeof(res->summary), "more() -> no active file");
-        pr_buf_puts(&res->output, "Error: no previous read_file call to continue from.");
+        snprintf(res->summary, sizeof(res->summary), "more -> no long line");
+        pr_buf_puts(&res->output, "Error: more only goes on inside a line too long for one result, and there is none. "
+                                  "For the next lines of a file, call read_file with start_line.");
         return;
     }
-    read_file_range(t, t->last_read_rel, t->last_read_next_line, 0,
-                    t->last_read_byte_offset, t->last_read_mid_line, res);
+    char rel[sizeof(t->more_rel)];
+    snprintf(rel, sizeof(rel), "%s", t->more_rel);
+    t->more_rel[0] = '\0'; /* set again if the line still goes on */
+    read_file_range(t, rel, t->more_line, 0, t->more_byte_offset, true, res);
 }
 
 static void build_simple_diff(const char *rel, int start_line, const char *old_s, const char *new_s, PrBuf *out) {
@@ -3928,10 +3954,12 @@ void pr_tools_execute(PrTools *t, const PrToolCall *call, PrToolResult *out) {
     if (!call || !call->complete) {
         out->ok = false;
         const char *cname = (call && call->name[0]) ? call->name : "tool";
-        snprintf(out->summary, sizeof(out->summary), "%s -> truncated call", cname);
-        pr_buf_printf(&out->output,
-                      "Error: tool call '%s' was cut off before its arguments finished (likely hit max_tokens). "
-                      "Nothing was executed. Retry with smaller content or use edit_file.",
+        bool bad = call && call->bad_args;
+        snprintf(out->summary, sizeof(out->summary), "%s -> %s", cname, bad ? "invalid arguments" : "call cut off");
+        pr_buf_printf(&out->output, bad
+                      ? "Error: the arguments of '%s' are not complete JSON: a closing quote or brace is missing. Nothing was executed."
+                      : "Error: the call of '%s' was cut off, because the reply reached its length limit. "
+                        "Nothing was executed. Retry with smaller content.",
                       cname);
         out->elapsed_ms = tools_now_ms() - t0;
         return;

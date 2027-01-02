@@ -214,6 +214,7 @@ typedef struct {
     size_t          waiting_sending;   /* this much of it is going in now and can't be taken back */
     bool            waiting_give_back; /* Nano was stopped or failed: back to the text box */
 
+    bool            reply_cut_off; /* the last reply reached a length limit */
     TokVec          step_ids; /* what Nano wrote in the running step, token by token */
 
     /* Conversation turns */

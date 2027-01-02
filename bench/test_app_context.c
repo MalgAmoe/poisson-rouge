@@ -930,8 +930,34 @@ static void s_told_then_compact(void) {
     if (n_compactions() != 1 || F.notices_told != 1) fail("second time over the limit", "something else", "compacted");
 }
 static void s_no_room_for_notice(void) {
-    read_big("WEIGHS 3000\n", READ_BIG READ_BIG READ_BIG, 1);
+    read_big("WEIGHS 9000\n", READ_BIG, 1);
     if (n_compactions() != 1 || F.notices_missed != 1) fail("no room to save", "something else", "compacted right away");
+}
+static int count_in_context(const char *text) {
+    int n = 0;
+    for (uint32_t i = 0; i < F.n; i++) n += strstr(text_of(F.ctx[i]), text) != NULL;
+    return n;
+}
+static void s_many_files(void) {
+    /* Several files in one step: whole as long as there is room, also far beyond the size of one result */
+    char text[9001];
+    for (int i = 0; i < 9000; i++) text[i] = i % 50 == 49 ? '\n' : 'x';
+    memcpy(text + 8990, "LAST LINE", 10);
+    write_vault_file("long.md", text);
+    use_tools("[TOOL_CALLS]read_file[ARGS]{\\\"path\\\":\\\"long.md\\\"}[TOOL_CALLS]read_file[ARGS]{\\\"path\\\":\\\"long.md\\\"}"
+              "[TOOL_CALLS]read_file[ARGS]{\\\"path\\\":\\\"long.md\\\"}[TOOL_CALLS]read_file[ARGS]{\\\"path\\\":\\\"long.md\\\"}", 0);
+    ask("msg-A3");
+    if (count_in_context("LAST LINE") != 4) fail("files read in one step", "some cut", "all 4 whole");
+    /* No room for all: two whole ones, and the third says that it is missing */
+    read_big_for("msg-A4", "WEIGHS 6500\n", READ_BIG READ_BIG READ_BIG, 0);
+    if (count_in_context("WEIGHS 6500") != 2 || count_in_context("left out whole. Call it again in the next step") != 1)
+        fail("files that don't all fit", "something else", "two whole, one left out");
+    if (n_compactions() != 0) fail("compactions", "some", "none");
+}
+static void s_no_arguments(void) {
+    use_tools("[TOOL_CALLS]list_memories()", 0);
+    ask("msg-A3");
+    if (ctx_has("cut off") || !F.saw_result) fail("call without arguments", "refused", "run");
 }
 static void s_no_notice(void) {
     read_big("WEIGHS 2130\n", READ_BIG, 5);
@@ -1078,13 +1104,13 @@ static void s_long_message(void) {
     memset(text, 'x', 40000);
     strcpy(text + 9000, " end-of-task");
     memcpy(text, "msg-A3 ", 7);
-    read_big_for(text, "WEIGHS 3000\n", READ_BIG READ_BIG READ_BIG, 1);
+    read_big_for(text, "WEIGHS 9000\n", READ_BIG, 1);
     if (n_compactions() != 1) fail("compactions", "another number", "1");
     if (!ctx_has("end-of-task")) fail("end of the message", "cut", "whole");
     memset(text, 'x', 40000);
     strcpy(text + 40000, " end-of-task");
     memcpy(text, "msg-A4 ", 7);
-    read_big_for(text, "WEIGHS 3000\n", READ_BIG READ_BIG READ_BIG, 1);
+    read_big_for(text, "WEIGHS 9000\n", READ_BIG, 1);
     if (!ctx_has("more characters")) fail("cut message", "no mark", "says so");
     free(text);
 }
@@ -1428,6 +1454,8 @@ static const struct { const char *name; void (*run)(void); } SCENARIOS[] = {
     { "long result in the trace", s_shortened_result },
     { "chat with 600 messages", s_long_chat },
     { "20 tool calls in one step", s_many_calls },
+    { "several files in one step", s_many_files },
+    { "tool call without arguments", s_no_arguments },
     { "list of removed results", s_removed_results },
     { "the same calls again and again", s_circles },
     { "thought ended by the engine", s_think_cut },
