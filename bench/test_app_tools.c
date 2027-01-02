@@ -952,11 +952,26 @@ int main(void) {
             { "a.py", "\"\"\"Module\n  text\n\"\"\"\nclass Store(Base):\n    \"\"\"Keeps notes.\"\"\"\n\n    @property\n    def load(self):\n        if x:\n            pass\n\n# Starts it.\n@cached\ndef main():\n    return 1\n",
               { "L4: class Store(Base):  — Keeps notes\n", "L8:   def load(self):", "L14: def main():  — Starts it\n" }, { "if x", "Module", "@" } },
             { "a.swift", "final class A {\n    /// Loads.\n    func load() {\n        run()\n    }\n}\n", { "L1: final class A {", "L3:   func load() {  — Loads\n" }, { "run" } },
-            { "a.yaml", "name: ci\njobs:\n  build:\n    x: 1\n", { "L1: name: ci", "L2: jobs:" }, { "build" } },
+            { "a.yaml", "name: ci\njobs:\n  build:\n    x: 1\n    y: 2\n", { "L1: name: ci", "L2: jobs:", "L3:   build:" }, { "x: 1" } },
             { "a.toml", "[package]\nname = \"x\"\n[deps]\n", { "L1: [package]", "L3: [deps]" }, { "name" } },
             { "a.json", "{\n  \"model\": \"nano\",\n  \"moe\": {\n    \"top\": 22\n  }\n}\n", { "L2: \"model\"", "L3: \"moe\"" }, { "top" } },
             { "min.json", "{\"a\":1}", { "L1: {\"a\":1}" }, { NULL } },
             { "a.md", "# One\ntext\n```sh\n# not a heading\n```\n## Two\n", { "2 headings", "L1: # One", "L6: ## Two" }, { "not a heading", "```" } },
+            { "under.md", "---\ntitle: My note\n---\nTitle\n=====\ntext\n\nPart two\n--------\na long last line\n---\n", { "2 headings", "L4: Title\n", "L8: Part two\n" }, { "My note", "long last" } },
+            { "a.html", "<body><h1 class=\"x\">Shop</h1>\n<p>\n  see:\n</p>\n  </p><H2>\n\nPrices\n</H2>\n", { "2 entries", "L1: <body><h1 class=\"x\">Shop</h1>\n", "L5: </p><H2> ... Prices\n" }, { "see:" } },
+            { "a.xml", "<?xml version=\"1.0\"?>\n<!-- old:\n  <gone>\n -->\n<project>\n  <name>x</name>\n  <deps>\n    <dep/>\n    <dep/>\n    <dep/>\n    note:\n  </deps>\n</project>\n", { "L5: <project>\n", "L7:   <deps>" }, { "gone", "note:", "</" } },
+            { "a.java", "class Shop\n{\n    @Override\n    public void open()\n    {\n        go();\n    }\n\n    // Shuts.\n    void close()\n    {\n        if (x)\n            go();\n    }\n}\n", { "3 entries", "L1: class Shop", "L4:   public void open()", "L10:   void close()  — Shuts\n" }, { "@Override", "if (x)" } },
+            { "a.cc", "class Foo {\n public:\n  void Open() {\n    x();\n  }\n private:\n  int Get() {\n    return 1;\n  }\n};\n", { "L3:   void Open() {", "L7:   int Get() {" }, { "private" } },
+            { "a.js", "var app = {\n  start: function() {\n    go();\n    go();\n    go();\n    go();\n    go();\n  },\n};\nif (x) {\n  go();\n}\n", { "L1: var app = {", "L2:   start: function() {" }, { "if (x)" } },
+            { "a.f90", "! Free text:\n      module kinds\n        integer :: a\n      end module\n", { "1 entries", "L2: module kinds" }, { NULL } },
+            { "a.ps1", "<#\n.Synopsis:\n#>\nfunction Go {\n    x\n}\n", { "1 entries", "L4: function Go {" }, { NULL } },
+            { "a.css", "@media (min-width: 1px) {\n  .a {\n    b: c\n  }\n}\n", { "L1: @media (min-width: 1px) {" }, { NULL } },
+            { "a.bib", "@Book{Chambers,\n  year = 2008\n}\n", { "L1: @Book{Chambers," }, { "year" } },
+            { "a.vim", "syn match a /x*/\nsyn keyword b\n  \\ c\n", { "L2: syn keyword b\n" }, { NULL } }, /* ends a comment that never began */
+            { "a.sql", "-- People\nCREATE TABLE users (\n  id INTEGER\n);\ncreate view v as\nselect 1;\n", { "L2: CREATE TABLE users (  — People\n", "L5: create view v as" }, { "select" } },
+            { "a.patch", "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old:\n+new:\n", { "L1: diff --git", "L3: +++ b/x", "L4: @@ -1 +1 @@" }, { "old", "new" } },
+            { "a.org", "* Work\n** One\n", { "2 headings", "L2: ** One" }, { NULL } },
+            { "a.srt", "1\n00:00:01,000 --> 00:00:02,000\nHello there.\n", { "0 headings", "L3: Hello there." }, { NULL } },
             { "empty.txt", "", { "0 headings" }, { NULL } },
         };
         for (size_t m = 0; m < sizeof(MAPS) / sizeof(MAPS[0]); m++) {
@@ -993,6 +1008,40 @@ int main(void) {
         fclose(bf);
         exec_helper(&tools, "file_map", "{\"path\":\"map_t.csv\"}", &r);
         assert(r.ok && strstr(r.output.data, "L1: id,region,mw_capacity") != NULL && strstr(r.output.data, "L28: 27,") != NULL);
+        pr_tool_result_free(&r);
+
+        /* One heading in a long text does not hide the rest; samples prefer lines with words */
+        snprintf(big_p, sizeof(big_p), "%s/map_one.txt", tmp_dir);
+        bf = fopen(big_p, "wb");
+        assert(bf != NULL);
+        fprintf(bf, "# Only heading\n");
+        for (int k = 2; k <= 40; k++) fprintf(bf, k % 2 ? "%d\n" : "sentence %d\n", k);
+        fclose(bf);
+        exec_helper(&tools, "file_map", "{\"path\":\"map_one.txt\"}", &r);
+        assert(r.ok && strstr(r.output.data, "L1: # Only heading") != NULL && strstr(r.output.data, "L36: sentence 36") != NULL);
+        assert(strstr(r.output.data, "L12: sentence 12") != NULL && strstr(r.output.data, "L11: ") == NULL);
+        pr_tool_result_free(&r);
+
+        /* Far too many entries: a few from the whole file, and it says so */
+        snprintf(big_p, sizeof(big_p), "%s/map_huge.json", tmp_dir);
+        bf = fopen(big_p, "wb");
+        assert(bf != NULL);
+        fprintf(bf, "{\n");
+        for (int k = 0; k < 20000; k++) fprintf(bf, "\"key_%05d\": %d,\n", k, k);
+        fprintf(bf, "\"end\": 1\n}\n");
+        fclose(bf);
+        exec_helper(&tools, "file_map", "{\"path\":\"map_huge.json\"}", &r);
+        int last = 0, every = 0;
+        for (const char *q = r.output.data; (q = strstr(q, "\"key_")) != NULL; q++) last = atoi(q + 5);
+        const char *thin = strstr(r.output.data, "this is one of every ");
+        assert(r.ok && !r.truncated && thin && sscanf(thin, "this is one of every %d", &every) == 1);
+        assert(strstr(r.output.data, "key_00000") != NULL && strstr(r.output.data, "key_00001") == NULL && last > 19000);
+        char second[32];
+        snprintf(second, sizeof(second), "key_%05d", every);
+        assert(strstr(r.output.data, second) != NULL); /* the number it gives is the real one */
+        pr_tool_result_free(&r);
+        exec_helper(&tools, "file_map", "{\"path\":\"map_huge.json\",\"start_line\":10002}", &r);
+        assert(r.ok && strstr(r.output.data, "key_10000") != NULL && strstr(r.output.data, "key_10001") != NULL && strstr(r.output.data, "more entries: go on") != NULL);
         pr_tool_result_free(&r);
 
         /* More functions than fit: every one is in one of the results, once */
