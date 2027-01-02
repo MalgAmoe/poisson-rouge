@@ -74,9 +74,9 @@ Measured on a 32 GB M5:
 
 | | |
 | --- | --- |
-| Writing a reply | 16–20 tokens per second (with `repack-mtp`) |
+| Writing a reply | 15–20 tokens per second (with `repack-mtp`) |
 | Reading a prompt | 345–397 tokens per second |
-| Memory at 128K context | about 16 GB |
+| Memory at 64K context, the default in the app | about 17 GB, and up to 2 GB more when there is room |
 
 ### How a 95B model fits in 32 GB
 
@@ -88,6 +88,7 @@ The converted model is about 50 GB, so it can't all be in memory. It doesn't nee
 | --- | --- |
 | The core, always there | 2.85 GB |
 | The most used experts | about 12 GB |
+| The layer that guesses the next token (`repack-mtp`) | about 0.6 GB |
 | Working space | about 0.5 GB |
 | The conversation | up to 1.3 GB, at 128K tokens |
 
@@ -134,7 +135,7 @@ Then [start the engine yourself](#run-it-1) with `--model-dir weights/repacked-n
 ## Development
 
 ```bash
-make check         # engine tests
+make check         # engine tests (needs uv)
 ./verify_app.sh    # app tests
 ```
 

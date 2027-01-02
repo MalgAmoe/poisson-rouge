@@ -3,7 +3,7 @@
 Current-state architecture for the **C11 + ARC Objective-C + Metal 4.0** 95.2B inference engine and native macOS **RAD-style Markdown Vault & Research Workbench**, built specifically for **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** on a **32 GiB Apple M5 Mac**.
 
 - Design rationales, empirical harness laws & reproduction fingerprints: [docs/DECISIONS.md](docs/DECISIONS.md)
-- Experiments & benchmark journal (M0–M20): [docs/LOG.md](docs/LOG.md)
+- Experiments & benchmark journal: [docs/LOG.md](docs/LOG.md)
 
 ---
 
@@ -17,7 +17,7 @@ Target machine: **Apple M5, 32.00 GiB Unified Memory (`153.6 GB/s`), macOS 26.2,
 | **`maxBufferLength` (regular)** | `18.72 GiB` | Tier 2 uses independent `255 MiB` chunks (never one giant buffer) |
 | **VM & Sparse Page Size** | `16 KiB` | Matches exact single-expert size (`3,342,336 B = 204 × 16 KiB`, zero padding) |
 | **Metal 4.0 Features Used** | `mpp::tensor_ops::matmul2d`, `MTLIOCommandQueue`, `MTLSharedEvent` | M5 Neural Accelerators for prefill GEMMs/indexer; zero-scratch `MTLIO` (`7.54 GB/s`) |
-| **Toolchain** | `xcrun clang` (`-std=c11` / `-fobjc-arc`) + `xcrun -sdk macosx metal -std=metal4.0` | Offline `.metallib`, zero third-party C/C++ dependencies |
+| **Toolchain** | `xcrun clang` (`-std=c11` / `-fobjc-arc`) + `xcrun --toolchain Metal metal -std=metal4.0` | Offline `.metallib`, zero third-party C/C++ dependencies |
 
 ---
 
@@ -111,10 +111,10 @@ Zero-dependency **C11 + ARC Objective-C + Metal + CoreText** desktop application
 
 | Metric | Measured Result | Notes |
 | --- | --- | --- |
-| **Pinned Trunk / Total Footprint (128K)** | **`2.85 GiB`** / **`15.5–16.6 GiB`** | `OS pressure = 1` (Normal) throughout 128K run |
+| **Pinned Trunk / Total Footprint (128K)** | **`2.85 GiB`** / **`15.5–16.6 GiB`** | `OS pressure = 1` (Normal) throughout 128K run. Without the MTP head; with it `17.0 GiB` at `64K` ([M24](docs/LOG.md#m24--the-model-as-published-next-to-the-compressed-one-real-952b)) |
 | **Prefill Throughput (6K / 32K / 128K)** | **`396.6` / `370.9` / `344.7 tok/s`** | `127,953` tokens in `371.19 s`; 128K needle retrieval PASS |
 | **128K `.prstate` v3 (`1.25 GiB`)** | Save `242 ms` / Restore **`207.5 ms`** | Warm 128K follow-up TTFT = **`1.07 s`** (exact greedy match) |
-| **Fresh Decode Throughput (`hybrid ng4+mtp1`)** | **`16.5–20.3 tok/s`** (`1.22–1.49×` vs `13.6 tok/s` off) | `20.3 tok/s` fresh C11 (`1.49×`), `19.6 tok/s` edit (`1.44×`), `16.5 tok/s` `T=0.7` prose (`1.22×`), `17.5 tok/s` `T=1.0` chat (`1.26×`); exact greedy parity |
+| **Fresh Decode Throughput (`hybrid ng4+mtp1`)** | **`16.5–20.3 tok/s`** (`1.22–1.49×` vs `13.6 tok/s` off) | `20.3 tok/s` fresh C11 (`1.49×`), `19.6 tok/s` edit (`1.44×`), `16.5 tok/s` `T=0.7` prose (`1.22×`), `17.5 tok/s` `T=1.0` chat (`1.26×`); exact greedy parity. Measured before the faster kernels of M21 and M22; on the questions of M24 `14.5–19.2 tok/s` |
 | **Quality vs Official BF16 (`eval_precision.py`)** | **`7/7` short & `60/60` long Top-1** | `avg_KL = 0.0148`, `max_KL = 0.0918`, `dPPL = +2.26%`, JSON tool + compiled C11 SPSC PASS (near-lossless within tolerance); the long text was our own source code, since replaced by fixed Mistral answers (`tools/eval_answers.json`) |
 
 ---
@@ -142,7 +142,7 @@ poisson-rouge/
 └── docs/
     ├── DECISIONS.md        # Architecture decisions, tradeoffs & empirical harness laws
     ├── IDEAS.md            # Ideas for later, nothing decided
-    ├── LOG.md              # Experiments & benchmark journal (M0–M20)
+    ├── LOG.md              # Experiments & benchmark journal
     ├── params.json         # Upstream NemoChonk-Nano config
     └── tensor_manifest.json # Names and shapes of all its tensors (inspect_hf.py)
 ```

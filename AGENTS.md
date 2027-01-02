@@ -37,4 +37,4 @@ Every bug fix has a regression test.
 - What the engine holds at each reply (crash, Stop, failed save, chat switch, compaction): `make test-app-context`
 - Expert cache under memory pressure: `make test-cache-stress` (writes a 1.3 GB temporary file)
 - UI scenarios: `make inspect-ui`
-- Engine suites: `make test-kernels test-tokenizer test-python test-server test-app-e2e test-vision smoke-44 smoke-44-compressed` (`test-vision` needs `numpy` to test real vision weights)
+- Engine suites: `make test-kernels test-tokenizer test-python test-server test-app-e2e test-vision smoke-44 smoke-44-compressed` (`smoke-44-compressed` needs `uv`, `test-vision` needs `numpy` to test real vision weights)

@@ -63,7 +63,7 @@ struct PrKernelCtx {
     id<MTLComputePipelineState> pso_moe_w2_micro[PR_MICRO_AT_ONCE]; /* [tokens - 1] */
     id<MTLComputePipelineState> pso_gdp_conv_verify;
     id<MTLComputePipelineState> pso_gdp_verify;
-    /* 4-bit E2M1 trunk pipelines (UE8M0 vs FP16 scales via function_constant(1)) */
+    /* 4-bit E2M1 trunk pipelines */
     id<MTLComputePipelineState> pso_fp4_mv;
     id<MTLComputePipelineState> pso_fp4_micro[PR_MICRO_AT_ONCE]; /* [tokens - 1] */
     id<MTLComputePipelineState> pso_fp4_mm_batch;
